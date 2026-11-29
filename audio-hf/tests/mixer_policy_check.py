@@ -12,7 +12,7 @@ ENUM_CONTROLS = {
     "DAC In Mux": {"Normal Path", "Sgen"},
     "ADDA_UL_Mux": {"MTKAIF", "AP_DMIC"},
     "LOL Mux": {"Open", "Mute", "Playback", "Test Mode"},
-    "RCV Mux": {"Open", "Mute", "Voice Playback", "Test Mode", "Media Playback"},
+    "RCV Mux": {"Open", "Mute", "Voice Playback", "Test Mode"},
     "HPL Mux": {
         "Open", "LoudSPK Playback", "Audio Playback", "Test Mode",
         "HP Impedance", "Loud DualSPK Playback",

@@ -2,32 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 /dev/vow                  0660   audioserver   media
 
-#change partition permission
-# eMMC only
-/dev/block/mmcblk0                               0660    root    system
-/dev/block/mmcblk0boot0                          0660    root    system
-/dev/block/mmcblk0boot1                          0660    root    system
-
-# UFS only
-/dev/block/sda                                   0660    root    system
-/dev/block/sdb                                   0660    root    system
-/dev/block/sdc                                   0660    root    system
-
-# eMMC/UFS common
-/dev/block/by-name/misc2     0660    root    system
 /dev/block/by-name/boot      0640    root    system
-/dev/block/by-name/recovery  0640    root    system
-/dev/block/by-name/secro     0640    root    system
-/dev/block/by-name/seccfg    0660    root    system
 /dev/block/by-name/proinfo   0660    root    system
 /dev/block/by-name/nvram     0660    root    system
 /dev/block/by-name/para      0660    root    system
-/dev/block/by-name/logo      0660    root    system
 /dev/block/by-name/frp       0660    root    system
 /dev/block/by-name/md1img    0640    root    system
 /dev/block/by-name/md1img_a  0640    root    system
 /dev/block/by-name/md1img_b  0640    root    system
-/dev/block/by-name/md1dsp    0660    root    system
 /dev/block/by-name/boot_para 0640    root    system
 
 # OTP
@@ -62,14 +44,6 @@
 # MTK BTIF driver
 /dev/btif                 0600   system     system
 
-# Trusty driver
-/dev/trusty-ipc-dev0      0660   system     system
-
-# RPMB (for Trusty)
-/dev/block/mmcblk0rpmb    0660   root       system
-
-
-#v4l2 device
 /dev/video*      0660 camera system
 /dev/media*      0660 camera system
 /dev/v4l-subdev* 0660 camera system
@@ -92,15 +66,6 @@
 
 # add the read write right of ttyUSB*
 /dev/bus/usb/*     	  0660   root       usb
-/dev/ttyUSB0              0660   radio      radio
-/dev/ttyUSB1              0660   radio      radio
-/dev/ttyUSB2              0660   radio      radio
-/dev/ttyUSB3              0660   radio      radio
-/dev/ttyUSB4              0660   radio      radio
-
-# Anyone can read the logs, but if they're not in the "logs"
-# group, then they'll only see log entries for their UID.
-/dev/log/ksystem          0600   root       log
 
 /dev/ccci*                0660   radio      radio
 /dev/ttyC*                0660   radio      radio
@@ -130,10 +95,6 @@
 # Camera
 /dev/camera_eeprom*       0660   system     camera
 
-#FOR VIA MODEM
-/dev/ttySDIO*             0660   radio      sdcard_rw
-
-# Mali node
 /dev/mali0                0666   system     graphics
 
 # Change DMA_HEAP deice permission
@@ -152,25 +113,8 @@
 /dev/dma_heap/mtk_wfd_region                        0444   system     system
 /dev/dma_heap/mtk_wfd_region-aligned                0444   system     system
 /dev/dma_heap/mtk_wfd_page-uncached                 0444   system     system
-/dev/dma_heap/mtk_sapu_data_shm_region              0444   system     system
-/dev/dma_heap/mtk_sapu_data_shm_region-aligned      0444   system     system
-/dev/dma_heap/mtk_sapu_engine_shm_region            0444   system     system
-/dev/dma_heap/mtk_sapu_engine_shm_region-aligned    0444   system     system
 
-#touch
-/dev/touch                0660   root       system
-
-#hang_detect
-/dev/RT_Monitor           0660   system     system
-/dev/kick_powerkey        0660   system     system
-
-#MTK In-House TEE
-/dev/ttyACM0              0660   radio      radio
-
-#TrustKernel
 /dev/tkcoredrv            0660   root       system
-/dev/rpmb0                0660   root       system
-/dev/mmcblk0rpmb          0660   root       system
 
 /sys/devices/virtual/thermal/thermal_zone*   trip_point_0_temp   0664   system     system
 /sys/devices/virtual/thermal/thermal_zone*   trip_point_0_hyst   0664   system     system

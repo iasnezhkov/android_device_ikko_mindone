@@ -27,6 +27,17 @@ genfscon sysfs /devices/platform/soc/10026000.pwrap/10026000.pwrap:mt6366/mtk-pm
 
 genfscon sysfs /devices/virtual/misc/mddp/mddp_method u:object_r:sysfs_mindone_mddp:s0
 genfscon sysfs /devices/platform/soc/14000000.dispsys_config/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc/mt_usb/musb-hdrc/usb1/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc/mt_usb/musb-hdrc/usb1/1-1/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc/mt_usb/musb-hdrc/usb1/1-1/1-1.1/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc/mt_usb/musb-hdrc/usb1/1-1/1-1.2/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc/mt_usb/musb-hdrc/usb1/1-1/1-1.3/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc/mt_usb/musb-hdrc/usb1/1-1/1-1.4/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc/mt_usb/musb-hdrc/usb1/1-1/1-1.5/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc/mt_usb/musb-hdrc/usb1/1-1/1-1.6/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc/mt_usb/musb-hdrc/usb1/1-1/1-1.7/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc/mt_usb/musb-hdrc/usb2/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc/mt_usb/musb-hdrc/usb2/2-1/wakeup u:object_r:sysfs_wakeup:s0
 genfscon sysfs /class/cmd_charge_disable u:object_r:sysfs_mindone_charge_control:s0
 genfscon sysfs /module/imgsensor_isp6s/parameters/imx766_4cell u:object_r:sysfs_mindone_camera_4cell:s0
 genfscon sysfs /devices/platform/soc/11eb1000.i2c/i2c-4/4-0069/mode u:object_r:sysfs_mindone_ois:s0

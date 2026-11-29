@@ -1,0 +1,156 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+#include <assert.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+
+#define ANDROID_LOG_DEBUG 3
+#define ANDROID_LOG_ERROR 6
+static int __android_log_print(int prio, const char *tag, const char *fmt, ...) {
+    (void)prio;
+    (void)tag;
+    (void)fmt;
+    return 0;
+}
+#ifndef SOCK_CLOEXEC
+#define SOCK_CLOEXEC 0
+#endif
+#ifndef SOCK_NONBLOCK
+#define SOCK_NONBLOCK 0
+#endif
+#ifndef SO_MARK
+#define SO_MARK 36
+#endif
+#ifndef SO_PRIORITY
+#define SO_PRIORITY 12
+#endif
+#ifndef EFD_CLOEXEC
+#define EFD_CLOEXEC 0
+#endif
+#ifndef EFD_NONBLOCK
+#define EFD_NONBLOCK 0
+#endif
+#ifdef __APPLE__
+static int eventfd(unsigned int initval, int flags) {
+    (void)initval;
+    (void)flags;
+    return -1;
+}
+static int pthread_condattr_setclock(pthread_condattr_t *attr, clockid_t clock_id) {
+    (void)attr;
+    (void)clock_id;
+    return 0;
+}
+#endif
+
+@WFCA_SOURCE@
+
+int main(void) {
+    {
+        uint8_t pkt[8] = {0x08, 0x00, 0x00, 0x00, 0x12, 0x34, 0x00, 0x01};
+        uint16_t csum = ping_checksum(pkt, sizeof(pkt));
+        pkt[2] = (uint8_t)(csum >> 8);
+        pkt[3] = (uint8_t)(csum & 0xFF);
+        assert(ping_checksum(pkt, sizeof(pkt)) == 0);
+
+        uint8_t odd[5] = {0x08, 0x00, 0x00, 0x00, 0xAB};
+        uint16_t ocsum = ping_checksum(odd, sizeof(odd));
+        odd[2] = (uint8_t)(ocsum >> 8);
+        odd[3] = (uint8_t)(ocsum & 0xFF);
+        assert(ping_checksum(odd, sizeof(odd)) == 0);
+    }
+
+    {
+        uint8_t hdr[4] = {0, 0, 0, 0};
+        assert(imsa_body_size_for(IMSA_MSG_FILTER_REGISTER_REQ, hdr) == IMSA_BODY_FILTER_REGISTER);
+        assert(imsa_body_size_for(IMSA_MSG_FILTER_UPDATE_REQ, hdr) == IMSA_BODY_FILTER_UPDATE);
+        assert(imsa_body_size_for(IMSA_MSG_FILTER_DEREGISTER_REQ, hdr) == IMSA_BODY_FILTER_DEREGISTER);
+        assert(imsa_body_size_for(IMSA_MSG_RESET_REQ, hdr) == 0);
+        assert(imsa_body_size_for(IMSA_MSG_PING_PCSCF_TRIGGER, hdr) == IMSA_BODY_PING_PCSCF);
+        assert(imsa_body_size_for(IMSA_MSG_PKT_LOSS_RPT, hdr) == -10);
+        assert(imsa_body_size_for(IMSA_MSG_SEND, hdr) == -128);
+        assert(imsa_body_size_for(IMSA_MSG_ERROR, hdr) == -1);
+    }
+
+    {
+        relay_queue_t q = {.cap = 2, .lock = PTHREAD_MUTEX_INITIALIZER};
+        relay_record_t out;
+        assert(!relay_queue_pop(&q, &out));
+
+        uint8_t p1[4] = {1, 2, 3, 4};
+        uint8_t p2[3] = {9, 8, 7};
+        uint8_t p3[2] = {5, 6};
+        relay_queue_push(&q, 1, p1, sizeof(p1));
+        relay_queue_push(&q, 0, p2, sizeof(p2));
+        relay_queue_push(&q, 1, p3, sizeof(p3));
+        assert(q.count == 2);
+
+        assert(relay_queue_pop(&q, &out));
+        assert(out.data[1] == 0x80 && out.data[2] == 4 && out.data[3] == 0);
+        assert(memcmp(out.data + 4, p1, sizeof(p1)) == 0);
+
+        assert(relay_queue_pop(&q, &out));
+        assert(out.data[1] == 0x00 && out.data[2] == 3 && out.data[3] == 0);
+        assert(memcmp(out.data + 4, p2, sizeof(p2)) == 0);
+
+        assert(!relay_queue_pop(&q, &out));
+
+        uint8_t big[RELAY_MAX_PAYLOAD + 32];
+        memset(big, 0x5A, sizeof(big));
+        relay_queue_push(&q, 1, big, sizeof(big));
+        assert(relay_queue_pop(&q, &out));
+        assert(((uint16_t)out.data[2] | ((uint16_t)out.data[3] << 8)) == RELAY_MAX_PAYLOAD);
+    }
+
+    {
+        memset(g_filters, 0, sizeof(g_filters));
+        memset(g_sockets, 0, sizeof(g_sockets));
+        int free_slot = filter_find_free(7);
+        assert(free_slot == 7);
+        g_filters[free_slot].in_use = 1;
+        g_filters[free_slot].req_id = 7;
+        assert(filter_find_by_id(7) == 7);
+        assert(filter_find_by_id(8) == -1);
+        assert(filter_find_free(7) == 8);
+
+        struct sockaddr_storage ss;
+        socklen_t slen = 0;
+        uint8_t ip4[4] = {192, 0, 2, 10};
+        uint16_t port = 5060;
+        assert(filter_addr(1, ip4, (const uint8_t *)&port, &ss, &slen) == 0);
+        assert(ss.ss_family == AF_INET && slen == sizeof(struct sockaddr_in));
+        assert(ntohs(((struct sockaddr_in *)&ss)->sin_port) == 5060);
+
+        uint8_t ip6[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+        assert(filter_addr(2, ip6, (const uint8_t *)&port, &ss, &slen) == 0);
+        assert(ss.ss_family == AF_INET6 && slen == sizeof(struct sockaddr_in6));
+        assert(filter_addr(99, ip4, (const uint8_t *)&port, &ss, &slen) == -1);
+    }
+
+    {
+        memset(g_pdn, 0, sizeof(g_pdn));
+        g_pdn[0].status = RDS_STATUS_FRESH;
+        g_pdn[1].status = RDS_STATUS_EMPTY;
+        g_pdn_gc_deadline.tv_sec = 100;
+        g_pdn_gc_deadline.tv_nsec = 0;
+
+        struct timespec before = {.tv_sec = 99, .tv_nsec = 999999999};
+        pdn_gc_advance_locked(&before);
+        assert(g_pdn[0].status == RDS_STATUS_FRESH);
+        assert(g_pdn_gc_deadline.tv_sec == 100);
+
+        struct timespec at = {.tv_sec = 100, .tv_nsec = 0};
+        pdn_gc_advance_locked(&at);
+        assert(g_pdn[0].status == RDS_STATUS_STALE);
+        assert(g_pdn[1].status == RDS_STATUS_EMPTY);
+        assert(g_pdn_gc_deadline.tv_sec == 150);
+    }
+
+    return 0;
+}

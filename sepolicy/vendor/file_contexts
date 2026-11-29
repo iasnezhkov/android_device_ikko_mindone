@@ -15,8 +15,6 @@
 
 /vendor/bin/hw/android\.hardware\.sensors-service\.mindone   u:object_r:hal_sensors_default_exec:s0
 
-/vendor/bin/hw/android\.hardware\.radio@1\.6-service\.mindone   u:object_r:rild_exec:s0
-
 /vendor/bin/hw/android\.hardware\.media\.c2-service-v4l2   u:object_r:mtk_hal_c2_exec:s0
 /vendor/bin/mindone_mdinit      u:object_r:ccci_mdinit_exec:s0
 /vendor/bin/mindone_fsd         u:object_r:ccci_fsd_exec:s0

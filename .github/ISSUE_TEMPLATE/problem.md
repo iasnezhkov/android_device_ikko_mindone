@@ -12,6 +12,8 @@ about: Something does not build, flash, or work
 - Active slot (`getprop ro.boot.slot_suffix`):
 - Kernel (`uname -r`):
 - Stock firmware version prior to installation (e.g. V13 / V14):
+- Install method (WebUSB installer / `mindone-install.py` / manual `fastboot`+`sideload` / Updater OTA):
+- Sideloaded `copy-partitions-mindone.zip` on first install (yes / no / N/A):
 - GApps installed (none / MindTheGapps 17.0.0 / other, exact filename):
 
 **Steps to reproduce**

@@ -46,7 +46,6 @@ on charger
     chmod 0660 /dev/spm
     chown system system /dev/spm
     start spm_script
-    chmod 0666 /dev/kmsg
     chmod 0775 /mnt/vendor
     mkdir /mnt/vendor/nvcfg
     mount ext4 /dev/block/by-name/nvcfg /mnt/vendor/nvcfg rw wait
@@ -206,8 +205,6 @@ on post-fs-data
     chown root system /sys/class/misc/scp/scp_log_flush
     chmod 0440 /dev/scp
     chown root system /dev/scp
-    chmod 0664 /sys/class/misc/scp/scp_ee_force_ke
-    chown root system /sys/class/misc/scp/scp_ee_force_ke
 
     # SSPM log
     chmod 0620 /sys/class/misc/sspm/sspm_mobile_log
@@ -240,9 +237,6 @@ on post-fs-data
     chown root diag /sys/module/tpd_debug/parameters/tpd_em_log
     chown root diag /sys/module/tpd_debug/parameters/tpd_em_log_to_fs
 
-
-    # set ptmx group to non-root
-    chown root radio /dev/ptmx
 
     # RTC
     chmod 660 /dev/alarm
@@ -364,10 +358,6 @@ on post-fs-data
     chmod 0660 /dev/sw_sync
     chown system graphics /dev/sw_sync
 
-    # EM baseband file
-    chown root diag /vendor/bin/baseband_regdump
-    chmod 4750 /vendor/bin/baseband_regdump
-
     #pmu
     chown root radio /sys/devices/platform/mt6311-user/mt6311_access
     chmod 0664 /sys/devices/platform/mt6311-user/mt6311_access
@@ -442,7 +432,6 @@ on post-fs-data
     chmod 0660 /dev/MAIN3AF
     chmod 0660 /dev/SUBAF
     chmod 0660 /dev/vpu
-    chmod 0660 /dev/apusys
     chmod 0660 /dev/mtk_ccd
 
     chown system camera /dev/camera-isp
@@ -462,7 +451,6 @@ on post-fs-data
     chown system camera /dev/MAIN3AF
     chown system camera /dev/SUBAF
     chown system camera /dev/vpu
-    chown system camera /dev/apusys
     chown system camera /dev/mtk_ccd
     chown system camera /sys/kernel/debug/mtk_cam_dbg/0/ctrl
     chown system camera /sys/kernel/debug/mtk_cam_dbg/1/ctrl
@@ -709,29 +697,11 @@ on boot
     chown system system /proc/fliperfs/perf
     chmod 0664 /proc/fliperfs/perf
 
-##Netlog tool
-   #change permissions about terminal
-    chown root radio /proc/net/vlan/config
-    chmod 0640 /proc/net/vlan/config
-    chown root radio /proc/net/ip6_tables_matches
-    chown root radio /proc/net/ip6_tables_names
-    chown root radio /proc/net/ip6_tables_targets
-    chown root radio /proc/net/arp_tables_targets
-    chown root radio /proc/net/arp_tables_matches
-    chown root radio /proc/net/arp_tables_names
-    chown root radio /proc/net/ip_tables_targets
-    chown root radio /proc/net/ip_tables_matches
-    chown root radio /proc/net/ip_tables_names
-    chown root radio /proc/net/ip_conntrack_expect
-    chown root radio /proc/net/ip_conntrack
-    chown root radio /proc/net/nf_conntrack
-    chown root radio /proc/net/nf_conntrack_expect
-    chown root radio /proc/net/netfilter/nfnetlink_log
-    chown root radio /proc/net/netfilter/nfnetlink_queue
-
 # WMT proc
-    chown shell system /proc/driver/wmt_dbg
-    chown shell system /proc/driver/wmt_aee
+    chown root system /proc/driver/wmt_dbg
+    chmod 0660 /proc/driver/wmt_dbg
+    chown root system /proc/driver/wmt_aee
+    chmod 0660 /proc/driver/wmt_aee
 
 # define device for EMCSMDLOGGER
     chown system radio /dev/ttyGS3
@@ -771,6 +741,7 @@ on property:sys.boot_completed=1
     write /sys/kernel/mm/lru_gen/min_ttl_ms 1000
     write /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled madvise
     write /dev/cpuset/restricted/cpus 0-3
+    write /dev/thermal/tz-by-name/ap_ntc/policy power_allocator
 
 #service dpfd /vendor/bin/dpfd
 #	user root

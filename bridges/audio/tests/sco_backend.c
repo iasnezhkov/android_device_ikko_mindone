@@ -31,6 +31,8 @@ struct mindone_audio_device {
     bool in_call;
     enum output_device voice_out_device;
     struct mindone_stream_out *outs;
+    struct mindone_stream_in *ins[4];
+    int n_ins;
     struct mindone_stream_in *active_in;
 };
 
@@ -38,10 +40,17 @@ static struct mindone_audio_device g_dev;
 static struct mindone_stream_out g_sco_out;
 static struct mindone_stream_out g_spk_out;
 static struct mindone_stream_in g_sco_in;
+static struct mindone_stream_in g_sco_in_aux;
 static unsigned int g_voice_changes;
 static int g_change_error;
 static unsigned int g_opens;
 static unsigned int g_closes;
+static unsigned int g_patch_creates;
+static unsigned int g_patch_releases;
+static audio_patch_handle_t g_next_patch_handle;
+static audio_patch_handle_t g_last_released_handle;
+static int g_patch_create_error;
+static bool g_released_before_create;
 
 static int voice_route_change_sco(struct mindone_audio_device *adev, enum output_device out) {
     if (!adev->in_call || out != OUT_DEVICE_BT_SCO) return -EINVAL;
@@ -68,12 +77,25 @@ void sco_test_reset(void) {
         .routed_device = IN_DEVICE_BT_SCO,
         .reopen_pending = false,
     };
+    g_sco_in_aux = (struct mindone_stream_in){
+        .routed_device = IN_DEVICE_BT_SCO,
+        .reopen_pending = false,
+    };
     g_dev.outs = &g_sco_out;
+    g_dev.ins[0] = &g_sco_in;
+    g_dev.ins[1] = &g_sco_in_aux;
+    g_dev.n_ins = 2;
     g_dev.active_in = &g_sco_in;
     g_voice_changes = 0;
     g_change_error = 0;
     g_opens = 0;
     g_closes = 0;
+    g_patch_creates = 0;
+    g_patch_releases = 0;
+    g_next_patch_handle = 1;
+    g_last_released_handle = AUDIO_PATCH_HANDLE_NONE;
+    g_patch_create_error = 0;
+    g_released_before_create = false;
 }
 
 void sco_test_set_in_call(bool in_call, bool bt_sco_voice) {
@@ -85,15 +107,21 @@ void sco_test_set_change_error(int err) { g_change_error = err; }
 bool sco_test_bt_wb(void) { return g_dev.bt_wb; }
 bool sco_test_out_reopen_pending(void) { return g_sco_out.reopen_pending; }
 bool sco_test_other_out_reopen_pending(void) { return g_spk_out.reopen_pending; }
-bool sco_test_in_reopen_pending(void) { return g_sco_in.reopen_pending; }
+bool sco_test_in_reopen_pending(void) { return g_sco_in.reopen_pending && g_sco_in_aux.reopen_pending; }
 void sco_test_clear_reopen_flags(void) {
     g_sco_out.reopen_pending = false;
     g_spk_out.reopen_pending = false;
     g_sco_in.reopen_pending = false;
+    g_sco_in_aux.reopen_pending = false;
 }
 unsigned int sco_test_voice_change_count(void) { return g_voice_changes; }
 unsigned int sco_test_open_count(void) { return g_opens; }
 unsigned int sco_test_close_count(void) { return g_closes; }
+void sco_test_set_patch_create_error(int err) { g_patch_create_error = err; }
+unsigned int sco_test_patch_create_count(void) { return g_patch_creates; }
+unsigned int sco_test_patch_release_count(void) { return g_patch_releases; }
+audio_patch_handle_t sco_test_last_released_handle(void) { return g_last_released_handle; }
+bool sco_test_released_before_create(void) { return g_released_before_create; }
 
 int mindone_audio_device_open(struct mindone_audio_device **device) {
     if (!device) return -EINVAL;
@@ -142,12 +170,16 @@ int mindone_audio_create_patch(struct mindone_audio_device *device,
     (void)sources;
     (void)sink_count;
     (void)sinks;
-    if (handle) *handle = 1;
+    if (g_patch_create_error) return g_patch_create_error;
+    ++g_patch_creates;
+    if (handle) *handle = g_next_patch_handle++;
     return 0;
 }
 
 int mindone_audio_release_patch(struct mindone_audio_device *device, audio_patch_handle_t handle) {
     (void)device;
-    (void)handle;
+    if (g_patch_creates == 0) g_released_before_create = true;
+    ++g_patch_releases;
+    g_last_released_handle = handle;
     return 0;
 }

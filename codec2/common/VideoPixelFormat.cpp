@@ -3,6 +3,8 @@
 
 #include <v4l2_codec2/common/VideoPixelFormat.h>
 
+#include <sstream>
+
 #include <base/bits.h>
 #include <utils/Log.h>
 
@@ -80,9 +82,9 @@ std::string videoPixelFormatToString(VideoPixelFormat format) {
     case VideoPixelFormat::BGRA:
         return "BGRA";
     case VideoPixelFormat::RGBA:
-        return "BGRA";
+        return "RGBA";
     case VideoPixelFormat::P010:
-        return "BGRA";
+        return "P010";
     case VideoPixelFormat::UNKNOWN:
         return "UNKNOWN";
     }
@@ -93,7 +95,9 @@ std::string fourccToString(uint32_t fourcc) {
     for (size_t i = 0; i < 4; ++i, fourcc >>= 8) {
         const char c = static_cast<char>(fourcc & 0xFF);
         if (c <= 0x1f || c >= 0x7f) {
-            return (std::stringstream("0x") << std::hex << fourcc).str();
+            std::ostringstream ss;
+            ss << "0x" << std::hex << fourcc;
+            return ss.str();
         }
         result[i] = c;
     }
@@ -237,7 +241,7 @@ size_t allocationSize(VideoPixelFormat format, const android::ui::Size& coded_si
 
 android::ui::Size planeSize(VideoPixelFormat format, size_t plane,
                             const android::ui::Size& coded_size) {
-    ALOG_ASSERT(isValidPlane(plane, format));
+    ALOG_ASSERT(isValidPlane(format, plane));
 
     int width = coded_size.width;
     int height = coded_size.height;
@@ -255,7 +259,7 @@ android::ui::Size planeSize(VideoPixelFormat format, size_t plane,
 }
 
 int planeHorizontalBitsPerPixel(VideoPixelFormat format, size_t plane) {
-    ALOG_ASSERT(isValidPlane(plane, format));
+    ALOG_ASSERT(isValidPlane(format, plane));
     const int bitsPerElement = 8 * bytesPerElement(format, plane);
     const int horizPixelsPerElement = SampleSize(format, plane).width;
     ALOG_ASSERT(bitsPerElement % horizPixelsPerElement == 0);
@@ -263,7 +267,7 @@ int planeHorizontalBitsPerPixel(VideoPixelFormat format, size_t plane) {
 }
 
 int planeBitsPerPixel(VideoPixelFormat format, size_t plane) {
-    ALOG_ASSERT(isValidPlane(plane, format));
+    ALOG_ASSERT(isValidPlane(format, plane));
     return planeHorizontalBitsPerPixel(format, plane) / SampleSize(format, plane).height;
 }
 

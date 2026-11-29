@@ -156,7 +156,6 @@ ro.lmk.swap_util_max=90
 
 media.c2.dmabuf.padding=3072
 ro.vendor.mtk.c2.vdec.fmt.support.level=1
-ro.vendor.mtk_mvpu_security_support=0
 ro.vendor.mtk_svp_on_mtee_support=2
 ro.vendor.mtk_video_hevc_enc_support=1
 vendor.mtk.vdec.waitkeyframeforplay=9
@@ -170,11 +169,6 @@ ro.vendor.mgvi_name=mgvi_64_nfc_armv82
 ro.vendor.mtk_nfc_addon_support=1
 
 ro.netflix.bsp_rev=MTK6789-35965-1
-
-debug.mtk_tflite.target_nnapi=29
-ro.vendor.mtk_nn.option=A,B,C,D,E,F,G,Z
-ro.vendor.mtk_nn_baseline_support=1
-ro.vendor.mtk_nn_quant_preferred=1
 
 ro.oem_unlock_supported=1
 

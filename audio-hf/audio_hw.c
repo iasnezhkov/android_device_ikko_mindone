@@ -2197,7 +2197,9 @@ static int in_set_route(struct mindone_stream_in *in, audio_devices_t new_mask)
     if (!in->standby) {
         enum input_device new_dev = input_device_from_mask(new_mask);
 
-        restart = input_pcm_device(new_dev) != input_pcm_device(in->routed_device);
+        restart = input_pcm_device(new_dev) != input_pcm_device(in->routed_device) ||
+                  (in->routed_device == IN_DEVICE_MAIN_MIC && new_dev == IN_DEVICE_HEADSET_MIC) ||
+                  (in->routed_device == IN_DEVICE_HEADSET_MIC && new_dev == IN_DEVICE_MAIN_MIC);
         if (!restart) {
             apply_input_route(adev, in->routed_device, new_dev);
             in->routed_device = new_dev;
@@ -2911,7 +2913,9 @@ static int create_audio_patch(struct mindone_audio_device *adev,
             matched = true;
             in->device = sources[0].ext.device.type;
             if (!in->standby) {
-                if (input_pcm_device(d) != input_pcm_device(in->routed_device)) {
+                if (input_pcm_device(d) != input_pcm_device(in->routed_device) ||
+                    (in->routed_device == IN_DEVICE_MAIN_MIC && d == IN_DEVICE_HEADSET_MIC) ||
+                    (in->routed_device == IN_DEVICE_HEADSET_MIC && d == IN_DEVICE_MAIN_MIC)) {
                     in->reopen_pending = true;
                 } else if (in->routed_device != d) {
                     apply_input_route(adev, in->routed_device, d);
@@ -3074,14 +3078,22 @@ int mindone_audio_set_sco(struct mindone_audio_device *device, struct mindone_au
     pthread_mutex_lock(&device->lock);
     bool wb = sco.band == MINDONE_AUDIO_SCO_WB;
     if (wb != device->bt_wb) {
+        bool prev_wb = device->bt_wb;
         device->bt_wb = wb;
-        for (struct mindone_stream_out *out = device->outs; out; out = out->next)
-            if (out->routed_device == OUT_DEVICE_BT_SCO)
-                out->reopen_pending = true;
-        if (device->active_in && device->active_in->routed_device == IN_DEVICE_BT_SCO)
-            device->active_in->reopen_pending = true;
         if (device->in_call && device->voice_out_device == OUT_DEVICE_BT_SCO)
             rc = voice_route_change_sco(device, OUT_DEVICE_BT_SCO);
+        if (rc) {
+            device->bt_wb = prev_wb;
+        } else {
+            for (struct mindone_stream_out *out = device->outs; out; out = out->next)
+                if (out->routed_device == OUT_DEVICE_BT_SCO)
+                    out->reopen_pending = true;
+            for (int i = 0; i < device->n_ins; ++i)
+                if (device->ins[i] && device->ins[i]->routed_device == IN_DEVICE_BT_SCO)
+                    device->ins[i]->reopen_pending = true;
+            if (device->active_in && device->active_in->routed_device == IN_DEVICE_BT_SCO)
+                device->active_in->reopen_pending = true;
+        }
     }
     pthread_mutex_unlock(&device->lock);
     return rc;

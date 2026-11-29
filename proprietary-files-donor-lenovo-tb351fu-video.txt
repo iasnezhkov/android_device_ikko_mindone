@@ -1,3 +1,9 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# All blobs from Lenovo Tab Plus (TB351FU, MT6789 mode2 V3A 64-bit video userspace)
+# Public release identifier not embedded in dump; exact binaries pinned by SHA-1 below
+
 vendor/bin/mt6789/v3avpud-64b.mt6789;SYMLINK=vendor/bin/v3avpud-64b|83eeb6c2de27147fe01610e6786023a777971b5b
 vendor/etc/init/v3avpud-64b.rc|725a9be947d9def93b4f83ddae06503b16e9714c
 vendor/lib64/mt6789/libvpudv3a_vcodec.so;SYMLINK=vendor/lib64/libvpudv3a_vcodec.so|a79f37d29b49fd4b641a6bcb3585e8764ca5ea01

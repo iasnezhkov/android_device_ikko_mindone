@@ -12,6 +12,7 @@
 #include <base/bind.h>
 #include <base/files/scoped_file.h>
 #include <base/memory/ptr_util.h>
+#include <base/numerics/safe_conversions.h>
 #include <log/log.h>
 #include <media/hardware/VideoAPI.h>
 #include <media/stagefright/foundation/ColorUtils.h>

@@ -3,20 +3,6 @@
  * Copyright (c) 2016 MediaTek Inc.
  * SPDX-FileCopyrightText: 2026 The LineageOS Project
  */
-/*
- * mind_one CCCI userspace ABI shim.
- *
- * This header is a faithful, hand-transcribed copy of the ioctl numbers,
- * enums and wire structs that OUR kernel's CCCI driver
- * (the kernel tree's mindone/modules/ccci_md_all/) exposes to userspace.  It is
- * not a stock MediaTek header (we never had one) -- every definition below
- * is cited against the exact file:line in our own git-tracked kernel source
- * that it was copied or derived from, so the citation can be re-checked
- * against a diff of that tree.
- *
- * Do NOT "clean up" the numeric values here to look more idiomatic -- they
- * are ABI and must match the kernel exactly.
- */
 #ifndef MINDONE_CCCI_IOCTL_H
 #define MINDONE_CCCI_IOCTL_H
 

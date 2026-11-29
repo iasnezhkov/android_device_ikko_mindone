@@ -4,6 +4,7 @@
 #ifndef ANDROID_V4L2_CODEC2_COMMON_VIDEO_PIXEL_FORMAT_H
 #define ANDROID_V4L2_CODEC2_COMMON_VIDEO_PIXEL_FORMAT_H
 
+#include <cstdint>
 #include <string>
 
 #include "ui/Size.h"

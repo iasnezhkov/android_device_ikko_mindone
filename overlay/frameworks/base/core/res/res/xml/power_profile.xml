@@ -148,6 +148,18 @@
     <value>0</value>
   </array>
   <item name="modem.controller.voltage">0</item>
+  <modem>
+    <sleep>2.43</sleep>
+    <idle>15.69</idle>
+    <active rat="DEFAULT">
+      <receive>110</receive>
+      <transmit level="0">120</transmit>
+      <transmit level="1">150</transmit>
+      <transmit level="2">195.92</transmit>
+      <transmit level="3">260</transmit>
+      <transmit level="4">320</transmit>
+    </active>
+  </modem>
   <item name="gps.voltage">0</item>
   <array name="gps.signalqualitybased">
     <value>0</value>

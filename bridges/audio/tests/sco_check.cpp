@@ -27,6 +27,11 @@ void sco_test_clear_reopen_flags(void);
 unsigned int sco_test_voice_change_count(void);
 unsigned int sco_test_open_count(void);
 unsigned int sco_test_close_count(void);
+void sco_test_set_patch_create_error(int err);
+unsigned int sco_test_patch_create_count(void);
+unsigned int sco_test_patch_release_count(void);
+audio_patch_handle_t sco_test_last_released_handle(void);
+bool sco_test_released_before_create(void);
 }
 
 namespace aidl::android::hardware::audio::core::mindone {
@@ -200,11 +205,15 @@ int main() {
         assert(!nullResult.isOk());
         assert(nullResult.getExceptionCode() == EX_ILLEGAL_ARGUMENT);
 
+        sco_test_clear_reopen_flags();
         sco_test_set_change_error(-ETIMEDOUT);
         auto errStatus = bt1->setScoConfig(wbReq, &applied);
         assert(!errStatus.isOk());
         assert(errStatus.getExceptionCode() == EX_ILLEGAL_STATE);
         assert(sco_test_voice_change_count() == 3);
+        assert(!sco_test_bt_wb());
+        assert(!sco_test_out_reopen_pending());
+        assert(!sco_test_in_reopen_pending());
         assert(bt1->setScoConfig(ScoConfig{}, &applied).isOk());
         assert(applied.mode == ScoConfig::Mode::SCO);
 
@@ -212,6 +221,9 @@ int main() {
         assert(bt1->setScoConfig(wbReq, &applied).isOk());
         assert(applied.mode == ScoConfig::Mode::SCO_WB);
         assert(sco_test_bt_wb());
+        assert(sco_test_voice_change_count() == 4);
+        assert(sco_test_out_reopen_pending());
+        assert(sco_test_in_reopen_pending());
 
         HfpConfig hfpApplied;
         assert(bt1->setHfpConfig(HfpConfig{}, &hfpApplied).isOk());
@@ -247,9 +259,47 @@ int main() {
         auto detachedStatus = detached.setScoConfig(wbReq, &applied);
         assert(!detachedStatus.isOk());
         assert(detachedStatus.getExceptionCode() == EX_ILLEGAL_STATE);
+
+        using ::aidl::android::hardware::audio::core::AudioPatch;
+        using ::aidl::android::media::audio::common::AudioPortConfig;
+        using ::aidl::android::media::audio::common::AudioPortExt;
+        auto cfg = std::make_unique<Module::Configuration>();
+        cfg->portConfigs.push_back(AudioPortConfig{10, AudioPortExt{AudioPortExt::device}});
+        cfg->portConfigs.push_back(AudioPortConfig{20, AudioPortExt{AudioPortExt::device}});
+        cfg->portConfigs.push_back(AudioPortConfig{30, AudioPortExt{AudioPortExt::device}});
+        std::shared_ptr<Module> patchMod =
+                ndk::SharedRefBase::make<ModuleMindone>(std::move(cfg), backend);
+        AudioPatch outPatch;
+        AudioPatch emptyPatch{1, {}, {}};
+        assert(patchMod->setAudioPatch(emptyPatch, &outPatch).isOk());
+        assert(sco_test_patch_create_count() == 0);
+
+        AudioPatch callPatch1{7, {10}, {20}};
+        assert(patchMod->setAudioPatch(callPatch1, &outPatch).isOk());
+        assert(sco_test_patch_create_count() == 1);
+        assert(sco_test_patch_release_count() == 0);
+
+        AudioPatch callPatch2{7, {10}, {30}};
+        assert(patchMod->setAudioPatch(callPatch2, &outPatch).isOk());
+        assert(sco_test_patch_create_count() == 2);
+        assert(sco_test_patch_release_count() == 1);
+        assert(sco_test_last_released_handle() == 1);
+        assert(!sco_test_released_before_create());
+
+        sco_test_set_patch_create_error(-EIO);
+        auto failPatch = patchMod->setAudioPatch(AudioPatch{7, {10}, {20}}, &outPatch);
+        assert(!failPatch.isOk());
+        assert(failPatch.getExceptionCode() == EX_ILLEGAL_STATE);
+        assert(sco_test_patch_release_count() == 1);
+        sco_test_set_patch_create_error(0);
+
+        assert(patchMod->resetAudioPatch(7).isOk());
+        assert(sco_test_patch_release_count() == 2);
+        assert(sco_test_last_released_handle() == 2);
     }
     assert(sco_test_close_count() == 1);
-    std::cout << "PASS bridges/audio SCO wiring: getBluetooth, setScoConfig WB/NB pre-call & "
-                 "in-call, reopen flags, partial/error/SWB guards, setHfpConfig\n";
+    std::cout << "PASS bridges/audio SCO & patch wiring: getBluetooth, setScoConfig WB/NB pre-call & "
+                 "in-call rollback/retry, reopen flags, partial/error/SWB guards, setHfpConfig, "
+                 "setAudioPatch/resetAudioPatch\n";
     return 0;
 }

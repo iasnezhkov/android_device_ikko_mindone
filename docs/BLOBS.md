@@ -27,25 +27,46 @@ The Infinix `X6853` `ims` group originates from `X6853-16.3.0.145SP06(OP005PF001
 The five Lenovo `TB351FU` `video` files are identified by their pinned SHA-1 hashes.
 A matching model name alone is insufficient.
 
-Run extraction in a synced LineageOS checkout. Set these roots to your unpacked donor
-filesystems, then supply the stock MindOne source through the extractor:
+Run extraction in a synced LineageOS checkout.
+
+From a running MindOne already carrying the paired ROM, no donor environment variables are
+required (`extract-files.py` selects all mandatory donor groups by default and verifies
+every pinned donor file's SHA-1 hash against the device):
 
 ```sh
-export MINDONE_DONOR_A075F_ROOT="$A075F_ROOT"
-export MINDONE_DONOR_GROUPS=graphics,radio,video,drm,connsys
-export MINDONE_DONOR_LENOVO_TB351FU_ROOT="$TB351FU_ROOT"
-export MINDONE_DONOR_LENOVO_TB351FU_GROUPS=video
-export MINDONE_DONOR_X6853_ROOT="$X6853_ROOT"
-export MINDONE_DONOR_X6853_GROUPS=ims
 ./extract-files.py --adb
 ```
 
-`A075F_ROOT`, `TB351FU_ROOT` and `X6853_ROOT` are local directories you supply.
-The extractor can also read a local stock dump instead of a connected device. If donor
-roots are omitted, the selected source must already contain the exact pinned donor
-files. It verifies hashes, rejects conflicting destinations and writes the resulting
-files under `vendor/ikko/mindone/`; `setup-makefiles.py` generates their makefiles.
-`extract-files.py` rejects omitted or changed mandatory group selections.
+For firmware-free community or `TheMuppets/proprietary_vendor_ikko_mindone` extraction
+(no stock bootloader/modem `.img` files; users sync the inactive slot with
+`copy-partitions-mindone.zip`), add `MINDONE_COMMUNITY_BUILD=true`:
+
+```sh
+MINDONE_COMMUNITY_BUILD=true ./extract-files.py --adb
+```
+
+For a fresh extraction from unpacked local stock and donor firmware dumps, set the three
+donor root directories (the mandatory `MINDONE_DONOR_*_GROUPS` variables default
+automatically):
+
+```sh
+export MINDONE_DONOR_A075F_ROOT="$A075F_ROOT"
+export MINDONE_DONOR_LENOVO_TB351FU_ROOT="$TB351FU_ROOT"
+export MINDONE_DONOR_X6853_ROOT="$X6853_ROOT"
+./extract-files.py "$STOCK_ROOT"
+```
+
+`A075F_ROOT`, `TB351FU_ROOT`, `X6853_ROOT` and `STOCK_ROOT` are local directories you supply.
+`extract-files.py` verifies SHA-1 pins, rejects conflicting destinations or changed mandatory
+group selections, omits retired stock entries from `vendor/ikko/mindone/proprietary/` (so
+replaced 32-bit stock binaries such as `v3avpud` and `volte_*` are never staged), and writes
+the resulting files under `vendor/ikko/mindone/`; `setup-makefiles.py` generates their
+makefiles.
+
+LineageOS Charter hygiene verified across all staged vendor binaries: zero non-PIE
+(`ET_EXEC`) ELF executables, zero Megvii/SenseTime blobs, and exact SHA-1 pinning across
+all 144 donor entries (131 Samsung `SM-A075F` `A075FXXU7DZJ5`, 8 Infinix `X6853`
+`X6853-16.3.0.145SP06(OP005PF001AZ)`, 5 Lenovo `TB351FU` video binaries).
 
 This product inherits `core_64_bit_only.mk`: there is no 32-bit application runtime.
 The pinned Infinix IMS group is required for this configuration. Donor bootloaders and
@@ -81,6 +102,27 @@ across MCU, BT and Wi-Fi binaries prevents connsys power-on. Keep the stock `WMT
 for the board antenna and TX-power configuration. The selected Samsung donor Wi-Fi RAM
 firmware (`WIFI_RAM_CODE_soc2_2_1d_1.bin`, 722508 bytes, SHA-256
 `b01ef53c5baeb56f5c60a910bb074a604b8cb10a16c0f4660b015b813e08e953`) is installed unchanged.
+
+## Firmware partitions (`MINDONE_FIRMWARE_SET` and community builds)
+
+`proprietary-firmware.txt` lists 10 stock MediaTek bootloader, baseband, and co-processor
+partitions (`dpm`, `gz`, `lk`, `mcupm`, `md1img`, `pi_img`, `scp`, `spmfw`, `sspm`, `tee`).
+There are two build profiles:
+
+- **Community builds (13 A/B partitions, zero stock firmware):** ship only the 13 Android and
+  kernel partitions (`boot`, `dtbo`, `odm_dlkm`, `product`, `system`, `system_dlkm`,
+  `system_ext`, `vbmeta`, `vbmeta_system`, `vbmeta_vendor`, `vendor`, `vendor_boot`,
+  `vendor_dlkm`). Set `MINDONE_COMMUNITY_BUILD=true` or `MINDONE_NO_FIRMWARE=1` before
+  running `extract-files.py` to skip `proprietary-firmware.txt` so `vendor/ikko/mindone/`
+  carries no `radio/*.img` or `add-radio-file` rules. Users populate the inactive slot from
+  their own device's stock firmware with `copy-partitions-mindone.zip` (see
+  [Flashing](FLASHING.md)).
+- **Private full-firmware builds (23 A/B partitions):** include all 10 partitions from
+  `proprietary-firmware.txt` alongside the 13 Android/kernel partitions. Setting
+  `MINDONE_FIRMWARE_SET=<dir>` points `extract-files.py` at a directory with a
+  `firmware-set.json` manifest (partitioning all 10 images into `replaced` and `unchanged`
+  with exact byte sizes and SHA-256 hashes) so verified firmware replacements are applied
+  reproducibly.
 
 ## What is deliberately not taken
 

@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: mindone <mindone@localhost>
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
 Date: Thu, 12 Nov 2026 21:00:00 +0900
 Subject: [PATCH] satellite: resolve support as false without a vendor service
 

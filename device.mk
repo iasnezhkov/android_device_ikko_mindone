@@ -307,9 +307,7 @@ PRODUCT_HIDL_ENABLED := true
 PRODUCT_PACKAGES += \
     hwservicemanager \
     vndservicemanager \
-    vndservice \
-    android.hidl.allocator@1.0-service \
-    android.hidl.memory@1.0-impl
+    vndservice
 
 PRODUCT_SOONG_NAMESPACES += \
     $(LOCAL_PATH) \
@@ -378,6 +376,7 @@ PRODUCT_PACKAGES += vendor.lineage.livedisplay-service.mindone
 PRODUCT_PACKAGES += android.hardware.tetheroffload-service.mindone
 
 PRODUCT_PACKAGES += \
+    SettingsOverlayMindone \
     TetheringConfigOverlayMindone
 
 PRODUCT_PACKAGES += mindone_gauged

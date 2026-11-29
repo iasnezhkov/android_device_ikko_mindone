@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <queue>
+#include <set>
 
 #include <C2Buffer.h>
 #include <base/callback.h>

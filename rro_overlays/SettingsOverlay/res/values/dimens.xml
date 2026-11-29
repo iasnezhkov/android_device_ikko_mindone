@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    SPDX-FileCopyrightText: 2026 The LineageOS Project
+    SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <dimen name="biometric_auth_pattern_view_size">280dp</dimen>
+    <dimen name="biometrics_glif_header_height">160dp</dimen>
+    <dimen name="sud_loading_header_height">160dp</dimen>
+    <dimen name="sfps_enrollment_finished_icon_max_size">200dp</dimen>
+    <dimen name="fingerprint_find_sensor_graphic_size">180dp</dimen>
+</resources>
