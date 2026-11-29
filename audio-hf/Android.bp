@@ -45,6 +45,8 @@ rust_library_rlib {
     crate_name: "mindone_audio_routes",
     vendor: true,
     host_supported: true,
+    lints: "vendor",
+    clippy_lints: "vendor",
     target: {
         glibc: {
             enabled: false,
@@ -62,6 +64,8 @@ rust_ffi_static {
     crate_name: "mindone_audio_routes_ffi",
     vendor: true,
     host_supported: true,
+    lints: "vendor",
+    clippy_lints: "none",
     target: {
         glibc: {
             enabled: false,
@@ -80,6 +84,8 @@ rust_test {
     crate_name: "mindone_audio_routes_test",
     vendor: true,
     host_supported: true,
+    lints: "vendor",
+    clippy_lints: "vendor",
     target: {
         glibc: {
             enabled: false,

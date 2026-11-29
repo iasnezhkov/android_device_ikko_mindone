@@ -93,13 +93,13 @@ fallback when MDP is unavailable; HEVC and MPEG-4/H.263 decode; an HEVC encoder;
 The encoder honors mapped YUV planes and negotiated input layouts, and returns
 queued work after a fatal encoder failure.
 
-## Wi-Fi — `wifi/wpa_supplicant_8_lib/` and a patch to the vendor HAL wrapper
+## Wi-Fi — `wifi/wpa_supplicant_8_lib/`
 
 Private `DRIVER` commands for MediaTek gen4m: interface flags for START/STOP, `SIOCGIFHWADDR`
-for MACADDR, and the rest passed as strings through the driver's private ioctl. A separate patch
-(`patches/hardware_mediatek_wlan-0001-*`) implements `wifi_set_dtim_config` in the vendor HAL
-wrapper the same way, since the vendor library itself does not export it and every
-`setDtimMultiplier()` call failed with `NOT_SUPPORTED` before this.
+for MACADDR, and the rest passed as strings through the driver's private `android_wifi_priv_cmd`
+ioctl. The Wi-Fi vendor HAL uses upstream open-source `libwifi-hal-mediatek`
+(`BOARD_WLAN_DEVICE := MediaTek`) from `hardware/mediatek/wlan/wifi_hal` instead of the
+proprietary `libwifi-hal.so` blob and wrapper.
 
 ## Modem — `modem/`
 

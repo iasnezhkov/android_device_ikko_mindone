@@ -13,8 +13,6 @@
 /dev/socket/bip_socket   u:object_r:bip_socket:s0
 /data/vendor/silead(/.*)?   u:object_r:fingerprint_vendor_data_file:s0
 
-/vendor/bin/mindone-bootlog\.sh   u:object_r:mindone_bootlog_exec:s0
-
 /vendor/bin/hw/android\.hardware\.sensors-service\.mindone   u:object_r:hal_sensors_default_exec:s0
 
 /vendor/bin/hw/android\.hardware\.radio@1\.6-service\.mindone   u:object_r:rild_exec:s0

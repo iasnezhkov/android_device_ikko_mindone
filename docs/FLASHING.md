@@ -92,13 +92,13 @@ Sign the complete target-files archive and generate the full OTA with
 A kernel-only partial OTA cannot carry this paired set: it omits `system_dlkm` and DTBO.
 Keep the matching AVB descriptors.
 
-Community builds (`MINDONE_COMMUNITY_BUILD=true`) package **13 partitions** (`boot`,
+Published Community RC builds package **13 partitions** (`boot`,
 `vendor_boot`, `dtbo`, `vbmeta`, `vbmeta_system`, `vbmeta_vendor`, and the seven dynamic
 partitions inside `super`) and intentionally omit all ten stock firmware partitions.
 First-time installation from Stock Android 15 relies on updating Stock to the latest
 official iKKO OTA first and sideloading `copy-partitions-mindone.zip` in LineageOS Recovery.
 
-Self-built full-firmware packages (`MINDONE_COMMUNITY_BUILD=false`) also carry the ten
+Self-built full-firmware packages also carry the ten
 stock firmware images listed in `proprietary-firmware.txt` (`lk`, `tee`, `gz`, `spmfw`,
 `sspm`, `scp`, `mcupm`, `dpm`, `pi_img`, `md1img`, 23 partitions total). When using a
 pinned firmware directory (`MINDONE_FIRMWARE_SET`), `extract-files.py` checks sizes and
@@ -119,7 +119,9 @@ or substitute another device's TEE.
   and a data USB-C cable, and charge the phone to at least 50%. On **macOS**, host
   `fastboot flash` hangs the LK USB endpoint — use Linux or a Linux VM with USB passthrough.
 - Verify every downloaded release artifact against `SHA256SUMS` before flashing, and check the
-  community OTA certificate fingerprint (`unzip -p lineage-24.0-*.zip META-INF/com/android/otacert | openssl x509 -noout -fingerprint -sha256`).
+  community OTA certificate fingerprint (`unzip -p lineage-24.0-*.zip META-INF/com/android/otacert | openssl x509 -noout -fingerprint -sha256`;
+  expected `57:D3:4B:5C:31:E6:81:46:37:ED:0D:11:9B:2B:2A:14:99:72:12:D4:EC:E0:E0:1B:7F:81:41:14:FF:23:0A:2C`).
+  Community RC builds pull subsequent OTA updates from `https://mindone.nonbiri.dev/updater/lineageos.json`.
 
 ### Unlock the bootloader
 
@@ -182,7 +184,7 @@ If needed, enter Recovery by keys from power-off (cable unplugged): hold the **t
   **Settings → System → System updates**.
 - Known caveats on community builds:
   - Donor Wi-Fi firmware omits custom RXFILTER offload, which can increase idle Wi-Fi wakeups.
-  - Camera 60 fps, 50 MP max-resolution, and flip-exclusivity flags stay off by default.
+  - Camera 60 fps (`hfps60`) and flip-exclusivity flags stay off by default (`gyro_shim` and 50 MP max-resolution are enabled by default).
   - Android 17 / LOS 24 builds are 64-bit only (`arm64-v8a`); legacy 32-bit-only APKs are not
     supported.
   - Play Integrity strong attestation does not pass on an unlocked bootloader.
@@ -242,9 +244,8 @@ From recovery, `adb reboot bootloader` reaches the bootloader's fastboot and `ad
 reaches fastbootd (userspace fastboot, USB `18d1:4ee0`).
 
 🔴 In developer builds built with `WITH_ADB_INSECURE=true`, recovery adb is root without
-authorization (`ro.adb.secure=0`). Community builds (`MINDONE_COMMUNITY_BUILD=true`,
-`WITH_ADB_INSECURE` unset) set `ro.adb.secure=1` in both system and recovery and
-`ro.debuggable=0` in system.
+authorization (`ro.adb.secure=0`). Published community builds (`WITH_ADB_INSECURE` unset)
+set `ro.adb.secure=1` in both system and recovery and `ro.debuggable=0` in system.
 
 **`fastboot flash` from a macOS host.** Every write hangs the USB endpoint, and so does `getvar`.
 Read-only commands are fine. Write from a Linux host, or from a VM with real USB passthrough --

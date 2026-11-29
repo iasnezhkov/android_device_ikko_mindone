@@ -8,8 +8,7 @@
 
 #include <aidl/android/hardware/vibrator/BnVibrator.h>
 
-#include <hardware/hardware.h>
-#include <hardware/vibrator.h>
+#include "Aw862xxController.h"
 
 using ::aidl::android::hardware::vibrator::IVibratorCallback;
 using ::aidl::android::hardware::vibrator::Braking;
@@ -54,7 +53,7 @@ public:
     ndk::ScopedAStatus composePwle(const std::vector<PrimitivePwle> &composite, const std::shared_ptr<IVibratorCallback> &callback) override;
 
 private:
-    vibrator_device_t *mDevice = nullptr;
+    ::mindone::vibrator::Aw862xxController mController;
 };
 
 }

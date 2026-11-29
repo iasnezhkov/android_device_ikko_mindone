@@ -392,7 +392,6 @@ vendor/lib64/vendor.mediatek.hardware.power@1.1.so
 vendor/lib64/vendor.mediatek.hardware.power@2.0.so
 vendor/bin/wmt_launcher
 vendor/bin/wmt_loader
-vendor/lib64/libwifi-hal.so:vendor/lib64/libwifi-hal-mtk.so
 vendor/lib64/libwpa_client.so
 vendor/lib64/meta_wifi_data.so
 vendor/lib64/mt6789/libneuron_runtime.5.so:vendor/lib64/libneuron_runtime.5.so

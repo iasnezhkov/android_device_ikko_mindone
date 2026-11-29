@@ -27,7 +27,6 @@ static bool validLocation(const A::GnssLocation& location) {
 
 Gnss::Gnss(::android::sp<H::V2_1::IGnss> backend)
     : mBackend(std::move(backend)),
-      mPower(ndk::SharedRefBase::make<PowerIndication>()),
       mNavigation(ndk::SharedRefBase::make<GnssNavigationMessage>(mBackend)),
       mPsds(ndk::SharedRefBase::make<GnssPsds>(mBackend)),
       mCorrections(ndk::SharedRefBase::make<GnssMeasurementCorrections>(mBackend)),
@@ -81,7 +80,6 @@ ndk::ScopedAStatus Gnss::setCallback(const std::shared_ptr<A::IGnssCallback>& ca
     mBridge = new GnssCallback(callback, capabilities);
     auto result = status(mBackend->setCallback_2_1(mBridge));
     if (!result.isOk()) {
-        mPower->shutdown();
         auto navigation = mNavigation->shutdown();
         auto psds = mPsds->shutdown();
         auto corrections = mCorrections->shutdown();
@@ -102,7 +100,6 @@ ndk::ScopedAStatus Gnss::setCallback(const std::shared_ptr<A::IGnssCallback>& ca
         mCookie = nullptr;
         mClient = ndk::SpAIBinder();
     } else {
-        mPower->open();
         mNavigation->open();
         mPsds->open();
         mCorrections->open();
@@ -122,7 +119,6 @@ ndk::ScopedAStatus Gnss::closeSession(bool wait, const void* cookie) {
     if (cookie && cookie != mCookie)
         return ndk::ScopedAStatus::ok();
     auto measurement = mMeasurement->shutdown();
-    mPower->shutdown();
     auto navigation = mNavigation->shutdown();
     auto psds = mPsds->shutdown();
     auto corrections = mCorrections->shutdown();

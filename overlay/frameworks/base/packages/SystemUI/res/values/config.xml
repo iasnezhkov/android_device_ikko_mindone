@@ -5,4 +5,5 @@
 -->
 <resources>
     <integer name="config_lockScreenDisplayTimeout">30000</integer>
+    <integer name="quick_settings_paginated_grid_num_rows">3</integer>
 </resources>

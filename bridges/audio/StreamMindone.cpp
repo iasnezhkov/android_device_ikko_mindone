@@ -222,7 +222,7 @@ ndk::ScopedAStatus DriverMindone::routeDevices(const std::vector<AudioDevice>& d
         if (!device.ok() || audio_is_input_device(device.value()) != mIsInput) {
             return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
         }
-        mask |= device.value();
+        mask = static_cast<audio_devices_t>(mask | device.value());
     }
     std::lock_guard lock(mMutex);
     if (!hasStream()) return ndk::ScopedAStatus::fromServiceSpecificError(-ENODEV);

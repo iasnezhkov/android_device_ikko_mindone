@@ -36,7 +36,7 @@ extraction also handles removed Android 17 APIs without a framework exception fo
 | GNSS | AIDL frontend over the legacy receiver backend, with session-controlled receiver power |
 | Camera provider | AIDL frontend over the proprietary HIDL camera backend; proprietary imaging libraries remain required |
 | Video | In-tree `codec2/`, derived from the open V4L2 Codec2 implementation, with MediaTek format and buffer handling |
-| Vibrator | In-tree AIDL service for the legacy vibrator backend |
+| Vibrator | Native AIDL service driving the AW862xx LRA directly with prebaked effects and amplitude control |
 | LiveDisplay | Local service using the display CCORR controls |
 | Secure element | Radio-backed AIDL service |
 | Tethering offload | AIDL service with a native MDDP connection-mode backend |
@@ -71,9 +71,9 @@ three donor sources; extracting only factory MindOne files is insufficient.
 
 | Donor | Required groups | Obtain locally |
 |---|---|---|
-| Samsung Galaxy A07 SM-A075F | `graphics,radio,video,drm,connsys` | Graphics list identifies `A075FXXU7DZJ5`; other groups are identified by pinned hashes |
-| Lenovo TB351FU | `video` | Unpack files matching the hashes in `proprietary-files-donor-lenovo-tb351fu-video.txt` |
-| Infinix X6853 | `ims` | Unpack files matching the hashes in `proprietary-files-donor-x6853-ims.txt` |
+| Samsung Galaxy A07 SM-A075F | `graphics,radio,video,drm,connsys` | `A075FXXU7DZJ5` (`samsung/a07xx/a07:17/CP2A.260605.016/A075FXXU7DZJ5:user/release-keys`, vendor SPL `2026-10-05`) |
+| Lenovo TB351FU | `video` | Unpack files matching the pinned SHA-1 hashes in `proprietary-files-donor-lenovo-tb351fu-video.txt` |
+| Infinix X6853 | `ims` | `X6853-16.3.0.145SP06(OP005PF001AZ)` (`rama-firmware-dumps/infinix/Infinix-X6853`, commit `1eeb7da5f40c6ec2276c8d4495b8c59c9f1de559`) |
 
 Obtain firmware from a source you are entitled to use. Unpack sparse/super images and
 filesystems into roots containing paths such as `vendor/bin/...` and `system_ext/lib64/...`.
@@ -97,8 +97,8 @@ export MINDONE_DONOR_X6853_GROUPS=ims
 Extraction verifies donor hashes and rejects conflicting destinations. When roots are
 omitted, the extractor can also obtain the selected files from an already matching
 source; a factory MindOne source does not contain the required donor set.
-[Proprietary-file documentation](docs/BLOBS.md) describes the donor connsys cohorts,
-their absent RXFILTER support and the stock firmware patch. Do not substitute arbitrary firmware.
+[Proprietary-file documentation](docs/BLOBS.md) describes the donor connsys cohorts
+and extraction pins. Do not substitute arbitrary firmware.
 
 ### Stage the kernel set and build
 
@@ -155,14 +155,14 @@ installed system before it can be installed as an update.
 |---|---|
 | Audio | AIDL primary service over the AFE/tinyalsa backend, with media, cellular earpiece/speaker, headset microphone and modem Bluetooth SCO routing; restarts together with audioserver; codec gains and the receiver mux use the upstream mt6358 control names of the paired kernel |
 | Video | In-tree V4L2 Codec2 with AVC/HEVC encoding and AVC, HEVC, VP8, VP9, MPEG-4 and H.263 decoding |
-| Camera | AIDL frontend over the stock camera backend, default sensor pixel mode and separate stock MDP/gralloc libraries beside donor graphics; recordable RGBA8888 EGL configs for CameraX video processing; camera IDs 0 and 1 share the flip IMX766 with its DW9800W autofocus actuator and 0x5A30 OIS sysfs control, serialized through a single-thread provider callback queue; maximum resolution, 60 fps and flip exclusivity are properties, off by default |
+| Camera | AIDL frontend over the stock camera backend, default sensor pixel mode and separate stock MDP/gralloc libraries beside donor graphics; recordable RGBA8888 EGL configs for CameraX video processing; camera IDs 0 and 1 share the flip IMX766 with its DW9800W autofocus actuator and 0x5A30 OIS sysfs control, serialized through a single-thread provider callback queue; gyro shim (`persist.vendor.camera.gyro_shim=true`) and 50 MP max-resolution (`persist.vendor.camera.maxres=2`) are enabled by default, while 60 fps (`hfps60`) and flip exclusivity stay off by default |
 | GNSS | AIDL extensions and session-controlled receiver power |
 | Display | 96 Hz default and VFP-only 60 Hz idle mode, SurfaceFlinger idle/touch timers, LiveDisplay calibration and Night Light integration; refresh rate capped to 60 Hz from thermal status SEVERE |
 | Radio / IMS / secure element | Selected donor AIDL radio, 64-bit IMS, Wi-Fi-calling helper and radio-backed AIDL secure-element service; a phone's radio powers off after 30 s without a subscription, never during calls or emergency modes |
-| Wi-Fi | MediaTek gen4m private commands, `wifi_set_dtim_config` HAL wrapper patch, and `wens`-signed Linux `wireless-regdb` 2026.09.03 in `/vendor/firmware` with cfg80211 keyring verification |
+| Wi-Fi | Upstream open-source `libwifi-hal-mediatek`, MediaTek gen4m private supplicant commands, and `wens`-signed Linux `wireless-regdb` 2026.09.03 in `/vendor/firmware` with cfg80211 keyring verification |
 | Tethering offload | AIDL service with native MDDP connection-mode support; USB tethering uses NCM |
 | USB-C and charging control | Type-C and USB PD through the kernel's TCPM, whose power supply the health HAL reads like the other chargers; LineageOS Health service with charging-control toggle and bypass through the charger's charge-disable control |
-| Memory, scheduling & storage | zram managed by `mmd` (25 % of RAM, LZ4 with zstd recompression), MGLRU (`min_ttl_ms=1000`), 64 KiB mTHP, post-boot EAS `uclamp` / `cpu.shares` and `schedutil` rate limits, F2FS `gc_merge`/`checkpoint_merge`/`age_extent_cache`, and Virtual A/B `io_uring` |
+| Memory, scheduling & storage | zram managed by `mmd` (50 % of RAM, LZ4 with zstd recompression), MGLRU (`min_ttl_ms=1000`), 64 KiB mTHP, post-boot EAS `uclamp` / `cpu.shares` and `schedutil` rate limits, F2FS `gc_merge`/`checkpoint_merge`/`age_extent_cache`, and Virtual A/B `io_uring` |
 | Sound trigger | Backend over the kernel voice-wakeup interface |
 | Vibrator | In-tree AIDL service for the AW862xx haptics driver |
 | Own radio HAL crates | Rust AT transport, registration/signal/SIM state, network/modem handlers, shared core and event-driven reactor beside the selected donor radio stack |
@@ -193,10 +193,10 @@ certificate must match the installed trust store. Install the signed package usi
 
 Virtual A/B updates use snapshots over shared logical-partition extents. Keep the
 kernel, DTB/DTBO, GKI modules, vendor modules, userspace and AVB descriptors paired.
-Community builds (`MINDONE_COMMUNITY_BUILD=true`) ship 13 ROM partitions only and omit the
+Published Community RC builds ship 13 ROM partitions only and omit the
 ten stock firmware images; first-time installation from stock copies the device's own
 firmware across slots via `copy-partitions-mindone.zip`. Full self-built packages
-(`MINDONE_COMMUNITY_BUILD=false`) can also carry the ten stock firmware images listed in
+can also carry the ten stock firmware images listed in
 `proprietary-firmware.txt` (optionally pinned via `MINDONE_FIRMWARE_SET`); the two TEE
 partitions have different sizes (5 MiB `tee_a`, 6 MiB `tee_b`), so a TEE image must fit
 the smaller one. A partial-OTA partition list cannot carry a set that also changes DTBO

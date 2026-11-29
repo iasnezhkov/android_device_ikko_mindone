@@ -1,6 +1,0 @@
-# SPDX-FileCopyrightText: 2026 The LineageOS Project
-# SPDX-License-Identifier: Apache-2.0
-
-type mindone_bootlog_exec, file_type, vendor_file_type, exec_type;
-
-allow init mindone_bootlog_exec:file execute;

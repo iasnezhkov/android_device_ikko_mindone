@@ -1,8 +1,10 @@
 kernel/Image
+kernel/Image.gz
 kernel/dtbo.img
 kernel/dtb/
 kernel/attic/
 kernel/modules/
+kernel/system_dlkm/
 *.ko
 *.img
 *.so

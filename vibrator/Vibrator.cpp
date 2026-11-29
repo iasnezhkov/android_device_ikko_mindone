@@ -5,13 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <chrono>
-#include <thread>
+#include <functional>
+#include <optional>
 
 #include <log/log.h>
-
-#include <hardware/hardware.h>
-#include <hardware/vibrator.h>
 
 #include "Vibrator.h"
 
@@ -20,73 +17,140 @@ namespace android {
 namespace hardware {
 namespace vibrator {
 
-Vibrator::Vibrator() {
-    vibrator_device_t *vib_device;
-    const hw_module_t *hw_module = nullptr;
+namespace {
 
-    int ret = hw_get_module(VIBRATOR_HARDWARE_MODULE_ID, &hw_module);
-    if (ret == 0) {
-        ret = vibrator_open(hw_module, &vib_device);
-        if (ret != 0) {
-            ALOGE("vibrator_open failed: %d", ret);
-            return;
-        }
-    } else {
-        ALOGE("hw_get_module %s failed: %d", VIBRATOR_HARDWARE_MODULE_ID, ret);
-        return;
+using ::mindone::vibrator::Aw862xxEffect;
+using ::mindone::vibrator::Aw862xxStatus;
+using ::mindone::vibrator::Aw862xxStrength;
+
+ndk::ScopedAStatus toAidlStatus(Aw862xxStatus status) {
+    switch (status) {
+        case Aw862xxStatus::Ok:
+            return ndk::ScopedAStatus::ok();
+        case Aw862xxStatus::InvalidArgument:
+            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        case Aw862xxStatus::Unsupported:
+            return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+        case Aw862xxStatus::Unavailable:
+            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        case Aw862xxStatus::IoError:
+            return ndk::ScopedAStatus::fromExceptionCode(EX_TRANSACTION_FAILED);
     }
+    return ndk::ScopedAStatus::fromExceptionCode(EX_TRANSACTION_FAILED);
+}
 
-    mDevice = vib_device;
+std::optional<Aw862xxEffect> mapEffect(Effect effect) {
+    switch (effect) {
+        case Effect::CLICK:
+            return Aw862xxEffect::Click;
+        case Effect::DOUBLE_CLICK:
+            return Aw862xxEffect::DoubleClick;
+        case Effect::TICK:
+            return Aw862xxEffect::Tick;
+        case Effect::THUD:
+            return Aw862xxEffect::Thud;
+        case Effect::POP:
+            return Aw862xxEffect::Pop;
+        case Effect::HEAVY_CLICK:
+            return Aw862xxEffect::HeavyClick;
+        case Effect::TEXTURE_TICK:
+            return Aw862xxEffect::TextureTick;
+        default:
+            return std::nullopt;
+    }
+}
+
+std::optional<Aw862xxStrength> mapStrength(EffectStrength strength) {
+    switch (strength) {
+        case EffectStrength::LIGHT:
+            return Aw862xxStrength::Light;
+        case EffectStrength::MEDIUM:
+            return Aw862xxStrength::Medium;
+        case EffectStrength::STRONG:
+            return Aw862xxStrength::Strong;
+        default:
+            return std::nullopt;
+    }
+}
+
+}
+
+Vibrator::Vibrator() : mController("/sys/class/leds/vibrator") {
+    if (!mController.isAvailable()) {
+        ALOGE("AW862xx vibrator sysfs node unavailable");
+    }
 }
 
 ndk::ScopedAStatus Vibrator::getCapabilities(int32_t* _aidl_return) {
-    ALOGV("Vibrator reporting capabilities");
-    *_aidl_return = IVibrator::CAP_ON_CALLBACK;
+    *_aidl_return = IVibrator::CAP_ON_CALLBACK |
+                    IVibrator::CAP_PERFORM_CALLBACK |
+                    IVibrator::CAP_AMPLITUDE_CONTROL;
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Vibrator::off() {
-    if (mDevice == nullptr) {
-        ALOGE("off: vibrator device not opened");
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    const auto status = mController.off();
+    if (status != Aw862xxStatus::Ok) {
+        ALOGE("off failed: %d", static_cast<int>(status));
     }
-    int32_t ret = mDevice->vibrator_off(mDevice);
-    if (ret != 0) {
-        ALOGE("off command failed : %s", strerror(-ret));
-        return ndk::ScopedAStatus::fromExceptionCode(EX_TRANSACTION_FAILED);
-    }
-    return ndk::ScopedAStatus::ok();
+    return toAidlStatus(status);
 }
 
-ndk::ScopedAStatus Vibrator::on(int32_t timeoutMs, const std::shared_ptr<IVibratorCallback>& callback) {
-    if (mDevice == nullptr) {
-        ALOGE("on: vibrator device not opened");
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
-    }
-    int32_t ret = mDevice->vibrator_on(mDevice, timeoutMs);
-    if (ret != 0) {
-        ALOGE("on command failed : %s", strerror(-ret));
-        return ndk::ScopedAStatus::fromExceptionCode(EX_TRANSACTION_FAILED);
-    }
+ndk::ScopedAStatus Vibrator::on(int32_t timeoutMs,
+                                const std::shared_ptr<IVibratorCallback>& callback) {
+    std::function<void()> cb;
     if (callback != nullptr) {
-        std::thread([callback, timeoutMs] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(timeoutMs));
-            callback->onComplete();
-        }).detach();
+        cb = [callback] { (void)callback->onComplete(); };
     }
+    const auto status = mController.on(timeoutMs, std::move(cb));
+    if (status != Aw862xxStatus::Ok) {
+        ALOGE("on(%d) failed: %d", timeoutMs, static_cast<int>(status));
+    }
+    return toAidlStatus(status);
+}
+
+ndk::ScopedAStatus Vibrator::perform(Effect effect,
+                                     EffectStrength strength,
+                                     const std::shared_ptr<IVibratorCallback>& callback,
+                                     int32_t* _aidl_return) {
+    const auto mappedEffect = mapEffect(effect);
+    const auto mappedStrength = mapStrength(strength);
+    if (!mappedEffect.has_value() || !mappedStrength.has_value()) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+    }
+    std::function<void()> cb;
+    if (callback != nullptr) {
+        cb = [callback] { (void)callback->onComplete(); };
+    }
+    const auto status = mController.perform(*mappedEffect,
+                                            *mappedStrength,
+                                            std::move(cb),
+                                            _aidl_return);
+    if (status != Aw862xxStatus::Ok) {
+        ALOGE("perform failed: %d", static_cast<int>(status));
+    }
+    return toAidlStatus(status);
+}
+
+ndk::ScopedAStatus Vibrator::getSupportedEffects(std::vector<Effect>* _aidl_return) {
+    *_aidl_return = {
+        Effect::CLICK,
+        Effect::DOUBLE_CLICK,
+        Effect::TICK,
+        Effect::THUD,
+        Effect::POP,
+        Effect::HEAVY_CLICK,
+        Effect::TEXTURE_TICK,
+    };
     return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Vibrator::perform(Effect, EffectStrength, const std::shared_ptr<IVibratorCallback>&, int32_t*) {
-    return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
-}
-
-ndk::ScopedAStatus Vibrator::getSupportedEffects(std::vector<Effect>*) {
-    return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
-}
-
-ndk::ScopedAStatus Vibrator::setAmplitude(float) {
-    return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+ndk::ScopedAStatus Vibrator::setAmplitude(float amplitude) {
+    const auto status = mController.setAmplitude(amplitude);
+    if (status != Aw862xxStatus::Ok) {
+        ALOGE("setAmplitude(%f) failed: %d", amplitude, static_cast<int>(status));
+    }
+    return toAidlStatus(status);
 }
 
 ndk::ScopedAStatus Vibrator::setExternalControl(bool) {
@@ -109,7 +173,8 @@ ndk::ScopedAStatus Vibrator::getPrimitiveDuration(CompositePrimitive, int32_t*) 
     return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
 }
 
-ndk::ScopedAStatus Vibrator::compose(const std::vector<CompositeEffect>&, const std::shared_ptr<IVibratorCallback>&) {
+ndk::ScopedAStatus Vibrator::compose(const std::vector<CompositeEffect>&,
+                                     const std::shared_ptr<IVibratorCallback>&) {
     return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
 }
 
@@ -117,7 +182,7 @@ ndk::ScopedAStatus Vibrator::getSupportedAlwaysOnEffects(std::vector<Effect>*) {
     return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
 }
 
-ndk::ScopedAStatus Vibrator::alwaysOnEnable(int32_t, Effect, EffectStrength ) {
+ndk::ScopedAStatus Vibrator::alwaysOnEnable(int32_t, Effect, EffectStrength) {
     return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
 }
 
@@ -157,7 +222,8 @@ ndk::ScopedAStatus Vibrator::getSupportedBraking(std::vector<Braking>*) {
     return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
 }
 
-ndk::ScopedAStatus Vibrator::composePwle(const std::vector<PrimitivePwle>&, const std::shared_ptr<IVibratorCallback>&) {
+ndk::ScopedAStatus Vibrator::composePwle(const std::vector<PrimitivePwle>&,
+                                         const std::shared_ptr<IVibratorCallback>&) {
     return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
 }
 

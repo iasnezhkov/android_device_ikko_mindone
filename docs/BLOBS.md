@@ -19,9 +19,13 @@ paths such as `vendor/bin/...` and `system_ext/lib64/...`.
 
 Each donor entry has a SHA-1 pin. Each list has a companion `.retire.txt` that identifies
 stock entries replaced by that group; the Lenovo retirement list is currently empty.
-The Samsung graphics list identifies firmware `A075FXXU7DZJ5`. Other donor firmware
-release identifiers are not recorded in their lists; those files are identified by the
-pinned hashes. A matching model name alone is insufficient.
+All five Samsung Galaxy A07 `SM-A075F` groups (`graphics`, `radio`, `video`, `drm`, `connsys`)
+originate from `samsung/a07xx/a07:17/CP2A.260605.016/A075FXXU7DZJ5:user/release-keys`
+(vendor `BP2A.250605.031.A3/A075FXXU7DZJ5`, vendor security patch `2026-10-05`).
+The Infinix `X6853` `ims` group originates from `X6853-16.3.0.145SP06(OP005PF001AZ)`
+(`rama-firmware-dumps/infinix/Infinix-X6853`, commit `1eeb7da5f40c6ec2276c8d4495b8c59c9f1de559`).
+The five Lenovo `TB351FU` `video` files are identified by their pinned SHA-1 hashes.
+A matching model name alone is insufficient.
 
 Run extraction in a synced LineageOS checkout. Set these roots to your unpacked donor
 filesystems, then supply the stock MindOne source through the extractor:
@@ -74,65 +78,9 @@ pin for each donor file modified by a fixup, in addition to its input SHA-1.
 The Samsung `connsys` group replaces all eight MCU, BT and Wi-Fi firmware files for
 soc2_2 revisions 1d and 1e. Each revision is taken as a complete cohort; mixing revisions
 across MCU, BT and Wi-Fi binaries prevents connsys power-on. Keep the stock `WMT_SOC.cfg` and `BT_FW.cfg`
-for the board antenna and TX-power configuration.
-
-## Wi-Fi RXFILTER firmware
-
-The kernel RXFILTER implementation requires matching Wi-Fi firmware. The replacement sources,
-placement builder and instruction-simulator checks are in `tools/wifi/` and `tools/rigs/`.
-No vendor firmware image is distributed here. The tracked patch description carries only
-replacement bytes compiled from our own sources, with hashes for the original regions.
-
-For the known stock input, personal builds apply `tools/wifi/rxfilter-patch.json` during
-extraction. `rxfilter_firmware.py` checks the input and each original region, applies our
-replacement bytes, recomputes the CRC and requires the reviewed output hash before atomic
-replacement. Already patched inputs are checked too. No external artifact is needed;
-`MINDONE_PERSONAL_BUILD=false` leaves stock firmware untouched. Unknown inputs and stale sources are rejected.
-
-The stock input SHA-256 is
-`453912e5f79ba313986a8a6047a22f4d8033300f6db728f281a7f1c2ee92c37b`.
-The reviewed output is 698052 bytes with SHA-256
-`bfb11a2b31fdd22aadb603b186e9ae0ebc98a476a7f7adf0f4a572d520abbfec`.
-The selected Samsung donor input is 722508 bytes with SHA-256
-`b01ef53c5baeb56f5c60a910bb074a604b8cb10a16c0f4660b015b813e08e953`.
-The known-input table accepts that exact hash and size, installs it unchanged and records
-"RXFILTER firmware support absent". No RXFILTER patch has been retargeted to this image;
-the kernel probe reports RXFILTER unsupported. The stock input still produces the reviewed
-patched release above, and that release remains accepted for idempotent verification.
-All other inputs are rejected. Patch metadata and source checks also run for the donor path.
-Other compiler output is not implicitly accepted as a compatible firmware release.
-
-Reproduction uses GCC 14.3.0 configured for `nds32le-elf` (C only, without target headers),
-GNU binutils 2.43.1 for the same target, and the NDS32 simulator from `andestech/gdb` commit
-`4327fa948f903c0705e0d87eed4cb182e24a6b6c`. Configure GCC with `--with-gnu-as --with-gnu-ld`
-and `--with-as`/`--with-ld` pointing at that binutils build. Build GCC with `make all-gcc`;
-the scripts take the build-tree `gcc/xgcc`, not an installed compiler wrapper. The binutils
-directory must contain `gas/as-new`, `ld/ld-new` and `binutils/{objdump,objcopy,nm-new}`.
-Configure the simulator with `--target=nds32le-elf --enable-sim --disable-gdb`
-and build `all-sim`; its executable is `sim/nds32/run`. Host build dependencies and flags
-depend on the build machine. The firmware builder itself pins the reduced-register NDS32 ABI.
-
-Optional firmware reproduction uses these commands from this repository, with absolute paths for the input,
-toolchain and a new output directory. Obtain the stock input from your own stock blob backup
-or firmware extraction before the fixup; an already patched image is not a stock build input.
-
-```sh
-FW_INPUT=/path/to/stock/WIFI_RAM_CODE_soc2_2_1d_1.bin
-NDS_GCC=/path/to/gcc-build/gcc/xgcc
-NDS_BINUTILS=/path/to/binutils-build
-NDS_SIM=/path/to/simulator-build/sim/nds32/run
-RX_OUT=/path/to/new-rxfilter-output
-mkdir -p "$RX_OUT"
-python3 tools/wifi/rxfilter-build.py --firmware "$FW_INPUT" --gcc "$NDS_GCC" --binutils "$NDS_BINUTILS" --output "$RX_OUT/proof"
-python3 tools/rigs/wifi-rxfilter-image-check.py --firmware "$FW_INPUT" --proof "$RX_OUT/proof" --gcc "$NDS_GCC" --binutils "$NDS_BINUTILS" --simulator "$NDS_SIM" --output "$RX_OUT/simulation"
-python3 tools/wifi/rxfilter-patch.py --firmware "$FW_INPUT" --proof "$RX_OUT/proof" --composition-receipt "$RX_OUT/simulation/receipt.json" --output "$RX_OUT/WIFI_RAM_CODE_soc2_2_1d_1.bin"
-python3 rxfilter_firmware.py --verify-only
-./extract-files.py --adb
-```
-
-The patcher requires a passing instruction-composition receipt bound to the exact source and
-linked code. Simulator checks establish software behavior.
-Keep this firmware paired with the kernel and device-tree RXFILTER implementation.
+for the board antenna and TX-power configuration. The selected Samsung donor Wi-Fi RAM
+firmware (`WIFI_RAM_CODE_soc2_2_1d_1.bin`, 722508 bytes, SHA-256
+`b01ef53c5baeb56f5c60a910bb074a604b8cb10a16c0f4660b015b813e08e953`) is installed unchanged.
 
 ## What is deliberately not taken
 

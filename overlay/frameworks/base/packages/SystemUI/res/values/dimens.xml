@@ -6,4 +6,25 @@
 <resources>
     <dimen name="keyguard_security_container_padding_top">0dp</dimen>
     <dimen name="keyguard_lock_padding">8dp</dimen>
+    <dimen name="keyguard_clock_top_margin">8dp</dimen>
+    <dimen name="small_clock_height">84dp</dimen>
+    <dimen name="small_clock_text_size">64dp</dimen>
+    <dimen name="keyguard_status_view_bottom_margin">8dp</dimen>
+    <dimen name="lock_icon_margin_bottom">60dp</dimen>
+    <dimen name="keyguard_indication_margin_bottom">24dp</dimen>
+    <dimen name="keyguard_affordance_vertical_offset">24dp</dimen>
+    <dimen name="qs_media_session_height_expanded">172dp</dimen>
+    <dimen name="common_tile_default_tile_height">64dp</dimen>
+    <dimen name="qqs_layout_padding_bottom">16dp</dimen>
+    <dimen name="qs_panel_padding_top">68dp</dimen>
+    <item name="qqs_expand_clock_scale" format="float" type="dimen">2.1</item>
+    <dimen name="qs_footer_padding">14dp</dimen>
+    <dimen name="biometric_prompt_one_pane_medium_top_guideline_padding">48dp</dimen>
+    <dimen name="biometric_prompt_portrait_medium_bottom_padding">96dp</dimen>
+    <dimen name="volume_dialog_slider_height">216dp</dimen>
+    <dimen name="volume_dialog_slider_vertical_margin">96dp</dimen>
+    <dimen name="volume_dialog_slider_vertical_margin_with_captions_toggle">104dp</dimen>
+    <dimen name="global_actions_button_size">80dp</dimen>
+    <dimen name="global_actions_button_padding">28dp</dimen>
+    <dimen name="global_actions_lite_padding">16dp</dimen>
 </resources>

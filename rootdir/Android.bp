@@ -60,13 +60,6 @@ prebuilt_etc {
 }
 
 prebuilt_etc {
-    name: "init.mindone.tune.rc",
-    src: "etc/init.mindone.tune.rc",
-    sub_dir: "init",
-    vendor: true,
-}
-
-prebuilt_etc {
     name: "init.mtkgki.rc",
     src: "etc/init.mtkgki.rc",
     sub_dir: "init/hw",
@@ -102,15 +95,9 @@ prebuilt_etc {
 }
 
 prebuilt_etc {
-    name: "init.mindone_bootlog.rc",
-    src: "etc/init.mindone_bootlog.rc",
-    sub_dir: "init",
-    vendor: true,
-}
-
-sh_binary {
-    name: "mindone-bootlog.sh",
-    src: "bin/mindone-bootlog.sh",
+    name: "init.mt6789.usb.rc",
+    src: "etc/init.mt6789.usb.rc",
+    sub_dir: "init/hw",
     vendor: true,
 }
 

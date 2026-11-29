@@ -22,24 +22,3 @@ PRODUCT_MODEL := MindOne
 PRODUCT_BUILD_PROP_OVERRIDES += \
     BuildFingerprint=iKKO/MindOne/MindOne:15/AP3A.240905.015.A2/1776068888:user/release-keys \
     DeviceProduct=mindone
-
-MINDONE_PERSONAL_BUILD ?= false
-MINDONE_COMMUNITY_BUILD ?= false
-
-ifeq ($(MINDONE_COMMUNITY_BUILD),true)
-MINDONE_PERSONAL_BUILD := false
-WITH_GAPPS := false
-endif
-
-ifeq ($(MINDONE_PERSONAL_BUILD),true)
-WITH_GAPPS ?= true
-else
-WITH_GAPPS ?= false
-endif
-
-PRODUCT_PACKAGES += \
-    GmsConfiguratorOverlayMindone
-
-ifeq ($(WITH_GAPPS),true)
-$(call inherit-product, vendor/gapps/arm64/arm64-vendor.mk)
-endif

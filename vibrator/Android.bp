@@ -10,13 +10,13 @@ cc_binary {
     init_rc: ["android.hardware.vibrator-service.mindone.rc"],
     vintf_fragments: ["android.hardware.vibrator-service.mindone.xml"],
     srcs: [
+        "Aw862xxController.cpp",
         "Vibrator.cpp",
         "service.cpp",
     ],
     shared_libs: [
         "libbase",
         "libbinder_ndk",
-        "libhardware",
         "liblog",
         "android.hardware.vibrator-V2-ndk",
     ],

@@ -4,11 +4,6 @@
     SPDX-License-Identifier: Apache-2.0
 -->
 <resources>
-    <dimen name="navigation_bar_height">24dp</dimen>
-    <dimen name="navigation_bar_height_landscape">24dp</dimen>
-
-    <dimen name="navigation_bar_frame_height">0dp</dimen>
-    <dimen name="navigation_bar_frame_height_landscape">0dp</dimen>
-
-    <dimen name="navigation_bar_gesture_height">24dp</dimen>
+    <dimen name="navigation_bar_height">36dp</dimen>
+    <dimen name="navigation_bar_height_landscape">36dp</dimen>
 </resources>

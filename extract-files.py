@@ -19,7 +19,6 @@ from audio_param_tuning import (
 from camera_lenslist_fixup import name_imx766_in_sub_lens_list
 from camera_metastore_fixup import fix_imx766_stream_table
 from halsensor_poweron_fixup import drop_poweron_sleep
-from rxfilter_firmware import firmware_support, install_firmware
 
 from extract_utils.fixups_blob import (
     BlobFixupCtx,
@@ -68,13 +67,6 @@ def fixup_camera_lenslist(ctx, file, file_path, *args, **kwargs):
     name_imx766_in_sub_lens_list(file_path)
 
 
-def fixup_rxfilter_firmware(ctx, file, file_path, *args, **kwargs):
-    if os.environ.get('MINDONE_PERSONAL_BUILD', 'false') != 'true':
-        return
-    install_firmware(file_path)
-    print(firmware_support(Path(file_path).read_bytes()))
-
-
 def fixup_speech_vol_audio_param(ctx, file, file_path, *args, **kwargs):
     """Back off the handset uplink gain in the device's own volume tables."""
     tune_speech_vol_audio_param(file_path)
@@ -91,10 +83,6 @@ blob_fixups: blob_fixups_user_type = {
         .apktool_patch('ims-a17-patches/mediatek-ims-common'),
     'system_ext/framework/mediatek-ims-extension-plugin.jar': blob_fixup()
         .apktool_patch('ims-a17-patches/mediatek-ims-extension-plugin'),
-    (
-        'vendor/firmware/WIFI_RAM_CODE_soc2_2_1d_1.bin',
-    ): blob_fixup()
-        .call(fixup_rxfilter_firmware, need_tmp_dir=False),
     (
         'vendor/etc/audio_param/Speech_AudioParam.xml',
     ): blob_fixup()
@@ -135,14 +123,11 @@ blob_fixups: blob_fixups_user_type = {
             b"\x01\x0D\x02\x1C\x03\x06\x04\x09\x05\x0A\x06\x06",
         ),
     (
-        'vendor/lib/libcodec2_mtk_venc.so',
-        'vendor/lib/libcodec2_mtk_vdec.so',
         'vendor/lib64/libcodec2_mtk_venc.so',
         'vendor/lib64/libcodec2_mtk_vdec.so',
     ): blob_fixup()
         .replace_needed('libformatter.so', 'libformatter_mtk.so'),
     (
-        'vendor/lib/libformatter_mtk.so',
         'vendor/lib64/libformatter_mtk.so',
     ): blob_fixup()
         .fix_soname(),
@@ -191,7 +176,6 @@ blob_fixups: blob_fixups_user_type = {
     ): blob_fixup()
         .add_needed('liblog.so'),
     (
-        'vendor/lib/libGsFace_ca.so',
         'vendor/lib64/libGsFace_ca.so',
     ): blob_fixup()
         .add_needed('libteec.so'),
@@ -208,7 +192,6 @@ blob_fixups: blob_fixups_user_type = {
         .fix_soname()
         .add_needed('libcutils.so'),
     (
-        'vendor/lib/libneuralnetworks_sl_driver_mtk_prebuilt.so',
         'vendor/lib64/libneuralnetworks_sl_driver_mtk_prebuilt.so',
     ): blob_fixup()
         .clear_symbol_version('AHardwareBuffer_allocate')
@@ -221,9 +204,7 @@ blob_fixups: blob_fixups_user_type = {
     (
         'vendor/bin/nfcstackp-vendor',
         'vendor/bin/STFlashTool',
-        'vendor/lib/libnvram.so',
         'vendor/lib64/libnvram.so',
-        'vendor/lib/libsysenv.so',
         'vendor/lib64/libsysenv.so',
     ): blob_fixup()
         .add_needed('libbase_shim.so'),
@@ -231,11 +212,8 @@ blob_fixups: blob_fixups_user_type = {
         .fix_soname()
         .add_needed('libaudioclient_shim.so'),
     (
-        'vendor/lib/libspeech_enh_lib.so',
         'vendor/lib64/libspeech_enh_lib.so',
-        'vendor/lib64/libwifi-hal-mtk.so',
         'vendor/lib64/hw/sensors.mt6789.so',
-        'vendor/lib/hw/audio.r_submix.mt6789.so',
         'vendor/lib64/hw/audio.r_submix.mt6789.so',
     ): blob_fixup()
         .fix_soname(),
@@ -306,7 +284,6 @@ blob_fixups: blob_fixups_user_type = {
         .add_needed('libstagefright_foundation-v33.so'),
     (
         'vendor/bin/hw/mtkfusionrild',
-        'vendor/lib/libmtkcam_stdutils.so',
         'vendor/lib64/libmtkcam_stdutils.so',
         'vendor/lib64/hw/android.hardware.camera.provider@2.6-impl-mediatek.so',
     ): blob_fixup()
@@ -458,8 +435,6 @@ class MindoneModule(ExtractUtilsModule):
                     BlobFixupCtx(self.device_path), file, str(staged))
             if actual != expected and file.dst in DONOR_FIXUPS:
                 DONOR_FIXUPS[file.dst].run(BlobFixupCtx(self.device_path), file, str(staged))
-            if file.dst == 'vendor/firmware/WIFI_RAM_CODE_soc2_2_1d_1.bin':
-                fixup_rxfilter_firmware(None, file, str(staged))
             if sha1(staged.read_bytes()).hexdigest() != expected:
                 raise ValueError(f'Donor output pin mismatch: {dst}')
             os.replace(staged, dst)
@@ -522,9 +497,7 @@ DONOR_FIXUPS = {
         'vendor/lib64/hw/mt6789/android.hardware.graphics.allocator-V2-mediatek.so',
         'vendor/lib64/hw/mt6789/mapper.mediatek.so',
         'vendor/lib64/libgpud.so',
-        'vendor/lib/libgpud.so',
         'vendor/lib64/vendor.mediatek.hardware.pq_aidl-V7-ndk.so',
-        'vendor/lib/vendor.mediatek.hardware.pq_aidl-V7-ndk.so',
     )
 }
 for path in (

@@ -3,8 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
-$(call inherit-product, $(SRC_TARGET_DIR)/product/developer_gsi_keys.mk)
-
 $(call inherit-product, frameworks/native/build/phone-xhdpi-6144-dalvik-heap.mk)
 
 $(call inherit-product, $(SRC_TARGET_DIR)/product/emulated_storage.mk)
@@ -190,6 +188,7 @@ $(call inherit-product, hardware/mediatek/overlay/mssi.mk)
 
 
 PRODUCT_ENFORCE_RRO_TARGETS := *
+PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS += $(LOCAL_PATH)/overlay/packages/apps/Launcher3
 
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.audio.low_latency.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.audio.low_latency.xml \
@@ -257,7 +256,6 @@ PRODUCT_PACKAGES += \
     init_connectivity.rc \
     init.bip_ap.rc \
     init.modem.rc \
-    init.mindone.tune.rc \
     init.mt8781.rc \
     init.mtkgki.rc \
     init.project.rc \
@@ -296,32 +294,9 @@ PRODUCT_PACKAGES += \
 PRODUCT_COPY_FILES += \
     device/ikko/mindone/keylayout/mtk-kpd.kl:$(TARGET_COPY_OUT_VENDOR)/usr/keylayout/mtk-kpd.kl
 
-WITH_MINDONE_LAUNCHER ?= false
-ifeq ($(WITH_MINDONE_LAUNCHER),true)
-PRODUCT_PACKAGES += \
-    Launcher
-DEVICE_PACKAGE_OVERLAYS += device/ikko/mindone/launcher/overlay
-endif
-
+BOARD_SHIPPING_API_LEVEL := 31
 PRODUCT_SHIPPING_API_LEVEL := 31
 PRODUCT_OTA_ENFORCE_VINTF_KERNEL_REQUIREMENTS := true
-
-MINDONE_PERSONAL_BUILD ?= false
-MINDONE_COMMUNITY_BUILD ?= false
-
-ifeq ($(MINDONE_COMMUNITY_BUILD),true)
-MINDONE_PERSONAL_BUILD := false
-ifneq ($(MINDONE_UPDATER_URI),)
-PRODUCT_SYSTEM_EXT_PROPERTIES += lineage.updater.uri=$(MINDONE_UPDATER_URI)
-endif
-endif
-
-ifeq ($(MINDONE_PERSONAL_BUILD),true)
-PRODUCT_SYSTEM_PROPERTIES += persist.sys.usb.config=adb
-PRODUCT_PACKAGES += \
-    init.mindone_bootlog.rc \
-    mindone-bootlog.sh
-endif
 
 PRODUCT_SYSTEM_PROPERTIES += ro.telephony.sim.count=1
 
@@ -352,21 +327,23 @@ PRODUCT_PACKAGES += \
     android.hardware.usb.gadget-service.mediatek \
     init.mt6789.usb.rc
 
+$(call soong_config_set_bool,mediatek_gadget,use_custom_usb_gadget_rc,true)
+
 PRODUCT_PACKAGES += \
     android.hardware.vibrator-service.mindone
 
-$(call soong_config_set_bool,mediatek_wifi_hal,use_pre_u_qpr2_struct,true)
+PRODUCT_SOONG_NAMESPACES += \
+    hardware/mediatek/wlan/wifi_hal
 
 PRODUCT_PACKAGES += \
     android.hardware.wifi-service \
     hostapd \
-    libwifi-hal-wrapper \
     wlan_assistant \
-    wpa_supplicant
+    wpa_supplicant \
+    wpa_supplicant.conf
 
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/configs/wifi/p2p_supplicant_overlay.conf:$(TARGET_COPY_OUT_VENDOR)/etc/wifi/p2p_supplicant_overlay.conf \
-    $(LOCAL_PATH)/configs/wifi/wpa_supplicant.conf:$(TARGET_COPY_OUT_VENDOR)/etc/wifi/wpa_supplicant.conf \
     $(LOCAL_PATH)/configs/wifi/wpa_supplicant_overlay.conf:$(TARGET_COPY_OUT_VENDOR)/etc/wifi/wpa_supplicant_overlay.conf \
     $(LOCAL_PATH)/configs/wifi/regulatory.db:$(TARGET_COPY_OUT_VENDOR)/firmware/regulatory.db \
     $(LOCAL_PATH)/configs/wifi/regulatory.db.p7s:$(TARGET_COPY_OUT_VENDOR)/firmware/regulatory.db.p7s

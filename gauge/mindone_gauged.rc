@@ -8,3 +8,10 @@ service vendor.mindone_gauged /vendor/bin/hw/mindone_gauged
     class late_start
     user system
     group system
+    disabled
+
+on property:persist.vendor.mindone.gauge.shadow=true
+    start vendor.mindone_gauged
+
+on property:persist.vendor.mindone.gauge.shadow=false
+    stop vendor.mindone_gauged
