@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: 2026 The LineageOS Project
 # SPDX-License-Identifier: Apache-2.0
+#
+# All blobs from Samsung Galaxy A07 (SM-A075F)
+# Fingerprint: samsung/a07xx/a07:17/CP2A.260605.016/A075FXXU7DZJ5:user/release-keys
+# Vendor: BP2A.250605.031.A3/A075FXXU7DZJ5 (SPL 2026-10-05)
 
 vendor/firmware/WIFI_RAM_CODE_soc2_2_1d_1.bin|221fe26b93156569cccbd5a1f2e7e87e5c017bb1
 vendor/firmware/WIFI_RAM_CODE_soc2_2_1e_1.bin|f386b2afb490480ea504eed3c2ba2049d3d83852

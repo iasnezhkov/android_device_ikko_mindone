@@ -12,14 +12,12 @@
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
 #include <hidl/HidlTransportSupport.h>
-#include <hidl/LegacySupport.h>
 #include <log/log.h>
 
 #include <csignal>
 #include <cstdlib>
 #include <dlfcn.h>
 #include <thread>
-#include <utility>
 
 extern "C" ::android::hardware::camera::provider::V2_4::ICameraProvider*
 HIDL_FETCH_ICameraProvider(const char* name);
@@ -46,18 +44,7 @@ int main() {
     ::android::sp<mindone::camera::hp::V2_6::ICameraProvider> backend = cast;
     LOG_ALWAYS_FATAL_IF(!backend, "Provider does not implement 2.6");
 
-    const std::pair<const char*, const char*> services[] = {
-        {"vendor.mediatek.hardware.camera.isphal@1.0::IISPModule", "internal/0"},
-        {"vendor.mediatek.hardware.camera.isphal@1.1::IISPModule", "internal/0"},
-        {"vendor.mediatek.hardware.camera.bgservice@1.1::IBGService", "internal/0"},
-        {"vendor.mediatek.hardware.camera.atms@1.0::IATMs", "default"},
-    };
     ALOGW("Skipping vendor C++ IGrallocHelper initialization");
-    for (const auto& [descriptor, instance] : services) {
-        auto result = ::android::hardware::registerPassthroughServiceImplementation(
-                descriptor, descriptor, instance);
-        if (result != ::android::OK) ALOGW("Private registration %s failed: %d", descriptor, result);
-    }
     ALOGW("Skipping vendor C++ getMtkcamModuleFactory DebugExif call");
     const bool ois = mindone::camera::oisAvailable();
     ALOGI("Optical stabilization: %s", ois ? "on" : "off");

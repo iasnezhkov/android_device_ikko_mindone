@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 The LineageOS Project
 # SPDX-License-Identifier: Apache-2.0
 set -uo pipefail
-usage() { echo "usage: apply-patches.sh check|apply [--root LINEAGE_ROOT] [--dry-run]" >&2; exit 2; }
+usage() { echo "usage: apply-patches.sh check|apply [--root LINEAGE_ROOT] [--dry-run] [--allow-host-overlay PROJECT]" >&2; exit 2; }
 [ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "Bash 4 or newer is required" >&2; exit 2; }
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || exit 2
 SOURCE_ROOT=$SCRIPT_DIR/../../..
@@ -11,10 +11,12 @@ CMD=$1
 shift
 case "$CMD" in check|apply) ;; *) usage ;; esac
 DRYRUN=0
+declare -A ALLOWED_OVERLAY
 while [ $# -gt 0 ]; do
   case "$1" in
     --root) [ $# -ge 2 ] || usage; SOURCE_ROOT=$2; shift 2 ;;
     --dry-run) [ "$CMD" = apply ] || usage; DRYRUN=1; shift ;;
+    --allow-host-overlay) [ $# -ge 2 ] || usage; ALLOWED_OVERLAY[$2]=1; shift 2 ;;
     *) usage ;;
   esac
 done
@@ -294,7 +296,21 @@ fi
     exit 2
   fi
   while IFS= read -r proj; do
-    [ -n "$proj" ] && INSCOPE[$proj]=1
+    if [ -n "$proj" ]; then
+      if [ -n "${ALLOWED_OVERLAY[$proj]:-}" ] && [ -z "${PROJFILES_PATH[$proj]:-}" ]; then
+        ahead_ov=0
+        for c in "m/$BRANCH" "origin/$BRANCH" "github/$BRANCH"; do
+          if git -C "$proj" rev-parse --verify -q "$c" >/dev/null 2>&1; then
+            ahead_ov=$(git -C "$proj" rev-list --count "$c"..HEAD 2>/dev/null || echo 1)
+            break
+          fi
+        done
+        if [ "$ahead_ov" = 0 ]; then
+          continue
+        fi
+      fi
+      INSCOPE[$proj]=1
+    fi
   done < "$WORK/reposcan.list"
 fi
 

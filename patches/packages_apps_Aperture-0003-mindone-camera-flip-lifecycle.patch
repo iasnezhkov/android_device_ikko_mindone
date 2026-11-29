@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Ilia Snezhkov <iasnezhkov@gmail.com>
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
 Date: Tue, 13 Oct 2026 13:35:00 +0300
 Subject: [PATCH] Respect explicit camera facing and ignore premature hall events
 
@@ -9,7 +9,7 @@ diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/sr
 @@ -152,7 +152,15 @@
 
      // mindone: switches the active camera when the flip-camera module's hall
-     // switch fires while the app is running. See CAMERA-FLIP-PLAN-1309.
+     // switch fires while the app is running.
 -    private val cameraFlipReceiver = MindOneCameraFlip.Receiver { viewModel.setCameraFacing(it) }
 +    private val cameraFlipReceiver = MindOneCameraFlip.Receiver {
 +        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)

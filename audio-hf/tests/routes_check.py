@@ -43,10 +43,10 @@ def main():
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     source = Path(__file__).resolve().parents[1]
-    repository = source.parents[3]
-    fixture_path = repository / "tools/rigs/audio-call-routing/endpoints.c"
+    device_root = source.parent
+    fixture_path = source / "tests/endpoints.c"
     inputs = [source / name for name in INPUTS] + [fixture_path]
-    before = {str(path.relative_to(repository)): digest(path) for path in inputs}
+    before = {str(path.relative_to(device_root)): digest(path) for path in inputs}
     production = (source / "audio_hw.c").read_text()
     core = (source / "rust/lib.rs").read_text()
     template = (source / "tests/routes.c").read_text()
@@ -232,7 +232,7 @@ def main():
                     raise ValueError(f"Caller mutation {name} not rejected: {result.returncode} {result.stdout}{result.stderr}")
                 controls.append(name)
                 print(f"fault-control {name}: rejected")
-        if before != {str(path.relative_to(repository)): digest(path) for path in inputs}:
+        if before != {str(path.relative_to(device_root)): digest(path) for path in inputs}:
             raise ValueError("Source inputs changed during acceptance")
         report = {
             "status": "pass", "mode": "host_exact_endpoint_methods_actual_Rust_FFI_XML_mocked_mixer_not_Android",
@@ -242,7 +242,7 @@ def main():
             "host_rust_version": run([args.rustc, "--version"], capture_output=True, text=True).stdout.strip(),
             "input_hashes_unchanged": True,
             "limits": [
-                "Production libmindone_audio_backend uses the typed C API; only libaudio.mindone.rust.impl opts in.",
+                "Production libmindone_audio_backend compiles with -DMINDONE_AUDIO_RUST_ROUTES and links libmindone_audio_routes_ffi.",
                 "Actual endpoint methods and XML are replayed; the audio_route boundary is a fake mixer, not hardware.",
                 "Invalid IDs, negative snapshots, underflow reroutes and overflow reject the whole opt-in transition; invalid default behavior is not a parity promise.",
                 "Callers retain the existing device-lock ownership; this gate does not replace whole-service concurrency or lifecycle acceptance.",

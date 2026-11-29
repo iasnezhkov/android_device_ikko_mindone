@@ -82,25 +82,10 @@ class Locks {
         if (duration > INT32_MAX || (!resources.size() && hints.empty()) || resources.size() % 2) {
             return -EINVAL;
         }
-        for (size_t i = 0; i < resources.size(); i += 2) {
-            std::string hint = resourceHint(resources[i], resources[i + 1]);
-            switch (resources[i]) {
-                case 0x01408300:
-                    if (resources[i + 1] == 50) hint = "MTK_UCLAMP_TA_50";
-                    break;
-                case 0x01438600:
-                case 0x01438700:
-                    LOG(WARNING) << "Ignoring obsolete MTK down-rate resource " << resources[i];
-                    continue;
-            }
-            if (hint.empty()) {
-                LOG(ERROR) << "Unsupported resource " << resources[i] << " value "
-                           << resources[i + 1];
-                return -EOPNOTSUPP;
-            }
-            hints.insert(hint);
+        const int resolved = resolveResourceHints(resources.data(), resources.size(), &hints);
+        if (resolved != 0) {
+            return resolved;
         }
-        if (hints.empty()) return -EOPNOTSUPP;
         if (!duration) {
             LOG(WARNING) << "Capping zero-duration lock at " << kMaximumLifetimeMs << " ms";
             duration = kMaximumLifetimeMs;

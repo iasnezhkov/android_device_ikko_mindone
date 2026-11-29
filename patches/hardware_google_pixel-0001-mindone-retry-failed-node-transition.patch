@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: iasnezhkov <iasnezhkov@gmail.com>
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
 Date: Sun, 04 Oct 2026 05:42:00 +0300
 Subject: [PATCH] perfmgr: retry partially failed node transitions
 

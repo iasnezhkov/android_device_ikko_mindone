@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# All blobs from Samsung Galaxy A07 (SM-A075F)
+# Fingerprint: samsung/a07xx/a07:17/CP2A.260605.016/A075FXXU7DZJ5:user/release-keys
+# Vendor: BP2A.250605.031.A3/A075FXXU7DZJ5 (SPL 2026-10-05)
+
 vendor/bin/hw/android.hardware.graphics.composer@3.4-service|bbae68ef15f31cd27653a3e0acd82c058a29f41f
 vendor/bin/hw/mt6789/android.hardware.graphics.allocator-V2-service-mediatek.mt6789;SYMLINK=vendor/bin/hw/android.hardware.graphics.allocator-V2-service-mediatek,vendor/bin/hw/android.hardware.graphics.allocator-V2-service-mediatek.mt6789|a5f313526b3a070b9dfbc76f1bf28143a14d0af5|96171cf7be0b8f6fd0c679e4a2e000ea4f735311
 vendor/etc/cust_pq.xml|db8a3c0d18b78f608aa8983b21adb15623140f1d

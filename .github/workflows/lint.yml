@@ -24,17 +24,24 @@ jobs:
         run: |
           set -eu
           fail=0
-          while IFS= read -r line; do
-            case "$line" in ''|'#'*) continue ;; esac
-            src=${line%%:*}
-            src=${src#-}
-            for p in "$src" "${line#*:}"; do
-              [ -n "$p" ] || continue
-              if [ -f "$p" ]; then
-                echo "proprietary file committed: $p"; fail=1
-              fi
-            done
-          done < proprietary-files.txt
+          for list in proprietary-files*.txt proprietary-firmware.txt; do
+            [ -f "$list" ] || continue
+            while IFS= read -r line; do
+              case "$line" in ''|'#'*) continue ;; esac
+              entry=${line%%;*}
+              entry=${entry%%|*}
+              src=${entry%%:*}
+              src=${src#-}
+              dst=${entry#*:}
+              dst=${dst#-}
+              for p in "$src" "$dst"; do
+                [ -n "$p" ] || continue
+                if [ -f "$p" ]; then
+                  echo "proprietary file committed ($list): $p"; fail=1
+                fi
+              done
+            done < "$list"
+          done
           [ "$fail" = 0 ] || { echo "blobs must never be committed -- see CONTRIBUTING.md"; exit 1; }
 
       - name: No binaries
@@ -96,28 +103,57 @@ jobs:
           done
           [ "$fail" = 0 ] || exit 1
 
-      - name: Validate Updater JSON v2 feed when present
-        if: hashFiles('updater/mindone.json') != ''
+      - name: Validate thermal_info_config.json contract
+        run: python3 -B configs/thermal/validate_thermal_config.py --self-test
+
+      - name: No internal workspace markers
+        run: |
+          set -eu
+          if git grep -nIE 'mind[_]one|CAMERA[-]FLIP[-]PLAN|P[0-9]{2,3}/F[0-9]{4}|\bQ23\b|session[ ]scratchpad|Tai[k]i' -- .; then
+            echo "internal workspace references do not belong in a published tree"
+            exit 1
+          fi
+
+      - name: Validate Updater JSON v2 feeds when present
         run: |
           python3 -B - <<'PY'
           import json
           import re
           from pathlib import Path
 
-          data = json.loads(Path("updater/mindone.json").read_text(encoding="utf-8"))
-          assert isinstance(data, list) and data, "updater/mindone.json must be a non-empty JSON array"
-          for entry in data:
-              assert isinstance(entry.get("datetime"), int) and entry["datetime"] > 0
-              assert isinstance(entry.get("type"), str) and entry["type"]
-              assert isinstance(entry.get("version"), str) and entry["version"]
-              files = entry.get("files")
-              assert isinstance(files, list) and files, "entry must list at least one file"
-              for item in files:
-                  assert isinstance(item.get("filename"), str) and item["filename"].endswith(".zip")
-                  assert re.fullmatch(r"[0-9a-f]{64}", str(item.get("sha256", "")))
-                  assert isinstance(item.get("size"), int) and item["size"] > 0
-                  assert isinstance(item.get("url"), str) and item["url"].startswith("https://")
-          print(f"PASS updater/mindone.json ({len(data)} entries)")
+          feeds = sorted(Path("updater").glob("*.json")) if Path("updater").is_dir() else []
+          if not feeds:
+              print("SKIP no updater/*.json feed files")
+              raise SystemExit(0)
+          required_props = {"payload_metadata.bin", "payload.bin", "payload_properties.txt"}
+          for feed in feeds:
+              data = json.loads(feed.read_text(encoding="utf-8"))
+              assert isinstance(data, list) and data, f"{feed}: must be a non-empty JSON array"
+              for entry in data:
+                  assert isinstance(entry.get("datetime"), int) and entry["datetime"] > 0
+                  assert isinstance(entry.get("type"), str) and entry["type"]
+                  assert isinstance(entry.get("version"), str) and entry["version"]
+                  sdk = entry.get("os_sdk_level")
+                  assert isinstance(sdk, int) and sdk >= 35, f"{feed}: os_sdk_level must be >= 35, got {sdk!r}"
+                  props = entry.get("ota_property_files")
+                  if props is not None:
+                      assert isinstance(props, str) and props and not props.endswith(","), f"{feed}: invalid ota_property_files"
+                      seen = set()
+                      for token in props.split(","):
+                          parts = token.split(":")
+                          assert len(parts) == 3 and parts[0] and parts[1].isdigit() and parts[2].isdigit(), (
+                              f"{feed}: malformed ota_property_files token {token!r}"
+                          )
+                          seen.add(parts[0])
+                      assert required_props.issubset(seen), f"{feed}: missing ota_property_files keys {required_props - seen}"
+                  files = entry.get("files")
+                  assert isinstance(files, list) and files, f"{feed}: entry must list at least one file"
+                  for item in files:
+                      assert isinstance(item.get("filename"), str) and item["filename"].endswith(".zip")
+                      assert re.fullmatch(r"[0-9a-f]{64}", str(item.get("sha256", "")))
+                      assert isinstance(item.get("size"), int) and item["size"] > 0
+                      assert isinstance(item.get("url"), str) and item["url"].startswith("https://")
+              print(f"PASS {feed} ({len(data)} entries)")
           PY
 
       - name: Shell scripts syntax check
@@ -153,10 +189,30 @@ jobs:
           clang++ -std=c++20 -O2 -Wall -Wextra -Ivibrator vibrator/Aw862xxController.cpp vibrator/tests/vibrator_test.cpp -o "$RUNNER_TEMP/vibrator_test"
           "$RUNNER_TEMP/vibrator_test"
 
+      - name: Camera AIDL, Codec2, GNSS, LiveDisplay, MTKPower, SE, and WFCA host tests
+        run: |
+          set -euo pipefail
+          SAN=(-fsanitize=address,undefined -fno-sanitize-recover=all)
+          clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Icamera-aidl camera-aidl/SensorOwner.cpp camera-aidl/tests/camera_aidl_test.cpp -o "$RUNNER_TEMP/camera_aidl_test" -pthread
+          "$RUNNER_TEMP/camera_aidl_test"
+          clang++ -std=c++20 -Wall -Wextra -Werror -Wno-unused-parameter -Wthread-safety "${SAN[@]}" -Icodec2/tests/host_inc -Icodec2/compat/include -Icodec2/common/include -Icodec2/v4l2/include codec2/common/VideoPixelFormat.cpp codec2/v4l2/MdpReplay.cpp codec2/tests/codec2_test.cpp -o "$RUNNER_TEMP/codec2_test" -pthread
+          "$RUNNER_TEMP/codec2_test"
+          clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Ignss-aidl/tests/host_inc -Ignss-aidl gnss-aidl/tests/gnss_aidl_test.cpp -o "$RUNNER_TEMP/gnss_aidl_test" -pthread
+          "$RUNNER_TEMP/gnss_aidl_test"
+          clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Ilivedisplay/tests/host_inc -Ilivedisplay livedisplay/tests/livedisplay_test.cpp -o "$RUNNER_TEMP/livedisplay_test"
+          "$RUNNER_TEMP/livedisplay_test"
+          clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Imtkpower mtkpower/tests/mtkpower_test.cpp -o "$RUNNER_TEMP/mtkpower_test"
+          "$RUNNER_TEMP/mtkpower_test"
+          clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Isecure-element secure-element/tests/secure_element_test.cpp -o "$RUNNER_TEMP/secure_element_test"
+          "$RUNNER_TEMP/secure_element_test"
+          python3 -B wfca/tests/wfca_check.py
+
       - name: Audio, fingerprint, sensors, and VoLTE host checks
         run: |
           set -euo pipefail
-          python3 -B audio-hf/tests/tracking_check.py --output "$RUNNER_TEMP/audio-tracking"
+          python3 -B audio-hf/tests/tracking_check.py --fault-controls --output "$RUNNER_TEMP/audio-tracking"
+          python3 -B audio-hf/tests/routes_check.py --fault-controls --output "$RUNNER_TEMP/audio-routes"
+          python3 -B audio-hf/tests/call_state_check.py
           python3 -B audio-hf/tests/mixer_policy_check.py
           python3 -B bridges/audio/tests/sco_check.py
           python3 -B bridges/fingerprint/tests/lockout-persistence-check.py

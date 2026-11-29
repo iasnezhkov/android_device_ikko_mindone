@@ -6,7 +6,7 @@
 Read this before writing anything. The normal way to install a build here is the standard
 Android A/B path: sign the package, then let `update_engine` write the inactive slot through a
 Virtual A/B snapshot. Direct `fastboot flash` of the whole partition set still works and is kept
-further down as a fallback and recovery path — not as the everyday installer.
+further down as a fallback and recovery path, not as the everyday installer.
 
 ## TL;DR
 
@@ -32,10 +32,10 @@ adb reboot
 ```
 
 `update_engine` writes the *other* (inactive) slot through Virtual A/B snapshots, switches the
-active slot, boots it, marks it successful and merges the snapshots into the shared partitions —
-seconds, not the minutes a full image write takes. If the new slot does not come up, the
-bootloader falls back to the slot that was already working, before any merge, and none of this
-touches `/data`. See "How installing works here" below.
+active slot, boots it, marks it successful and merges the snapshots into the shared partitions
+in seconds, rather than the minutes a full image write takes. If the new slot does not come up,
+the bootloader falls back to the slot that was already working, before any merge, and none of
+this touches `/data`. See "How installing works here" below.
 
 ## How installing works here (Virtual A/B)
 
@@ -49,13 +49,13 @@ The current partition geometry must be read from the matching image/device metad
 older six-partition offset tables do not describe this layout.
 
 That is the normal shape of a Virtual A/B device, not a defect. The two slots do not each carry a
-full separate copy of `system`/`vendor`/etc. — that would need roughly double the space `super`
-has. Instead the base extents are shared, and during an update the target slot's new data lives
-in a copy-on-write snapshot on top of them (`libsnapshot`, backed by `dm-user`/`snapuserd`, the
-same mechanism every current Virtual A/B device uses). Once the new slot has booted and is marked
-successful, the snapshot is merged into the shared extents — normally within seconds — and only
-then is the previous slot's data gone from underneath it. `vendor_dlkm_a` and `vendor_dlkm_b` are
-the same extent for exactly this reason; switching the active slot *without* going through
+full separate copy of `system`/`vendor`/etc., because that would need roughly double the space
+`super` has. Instead the base extents are shared, and during an update the target slot's new data
+lives in a copy-on-write snapshot on top of them (`libsnapshot`, backed by `dm-user`/`snapuserd`,
+the same mechanism every current Virtual A/B device uses). Once the new slot has booted and is
+marked successful, the snapshot is merged into the shared extents (normally within seconds), and
+only then is the previous slot's data gone from underneath it. `vendor_dlkm_a` and `vendor_dlkm_b`
+are the same extent for exactly this reason; switching the active slot *without* going through
 `update_engine` (for instance by writing images with `fastboot` and flipping the slot by hand)
 does not create or refresh a snapshot, and gives a black screen with a live adb.
 
@@ -65,7 +65,7 @@ Consequences worth being explicit about:
   counting falls back to the slot that was already working. `/data` is not slotted and is never
   touched by any of this.
 - After the merge, the previous slot is marked unbootable. That is how Virtual A/B works, not a
-  bug — there is **no rollback once the merge has happened**. If you need to get back to a
+  bug: there is **no rollback once the merge has happened**. If you need to get back to a
   specific earlier build after a merge, that means installing it again as a new update, not
   switching slots.
 - 🔴 The fastboot fallback further down writes the shared base extents directly and bypasses the
@@ -112,30 +112,51 @@ or substitute another device's TEE.
 ### Before you start
 
 - Update Stock Android 15 to the latest official iKKO OTA **before** unlocking or flashing.
-  Community OTAs do not update the ten stock firmware partitions (`lk`, `tee`, `md1img`, etc.).
-- Back up all personal data (including 2FA/TOTP tokens, banking apps, messengers, photos and
-  downloads). Installing from stock formats `/data`.
+  Community OTAs ship only the 13 Android/kernel partitions and never update the ten stock
+  firmware partitions (`lk`, `tee`, `md1img`, etc.). Note that official stock updates (for
+  example V13 to V14) advance preloader/TEE anti-rollback metadata, so keep any factory backup
+  paired with the stock build you updated to.
+- Back up all personal data (including 2FA/TOTP tokens, banking apps, messengers, photos, and
+  downloads). Unlocking the bootloader and formatting data wipe `/data`.
 - Use a **Linux** or **Windows** host with current Android `platform-tools` (`adb`, `fastboot`)
-  and a data USB-C cable, and charge the phone to at least 50%. On **macOS**, host
-  `fastboot flash` hangs the LK USB endpoint — use Linux or a Linux VM with USB passthrough.
-- Verify every downloaded release artifact against `SHA256SUMS` before flashing, and check the
-  community OTA certificate fingerprint (`unzip -p lineage-24.0-*.zip META-INF/com/android/otacert | openssl x509 -noout -fingerprint -sha256`;
-  expected `57:D3:4B:5C:31:E6:81:46:37:ED:0D:11:9B:2B:2A:14:99:72:12:D4:EC:E0:E0:1B:7F:81:41:14:FF:23:0A:2C`).
-  Community RC builds pull subsequent OTA updates from `https://mindone.nonbiri.dev/updater/lineageos.json`.
+  and a data-capable USB-C cable, and charge the phone to at least 50%.
+  - **Linux:** add udev rules for MediaTek Fastboot (`0e8d:201c`), Recovery ADB (`18d1:d001`,
+    `18d1:4ee7`), and fastbootd (`18d1:4ee0`), then reload udev.
+  - **Windows:** install a WinUSB driver (Google USB Driver or Zadig) for MindOne Fastboot
+    (`0e8d:201c`) and Recovery ADB.
+  - **macOS:** native `fastboot flash` hangs the MT6789 LK USB endpoint. Use Linux, Windows, or
+    a Linux VM with USB passthrough.
+- Verify every downloaded release artifact against `SHA256SUMS` before flashing:
+  - Linux: `sha256sum -c SHA256SUMS`
+  - Windows PowerShell: `Get-FileHash <file> -Algorithm SHA256` (compare with `SHA256SUMS`)
+- Verify the community OTA certificate fingerprint on the ROM package:
+  ```sh
+  unzip -p lineage-24.0-*.zip META-INF/com/android/otacert | openssl x509 -noout -fingerprint -sha256
+  ```
+  Expected SHA-256 fingerprint:
+  `57:D3:4B:5C:31:E6:81:46:37:ED:0D:11:9B:2B:2A:14:99:72:12:D4:EC:E0:E0:1B:7F:81:41:14:FF:23:0A:2C`.
+  Community RC builds check for subsequent updates at
+  `https://mindone.nonbiri.dev/updater/lineageos.json`.
 
 ### Unlock the bootloader
 
 1. Enable **Settings → About phone → Build number** (tap 7 times), then open
    **System → Developer options** and enable **OEM unlocking** and **USB debugging**.
 2. Reboot to the bootloader: `adb reboot bootloader`.
-3. Check unlock state (`fastboot getvar unlocked`) and unlock if locked:
-   `fastboot flashing unlock` (confirm on the phone screen; this erases user data).
+3. Confirm unlock capability and current unlock state:
+   ```sh
+   fastboot flashing get_unlock_ability
+   fastboot getvar unlocked
+   ```
+   `get_unlock_ability` must report `1`. If `unlocked` is `no`, run
+   `fastboot flashing unlock` and confirm on the phone screen (this erases user data).
 
-### Install LineageOS 24 (guided script or manual)
+### Install LineageOS 24 (guided installer or manual)
 
-You can run the guided installer `python3 mindone-install.py --release-dir <dir>` (which checks
-OS compatibility, verifies all SHA-256 hashes, enforces the 6-partition allowlist, and steps
-through recovery/sideload/GApps) or run the exact steps manually:
+You can use the guided CLI installer `python3 mindone-install.py --release-dir <dir>` (checks
+OS compatibility, verifies all SHA-256 hashes and `release-manifest.json`, enforces the
+6-partition allowlist, and walks through recovery, sideload, and GApps), the desktop Chromium
+WebUSB installer, or run the exact steps manually:
 
 1. Flash the six initial images to the **active** slot (`_a` or `_b` from `fastboot getvar current-slot`):
 
@@ -147,72 +168,110 @@ done
 fastboot reboot recovery
 ```
 
-If needed, enter Recovery by keys from power-off (cable unplugged): hold the **top-left key**
-(iKKO OS switch) + **Power** until the boot menu appears, then press **Volume Down** to select
-`[Recovery Mode]`. Do not hold Volume Down while powering on (that enters Factory Mode).
+If you need to enter Recovery manually from power-off (USB cable unplugged): hold the
+**top-left key** (iKKO OS switch) + **Power** until "Select Boot Mode" appears.
+`[Recovery Mode]` is the first item; the top-left key cycles items and **Volume Down** confirms.
+Volume Up + Power does nothing on MindOne. Never hold Volume Down while powering on (that
+enters MediaTek Factory Mode).
 
-2. Copy the stock firmware partitions to the inactive slot (required so the newly installed slot
-   has matching `lk`, `tee`, `md1img`, and coprocessor firmware; `copy-partitions-mindone.zip`
+2. Copy the stock firmware partitions to the inactive slot using `copy-partitions-mindone.zip`
+   from the release (do **not** use generic upstream `copy-partitions.zip`, which does not
+   handle MindOne's 5 MiB `tee_a` / 6 MiB `tee_b` size asymmetry). `copy-partitions-mindone.zip`
    verifies that the trailing 1 MiB of `tee_b` is all zeros before copying 5 MiB to `tee_a` and
-   never touches `preloader`, `gpt`, `nvram`/`nvdata`, `protect1/2`, `proinfo`, `seccfg`, `frp`,
-   or `otp`):
+   never touches `preloader`, `preloader_raw`, `gpt`, `nvram`, `nvdata`, `protect1/2`,
+   `proinfo`, `seccfg`, `frp`, or `otp`:
    - On the phone: **Apply update → Apply from ADB**
    - On the host: `adb sideload copy-partitions-mindone.zip`
-3. Format user data: **Factory reset → Format data/factory reset**.
+3. Format user data: **Factory reset → Format data/factory reset → Format data**.
 4. Install LineageOS 24:
    - On the phone: **Apply update → Apply from ADB**
    - On the host: `adb sideload lineage-24.0-<YYYYMMDD>-UNOFFICIAL-mindone.zip`
-5. **Optional — Install GApps (`MindTheGapps-17.0.0-arm64`) BEFORE first boot:**
+   - If Recovery displays an untrusted-signature warning for the LineageOS ROM zip itself,
+     **stop** and re-check `SHA256SUMS` and the OTA certificate fingerprint before continuing.
+5. **Optional: install GApps (`MindTheGapps-17.0.0-arm64`) BEFORE first boot:**
    - Recommended package: official `MindTheGapps-17.0.0-arm64` from
      `https://github.com/MindTheGapps/17.0.0-arm64/releases` (alternative: NikGapps Android 17
      `arm64` Core/Basic).
    - **Mandatory slot switch:** immediately after sideloading LineageOS, choose
      **Advanced → Reboot to recovery** (do **not** boot Android yet). This switches to the newly
      flashed slot so GApps installs onto the new `/system`.
+   - **Do not install GApps after booting Android:** booting LineageOS once before flashing
+     GApps causes Google Play Services permission crash loops unless you format `/data` again.
    - Choose **Apply update → Apply from ADB** and run:
      `adb sideload MindTheGapps-17.0.0-arm64-<tag>.zip`
-   - Confirm the signature verification prompt (**Install anyway**, because MindTheGapps is
-     signed with its own key rather than the ROM key).
+   - Confirm the signature verification prompt (**Install anyway**, expected because
+     MindTheGapps is signed with its own key rather than the ROM key).
    - Subsequent OTA updates via **Settings → System → System updates** preserve MindTheGapps
      automatically through `/system/addon.d/30-gapps.sh` (`backuptool_ab`).
 6. Choose **Reboot system now** to finish Setup Wizard.
 
-### First-boot checklist and known caveats
+### First-boot verification
 
-- After Setup Wizard, check Wi-Fi, Bluetooth, mobile data/SIM/VoLTE, NFC, fingerprint
-  enrollment, flip camera (photo/video/flip), 96/60 Hz display, USB-C charging, and
-  **Settings → System → System updates**.
-- Known caveats on community builds:
-  - Donor Wi-Fi firmware omits custom RXFILTER offload, which can increase idle Wi-Fi wakeups.
-  - Camera 60 fps (`hfps60`) and flip-exclusivity flags stay off by default (`gyro_shim` and 50 MP max-resolution are enabled by default).
-  - Android 17 / LOS 24 builds are 64-bit only (`arm64-v8a`); legacy 32-bit-only APKs are not
-    supported.
-  - Play Integrity strong attestation does not pass on an unlocked bootloader.
+After Setup Wizard, verify:
+
+- Wi-Fi and Bluetooth pairing
+- SIM registration, mobile data, voice calls (earpiece, speakerphone, headset/BT SCO), and VoLTE
+- NFC tap and fingerprint enrollment
+- Flip camera (photo, video, front/back switch on physical flip)
+- 96/60 Hz display smoothness and USB-C charging
+- **Settings → System → System updates** (Updater loads the community feed)
+
+## Known issues
+
+- **Idle Wi-Fi wakeups:** community builds ship the unmodified donor Wi-Fi firmware without a
+  custom RXFILTER binary patch, which can increase idle Wi-Fi wakeups on noisy networks.
+- **Optional camera toggles:** 60 fps high-framerate (`hfps60`) and flip-exclusivity flags stay
+  off by default (`gyro_shim` and 50 MP max-resolution are enabled by default).
+- **64-bit only runtime:** LineageOS 24 / Android 17 on MindOne is `arm64-v8a` only; legacy
+  32-bit-only APKs will not install.
+- **Play Integrity:** strong hardware attestation does not pass with an unlocked bootloader.
+- **macOS fastboot:** native macOS `fastboot flash` hangs on MT6789 LK; use Linux or Windows.
+
+When filing a bug report, follow the checklist in
+[`.github/ISSUE_TEMPLATE/problem.md`](../.github/ISSUE_TEMPLATE/problem.md) and attach
+`adb bugreport` (or `dmesg` and `logcat -b all -d` for early boot failures).
 
 ### Return to Stock Android 15
 
 Keep your verified factory backup (`super.bin` converted to sparse `super-stock-sparse.img`,
 plus `boot`, `init_boot`, `vendor_boot`, `dtbo`, `vbmeta`, `vbmeta_system`, `vbmeta_vendor`,
-and the ten firmware dumps from the **same** stock slot — on factory V13 dumps where `super.bin`
-only contains merged `_b` extents, flash to slot `_b`).
+and the ten firmware dumps from the **same** stock slot). On factory V13 dumps where `super.bin`
+carries merged `_b` extents, flash to slot `_b`.
 
-1. Enter LK fastboot (`adb reboot bootloader` or top-left key + Power → `[Fastboot Mode]`).
-2. Set the matching stock slot active (for a `_b`-merged factory dump, `fastboot --set-active=b`).
-3. Flash `super`, `boot`, `init_boot`, `vendor_boot`, `dtbo`, `vbmeta`, `vbmeta_system`,
-   `vbmeta_vendor`, and the matching ten stock firmware partitions (`lk`, `tee`, `md1img`, `scp`,
-   `sspm`, `spmfw`, `mcupm`, `dpm`, `gz`, `pi_img`) for that slot.
-4. Wipe user data (`fastboot -w`) and reboot (`fastboot reboot`).
+1. Enter LK fastboot (`adb reboot bootloader`, or from power-off hold top-left key + Power and
+   select `[Fastboot Mode]`).
+2. Set the matching stock slot active and flash the complete stock set (example for slot `_b`):
 
-🔴 **Never write** `preloader`, `gpt`, `nvram`, `nvdata`, `nvcfg`, `protect1`, `protect2`,
-`proinfo`, `seccfg`, `frp`, or `otp`.
+```sh
+SLOT=_b
+fastboot --set-active=b
+fastboot flash super super-stock-sparse.img
+for p in boot init_boot vendor_boot dtbo vbmeta vbmeta_system vbmeta_vendor; do
+    fastboot flash "${p}${SLOT}" "${p}.img"
+done
+for p in lk tee md1img scp sspm spmfw mcupm dpm gz pi_img; do
+    fastboot flash "${p}${SLOT}" "${p}.img"
+done
+```
 
-🔴 **Do not relock the bootloader (`fastboot flashing lock`)** until Stock Android 15 has
-booted cleanly with intact original AVB metadata on the active slot.
+3. Wipe user data and reboot:
+   ```sh
+   fastboot -w
+   fastboot reboot
+   ```
+   If stock LK rejects `fastboot -w` (`mke2fs` or format error), run
+   `fastboot erase userdata && fastboot erase metadata`, then `fastboot reboot` and perform a
+   factory reset in stock recovery.
 
-Install the full signed package through the Updater or `update_engine_client` as above.
-Keep a tested signed known-good package: before snapshot merge a failed boot may fall
-back to the retained successful slot; after merge, restore by installing the known-good
-package again. Selecting the former slot does not restore its previous data.
+🔴 **Never write** `preloader`, `preloader_raw`, `gpt`, `nvram`, `nvdata`, `nvcfg`, `protect1`,
+`protect2`, `proinfo`, `seccfg`, `frp`, or `otp`.
+
+🔴 **Bootloader relocking warning (`fastboot flashing lock`):** Stock Android 15 enforces strict
+AVB against iKKO's root key, and locking rotates verified-boot state. Do **not** run
+`fastboot flashing lock` until Stock Android 15 has booted cleanly with intact original stock
+`vbmeta*`, `boot`, `init_boot`, `vendor_boot`, and `dtbo` on the active slot. Avoid switching
+back to an opposite slot that still holds custom AVB metadata while locked, or re-flash stock
+into both slots first.
 
 ## Recovery
 

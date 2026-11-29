@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 The LineageOS Project
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ApduCodec.h"
 #include "RadioCallbacks.h"
 #include <aidl/android/hardware/secure_element/BnSecureElement.h>
 #include <aidl/android/hardware/secure_element/ISecureElementCallback.h>
@@ -30,30 +31,12 @@ using Bytes = std::vector<uint8_t>;
 static Status error(int code = se::ISecureElement::IOERROR) {
     return Status::fromServiceSpecificError(code);
 }
-static std::string hex(const Bytes& bytes) {
-    std::string out;
-    for (uint8_t b : bytes) {
-        out += "0123456789ABCDEF"[b >> 4];
-        out += "0123456789ABCDEF"[b & 15];
-    }
-    return out;
-}
-static bool unhex(const std::string& text, Bytes* out) {
-    out->clear();
-    if (text.size() % 2) return false;
-    auto digit = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    };
-    for (size_t i = 0; i < text.size(); i += 2) {
-        int a = digit(text[i]), b = digit(text[i + 1]);
-        if (a < 0 || b < 0) { out->clear(); return false; }
-        out->push_back((a << 4) | b);
-    }
-    return true;
-}
+using mindone::se_codec::buildSelectAidApdu;
+using mindone::se_codec::hex;
+using mindone::se_codec::isValidAid;
+using mindone::se_codec::needsGetResponse;
+using mindone::se_codec::parseApduFrame;
+using mindone::se_codec::unhex;
 
 class SecureElement final : public se::BnSecureElement {
     enum class CardQuery { OK, RADIO_ERROR, INTERRUPTED, DISCONNECTED };
@@ -266,26 +249,21 @@ class SecureElement final : public se::BnSecureElement {
         channels.clear();
     }
     Status apdu(const Bytes& data, Bytes* out) {
-        if (data.size() < 4 || data.size() > 261) return error(se::ISecureElement::UNSUPPORTED_OPERATION);
-        int channel = (data[0] & 0x40) ? 4 + (data[0] & 15) : data[0] & 3;
+        mindone::se_codec::ParsedApdu parsed;
+        if (!parseApduFrame(data, &parsed)) return error(se::ISecureElement::UNSUPPORTED_OPERATION);
+        int channel = parsed.channel;
         if (!connect()) return error(se::ISecureElement::CHANNEL_NOT_AVAILABLE);
         auto it = channels.find(channel);
         if (it == channels.end() || it->second != owner || (generation.load() != activeGeneration || invalidated.load()))
             return error(se::ISecureElement::CHANNEL_NOT_AVAILABLE);
-        if (data[1] == 0x70) return error(se::ISecureElement::UNSUPPORTED_OPERATION);
         sim::SimApdu command;
         command.sessionId = channel;
-        command.cla = data[0];
-        command.instruction = data[1];
-        command.p1 = data[2];
-        command.p2 = data[3];
-        command.p3 = data.size() == 4 ? -1 : data[4];
-        if (data.size() > 5) {
-            size_t lc = data[4];
-            if (lc == 0 || (data.size() != 5 + lc && data.size() != 6 + lc))
-                return error(se::ISecureElement::UNSUPPORTED_OPERATION);
-            command.data = hex(Bytes(data.begin() + 5, data.end()));
-        }
+        command.cla = parsed.cla;
+        command.instruction = parsed.ins;
+        command.p1 = parsed.p1;
+        command.p2 = parsed.p2;
+        command.p3 = parsed.p3;
+        command.data = std::move(parsed.dataHex);
         Reply r;
         if (!request([this, channel, &command](int s) {
             return channel ? backend->iccTransmitApduLogicalChannel(s, command)
@@ -500,7 +478,7 @@ public:
     Status openLogicalChannel(const Bytes& aid, int8_t p2, se::LogicalChannelResponse* out) override {
         std::lock_guard lock(operation);
         if (!owned()) return Status::fromExceptionCode(EX_SECURITY);
-        if (!aid.empty() && (aid.size() < 5 || aid.size() > 16)) return error(se::ISecureElement::NO_SUCH_ELEMENT_ERROR);
+        if (!isValidAid(aid)) return error(se::ISecureElement::NO_SUCH_ELEMENT_ERROR);
         Reply r;
         if (!request([this, &aid, p2](int s) { return backend->iccOpenLogicalChannel(s, hex(aid), static_cast<uint8_t>(p2)); }, &r)) return error();
         auto status = mapped(r);
@@ -516,16 +494,15 @@ public:
         if (!owned()) return Status::fromExceptionCode(EX_SECURITY);
         if (!connect()) return error();
         if (channels.count(0)) return error(se::ISecureElement::CHANNEL_NOT_AVAILABLE);
-        if (!aid.empty() && (aid.size() < 5 || aid.size() > 16)) return error(se::ISecureElement::NO_SUCH_ELEMENT_ERROR);
+        if (!isValidAid(aid)) return error(se::ISecureElement::NO_SUCH_ELEMENT_ERROR);
         if (!connect()) return error();
         channels[0] = owner;
         if (aid.empty()) { out->clear(); return Status::ok(); }
-        Bytes select{0, 0xa4, 4, static_cast<uint8_t>(p2), static_cast<uint8_t>(aid.size())};
-        select.insert(select.end(), aid.begin(), aid.end());
+        Bytes select = buildSelectAidApdu(aid, static_cast<uint8_t>(p2));
         auto status = apdu(select, out);
         for (int count = 0; status.isOk() && out->size() >= 2 && count < 32; ++count) {
             uint8_t sw1 = (*out)[out->size() - 2], sw2 = out->back();
-            if (sw1 != 0x61 && sw1 != 0x9f) break;
+            if (!needsGetResponse(sw1)) break;
             out->resize(out->size() - 2);
             Bytes next;
             status = apdu(Bytes{0, 0xc0, 0, 0, sw2}, &next);

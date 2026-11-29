@@ -5,6 +5,7 @@
 
 #include <v4l2_codec2/v4l2/MdpImageConverter.h>
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 
 #include <log/log.h>
@@ -35,29 +37,104 @@ enum DpSecure { DP_SECURE_NONE = 0 };
 
 struct DpRect;
 
-class DpBlitStream {
-public:
-    DpBlitStream();
-    ~DpBlitStream();
-    int setSrcConfig(int width, int height, DP_COLOR_ENUM color, DpInterlaceFormat interlace,
-                      DpRect* roi);
-    int setSrcBuffer(int fd, unsigned int* planeSizes, unsigned int planeCount);
-    int setDstConfig(int width, int height, int yPitch, int uvPitch, DP_COLOR_ENUM color,
-                     DP_PROFILE_ENUM profile, DpInterlaceFormat interlace, DpRect* roi,
-                     DpSecure secure, bool dither);
-    int setDstBuffer(int fd, unsigned int* planeSizes, unsigned int planeCount);
-    int invalidate(struct timeval* tv);
-};
-
 namespace android {
 
 namespace {
 constexpr const char* kMdpDeviceNode = "/dev/mtk_mdp";
 constexpr size_t kDpBlitStreamStorageSize = 8192;
+
+struct DpBlitApi {
+    using CtorFn = void* (*)(void*);
+    using DtorFn = void* (*)(void*);
+    using SetSrcConfigFn = int (*)(void*, int, int, DP_COLOR_ENUM, DpInterlaceFormat, DpRect*);
+    using SetSrcBufferFn = int (*)(void*, int, unsigned int*, unsigned int);
+    using SetDstConfigFn = int (*)(void*, int, int, int, int, DP_COLOR_ENUM, DP_PROFILE_ENUM,
+                                   DpInterlaceFormat, DpRect*, DpSecure, bool);
+    using SetDstBufferFn = int (*)(void*, int, unsigned int*, unsigned int);
+    using InvalidateFn = int (*)(void*, struct timeval*);
+
+    void* handle = nullptr;
+    CtorFn ctor = nullptr;
+    DtorFn dtor = nullptr;
+    SetSrcConfigFn setSrcConfig = nullptr;
+    SetSrcBufferFn setSrcBuffer = nullptr;
+    SetDstConfigFn setDstConfig = nullptr;
+    SetDstBufferFn setDstBuffer = nullptr;
+    InvalidateFn invalidate = nullptr;
+    bool loaded = false;
+
+    static const DpBlitApi* get() {
+        static std::once_flag once;
+        static DpBlitApi api;
+        std::call_once(once, []() {
+            const char* kCandidates[] = {
+                    "libdpframework.so",
+                    "/vendor/lib64/libdpframework.so",
+                    "/vendor/lib64/mt6789/libdpframework.so",
+            };
+            for (const char* path : kCandidates) {
+                api.handle = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+                if (api.handle) break;
+            }
+            if (!api.handle) {
+                ALOGE("dlopen(libdpframework.so) failed: %s", dlerror());
+                return;
+            }
+            auto loadSym = [](void* h, const char* name) -> void* {
+                void* sym = dlsym(h, name);
+                if (!sym) {
+                    ALOGE("dlsym(%s) failed: %s", name, dlerror());
+                }
+                return sym;
+            };
+            api.ctor = reinterpret_cast<CtorFn>(loadSym(api.handle, "_ZN12DpBlitStreamC1Ev"));
+            api.dtor = reinterpret_cast<DtorFn>(loadSym(api.handle, "_ZN12DpBlitStreamD1Ev"));
+            api.setSrcConfig = reinterpret_cast<SetSrcConfigFn>(loadSym(
+                    api.handle,
+                    "_ZN12DpBlitStream12setSrcConfigEii13DP_COLOR_ENUM17DpInterlaceFormatP6DpRect"));
+            api.setSrcBuffer = reinterpret_cast<SetSrcBufferFn>(
+                    loadSym(api.handle, "_ZN12DpBlitStream12setSrcBufferEiPjj"));
+            api.setDstConfig = reinterpret_cast<SetDstConfigFn>(loadSym(
+                    api.handle,
+                    "_ZN12DpBlitStream12setDstConfigEiiii13DP_COLOR_ENUM15DP_PROFILE_ENUM17DpInterlaceFormatP6DpRect8DpSecureb"));
+            api.setDstBuffer = reinterpret_cast<SetDstBufferFn>(
+                    loadSym(api.handle, "_ZN12DpBlitStream12setDstBufferEiPjj"));
+            api.invalidate = reinterpret_cast<InvalidateFn>(
+                    loadSym(api.handle, "_ZN12DpBlitStream10invalidateEP7timeval"));
+            api.loaded = api.ctor && api.dtor && api.setSrcConfig && api.setSrcBuffer &&
+                         api.setDstConfig && api.setDstBuffer && api.invalidate;
+        });
+        return api.loaded ? &api : nullptr;
+    }
+};
+
+class DpBlitStream {
+public:
+    int setSrcConfig(int width, int height, DP_COLOR_ENUM color, DpInterlaceFormat interlace,
+                     DpRect* roi) {
+        return DpBlitApi::get()->setSrcConfig(this, width, height, color, interlace, roi);
+    }
+    int setSrcBuffer(int fd, unsigned int* planeSizes, unsigned int planeCount) {
+        return DpBlitApi::get()->setSrcBuffer(this, fd, planeSizes, planeCount);
+    }
+    int setDstConfig(int width, int height, int yPitch, int uvPitch, DP_COLOR_ENUM color,
+                     DP_PROFILE_ENUM profile, DpInterlaceFormat interlace, DpRect* roi,
+                     DpSecure secure, bool dither) {
+        return DpBlitApi::get()->setDstConfig(this, width, height, yPitch, uvPitch, color, profile,
+                                              interlace, roi, secure, dither);
+    }
+    int setDstBuffer(int fd, unsigned int* planeSizes, unsigned int planeCount) {
+        return DpBlitApi::get()->setDstBuffer(this, fd, planeSizes, planeCount);
+    }
+    int invalidate(struct timeval* tv) {
+        return DpBlitApi::get()->invalidate(this, tv);
+    }
+};
 }
 
 struct MdpImageConverter::Impl {
     alignas(16) unsigned char storage[kDpBlitStreamStorageSize];
+    const DpBlitApi* api = nullptr;
     DpBlitStream* stream = nullptr;
 };
 
@@ -79,14 +156,20 @@ std::unique_ptr<MdpImageConverter> MdpImageConverter::Create() {
 MdpImageConverter::MdpImageConverter() = default;
 
 MdpImageConverter::~MdpImageConverter() {
-    if (mImpl && mImpl->stream) {
-        mImpl->stream->~DpBlitStream();
+    if (mImpl && mImpl->stream && mImpl->api) {
+        mImpl->api->dtor(mImpl->stream);
     }
 }
 
 bool MdpImageConverter::init() {
+    const DpBlitApi* api = DpBlitApi::get();
+    if (!api) {
+        return false;
+    }
     mImpl = std::make_unique<Impl>();
-    mImpl->stream = new (mImpl->storage) DpBlitStream();
+    mImpl->api = api;
+    mImpl->stream = reinterpret_cast<DpBlitStream*>(mImpl->storage);
+    api->ctor(mImpl->stream);
     return true;
 }
 

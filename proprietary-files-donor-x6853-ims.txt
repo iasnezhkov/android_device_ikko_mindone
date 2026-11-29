@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: 2026 The LineageOS Project
 # SPDX-License-Identifier: Apache-2.0
+#
+# All blobs from Infinix NOTE 40 (X6853)
+# Build: X6853-16.3.0.145SP06(OP005PF001AZ)
+# Source: rama-firmware-dumps/infinix/Infinix-X6853 commit 1eeb7da5f40c6ec2276c8d4495b8c59c9f1de559
 
 vendor/bin/volte_imsm_93|f3c33c1e79ecc849b7239ec93abcbfdb3ee4b445
 vendor/bin/volte_imcb|a29deb59a6da7da7d175a94e1239ce9f941b4e92

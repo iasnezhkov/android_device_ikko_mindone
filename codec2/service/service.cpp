@@ -10,7 +10,6 @@
 #include <C2Component.h>
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
-#include <base/logging.h>
 #include <codec2/aidl/ComponentStore.h>
 #include <log/log.h>
 #include <minijail.h>
@@ -35,11 +34,6 @@ int main(int  , char**  ) {
 
     ABinderProcess_setThreadPoolMaxThreadCount(16);
     ABinderProcess_startThreadPool();
-
-#if LOG_NDEBUG == 0
-    ALOGD("Enable all verbose logging of libchrome");
-    logging::SetMinLogLevel(-5);
-#endif
 
     {
         using namespace ::aidl::android::hardware::media::c2;

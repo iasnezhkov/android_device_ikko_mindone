@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Mon, 30 Nov 2026 01:56:00 +0800
+Subject: [PATCH] wlan: wifi_hal: wire wifi_set_dtim_config into vendor HAL
+ table
+
+wifi_hal.cpp defines SetDtimConfigCommand and wifi_set_dtim_config() with
+WIFI_SUBCMD_SET_DTIM_CONFIG (0x101E) and ANDR_WIFI_ATTRIBUTE_DTIM_MULTIPLIER
+(0x46), and libwifi-hal-wrapper forwards fn->wifi_set_dtim_config when non-null,
+but init_wifi_vendor_hal_func_table() left the pointer unset so the AIDL Wi-Fi
+HAL always returned ERROR_NOT_SUPPORTED (code 4) without calling the driver.
+
+Wire fn->wifi_set_dtim_config so gen4m kernels implementing 0x101E configure
+the DTIM multiplier during screen-off idle; older drivers without 0x101E still
+return -EOPNOTSUPP which WifiHAL maps to WIFI_ERROR_NOT_SUPPORTED.
+---
+ wlan/wifi_hal/wifi_hal.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/wlan/wifi_hal/wifi_hal.cpp b/wlan/wifi_hal/wifi_hal.cpp
+index b6d947b..3f98718 100644
+--- a/wlan/wifi_hal/wifi_hal.cpp
++++ b/wlan/wifi_hal/wifi_hal.cpp
+@@ -370,6 +370,7 @@ wifi_error init_wifi_vendor_hal_func_table(wifi_hal_fn* fn) {
+     fn->wifi_virtual_interface_delete = wifi_virtual_interface_delete;
+     fn->wifi_multi_sta_set_primary_connection = wifi_multi_sta_set_primary_connection;
+     fn->wifi_multi_sta_set_use_case = wifi_multi_sta_set_use_case;
++    fn->wifi_set_dtim_config = wifi_set_dtim_config;
+     fn->wifi_get_usable_channels = wifi_get_usable_channels;
+     fn->wifi_get_chip_capabilities = wifi_get_chip_capabilities;
+     fn->wifi_get_supported_iface_concurrency_matrix = wifi_get_supported_iface_concurrency_matrix;
+-- 
+2.47.0

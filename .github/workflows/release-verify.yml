@@ -100,11 +100,13 @@ jobs:
           if updater_path.is_file():
               feed = json.loads(updater_path.read_text(encoding="utf-8"))
               matched = [
-                  f for entry in feed for f in entry.get("files", [])
+                  (entry, f) for entry in feed for f in entry.get("files", [])
                   if f.get("filename") == ota_item["name"]
               ]
               assert matched, f"updater/mindone.json has no entry for {ota_item['name']}"
-              entry_file = matched[0]
+              entry, entry_file = matched[0]
+              sdk = entry.get("os_sdk_level")
+              assert isinstance(sdk, int) and sdk >= 35, f"updater os_sdk_level invalid: {sdk!r}"
               assert entry_file.get("sha256") == ota_item["sha256"], "updater sha256 mismatch"
               assert entry_file.get("size") == ota_item["size"], "updater size mismatch"
               assert str(entry_file.get("url", "")).startswith("https://"), "updater url must be HTTPS"

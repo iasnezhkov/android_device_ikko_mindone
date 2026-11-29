@@ -114,6 +114,8 @@ ndk::ScopedAStatus ModuleMindone::setAudioPatch(const AudioPatch& in_requested,
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     };
     const bool devicePatch =
+            !_aidl_return->sourcePortConfigIds.empty() &&
+            !_aidl_return->sinkPortConfigIds.empty() &&
             std::all_of(_aidl_return->sourcePortConfigIds.begin(),
                         _aidl_return->sourcePortConfigIds.end(), isDevice) &&
             std::all_of(_aidl_return->sinkPortConfigIds.begin(),

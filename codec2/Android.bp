@@ -1,8 +1,5 @@
 // SPDX-FileCopyrightText: 2026 The LineageOS Project
 // SPDX-License-Identifier: BSD-3-Clause
-soong_namespace {
-    imports: ["vendor/ikko/mindone"],
-}
 
 package {
     default_applicable_licenses: ["mindone_codec2_license"],
@@ -18,6 +15,12 @@ license {
     license_text: ["NOTICE"],
 }
 
+cc_library_headers {
+    name: "libmindone_codec2_base_compat",
+    vendor_available: true,
+    export_include_dirs: ["compat/include"],
+}
+
 cc_defaults {
     name: "mindone_codec2_library_defaults",
     cflags: [
@@ -26,6 +29,8 @@ cc_defaults {
         "-Wno-unused-parameter",
         "-Wthread-safety",
     ],
+    header_libs: ["libmindone_codec2_base_compat"],
+    export_header_lib_headers: ["libmindone_codec2_base_compat"],
 }
 
 cc_library {
@@ -48,7 +53,6 @@ cc_library {
     ],
     export_include_dirs: ["common/include"],
     shared_libs: [
-        "libchrome",
         "libcutils",
         "liblog",
         "libstagefright_foundation",
@@ -72,7 +76,6 @@ cc_library_shared {
     header_libs: ["libcodec2_internal"],
     shared_libs: [
         "android.hardware.graphics.bufferqueue@2.0",
-        "libchrome",
         "libcutils",
         "libhardware",
         "libnativewindow",
@@ -105,7 +108,6 @@ cc_library {
     shared_libs: [
         "android.hardware.graphics.common@1.0",
         "libmindone_codec2_plugin_store",
-        "libchrome",
         "libcodec2_soft_common",
         "libcutils",
         "liblog",
@@ -142,10 +144,8 @@ cc_library {
     shared_libs: [
         "android.hardware.graphics.common@1.0",
         "libmindone_codec2_plugin_store",
-        "libchrome",
         "libcodec2_soft_common",
         "libcutils",
-        "libdpframework",
         "liblog",
         "libsfplugin_ccodec_utils",
         "libstagefright_bufferqueue_helper",
@@ -167,11 +167,11 @@ cc_binary {
         "service/service.cpp",
         "service/MdpReplayInterpose.cpp",
     ],
+    header_libs: ["libmindone_codec2_base_compat"],
     shared_libs: [
         "libmindone_codec2_v4l2",
         "libmindone_codec2_components",
         "libavservices_minijail",
-        "libchrome",
         "libcutils",
         "liblog",
         "libutils",

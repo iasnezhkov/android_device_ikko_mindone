@@ -192,16 +192,6 @@ blob_fixups: blob_fixups_user_type = {
         .fix_soname()
         .add_needed('libcutils.so'),
     (
-        'vendor/lib64/libneuralnetworks_sl_driver_mtk_prebuilt.so',
-    ): blob_fixup()
-        .clear_symbol_version('AHardwareBuffer_allocate')
-        .clear_symbol_version('AHardwareBuffer_describe')
-        .clear_symbol_version('AHardwareBuffer_lock')
-        .clear_symbol_version('AHardwareBuffer_release')
-        .clear_symbol_version('AHardwareBuffer_unlock')
-        .clear_symbol_version('AHardwareBuffer_createFromHandle')
-        .clear_symbol_version('AHardwareBuffer_getNativeHandle'),
-    (
         'vendor/bin/nfcstackp-vendor',
         'vendor/bin/STFlashTool',
         'vendor/lib64/libnvram.so',
@@ -377,10 +367,6 @@ class StockFile(ProprietaryFile):
                 raise ValueError(f'Non-retired stock/donor collision: {sorted(paths & donor_paths)}')
             kept.append(line)
         self.file_list.add_from_lines(kept)
-        if any(donor_roots.values()):
-            self.file_list.files = full.files
-            self.file_list.pinned_files = full.pinned_files
-            self.file_list.partitions = full.partitions
 
     def write_to_file(self):
         raise ValueError('Updating stock pins requires MINDONE_DONOR_GROUPS to be empty')
@@ -650,6 +636,10 @@ firmware_set_env = os.environ.get('MINDONE_FIRMWARE_SET')
 firmware_set_dir = Path(firmware_set_env).expanduser().absolute() if firmware_set_env else None
 firmware_set = load_firmware_set(firmware_set_dir) if firmware_set_dir is not None else None
 
+include_firmware = (
+    os.environ.get('MINDONE_COMMUNITY_BUILD', '').lower() != 'true'
+    and os.environ.get('MINDONE_NO_FIRMWARE', '') != '1'
+)
 module_type = MindoneModule if donors else ExtractUtilsModule
 module = module_type(
     'mindone',
@@ -657,7 +647,7 @@ module = module_type(
     blob_fixups=blob_fixups,
     lib_fixups=lib_fixups,
     namespace_imports=namespace_imports,
-    add_firmware_proprietary_file=True,
+    add_firmware_proprietary_file=include_firmware,
     skip_main_proprietary_file=bool(donors),
 )
 

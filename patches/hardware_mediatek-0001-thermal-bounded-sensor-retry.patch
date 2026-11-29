@@ -1,5 +1,5 @@
 From 0a7b70cbcc0a9743487af7bceaf8d53aae2bc31d Mon Sep 17 00:00:00 2001
-From: iasnezhkov <iasnezhkov@gmail.com>
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
 Date: Sat, 3 Oct 2026 16:46:52 +0300
 Subject: [PATCH] thermal: retry failed watched sensors without an infinite
  Looper wait

@@ -5,7 +5,7 @@
 
 # iKKO MindOne
 
-### Unofficial LineageOS 24 device tree — an independent research project
+### Unofficial LineageOS 24 device tree: an independent research project
 
 **Android 17 · MT6789 / MT8781 (Helio G99) · arm64 only · 96 Hz display**
 
@@ -48,6 +48,16 @@ extraction also handles removed Android 17 APIs without a framework exception fo
 The local services do not remove the need for proprietary radio, graphics, imaging,
 receiver and firmware components. Only extraction lists, source and fixups belong here.
 
+## Installing
+
+If you want to install a published Community RC build from Stock Android 15 (with optional
+MindTheGapps 17) instead of building from source, read these guides first:
+
+- [First-time installation from Stock Android 15 + GApps](docs/FLASHING.md#first-time-installation-from-stock-android-15-community-rc--gapps)
+- [Known issues](docs/FLASHING.md#known-issues)
+- [Return to Stock Android 15](docs/FLASHING.md#return-to-stock-android-15)
+- [Problem report template](.github/ISSUE_TEMPLATE/problem.md)
+
 ## 🚀 Build
 
 Use a Linux x86_64 host with the LineageOS build prerequisites and sufficient disk space
@@ -57,7 +67,7 @@ for a complete Android checkout and outputs. Start with the `lineage-24.0` sourc
 mkdir lineage
 cd lineage
 repo init -u https://github.com/LineageOS/android.git -b lineage-24.0
-git clone <device-repository-url> device/ikko/mindone
+git clone https://github.com/iasnezhkov/android_device_ikko_mindone.git -b lineage-24.0 device/ikko/mindone
 mkdir -p .repo/local_manifests
 cp device/ikko/mindone/docs/local_manifest.xml .repo/local_manifests/mindone.xml
 repo sync -c -j8
@@ -219,9 +229,11 @@ AVB coverage and exact readback lengths before writing; never overwrite a mounte
 
 ## 🧩 What else you need
 
-The companion kernel source branch is `android17-6.18`. It supplies the device DTB/DTBO
-and loadable drivers over Google's r15 GKI core. Firmware, proprietary userspace and
-kernel build products must be obtained or built separately; none belong in this Git tree.
+The companion kernel repository is
+[`android_kernel_ikko_mindone`](https://github.com/iasnezhkov/android_kernel_ikko_mindone)
+(branch `android17-6.18`). It supplies the device DTB/DTBO and loadable drivers over Google's
+r15 GKI core. Firmware, proprietary userspace, and kernel build products must be obtained or
+built separately; none belong in this Git tree.
 
 ## 🔎 Useful beyond this phone
 

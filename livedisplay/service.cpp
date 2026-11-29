@@ -4,6 +4,7 @@
  */
 #define LOG_TAG "LiveDisplayMindone"
 
+#include "CalibrationLogic.h"
 #include "mediatek_drm_uapi.h"
 
 #include <aidl/vendor/lineage/livedisplay/BnDisplayColorCalibration.h>
@@ -34,7 +35,6 @@
 
 namespace mindone {
 
-constexpr int32_t kUnity = 2048;
 constexpr char kProperty[] = "persist.vendor.livedisplay.rgb";
 
 class DisplayColorCalibration final
@@ -42,11 +42,8 @@ class DisplayColorCalibration final
   public:
     DisplayColorCalibration() {
         const std::string value = android::base::GetProperty(kProperty, "2048 2048 2048");
-        std::istringstream input(value);
         std::array<int32_t, 3> saved{};
-        std::string extra;
-        if ((input >> saved[0] >> saved[1] >> saved[2]) && !(input >> extra) &&
-            valid(saved)) {
+        if (parseRgbProperty(value, &saved)) {
             rgb_ = saved;
         } else {
             LOG(ERROR) << "Invalid saved RGB; using unity";
@@ -93,9 +90,7 @@ class DisplayColorCalibration final
                 std::string(version->name, version->name_len) == "mediatek";
         if (version) drmFreeVersion(version);
         mtk_drm_pq_caps_info caps{};
-        if (!mediatek || ioctl(fd.get(), kGetPqCaps, &caps) < 0 ||
-            caps.ccorr_caps.ccorr_bit != 13 || caps.ccorr_caps.ccorr_number != 1 ||
-            caps.ccorr_caps.ccorr_linear != 1) {
+        if (!mediatek || ioctl(fd.get(), kGetPqCaps, &caps) < 0 || !isSupportedCcorrCaps(caps)) {
             LOG(ERROR) << "DRM device does not expose the expected 13-bit linear CCORR";
             std::lock_guard<std::mutex> lock(mutex_);
             unsupported_ = true;
@@ -127,8 +122,7 @@ class DisplayColorCalibration final
         const std::array<int32_t, 3> next{rgb[0], rgb[1], rgb[2]};
         if (!valid(next)) return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
         std::lock_guard<std::mutex> lock(mutex_);
-        const std::string value = std::to_string(next[0]) + " " + std::to_string(next[1]) +
-                " " + std::to_string(next[2]);
+        const std::string value = formatRgbProperty(next);
         if (!android::base::SetProperty(kProperty, value)) {
             return ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(EIO, "Cannot persist RGB");
         }
@@ -184,7 +178,7 @@ class DisplayColorCalibration final
 
   private:
     static bool valid(const std::array<int32_t, 3>& rgb) {
-        return std::all_of(rgb.begin(), rgb.end(), [](int32_t v) { return v >= 0 && v <= kUnity; });
+        return validRgb(rgb);
     }
 
     static bool activation(const char* data, size_t size, uint64_t* sequence) {
@@ -217,9 +211,7 @@ class DisplayColorCalibration final
     int apply() {
         if (unsupported_) return ENODEV;
         if (fd_ < 0) return EAGAIN;
-        DRM_DISP_CCORR_COEF_T coefficients{};
-        coefficients.hw_id = DRM_DISP_CCORR0;
-        for (size_t i = 0; i < rgb_.size(); ++i) coefficients.coef[i][i] = rgb_[i];
+        DRM_DISP_CCORR_COEF_T coefficients = buildCcorrMatrix(rgb_);
         if (ioctl(fd_.get(), kSetCcorr, &coefficients) == 0) return 0;
         const int error = errno;
         if (error != EAGAIN) LOG(ERROR) << "CCORR ioctl failed: " << std::strerror(error);

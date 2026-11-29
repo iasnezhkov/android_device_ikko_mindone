@@ -6,6 +6,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -70,4 +73,25 @@ inline std::string scenarioHint(int hint) {
         default:
             return {};
     }
+}
+
+inline int resolveResourceHints(const int32_t* resources, size_t count,
+                                std::set<std::string>* hints) {
+    if (!hints || (count % 2) != 0) return -EINVAL;
+    for (size_t i = 0; i < count; i += 2) {
+        const int32_t id = resources[i];
+        const int32_t value = resources[i + 1];
+        std::string hint = resourceHint(id, value);
+        switch (id) {
+            case 0x01408300:
+                if (value == 50) hint = "MTK_UCLAMP_TA_50";
+                break;
+            case 0x01438600:
+            case 0x01438700:
+                continue;
+        }
+        if (hint.empty()) return -EOPNOTSUPP;
+        hints->insert(std::move(hint));
+    }
+    return hints->empty() ? -EOPNOTSUPP : 0;
 }
