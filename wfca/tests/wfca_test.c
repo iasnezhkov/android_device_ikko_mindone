@@ -8,6 +8,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#ifndef __APPLE__
+#include <sys/eventfd.h>
+#endif
 #include <time.h>
 
 #define ANDROID_LOG_DEBUG 3
@@ -30,13 +33,13 @@ static int __android_log_print(int prio, const char *tag, const char *fmt, ...) 
 #ifndef SO_PRIORITY
 #define SO_PRIORITY 12
 #endif
+#ifdef __APPLE__
 #ifndef EFD_CLOEXEC
 #define EFD_CLOEXEC 0
 #endif
 #ifndef EFD_NONBLOCK
 #define EFD_NONBLOCK 0
 #endif
-#ifdef __APPLE__
 static int eventfd(unsigned int initval, int flags) {
     (void)initval;
     (void)flags;
