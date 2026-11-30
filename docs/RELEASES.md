@@ -13,10 +13,10 @@ packaging.
 - **ROM builds (Google Compute Engine):** triggered manually through
   [`.github/workflows/gcp-los24-build.yml`](../.github/workflows/gcp-los24-build.yml) using the
   public builder script [`ci/gcp/build-vm-runner.sh`](../ci/gcp/build-vm-runner.sh). Each run
-  starts a fresh Ubuntu 24.04 Spot VM in `us-central1` (`c2d-standard-32` by default, matching
+  starts a fresh Ubuntu 24.04 Spot VM in `us-central1` (`c2d-standard-56` by default, matching
   project CPU quotas), checks out the exact Git commit SHA, builds and signs the release bundle,
-  uploads outputs to a private GCS bucket, and deletes itself. A 3-hour control-plane TTL
-  (`--max-run-duration=3h --instance-termination-action=DELETE`) and a gross-spend billing
+  uploads outputs to a private GCS bucket, and deletes itself. A 4-hour control-plane TTL
+  (`--max-run-duration=4h --instance-termination-action=DELETE`) and a gross-spend billing
   killswitch bound compute usage strictly inside monthly credits.
 - **Kernel builds (GitHub Actions):** built on GitHub-hosted `ubuntu-24.04` runners in the
   companion kernel repository (`android_kernel_ikko_mindone`, branch `android17-6.18`) via Kleaf

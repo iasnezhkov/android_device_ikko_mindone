@@ -18,14 +18,14 @@ on:
           - userdebug
           - user
       machine_type:
-        description: GCE machine profile matching project CPU quotas
+        description: GCE machine profile matching project CPU quotas (C2D<=100, C3<=24)
         required: true
-        default: c2d-standard-32
+        default: c2d-standard-56
         type: choice
         options:
+          - c2d-standard-56
           - c2d-standard-32
           - c3-standard-22
-          - c3-standard-44
       provisioning_model:
         description: GCE provisioning model (SPOT ~$0.75-1.50/build vs STANDARD ~$2.50-4.00/build)
         required: true
@@ -75,7 +75,7 @@ jobs:
   build-rom:
     runs-on: ubuntu-24.04
     environment: community-release
-    timeout-minutes: 220
+    timeout-minutes: 260
     env:
       GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
       GCP_ZONE: us-central1-a
@@ -135,7 +135,7 @@ jobs:
             exit 1
           fi
 
-      - name: Launch ephemeral GCP builder VM (3h auto-delete)
+      - name: Launch ephemeral GCP builder VM (4h auto-delete)
         run: |
           set -euo pipefail
           EXTRA_FLAGS=(
@@ -165,17 +165,22 @@ jobs:
             --image-project=ubuntu-os-cloud \
             --boot-disk-size=30GB \
             --boot-disk-type=pd-standard \
-            --max-run-duration=3h \
+            --max-run-duration=4h \
             --service-account="$GCP_BUILDER_SA" \
             --scopes=https://www.googleapis.com/auth/cloud-platform \
-            --metadata="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},build_variant=${BUILD_VARIANT},device_sha=${GITHUB_SHA},build_kernel=${BUILD_KERNEL}" \
+            --metadata="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},run_id=${GITHUB_RUN_ID},build_variant=${BUILD_VARIANT},device_sha=${GITHUB_SHA},build_kernel=${BUILD_KERNEL}" \
             --metadata-from-file="startup-script=${RUNNER_SCRIPT}" \
             "${EXTRA_FLAGS[@]}"
 
       - name: Wait for ephemeral build VM to complete and self-terminate
         run: |
           set -euo pipefail
-          for i in $(seq 1 190); do
+          EXIT_OBJ="gs://${GCP_ASSETS_BUCKET}/logs/${RELEASE_TAG}-${GITHUB_RUN_ID}.exitcode"
+          for i in $(seq 1 245); do
+            if gcloud storage ls "$EXIT_OBJ" >/dev/null 2>&1; then
+              echo "[poll $i] Builder wrote exitcode to GCS; proceeding to VM cleanup"
+              break
+            fi
             STATUS="$(gcloud compute instances describe "$VM_NAME" --project="$GCP_PROJECT_ID" --zone="$GCP_ZONE" --format='value(status)' 2>/dev/null || echo GONE)"
             echo "[poll $i] VM status: $STATUS"
             if [ "$STATUS" = "TERMINATED" ] || [ "$STATUS" = "GONE" ]; then
@@ -183,7 +188,7 @@ jobs:
             fi
             sleep 60
           done
-          RC="$(gcloud storage cat "gs://${GCP_ASSETS_BUCKET}/logs/${RELEASE_TAG}.exitcode" 2>/dev/null || echo 1)"
+          RC="$(gcloud storage cat "$EXIT_OBJ" 2>/dev/null || gcloud storage cat "gs://${GCP_ASSETS_BUCKET}/logs/${RELEASE_TAG}.exitcode" 2>/dev/null || echo 1)"
           echo "Builder exit code: $RC"
           if [ "$RC" != "0" ]; then
             echo "=== Tail of builder log ==="

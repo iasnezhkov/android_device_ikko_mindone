@@ -13,6 +13,7 @@ meta() {
 PROJECT_ID="$(curl -fsS -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/project/project-id")"
 ASSETS_BUCKET="$(meta assets_bucket)"
 RELEASE_TAG="$(meta release_tag "lineage-24.0-$(date -u +%Y%m%d)-gcp")"
+RUN_ID="$(meta run_id "")"
 BUILD_VARIANT="$(meta build_variant "userdebug")"
 DEVICE_BRANCH="$(meta device_branch "lineage-24.0")"
 DEVICE_SHA="$(meta device_sha "")"
@@ -23,7 +24,7 @@ KEY_SECRET="$(meta key_secret "mindone-community-keys")"
 VENDOR_TARBALL="$(meta vendor_tarball "blobs/proprietary_vendor_ikko_mindone.tar.zst")"
 TOOLS_TARBALL="$(meta tools_tarball "scripts/mindone-release-tools.tar.zst")"
 BUILD_KERNEL="$(meta build_kernel "0")"
-UPDATER_URI="$(meta updater_uri "https://raw.githubusercontent.com/iasnezhkov/android_device_ikko_mindone/lineage-24.0/updater/mindone.json")"
+UPDATER_URI="$(meta updater_uri "https://nonbiri.dev/mindone/mindone.json")"
 PACKAGE_BASE_URL="$(meta package_base_url "https://github.com/iasnezhkov/android_device_ikko_mindone/releases/download/${RELEASE_TAG}")"
 USE_CCACHE="$(meta use_ccache "1")"
 
@@ -42,11 +43,19 @@ if [ "${MINDONE_AS_BUILDER:-0}" != "1" ]; then
       rm -rf "$SHM_KEYS"
     fi
     if [ -n "$ASSETS_BUCKET" ]; then
+      if [ "$USE_CCACHE" = "1" ] && [ ! -f "$BUILD_ROOT/.ccache_saved" ] && [ -d "$BUILD_ROOT/ccache" ]; then
+        local ccache_mb
+        ccache_mb="$(du -sm "$BUILD_ROOT/ccache" 2>/dev/null | awk '{print $1}' || echo 0)"
+        if [ "${ccache_mb:-0}" -ge 50 ]; then
+          tar --zstd -cf - -C "$BUILD_ROOT/ccache" . | gcloud storage cp - "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" || true
+        fi
+      fi
+      local exit_name="${RELEASE_TAG}.exitcode"
+      [ -n "$RUN_ID" ] && exit_name="${RELEASE_TAG}-${RUN_ID}.exitcode"
       gcloud storage cp "$LOG_FILE" "gs://${ASSETS_BUCKET}/logs/${RELEASE_TAG}-rc${rc}.log" || true
-      printf '%s\n' "$rc" | gcloud storage cp - "gs://${ASSETS_BUCKET}/logs/${RELEASE_TAG}.exitcode" || true
+      printf '%s\n' "$rc" | gcloud storage cp - "gs://${ASSETS_BUCKET}/logs/${exit_name}" || true
     fi
-    sync
-    sudo poweroff || true
+    sudo systemctl poweroff --no-block || sudo poweroff -f || true
   }
   trap cleanup EXIT
 
@@ -95,6 +104,11 @@ export USER="builder"
 export TMPDIR="$BUILD_ROOT/tmp"
 export PATH="$BUILD_ROOT/bin:$PATH"
 ulimit -n 65536 || true
+
+if [ "${#UPDATER_URI}" -gt 91 ]; then
+  echo "FATAL: UPDATER_URI exceeds Android PROP_VALUE_MAX (91 bytes): ${#UPDATER_URI} (${UPDATER_URI})" >&2
+  exit 1
+fi
 
 gcloud storage ls "gs://${ASSETS_BUCKET}/${VENDOR_TARBALL}" >/dev/null
 gcloud storage cp "gs://${ASSETS_BUCKET}/${TOOLS_TARBALL}" "$BUILD_ROOT/tools.tar.zst"
@@ -248,7 +262,9 @@ set -u
 mka -j"$(nproc)" target-files-package otatools signapk
 
 if [ "$USE_CCACHE" = "1" ]; then
-  tar --zstd -cf - -C "$BUILD_ROOT/ccache" . | gcloud storage cp - "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" || true
+  if tar --zstd -cf - -C "$BUILD_ROOT/ccache" . | gcloud storage cp - "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst"; then
+    touch "$BUILD_ROOT/.ccache_saved"
+  fi
 fi
 
 export PATH="$PWD/prebuilts/jdk/jdk21/linux-x86/bin:$PWD/out/host/linux-x86/bin:$PATH"
