@@ -78,22 +78,33 @@ if [ "${MINDONE_AS_BUILDER:-0}" != "1" ]; then
     fi
   fi
 
-  id -u builder >/dev/null 2>&1 || sudo useradd -M -d "$BUILD_ROOT/home" -s /bin/bash builder
-  mkdir -p "$BUILD_ROOT/home" "$BUILD_ROOT/bin" "$BUILD_ROOT/los" "$BUILD_ROOT/ccache" "$BUILD_ROOT/tools" "$BUILD_ROOT/out-release" "$SHM_KEYS"
+  id -u builder >/dev/null 2>&1 || sudo useradd -m -d /home/builder -s /bin/bash builder
+  mkdir -p /home/builder "$BUILD_ROOT/tmp" "$BUILD_ROOT/bin" "$BUILD_ROOT/los" "$BUILD_ROOT/ccache" "$BUILD_ROOT/tools" "$BUILD_ROOT/out-release" "$SHM_KEYS"
   cp -f "$0" "$BUILD_ROOT/run-as-builder.sh"
   chmod 755 "$BUILD_ROOT/run-as-builder.sh"
-  chown -R builder:builder "$BUILD_ROOT" "$SHM_KEYS"
+  chown -R builder:builder /home/builder "$BUILD_ROOT" "$SHM_KEYS"
   chmod 700 "$SHM_KEYS"
-  df -h "$BUILD_ROOT"
+  df -h / "$BUILD_ROOT"
 
-  su -s /bin/bash builder -c "export HOME='$BUILD_ROOT/home' USER='builder' MINDONE_AS_BUILDER=1; bash '$BUILD_ROOT/run-as-builder.sh'"
+  su -s /bin/bash builder -c "export HOME='/home/builder' USER='builder' MINDONE_AS_BUILDER=1; bash '$BUILD_ROOT/run-as-builder.sh'"
   exit $?
 fi
 
-export HOME="$BUILD_ROOT/home"
+export HOME="/home/builder"
 export USER="builder"
+export TMPDIR="$BUILD_ROOT/tmp"
 export PATH="$BUILD_ROOT/bin:$PATH"
 ulimit -n 65536 || true
+
+gcloud storage ls "gs://${ASSETS_BUCKET}/${VENDOR_TARBALL}" >/dev/null
+gcloud storage cp "gs://${ASSETS_BUCKET}/${TOOLS_TARBALL}" "$BUILD_ROOT/tools.tar.zst"
+if [ "$BUILD_KERNEL" != "1" ]; then
+  gcloud storage ls "gs://${ASSETS_BUCKET}/${KERNEL_PREBUILT_TARBALL}" >/dev/null
+fi
+gcloud secrets versions access latest --secret="$KEY_SECRET" --project="$PROJECT_ID" --out-file="$SHM_KEYS/keys.tgz"
+tar -tzf "$SHM_KEYS/keys.tgz" | grep -q 'releasekey\.x509\.pem'
+shred -u "$SHM_KEYS/keys.tgz"
+echo "Pre-flight GCS and Secret Manager checks passed as builder (HOME=$HOME)"
 
 curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$BUILD_ROOT/bin/repo"
 chmod +x "$BUILD_ROOT/bin/repo"
@@ -153,7 +164,6 @@ if grep -qE 'add-radio-file|\b(dpm|gz|lk|mcupm|md1img|pi_img|scp|spmfw|sspm|tee)
   exit 1
 fi
 
-gcloud storage cp "gs://${ASSETS_BUCKET}/${TOOLS_TARBALL}" "$BUILD_ROOT/tools.tar.zst"
 tar --zstd -xf "$BUILD_ROOT/tools.tar.zst" -C "$BUILD_ROOT/tools"
 rm -f "$BUILD_ROOT/tools.tar.zst"
 if [ -d "$BUILD_ROOT/tools/lineage-extra" ]; then
