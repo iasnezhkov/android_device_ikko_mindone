@@ -1,0 +1,121 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+name: Release Queue
+
+on:
+  push:
+    branches:
+      - lineage-24.0
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-queue-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  update-queue:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      QUEUE_TAG: unreleased-queue
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build categorized unreleased changelog
+        run: |
+          python3 -B - "$RUNNER_TEMP/queue-notes.md" <<'PY'
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          out_path = Path(sys.argv[1])
+
+          def git(*args):
+              res = subprocess.run(["git", *args], capture_output=True, text=True)
+              return res.returncode, res.stdout.strip()
+
+          rc, prev_tag = git("describe", "--tags", "--abbrev=0", "--exclude", "unreleased-queue")
+          if rc == 0 and prev_tag:
+              rev_range = f"{prev_tag}..HEAD"
+              header = f"Accumulated changes on `lineage-24.0` since `{prev_tag}`."
+          else:
+              rev_range = "-n30"
+              header = "Accumulated changes on `lineage-24.0` (recent 30 commits; no published release tag yet)."
+
+          cmd = ["log", "--no-merges", "--pretty=format:%H\t%h\t%s"]
+          if rev_range == "-n30":
+              cmd.append("-n30")
+          else:
+              cmd.append(rev_range)
+          _, raw = git(*cmd)
+          commits = [line.split("\t", 2) for line in raw.splitlines() if line.strip()]
+
+          groups = [
+              ("Audio & Sound Trigger", ("audio-hf/", "bridges/audio/", "configs/audio/")),
+              ("Camera, Display & Media", ("camera-aidl/", "camcolor/", "codec2/", "livedisplay/")),
+              ("Thermal, Power & Sensors", ("configs/thermal/", "mtkpower/", "sensors-hf/", "rootdir/", "vibrator/")),
+              ("Radio, IMS, Wi-Fi & GNSS", ("modem/", "volte_md_status/", "wfca/", "gnss-aidl/", "secure-element/", "vsim-adaptor/", "tethering/")),
+              ("USB-C, Charging & Battery", ("gauge/", "health/", "configs/charger/")),
+              ("Platform Patches & SELinux", ("patches/", "sepolicy/")),
+              ("Build, CI & Docs", (".github/", "ci/", "docs/", "README.md", "CONTRIBUTING.md", "BoardConfig.mk", "device.mk")),
+          ]
+          buckets = {name: [] for name, _ in groups}
+          buckets["Other Changes"] = []
+
+          for full_sha, short_sha, subject in commits:
+              _, files_raw = git("diff-tree", "--no-commit-id", "--name-only", "-r", full_sha)
+              files = files_raw.splitlines()
+              placed = False
+              for name, prefixes in groups:
+                  if any(f.startswith(prefixes) for f in files):
+                      buckets[name].append(f"- {subject} (`{short_sha}`)")
+                      placed = True
+                      break
+              if not placed:
+                  buckets["Other Changes"].append(f"- {subject} (`{short_sha}`)")
+
+          lines = [
+              "# Unreleased Changes Queue",
+              "",
+              header,
+              "",
+              f"- Queue HEAD: `{git('rev-parse', '--short', 'HEAD')[1]}`",
+              f"- Pending commits: `{len(commits)}`",
+              "- Promotion path: trigger `Build LineageOS 24 on GCP (Ephemeral)` -> verify Draft Release on hardware -> update `updater/mindone.json` -> publish.",
+              "",
+          ]
+          if not commits:
+              lines.append("_No unreleased commits since the latest tag._")
+          else:
+              for name, items in buckets.items():
+                  if not items:
+                      continue
+                  lines.append(f"## {name}")
+                  lines.append("")
+                  lines.extend(items)
+                  lines.append("")
+          out_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+          PY
+
+      - name: Update rolling draft release queue
+        run: |
+          set -euo pipefail
+          DRAFT_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate --jq '.[] | select(.draft == true and .tag_name == "unreleased-queue") | .id' | head -n 1 || true)"
+          if [ -n "$DRAFT_ID" ]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${DRAFT_ID}" \
+              -f name="Next release queue (unreleased)" \
+              -F body=@"$RUNNER_TEMP/queue-notes.md" \
+              -F draft=true >/dev/null
+          else
+            gh release create "$QUEUE_TAG" \
+              --draft \
+              --target "$GITHUB_SHA" \
+              --title "Next release queue (unreleased)" \
+              --notes-file "$RUNNER_TEMP/queue-notes.md" \
+              --repo "$GITHUB_REPOSITORY"
+          fi

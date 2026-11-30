@@ -17,6 +17,7 @@
 #include <base/containers/flat_map.h>
 #include <base/files/scoped_file.h>
 #include <base/memory/ref_counted.h>
+#include <base/memory/weak_ptr.h>
 
 #include <ui/Size.h>
 #include <v4l2_codec2/common/Common.h>

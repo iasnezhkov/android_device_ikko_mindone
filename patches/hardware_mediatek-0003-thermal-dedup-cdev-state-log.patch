@@ -1,0 +1,61 @@
+From 803e09d91dfb3829d5bee3791dea70713a03303e Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Mon, 30 Nov 2026 20:34:23 +0800
+Subject: [PATCH] thermal: deduplicate unchanged CDEV_STATE_UPDATE genl logs
+
+Linux drivers/thermal/thermal_helpers.c emits
+THERMAL_GENL_EVENT_CDEV_STATE_UPDATE unconditionally on every
+power_allocator polling tick even when a cooling device state did not
+change. ThermalWatcher does not act on CDEV_STATE_UPDATE events, yet
+logs every single broadcast at LOG(INFO), generating continuous logcat
+churn under warm workloads (~12 lines/s across 3 actors at 250 ms poll).
+
+Cache the last observed state per cdev_id in handleEvent() (clearing on
+THERMAL_GENL_EVENT_CDEV_DELETE) and demote unchanged repeats to
+LOG(VERBOSE), keeping real state transitions visible at LOG(INFO).
+---
+ aidl/thermal/utils/thermal_watcher.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/aidl/thermal/utils/thermal_watcher.cpp b/aidl/thermal/utils/thermal_watcher.cpp
+index efea834..63bd7d1 100644
+--- a/aidl/thermal/utils/thermal_watcher.cpp
++++ b/aidl/thermal/utils/thermal_watcher.cpp
+@@ -246,6 +246,7 @@ static int handleEvent(struct nl_msg *n, void *arg) {
+     int &tz_id = tz_info->first;
+     float &tz_temp = tz_info->second;
+     std::string out;
++    static std::unordered_map<uint32_t, uint32_t> last_cdev_state;
+ 
+     genlmsg_parse(nlh, 0, attrs, THERMAL_GENL_ATTR_MAX, NULL);
+ 
+@@ -309,6 +310,16 @@ static int handleEvent(struct nl_msg *n, void *arg) {
+             out = "THERMAL_GENL_EVENT_CDEV_STATE_UPDATE:";
+             log32AttributeList(attrs, {THERMAL_GENL_ATTR_CDEV_ID, THERMAL_GENL_ATTR_CDEV_CUR_STATE},
+                                out);
++            if (attrs[THERMAL_GENL_ATTR_CDEV_ID] && attrs[THERMAL_GENL_ATTR_CDEV_CUR_STATE]) {
++                uint32_t cdev_id = nla_get_u32(attrs[THERMAL_GENL_ATTR_CDEV_ID]);
++                uint32_t cur_state = nla_get_u32(attrs[THERMAL_GENL_ATTR_CDEV_CUR_STATE]);
++                auto [it, inserted] = last_cdev_state.emplace(cdev_id, cur_state);
++                if (!inserted && it->second == cur_state) {
++                    LOG(VERBOSE) << out;
++                    return 0;
++                }
++                it->second = cur_state;
++            }
+             break;
+         case THERMAL_GENL_EVENT_CDEV_ADD:
+             out = "THERMAL_GENL_EVENT_CDEV_ADD";
+@@ -319,6 +330,9 @@ static int handleEvent(struct nl_msg *n, void *arg) {
+         case THERMAL_GENL_EVENT_CDEV_DELETE:
+             out = "THERMAL_GENL_EVENT_CDEV_DELETE";
+             log32Attribute(attrs, THERMAL_GENL_ATTR_CDEV_ID, out);
++            if (attrs[THERMAL_GENL_ATTR_CDEV_ID]) {
++                last_cdev_state.erase(nla_get_u32(attrs[THERMAL_GENL_ATTR_CDEV_ID]));
++            }
+             break;
+         case THERMAL_GENL_SAMPLING_TEMP:
+             out = "THERMAL_GENL_SAMPLING_TEMP";
+-- 
+2.54.0 (Apple Git-157)
+

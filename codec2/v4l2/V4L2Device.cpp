@@ -1832,12 +1832,12 @@ v4l2_mpeg_video_bitrate_mode V4L2Device::c2BitrateModeToV4L2BitrateMode(
     switch (bitrateMode) {
     case C2Config::bitrate_mode_t::BITRATE_CONST_SKIP_ALLOWED:
         ALOGW("BITRATE_CONST_SKIP_ALLOWED not supported, defaulting to BITRATE_CONST");
-        FALLTHROUGH;
+        [[fallthrough]];
     case C2Config::bitrate_mode_t::BITRATE_CONST:
         return V4L2_MPEG_VIDEO_BITRATE_MODE_CBR;
     case C2Config::bitrate_mode_t::BITRATE_VARIABLE_SKIP_ALLOWED:
         ALOGW("BITRATE_VARIABLE_SKIP_ALLOWED not supported, defaulting to BITRATE_VARIABLE");
-        FALLTHROUGH;
+        [[fallthrough]];
     case C2Config::bitrate_mode_t::BITRATE_VARIABLE:
         return V4L2_MPEG_VIDEO_BITRATE_MODE_VBR;
     default:
@@ -1945,12 +1945,12 @@ std::string V4L2Device::v4L2BufferTypeToATraceLabel(uint32_t debugStreamId,
     const char* queueName;
     switch (type) {
     case V4L2_BUF_TYPE_VIDEO_CAPTURE:
-        FALLTHROUGH;
+        [[fallthrough]];
     case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
         queueName = "CAPTURE";
         break;
     case V4L2_BUF_TYPE_VIDEO_OUTPUT:
-        FALLTHROUGH;
+        [[fallthrough]];
     case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
         queueName = "OUTPUT";
         break;

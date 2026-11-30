@@ -56,7 +56,32 @@ MindTheGapps 17) instead of building from source, read these guides first:
 - [First-time installation from Stock Android 15 + GApps](docs/FLASHING.md#first-time-installation-from-stock-android-15-community-rc--gapps)
 - [Known issues](docs/FLASHING.md#known-issues)
 - [Return to Stock Android 15](docs/FLASHING.md#return-to-stock-android-15)
+- [Builds, signing and release flow](docs/RELEASES.md)
 - [Problem report template](.github/ISSUE_TEMPLATE/problem.md)
+
+## 🏗️ Transparent builds and release flow
+
+Community ROM releases are built on ephemeral **Google Compute Engine** Ubuntu 24.04 Spot VMs
+(`us-central1`), driven by the public GitHub Actions workflow
+[`.github/workflows/gcp-los24-build.yml`](.github/workflows/gcp-los24-build.yml) and builder
+script [`ci/gcp/build-vm-runner.sh`](ci/gcp/build-vm-runner.sh). The companion 6.18 kernel
+releases are built on GitHub-hosted `ubuntu-24.04` runners in `android_kernel_ikko_mindone`
+against Google's pinned r15 GKI prebuilt (`CI 16990439`).
+
+- **Audit the exact pipeline:** Every step from `repo sync` through signing and target-files
+  gates lives in this repository. Each builder VM checks out the exact triggering Git SHA and
+  self-deletes on exit (3-hour hard TTL).
+- **Isolated signing keys:** Community release keys stay in GCP Secret Manager, unpack only
+  into `/dev/shm` (`tmpfs`), and are shredded before VM shutdown. GitHub Actions uses OIDC
+  Workload Identity Federation locked to `lineage-24.0` (no static JSON keys; PRs and forks
+  cannot access GCP).
+- **Verifiable outputs:** Every release carries `SHA256SUMS`, `release-manifest.json` (13 ROM
+  partitions, zero stock firmware), CMS whole-file signatures, and SLSA build provenance
+  (`gh attestation verify <asset> --repo iasnezhkov/android_device_ikko_mindone`).
+- **Hardware gate before publication:** Changes accumulate in the rolling draft queue
+  (`.github/workflows/release-queue.yml`). Candidate builds land as Draft Releases, pass
+  testing on a physical MindOne first, and trigger `.github/workflows/release-verify.yml`
+  automatically once published. See [docs/RELEASES.md](docs/RELEASES.md).
 
 ## 🚀 Build
 
@@ -223,6 +248,7 @@ AVB coverage and exact readback lengths before writing; never overwrite a mounte
 ## 📚 Documentation
 
 - [Flashing, signing and restore constraints](docs/FLASHING.md)
+- [Builds, signing and release flow](docs/RELEASES.md)
 - [Proprietary files and matching Wi-Fi firmware](docs/BLOBS.md)
 - [Component background](docs/OWN-COMPONENTS.md)
 - [Contributing](CONTRIBUTING.md)

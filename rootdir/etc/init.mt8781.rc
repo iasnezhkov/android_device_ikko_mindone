@@ -742,6 +742,8 @@ on property:sys.boot_completed=1
     write /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled madvise
     write /dev/cpuset/restricted/cpus 0-3
     write /dev/thermal/tz-by-name/ap_ntc/policy power_allocator
+    write /dev/thermal/tz-by-name/ap_ntc/k_i 2
+    write /dev/thermal/tz-by-name/ap_ntc/integral_cutoff 1000
 
 #service dpfd /vendor/bin/dpfd
 #	user root

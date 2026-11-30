@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - duplicate
+  categories:
+    - title: Audio & Sound Trigger
+      labels:
+        - audio
+        - sound-trigger
+    - title: Camera, Display & Media
+      labels:
+        - camera
+        - display
+        - media
+    - title: Kernel, Thermal & Performance
+      labels:
+        - kernel
+        - thermal
+        - power
+    - title: USB-C, Charging & Battery
+      labels:
+        - usb
+        - battery
+        - charging
+    - title: Radio, IMS & Connectivity
+      labels:
+        - radio
+        - ims
+        - wifi
+        - bluetooth
+    - title: Build, CI & Packaging
+      labels:
+        - ci
+        - build
+        - release
+    - title: Other Changes
+      labels:
+        - "*"

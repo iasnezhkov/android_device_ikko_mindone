@@ -20,6 +20,7 @@
 #include <C2ParamDef.h>
 #include <SimpleC2Interface.h>
 #include <base/memory/scoped_refptr.h>
+#include <base/memory/weak_ptr.h>
 #include <base/single_thread_task_runner.h>
 #include <base/synchronization/waitable_event.h>
 #include <base/threading/thread.h>

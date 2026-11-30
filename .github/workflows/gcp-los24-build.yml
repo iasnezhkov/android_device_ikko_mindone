@@ -1,0 +1,284 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+name: Build LineageOS 24 on GCP (Ephemeral)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag (e.g. lineage-24.0-20261201-rc1)
+        required: true
+        type: string
+      machine_type:
+        description: GCE machine profile matching project CPU quotas
+        required: true
+        default: c2d-standard-32
+        type: choice
+        options:
+          - c2d-standard-32
+          - c3-standard-22
+          - c3-standard-44
+      provisioning_model:
+        description: GCE provisioning model (SPOT ~$0.75-1.50/build vs STANDARD ~$2.50-4.00/build)
+        required: true
+        default: SPOT
+        type: choice
+        options:
+          - SPOT
+          - STANDARD
+      scratch_disk:
+        description: Auto-deleted build scratch volume
+        required: true
+        default: pd-balanced-500
+        type: choice
+        options:
+          - pd-balanced-500
+          - pd-ssd-400
+          - local-ssd-750
+      build_kernel:
+        description: Run Kleaf 6.18 x86_64 kernel build inside VM (1) or use prebuilt kernel tarball in GCS (0)
+        required: true
+        default: "0"
+        type: choice
+        options:
+          - "0"
+          - "1"
+      create_draft_release:
+        description: Download verified release bundle, attest SLSA provenance, and create a Draft GitHub Release
+        required: true
+        default: true
+        type: boolean
+      max_monthly_runs:
+        description: Hard monthly build-count safety cap
+        required: true
+        default: "12"
+        type: string
+
+concurrency:
+  group: mindone-gcp-los24-build
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-rom:
+    runs-on: ubuntu-24.04
+    environment: community-release
+    timeout-minutes: 220
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_ZONE: us-central1-a
+      GCP_ASSETS_BUCKET: ${{ vars.GCP_ASSETS_BUCKET }}
+      GCP_BUILDER_SA: ${{ vars.GCP_BUILDER_SA }}
+      VM_NAME: mindone-los-builder-${{ github.run_id }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      MACHINE_TYPE: ${{ inputs.machine_type }}
+      PROVISIONING_MODEL: ${{ inputs.provisioning_model }}
+      SCRATCH_DISK: ${{ inputs.scratch_disk }}
+      BUILD_KERNEL: ${{ inputs.build_kernel }}
+      MAX_MONTHLY_RUNS: ${{ inputs.max_monthly_runs }}
+      RUNNER_SCRIPT: ci/gcp/build-vm-runner.sh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate inputs and repository variables
+        run: |
+          set -euo pipefail
+          echo "$RELEASE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          echo "$MAX_MONTHLY_RUNS" | grep -Eq '^[1-9][0-9]{0,2}$'
+          for v in GCP_PROJECT_ID GCP_ASSETS_BUCKET GCP_BUILDER_SA; do
+            if [ -z "${!v}" ]; then
+              echo "FATAL: missing required repository variable $v" >&2
+              exit 1
+            fi
+          done
+          test -f "$RUNNER_SCRIPT"
+
+      - name: Authenticate to Google Cloud via OIDC
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+
+      - name: Set up gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Pre-flight monthly cap and active VM guard
+        run: |
+          set -euo pipefail
+          ACTIVE="$(gcloud compute instances list --project="$GCP_PROJECT_ID" --filter='name~^mindone-los-builder-' --format='value(name)')"
+          if [ -n "$ACTIVE" ]; then
+            echo "FATAL: another builder VM is already active: $ACTIVE" >&2
+            exit 1
+          fi
+          MONTH_PREFIX="$(date -u +%Y%m)"
+          COUNT="$(gcloud storage ls "gs://${GCP_ASSETS_BUCKET}/logs/*${MONTH_PREFIX}*.exitcode" 2>/dev/null | wc -l || echo 0)"
+          echo "Monthly completed runs for ${MONTH_PREFIX}: ${COUNT} / ${MAX_MONTHLY_RUNS}"
+          if [ "$COUNT" -ge "$MAX_MONTHLY_RUNS" ]; then
+            echo "FATAL: monthly build cap reached (${COUNT} >= ${MAX_MONTHLY_RUNS})" >&2
+            exit 1
+          fi
+
+      - name: Launch ephemeral GCP builder VM (3h auto-delete)
+        run: |
+          set -euo pipefail
+          EXTRA_FLAGS=(
+            "--provisioning-model=${PROVISIONING_MODEL}"
+            "--instance-termination-action=DELETE"
+          )
+          case "$SCRATCH_DISK" in
+            pd-balanced-500)
+              EXTRA_FLAGS+=(--create-disk=auto-delete=yes,device-name=build-scratch,size=500,type=pd-balanced)
+              ;;
+            pd-ssd-400)
+              EXTRA_FLAGS+=(--create-disk=auto-delete=yes,device-name=build-scratch,size=400,type=pd-ssd)
+              ;;
+            local-ssd-750)
+              EXTRA_FLAGS+=(--local-ssd=interface=NVME --local-ssd=interface=NVME)
+              ;;
+            *)
+              echo "FATAL: unsupported scratch_disk $SCRATCH_DISK" >&2
+              exit 1
+              ;;
+          esac
+          gcloud compute instances create "$VM_NAME" \
+            --project="$GCP_PROJECT_ID" \
+            --zone="$GCP_ZONE" \
+            --machine-type="$MACHINE_TYPE" \
+            --image-family=ubuntu-2404-lts-amd64 \
+            --image-project=ubuntu-os-cloud \
+            --boot-disk-size=50GB \
+            --boot-disk-type=pd-balanced \
+            --max-run-duration=3h \
+            --service-account="$GCP_BUILDER_SA" \
+            --scopes=https://www.googleapis.com/auth/cloud-platform \
+            --metadata="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},device_sha=${GITHUB_SHA},build_kernel=${BUILD_KERNEL}" \
+            --metadata-from-file="startup-script=${RUNNER_SCRIPT}" \
+            "${EXTRA_FLAGS[@]}"
+
+      - name: Wait for ephemeral build VM to complete and self-terminate
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 190); do
+            STATUS="$(gcloud compute instances describe "$VM_NAME" --project="$GCP_PROJECT_ID" --zone="$GCP_ZONE" --format='value(status)' 2>/dev/null || echo GONE)"
+            echo "[poll $i] VM status: $STATUS"
+            if [ "$STATUS" = "TERMINATED" ] || [ "$STATUS" = "GONE" ]; then
+              break
+            fi
+            sleep 60
+          done
+          RC="$(gcloud storage cat "gs://${GCP_ASSETS_BUCKET}/logs/${RELEASE_TAG}.exitcode" 2>/dev/null || echo 1)"
+          echo "Builder exit code: $RC"
+          test "$RC" = "0"
+
+      - name: Guarantee VM deletion
+        if: always()
+        run: |
+          gcloud compute instances delete "$VM_NAME" \
+            --project="$GCP_PROJECT_ID" \
+            --zone="$GCP_ZONE" \
+            --quiet || true
+
+      - name: Download and verify staged release bundle
+        if: inputs.create_draft_release == true
+        run: |
+          set -euo pipefail
+          BUNDLE="$RUNNER_TEMP/release-bundle"
+          rm -rf "$BUNDLE"
+          mkdir -p "$BUNDLE"
+          gcloud storage cp -r "gs://${GCP_ASSETS_BUCKET}/releases/${RELEASE_TAG}/*" "$BUNDLE/"
+          cd "$BUNDLE"
+          test -f SHA256SUMS
+          test -f release-manifest.json
+          sha256sum -c SHA256SUMS
+          python3 -B - "$BUNDLE" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          reldir = Path(sys.argv[1])
+          manifest = json.loads((reldir / "release-manifest.json").read_text(encoding="utf-8"))
+          expected_ab = [
+              "boot", "dtbo", "odm_dlkm", "product", "system", "system_dlkm",
+              "system_ext", "vbmeta", "vbmeta_system", "vbmeta_vendor",
+              "vendor", "vendor_boot", "vendor_dlkm",
+          ]
+          assert manifest.get("schema") == "mindone-community-release-v1"
+          assert sorted(manifest.get("ab_partitions", [])) == expected_ab
+          print(f"Verified release-manifest.json: {len(manifest.get('artifacts', []))} artifacts, 13 community partitions")
+          PY
+
+      - name: Generate SLSA build provenance attestations
+        if: inputs.create_draft_release == true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/release-bundle/*.zip
+            ${{ runner.temp }}/release-bundle/*.img
+            ${{ runner.temp }}/release-bundle/mindone-install.py
+            ${{ runner.temp }}/release-bundle/release-manifest.json
+            ${{ runner.temp }}/release-bundle/SHA256SUMS
+
+      - name: Upload updater feed artifact
+        if: inputs.create_draft_release == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: updater-feed-${{ inputs.release_tag }}
+          path: ${{ runner.temp }}/release-bundle/updater/
+          if-no-files-found: ignore
+
+      - name: Create or update Draft GitHub Release
+        if: inputs.create_draft_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BUNDLE="$RUNNER_TEMP/release-bundle"
+          NOTES_FILE="$RUNNER_TEMP/draft-notes.md"
+          if [ -f "$BUNDLE/RELEASE-NOTES.md" ]; then
+            cp "$BUNDLE/RELEASE-NOTES.md" "$NOTES_FILE"
+          else
+            printf '# LineageOS 24 (%s) for iKKO MindOne\n\n' "$RELEASE_TAG" > "$NOTES_FILE"
+          fi
+          printf '\n## Build provenance\n\n' >> "$NOTES_FILE"
+          printf -- '- Built on ephemeral Google Compute Engine VM (`%s`, `%s`, `%s`) via GitHub Actions run `%s`\n' \
+            "$MACHINE_TYPE" "$PROVISIONING_MODEL" "$GCP_ZONE" "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" >> "$NOTES_FILE"
+          printf -- '- Source commit: `%s`\n' "$GITHUB_SHA" >> "$NOTES_FILE"
+          printf -- '- Verify provenance: `gh attestation verify <asset> --repo %s`\n' "$GITHUB_REPOSITORY" >> "$NOTES_FILE"
+
+          PREV_TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+          if [ -n "$PREV_TAG" ]; then
+            printf '\n## Changes since `%s`\n\n' "$PREV_TAG" >> "$NOTES_FILE"
+            git log --no-merges --pretty=format:'- %s (`%h`)' "${PREV_TAG}..HEAD" >> "$NOTES_FILE"
+            printf '\n' >> "$NOTES_FILE"
+          fi
+
+          ASSETS=()
+          for f in "$BUNDLE"/*.zip "$BUNDLE"/*.img "$BUNDLE"/mindone-install.py "$BUNDLE"/release-manifest.json "$BUNDLE"/SHA256SUMS; do
+            [ -f "$f" ] && ASSETS+=("$f")
+          done
+
+          PRERELEASE_FLAG=()
+          if echo "$RELEASE_TAG" | grep -qiE '(rc|alpha|beta)'; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$RELEASE_TAG" --draft --notes-file "$NOTES_FILE" "${PRERELEASE_FLAG[@]}" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
+              --draft \
+              --target "$GITHUB_SHA" \
+              --title "LineageOS 24 (${RELEASE_TAG}) for iKKO MindOne" \
+              --notes-file "$NOTES_FILE" \
+              "${PRERELEASE_FLAG[@]}" \
+              --repo "$GITHUB_REPOSITORY"
+          fi

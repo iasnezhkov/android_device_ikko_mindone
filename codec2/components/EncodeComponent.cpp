@@ -823,7 +823,7 @@ void EncodeComponent::onInputBufferDone(uint64_t index) {
         return;
     }
 
-    LOG_ASSERT(!work->input.buffers.empty());
+    ALOG_ASSERT(!work->input.buffers.empty());
     work->input.buffers.front().reset();
 
     if (mInputFormatConverter) {
@@ -868,7 +868,7 @@ void EncodeComponent::onOutputBufferDone(size_t dataSize, int64_t timestamp, boo
             return;
         }
 
-        LOG_ASSERT(!mWorkQueue.empty());
+        ALOG_ASSERT(!mWorkQueue.empty());
         C2Work* work = mWorkQueue.front().get();
         work->worklets.front()->output.configUpdate.push_back(std::move(csd));
         mExtractCSD = false;

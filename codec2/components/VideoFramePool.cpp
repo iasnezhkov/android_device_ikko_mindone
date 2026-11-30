@@ -34,7 +34,7 @@ std::optional<uint32_t> VideoFramePool::getBufferIdFromGraphicBlock(C2BlockPool&
 
     switch (blockPool.getAllocatorId()) {
     case V4L2AllocatorId::SECURE_GRAPHIC:
-        FALLTHROUGH;
+        [[fallthrough]];
     case C2PlatformAllocatorStore::BUFFERQUEUE: {
         auto dmabufId = android::getDmabufId(block.handle()->data[0]);
         if (!dmabufId) {
@@ -68,7 +68,7 @@ std::optional<uint32_t> VideoFramePool::getBufferIdFromGraphicBlock(C2BlockPool&
         }
     }
     case C2PlatformAllocatorStore::GRALLOC:
-        FALLTHROUGH;
+        [[fallthrough]];
     case V4L2AllocatorId::SECURE_LINEAR: {
         std::shared_ptr<_C2BlockPoolData> blockPoolData =
                 _C2BlockFactory::GetGraphicBlockPoolData(block);
