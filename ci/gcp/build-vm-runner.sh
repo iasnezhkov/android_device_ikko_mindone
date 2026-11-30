@@ -130,10 +130,10 @@ cat >.repo/local_manifests/mindone.xml <<EOF
 </manifest>
 EOF
 
-repo sync -c -j"$(nproc)" --force-sync --no-clone-bundle --no-tags </dev/null
+repo sync -c -j16 --force-sync --no-clone-bundle --no-tags </dev/null
 
-if [ -n "$DEVICE_SHA" ]; then
-  git -C device/ikko/mindone fetch --depth=1 origin "$DEVICE_SHA"
+if [ -n "$DEVICE_SHA" ] && [ "$(git -C device/ikko/mindone rev-parse HEAD)" != "$DEVICE_SHA" ]; then
+  git -C device/ikko/mindone fetch --depth=1 mindone-gh "$DEVICE_SHA"
   git -C device/ikko/mindone checkout --detach "$DEVICE_SHA"
 fi
 RESOLVED_DEVICE_SHA="$(git -C device/ikko/mindone rev-parse HEAD)"
@@ -226,6 +226,7 @@ export MINDONE_COMMUNITY_BUILD="true"
 export MINDONE_PERSONAL_BUILD="false"
 export MINDONE_UPDATER_URI="$UPDATER_URI"
 export SKIP_KERNEL_BUILD="1"
+unset WITH_ADB_INSECURE
 
 set +u
 source build/envsetup.sh
@@ -234,7 +235,11 @@ export LINEAGE_BUILD="mindone"
 lunch "lineage_mindone-${aosp_target_release}-${BUILD_VARIANT}"
 set -u
 
-mka -j"$(nproc)" target-files-package otatools
+mka -j"$(nproc)" target-files-package otatools signapk
+
+if [ "$USE_CCACHE" = "1" ]; then
+  tar --zstd -cf - -C "$BUILD_ROOT/ccache" . | gcloud storage cp - "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" || true
+fi
 
 export PATH="$PWD/prebuilts/jdk/jdk21/linux-x86/bin:$PWD/out/host/linux-x86/bin:$PATH"
 
@@ -316,9 +321,5 @@ fi
 
 (cd "$BUNDLE_DIR" && sha256sum -c SHA256SUMS)
 gcloud storage cp -r "$BUNDLE_DIR/"* "gs://${ASSETS_BUCKET}/releases/${RELEASE_TAG}/"
-
-if [ "$USE_CCACHE" = "1" ]; then
-  tar --zstd -cf - -C "$BUILD_ROOT/ccache" . | gcloud storage cp - "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" || true
-fi
 
 echo "SUCCESS: release uploaded to gs://${ASSETS_BUCKET}/releases/${RELEASE_TAG}/"
