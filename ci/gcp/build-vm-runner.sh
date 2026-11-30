@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin:${PATH:-}"
+
 META="http://metadata.google.internal/computeMetadata/v1/instance/attributes"
 meta() {
   curl -fsS -H "Metadata-Flavor: Google" "${META}/$1" 2>/dev/null || echo "${2:-}"
@@ -11,7 +13,7 @@ meta() {
 PROJECT_ID="$(curl -fsS -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/project/project-id")"
 ASSETS_BUCKET="$(meta assets_bucket)"
 RELEASE_TAG="$(meta release_tag "lineage-24.0-$(date -u +%Y%m%d)-gcp")"
-BUILD_VARIANT="$(meta build_variant "user")"
+BUILD_VARIANT="$(meta build_variant "userdebug")"
 DEVICE_BRANCH="$(meta device_branch "lineage-24.0")"
 DEVICE_SHA="$(meta device_sha "")"
 KERNEL_MANIFEST_REPO="$(meta kernel_manifest_repo "https://github.com/iasnezhkov/android_kernel_ikko_mindone_manifest.git")"
@@ -25,64 +27,81 @@ UPDATER_URI="$(meta updater_uri "https://raw.githubusercontent.com/iasnezhkov/an
 PACKAGE_BASE_URL="$(meta package_base_url "https://github.com/iasnezhkov/android_device_ikko_mindone/releases/download/${RELEASE_TAG}")"
 USE_CCACHE="$(meta use_ccache "1")"
 
-LOG_FILE="/tmp/mindone-build-${RELEASE_TAG}.log"
-exec > >(tee -a "$LOG_FILE") 2>&1
-
-SHM_KEYS="/dev/shm/mindone-keys"
-cleanup() {
-  local rc=$?
-  if [ -d "$SHM_KEYS" ]; then
-    find "$SHM_KEYS" -type f -exec shred -u {} + 2>/dev/null || true
-    rm -rf "$SHM_KEYS"
-  fi
-  if [ -n "$ASSETS_BUCKET" ]; then
-    gcloud storage cp "$LOG_FILE" "gs://${ASSETS_BUCKET}/logs/${RELEASE_TAG}-rc${rc}.log" || true
-    printf '%s\n' "$rc" | gcloud storage cp - "gs://${ASSETS_BUCKET}/logs/${RELEASE_TAG}.exitcode" || true
-  fi
-  sync
-  sudo poweroff || true
-}
-trap cleanup EXIT
-
-export DEBIAN_FRONTEND=noninteractive
-sudo apt-get update -qq
-sudo apt-get install -y -qq \
-  bc bison build-essential ccache curl flex fontconfig git git-lfs \
-  gnupg gperf libelf-dev liblz4-tool libncurses6 libncurses-dev \
-  libssl-dev libxml2 libxml2-utils lzop mdadm openssl python3 python3-pip \
-  rsync schedtool squashfs-tools unzip xsltproc zip zlib1g-dev zstd
-
 BUILD_ROOT="/mnt/build"
-sudo mkdir -p "$BUILD_ROOT"
-SCRATCH_DISK="/dev/disk/by-id/google-build-scratch"
-if [ -b "$SCRATCH_DISK" ]; then
-  sudo mkfs.ext4 -F -O ^has_journal "$SCRATCH_DISK"
-  sudo mount -o discard,defaults,noatime "$SCRATCH_DISK" "$BUILD_ROOT"
-else
-  NVME_DEVS=($(ls /dev/nvme0n* 2>/dev/null | grep -E '^/dev/nvme0n[0-9]+$' | grep -v '^/dev/nvme0n1$' || true))
-  if [ "${#NVME_DEVS[@]}" -ge 2 ]; then
-    sudo mdadm --create /dev/md0 --level=0 --raid-devices="${#NVME_DEVS[@]}" "${NVME_DEVS[@]}"
-    sudo mkfs.ext4 -F -O ^has_journal /dev/md0
-    sudo mount -o discard,defaults,noatime /dev/md0 "$BUILD_ROOT"
-  elif [ "${#NVME_DEVS[@]}" -eq 1 ]; then
-    sudo mkfs.ext4 -F -O ^has_journal "${NVME_DEVS[0]}"
-    sudo mount -o discard,defaults,noatime "${NVME_DEVS[0]}" "$BUILD_ROOT"
-  else
-    echo "FATAL: no scratch disk found at $SCRATCH_DISK or /dev/nvme0n[2+]" >&2
-    exit 1
-  fi
-fi
-sudo chown -R "$(id -u):$(id -g)" "$BUILD_ROOT"
-df -h "$BUILD_ROOT"
+SHM_KEYS="/dev/shm/mindone-keys"
 
-mkdir -p "$BUILD_ROOT/bin" "$BUILD_ROOT/los" "$BUILD_ROOT/ccache" "$BUILD_ROOT/tools" "$BUILD_ROOT/out-release"
+if [ "${MINDONE_AS_BUILDER:-0}" != "1" ]; then
+  export HOME="${HOME:-/root}"
+  LOG_FILE="/tmp/mindone-build-${RELEASE_TAG}.log"
+  exec > >(tee -a "$LOG_FILE") 2>&1
+
+  cleanup() {
+    local rc=$?
+    if [ -d "$SHM_KEYS" ]; then
+      find "$SHM_KEYS" -type f -exec shred -u {} + 2>/dev/null || true
+      rm -rf "$SHM_KEYS"
+    fi
+    if [ -n "$ASSETS_BUCKET" ]; then
+      gcloud storage cp "$LOG_FILE" "gs://${ASSETS_BUCKET}/logs/${RELEASE_TAG}-rc${rc}.log" || true
+      printf '%s\n' "$rc" | gcloud storage cp - "gs://${ASSETS_BUCKET}/logs/${RELEASE_TAG}.exitcode" || true
+    fi
+    sync
+    sudo poweroff || true
+  }
+  trap cleanup EXIT
+
+  export DEBIAN_FRONTEND=noninteractive
+  sudo apt-get update -qq
+  sudo apt-get install -y -qq \
+    bc bison build-essential ccache curl flex fontconfig git git-lfs \
+    gnupg gperf libelf-dev liblz4-tool libncurses6 libncurses-dev \
+    libssl-dev libxml2 libxml2-utils lzop mdadm openssl python3 python3-pip \
+    rsync schedtool squashfs-tools unzip xsltproc zip zlib1g-dev zstd
+
+  sudo mkdir -p "$BUILD_ROOT"
+  SCRATCH_DISK="/dev/disk/by-id/google-build-scratch"
+  if [ -b "$SCRATCH_DISK" ]; then
+    sudo mkfs.ext4 -F -O ^has_journal "$SCRATCH_DISK"
+    sudo mount -o discard,defaults,noatime "$SCRATCH_DISK" "$BUILD_ROOT"
+  else
+    NVME_DEVS=($(ls /dev/nvme0n* 2>/dev/null | grep -E '^/dev/nvme0n[0-9]+$' | grep -v '^/dev/nvme0n1$' || true))
+    if [ "${#NVME_DEVS[@]}" -ge 2 ]; then
+      sudo mdadm --create /dev/md0 --level=0 --raid-devices="${#NVME_DEVS[@]}" "${NVME_DEVS[@]}"
+      sudo mkfs.ext4 -F -O ^has_journal /dev/md0
+      sudo mount -o discard,defaults,noatime /dev/md0 "$BUILD_ROOT"
+    elif [ "${#NVME_DEVS[@]}" -eq 1 ]; then
+      sudo mkfs.ext4 -F -O ^has_journal "${NVME_DEVS[0]}"
+      sudo mount -o discard,defaults,noatime "${NVME_DEVS[0]}" "$BUILD_ROOT"
+    else
+      echo "FATAL: no scratch disk found at $SCRATCH_DISK or /dev/nvme0n[2+]" >&2
+      exit 1
+    fi
+  fi
+
+  id -u builder >/dev/null 2>&1 || sudo useradd -M -d "$BUILD_ROOT/home" -s /bin/bash builder
+  mkdir -p "$BUILD_ROOT/home" "$BUILD_ROOT/bin" "$BUILD_ROOT/los" "$BUILD_ROOT/ccache" "$BUILD_ROOT/tools" "$BUILD_ROOT/out-release" "$SHM_KEYS"
+  cp -f "$0" "$BUILD_ROOT/run-as-builder.sh"
+  chmod 755 "$BUILD_ROOT/run-as-builder.sh"
+  chown -R builder:builder "$BUILD_ROOT" "$SHM_KEYS"
+  chmod 700 "$SHM_KEYS"
+  df -h "$BUILD_ROOT"
+
+  su -s /bin/bash builder -c "export HOME='$BUILD_ROOT/home' USER='builder' MINDONE_AS_BUILDER=1; bash '$BUILD_ROOT/run-as-builder.sh'"
+  exit $?
+fi
+
+export HOME="$BUILD_ROOT/home"
+export USER="builder"
 export PATH="$BUILD_ROOT/bin:$PATH"
+ulimit -n 65536 || true
+
 curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$BUILD_ROOT/bin/repo"
 chmod +x "$BUILD_ROOT/bin/repo"
 
 git config --global user.name "MindOne Community Builder"
 git config --global user.email "builder@nonbiri.dev"
 git config --global color.ui false
+git lfs install --skip-repo
 
 if [ "$USE_CCACHE" = "1" ]; then
   export USE_CCACHE=1
@@ -98,7 +117,7 @@ if [ "$USE_CCACHE" = "1" ]; then
 fi
 
 cd "$BUILD_ROOT/los"
-repo init -u https://github.com/LineageOS/android.git -b lineage-24.0 --git-lfs --depth=1
+repo init -u https://github.com/LineageOS/android.git -b lineage-24.0 --git-lfs --depth=1 </dev/null
 
 mkdir -p .repo/local_manifests
 cat >.repo/local_manifests/mindone.xml <<EOF
@@ -111,7 +130,7 @@ cat >.repo/local_manifests/mindone.xml <<EOF
 </manifest>
 EOF
 
-repo sync -c -j"$(nproc)" --force-sync --no-clone-bundle --no-tags
+repo sync -c -j"$(nproc)" --force-sync --no-clone-bundle --no-tags </dev/null
 
 if [ -n "$DEVICE_SHA" ]; then
   git -C device/ikko/mindone fetch --depth=1 origin "$DEVICE_SHA"
@@ -151,8 +170,8 @@ RESOLVED_KERNEL_SHA=""
 if [ "$BUILD_KERNEL" = "1" ]; then
   mkdir -p "$BUILD_ROOT/kleaf"
   cd "$BUILD_ROOT/kleaf"
-  repo init -u "$KERNEL_MANIFEST_REPO" -b "$KERNEL_MANIFEST_BRANCH" --depth=1
-  repo sync -c -j"$(nproc)" --force-sync --no-clone-bundle --no-tags
+  repo init -u "$KERNEL_MANIFEST_REPO" -b "$KERNEL_MANIFEST_BRANCH" --depth=1 </dev/null
+  repo sync -c -j"$(nproc)" --force-sync --no-clone-bundle --no-tags </dev/null
   bash ./build_mindone.sh
   if [ -d "$BUILD_ROOT/kleaf/common/.git" ]; then
     RESOLVED_KERNEL_SHA="$(git -C "$BUILD_ROOT/kleaf/common" rev-parse HEAD)"
@@ -184,7 +203,7 @@ elif gcloud storage ls "gs://${ASSETS_BUCKET}/${KERNEL_PREBUILT_TARBALL}" >/dev/
   if [ ! -f device/ikko/mindone/kernel/modules.load.system ] && [ -f device/ikko/mindone/kernel/system_dlkm.modules.load ]; then
     cp -f device/ikko/mindone/kernel/system_dlkm.modules.load device/ikko/mindone/kernel/modules.load.system
   fi
-  if [ ! -f device/ikko/mindone/kernel/modules.load ] && [ -f device/ikko/mindone/kernel/vendor_dlkm.modules.load ]; then
+  if [ -f device/ikko/mindone/kernel/vendor_dlkm.modules.load ]; then
     cp -f device/ikko/mindone/kernel/vendor_dlkm.modules.load device/ikko/mindone/kernel/modules.load
   fi
   if [ -f device/ikko/mindone/kernel/build-manifest.json ]; then
@@ -219,8 +238,6 @@ mka -j"$(nproc)" target-files-package otatools
 
 export PATH="$PWD/prebuilts/jdk/jdk21/linux-x86/bin:$PWD/out/host/linux-x86/bin:$PATH"
 
-mkdir -p "$SHM_KEYS"
-chmod 700 "$SHM_KEYS"
 gcloud secrets versions access latest --secret="$KEY_SECRET" --project="$PROJECT_ID" --out-file="$SHM_KEYS/keys.tgz"
 tar -xzf "$SHM_KEYS/keys.tgz" -C "$SHM_KEYS"
 shred -u "$SHM_KEYS/keys.tgz"
@@ -273,7 +290,6 @@ fi
 
 cp -f "$SHM_KEYS/releasekey.x509.pem" "$BUILD_ROOT/out-release/releasekey.x509.pem"
 find "$SHM_KEYS" -type f -exec shred -u {} +
-rm -rf "$SHM_KEYS"
 
 BUNDLE_DIR="$BUILD_ROOT/out-release/bundle"
 mkdir -p "$BUNDLE_DIR"
