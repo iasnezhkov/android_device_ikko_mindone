@@ -47,11 +47,10 @@ trap cleanup EXIT
 export DEBIAN_FRONTEND=noninteractive
 sudo apt-get update -qq
 sudo apt-get install -y -qq \
-  bc bison build-essential ccache curl flex g++-multilib gcc-multilib git git-lfs \
-  gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev lib32z1-dev \
-  libelf-dev liblz4-tool libncurses6 libsdl1.2-dev libssl-dev libxml2 \
-  libxml2-utils lzop mdadm openssl pngcrush python3 python3-pip rsync schedtool \
-  squashfs-tools xsltproc zip zlib1g-dev zstd
+  bc bison build-essential ccache curl flex fontconfig git git-lfs \
+  gnupg gperf libelf-dev liblz4-tool libncurses6 libncurses-dev \
+  libssl-dev libxml2 libxml2-utils lzop mdadm openssl python3 python3-pip \
+  rsync schedtool squashfs-tools unzip xsltproc zip zlib1g-dev zstd
 
 BUILD_ROOT="/mnt/build"
 sudo mkdir -p "$BUILD_ROOT"
@@ -91,7 +90,9 @@ if [ "$USE_CCACHE" = "1" ]; then
   export CCACHE_DIR="$BUILD_ROOT/ccache"
   export CCACHE_COMPRESS=1
   if gcloud storage ls "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" >/dev/null 2>&1; then
-    gcloud storage cp "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" - | tar --zstd -xf - -C "$BUILD_ROOT/ccache"
+    gcloud storage cp "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" "$BUILD_ROOT/ccache.tar.zst"
+    tar --zstd -xf "$BUILD_ROOT/ccache.tar.zst" -C "$BUILD_ROOT/ccache"
+    rm -f "$BUILD_ROOT/ccache.tar.zst"
   fi
   ccache -M 40G
 fi
@@ -120,7 +121,9 @@ RESOLVED_DEVICE_SHA="$(git -C device/ikko/mindone rev-parse HEAD)"
 echo "Device tree commit: ${RESOLVED_DEVICE_SHA}"
 
 mkdir -p vendor/ikko/mindone
-gcloud storage cp "gs://${ASSETS_BUCKET}/${VENDOR_TARBALL}" - | tar --zstd -xf - -C vendor/ikko/mindone
+gcloud storage cp "gs://${ASSETS_BUCKET}/${VENDOR_TARBALL}" "$BUILD_ROOT/vendor.tar.zst"
+tar --zstd -xf "$BUILD_ROOT/vendor.tar.zst" -C vendor/ikko/mindone
+rm -f "$BUILD_ROOT/vendor.tar.zst"
 if [ -f vendor/ikko/mindone/proprietary-firmware.txt ] || [ -d vendor/ikko/mindone/radio ]; then
   echo "FATAL: vendor tarball contains forbidden firmware definitions or radio images" >&2
   exit 1
@@ -131,7 +134,9 @@ if grep -qE 'add-radio-file|\b(dpm|gz|lk|mcupm|md1img|pi_img|scp|spmfw|sspm|tee)
   exit 1
 fi
 
-gcloud storage cp "gs://${ASSETS_BUCKET}/${TOOLS_TARBALL}" - | tar --zstd -xf - -C "$BUILD_ROOT/tools"
+gcloud storage cp "gs://${ASSETS_BUCKET}/${TOOLS_TARBALL}" "$BUILD_ROOT/tools.tar.zst"
+tar --zstd -xf "$BUILD_ROOT/tools.tar.zst" -C "$BUILD_ROOT/tools"
+rm -f "$BUILD_ROOT/tools.tar.zst"
 if [ -d "$BUILD_ROOT/tools/lineage-extra" ]; then
   mkdir -p vendor/extra
   cp -a "$BUILD_ROOT/tools/lineage-extra/." vendor/extra/
@@ -157,8 +162,31 @@ if [ "$BUILD_KERNEL" = "1" ]; then
   cp -f "$BUILD_ROOT/tools/kernel-load-lists/"*.modules.load* "$BUILD_ROOT/los/device/ikko/mindone-kernels/6.18/"
   cd "$BUILD_ROOT/los"
 elif gcloud storage ls "gs://${ASSETS_BUCKET}/${KERNEL_PREBUILT_TARBALL}" >/dev/null 2>&1; then
-  mkdir -p device/ikko/mindone/kernel
-  gcloud storage cp "gs://${ASSETS_BUCKET}/${KERNEL_PREBUILT_TARBALL}" - | tar --zstd -xf - -C device/ikko/mindone/kernel
+  KERNEL_DL="$BUILD_ROOT/$(basename "$KERNEL_PREBUILT_TARBALL")"
+  KERNEL_STAGE="$BUILD_ROOT/kernel-stage"
+  rm -rf "$KERNEL_STAGE" device/ikko/mindone/kernel
+  mkdir -p "$KERNEL_STAGE" device/ikko/mindone/kernel
+  gcloud storage cp "gs://${ASSETS_BUCKET}/${KERNEL_PREBUILT_TARBALL}" "$KERNEL_DL"
+  case "$KERNEL_DL" in
+    *.tar.zst|*.tzst) tar --zstd -xf "$KERNEL_DL" -C "$KERNEL_STAGE" ;;
+    *.tar.gz|*.tgz) tar -xzf "$KERNEL_DL" -C "$KERNEL_STAGE" ;;
+    *) tar -xf "$KERNEL_DL" -C "$KERNEL_STAGE" ;;
+  esac
+  rm -f "$KERNEL_DL"
+  if [ -f "$KERNEL_STAGE/Image.gz" ]; then
+    cp -a "$KERNEL_STAGE/." device/ikko/mindone/kernel/
+  else
+    SUB_KIT="$(find "$KERNEL_STAGE" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    [ -n "$SUB_KIT" ] && [ -f "$SUB_KIT/Image.gz" ] || { echo "FATAL: Image.gz not found in kernel archive" >&2; exit 1; }
+    cp -a "$SUB_KIT/." device/ikko/mindone/kernel/
+  fi
+  rm -rf "$KERNEL_STAGE"
+  if [ ! -f device/ikko/mindone/kernel/modules.load.system ] && [ -f device/ikko/mindone/kernel/system_dlkm.modules.load ]; then
+    cp -f device/ikko/mindone/kernel/system_dlkm.modules.load device/ikko/mindone/kernel/modules.load.system
+  fi
+  if [ ! -f device/ikko/mindone/kernel/modules.load ] && [ -f device/ikko/mindone/kernel/vendor_dlkm.modules.load ]; then
+    cp -f device/ikko/mindone/kernel/vendor_dlkm.modules.load device/ikko/mindone/kernel/modules.load
+  fi
   if [ -f device/ikko/mindone/kernel/build-manifest.json ]; then
     RESOLVED_KERNEL_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("source_commit",""))' device/ikko/mindone/kernel/build-manifest.json 2>/dev/null || true)"
   fi
@@ -176,63 +204,42 @@ fi
 export BUILD_USERNAME="lineage"
 export BUILD_HOSTNAME="nonbiri"
 export MINDONE_COMMUNITY_BUILD="true"
+export MINDONE_PERSONAL_BUILD="false"
 export MINDONE_UPDATER_URI="$UPDATER_URI"
 export SKIP_KERNEL_BUILD="1"
 
 set +u
 source build/envsetup.sh
-breakfast mindone "$BUILD_VARIANT"
+source vendor/lineage/vars/aosp_target_release
+export LINEAGE_BUILD="mindone"
+lunch "lineage_mindone-${aosp_target_release}-${BUILD_VARIANT}"
 set -u
 
 mka -j"$(nproc)" target-files-package otatools
 
+export PATH="$PWD/prebuilts/jdk/jdk21/linux-x86/bin:$PWD/out/host/linux-x86/bin:$PATH"
+
 mkdir -p "$SHM_KEYS"
 chmod 700 "$SHM_KEYS"
-gcloud secrets versions access latest --secret="$KEY_SECRET" --project="$PROJECT_ID" | tar -xzf - -C "$SHM_KEYS"
+gcloud secrets versions access latest --secret="$KEY_SECRET" --project="$PROJECT_ID" --out-file="$SHM_KEYS/keys.tgz"
+tar -xzf "$SHM_KEYS/keys.tgz" -C "$SHM_KEYS"
+shred -u "$SHM_KEYS/keys.tgz"
 chmod 600 "$SHM_KEYS"/*
 
-UNSIGNED_TF="$(ls -1 out/target/product/mindone/obj/PACKAGING/target_files_intermediates/*-target_files-*.zip | tail -n 1)"
+UNSIGNED_TF="$(ls -1t out/target/product/mindone/obj/PACKAGING/target_files_intermediates/*-target_files*.zip 2>/dev/null | head -n 1 || true)"
+if [ -z "$UNSIGNED_TF" ]; then
+  TF_DIR="$(ls -1dt out/target/product/mindone/obj/PACKAGING/target_files_intermediates/*-target_files 2>/dev/null | head -n 1 || true)"
+  [ -d "$TF_DIR" ] || { echo "FATAL: target_files output not found" >&2; exit 1; }
+  UNSIGNED_TF="$BUILD_ROOT/out-release/unsigned-target_files.zip"
+  (cd "$TF_DIR" && zip -0 -r -q -y -X "$UNSIGNED_TF" .)
+fi
 SIGNED_TF="$BUILD_ROOT/out-release/signed-target_files.zip"
 SIGNED_OTA="$BUILD_ROOT/out-release/lineage-24.0-$(date -u +%Y%m%d)-UNOFFICIAL-mindone.zip"
 
-out/host/linux-x86/bin/sign_target_files_apks \
-  -o -d "$SHM_KEYS" \
-  --extra_apks AdServicesApk.apk="$SHM_KEYS/releasekey" \
-  --extra_apks FederatedCompute.apk="$SHM_KEYS/releasekey" \
-  --extra_apks HalfSheetUX.apk="$SHM_KEYS/releasekey" \
-  --extra_apks HealthConnectBackupRestore.apk="$SHM_KEYS/releasekey" \
-  --extra_apks HealthConnectController.apk="$SHM_KEYS/releasekey" \
-  --extra_apks OsuLogin.apk="$SHM_KEYS/releasekey" \
-  --extra_apks SafetyCenterResources.apk="$SHM_KEYS/releasekey" \
-  --extra_apks ServiceConnectivityResources.apk="$SHM_KEYS/releasekey" \
-  --extra_apks ServiceUwbResources.apk="$SHM_KEYS/releasekey" \
-  --extra_apks ServiceWifiResources.apk="$SHM_KEYS/releasekey" \
-  --extra_apks WifiDialog.apk="$SHM_KEYS/releasekey" \
-  "$UNSIGNED_TF" "$SIGNED_TF"
+out/host/linux-x86/bin/sign_target_files_apks -o -d "$SHM_KEYS" "$UNSIGNED_TF" "$SIGNED_TF"
 
-out/host/linux-x86/bin/add_img_to_target_files -a --path out/host/linux-x86 "$SIGNED_TF"
-
-out/host/linux-x86/bin/ota_from_target_files \
-  --path out/host/linux-x86 \
-  -k "$SHM_KEYS/releasekey" \
-  --block \
-  "$SIGNED_TF" "$SIGNED_OTA"
-
-COPY_PARTS_ZIP=""
-if [ -f "$BUILD_ROOT/tools/copy-partitions-gen.py" ]; then
-  COPY_PARTS_ZIP="$BUILD_ROOT/out-release/copy-partitions-mindone.zip"
-  python3 "$BUILD_ROOT/tools/copy-partitions-gen.py" \
-    --out "$COPY_PARTS_ZIP" \
-    --sign-key "$SHM_KEYS/releasekey.pk8" \
-    --sign-cert "$SHM_KEYS/releasekey.x509.pem"
-fi
-
-cp -f "$SHM_KEYS/releasekey.x509.pem" "$BUILD_ROOT/out-release/releasekey.x509.pem"
-find "$SHM_KEYS" -type f -exec shred -u {} +
-rm -rf "$SHM_KEYS"
-
-if [ -f "$BUILD_ROOT/tools/tf-community-check.py" ]; then
-  python3 "$BUILD_ROOT/tools/tf-community-check.py" "$SIGNED_TF" --updater-uri "$UPDATER_URI"
+if [ -f "$BUILD_ROOT/tools/tf-service-check.py" ]; then
+  python3 "$BUILD_ROOT/tools/tf-service-check.py" "$SIGNED_TF"
 fi
 if [ -f "$BUILD_ROOT/tools/tf-elf-class-check.py" ]; then
   python3 "$BUILD_ROOT/tools/tf-elf-class-check.py" "$SIGNED_TF"
@@ -240,9 +247,33 @@ fi
 if [ -f "$BUILD_ROOT/tools/tf-needed-check.py" ]; then
   python3 "$BUILD_ROOT/tools/tf-needed-check.py" "$SIGNED_TF"
 fi
-if [ -f "$BUILD_ROOT/tools/tf-service-check.py" ]; then
-  python3 "$BUILD_ROOT/tools/tf-service-check.py" "$SIGNED_TF"
+if [ -f "$BUILD_ROOT/tools/tf-community-check.py" ]; then
+  python3 "$BUILD_ROOT/tools/tf-community-check.py" "$SIGNED_TF" --updater-uri "$UPDATER_URI"
 fi
+
+out/host/linux-x86/bin/add_img_to_target_files -a --path out/host/linux-x86 "$SIGNED_TF"
+out/host/linux-x86/bin/check_target_files_vintf --path out/host/linux-x86 "$SIGNED_TF"
+
+out/host/linux-x86/bin/ota_from_target_files \
+  --path out/host/linux-x86 \
+  -k "$SHM_KEYS/releasekey" \
+  "$SIGNED_TF" "$SIGNED_OTA"
+
+COPY_PARTS_ZIP=""
+if [ -f "$BUILD_ROOT/tools/copy-partitions-gen.py" ]; then
+  COPY_PARTS_UNSIGNED="$BUILD_ROOT/out-release/copy-partitions-mindone-unsigned.zip"
+  COPY_PARTS_ZIP="$BUILD_ROOT/out-release/copy-partitions-mindone.zip"
+  python3 "$BUILD_ROOT/tools/copy-partitions-gen.py" "$COPY_PARTS_UNSIGNED"
+  java -Djava.library.path="$PWD/out/host/linux-x86/lib64" \
+    -jar out/host/linux-x86/framework/signapk.jar -w \
+    "$SHM_KEYS/releasekey.x509.pem" "$SHM_KEYS/releasekey.pk8" \
+    "$COPY_PARTS_UNSIGNED" "$COPY_PARTS_ZIP"
+  rm -f "$COPY_PARTS_UNSIGNED"
+fi
+
+cp -f "$SHM_KEYS/releasekey.x509.pem" "$BUILD_ROOT/out-release/releasekey.x509.pem"
+find "$SHM_KEYS" -type f -exec shred -u {} +
+rm -rf "$SHM_KEYS"
 
 BUNDLE_DIR="$BUILD_ROOT/out-release/bundle"
 mkdir -p "$BUNDLE_DIR"

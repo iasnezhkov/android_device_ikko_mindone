@@ -9,6 +9,14 @@ on:
         description: Release tag (e.g. lineage-24.0-20261201-rc1)
         required: true
         type: string
+      build_variant:
+        description: LineageOS build variant (userdebug matches official LineageOS; user locks adb root)
+        required: true
+        default: userdebug
+        type: choice
+        options:
+          - userdebug
+          - user
       machine_type:
         description: GCE machine profile matching project CPU quotas
         required: true
@@ -75,6 +83,7 @@ jobs:
       GCP_BUILDER_SA: ${{ vars.GCP_BUILDER_SA }}
       VM_NAME: mindone-los-builder-${{ github.run_id }}
       RELEASE_TAG: ${{ inputs.release_tag }}
+      BUILD_VARIANT: ${{ inputs.build_variant }}
       MACHINE_TYPE: ${{ inputs.machine_type }}
       PROVISIONING_MODEL: ${{ inputs.provisioning_model }}
       SCRATCH_DISK: ${{ inputs.scratch_disk }}
@@ -159,7 +168,7 @@ jobs:
             --max-run-duration=3h \
             --service-account="$GCP_BUILDER_SA" \
             --scopes=https://www.googleapis.com/auth/cloud-platform \
-            --metadata="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},device_sha=${GITHUB_SHA},build_kernel=${BUILD_KERNEL}" \
+            --metadata="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},build_variant=${BUILD_VARIANT},device_sha=${GITHUB_SHA},build_kernel=${BUILD_KERNEL}" \
             --metadata-from-file="startup-script=${RUNNER_SCRIPT}" \
             "${EXTRA_FLAGS[@]}"
 
@@ -176,7 +185,11 @@ jobs:
           done
           RC="$(gcloud storage cat "gs://${GCP_ASSETS_BUCKET}/logs/${RELEASE_TAG}.exitcode" 2>/dev/null || echo 1)"
           echo "Builder exit code: $RC"
-          test "$RC" = "0"
+          if [ "$RC" != "0" ]; then
+            echo "=== Tail of builder log ==="
+            gcloud storage cat "gs://${GCP_ASSETS_BUCKET}/logs/${RELEASE_TAG}-rc${RC}.log" 2>/dev/null | tail -n 120 || true
+            exit 1
+          fi
 
       - name: Guarantee VM deletion
         if: always()
