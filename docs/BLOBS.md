@@ -24,7 +24,9 @@ originate from `samsung/a07xx/a07:17/CP2A.260605.016/A075FXXU7DZJ5:user/release-
 (vendor `BP2A.250605.031.A3/A075FXXU7DZJ5`, vendor security patch `2026-10-05`).
 The Infinix `X6853` `ims` group originates from `X6853-16.3.0.145SP06(OP005PF001AZ)`
 (`rama-firmware-dumps/infinix/Infinix-X6853`, commit `1eeb7da5f40c6ec2276c8d4495b8c59c9f1de559`).
-The five Lenovo `TB351FU` `video` files are identified by their pinned SHA-1 hashes.
+The five Lenovo `TB351FU` `video` files originate from Android 16 / ZUI 17.5
+(`TB351FU_ROW_OPEN_USER_M15125.2_A16_ZUI_17.5.10.199_ST_260713`) and are verified by
+their pinned SHA-1 hashes.
 A matching model name alone is insufficient.
 
 Run extraction in a synced LineageOS checkout.

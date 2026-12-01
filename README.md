@@ -107,7 +107,7 @@ three donor sources; extracting only factory MindOne files is insufficient.
 | Donor | Required groups | Obtain locally |
 |---|---|---|
 | Samsung Galaxy A07 SM-A075F | `graphics,radio,video,drm,connsys` | `A075FXXU7DZJ5` (`samsung/a07xx/a07:17/CP2A.260605.016/A075FXXU7DZJ5:user/release-keys`, vendor SPL `2026-10-05`) |
-| Lenovo TB351FU | `video` | Unpack files matching the pinned SHA-1 hashes in `proprietary-files-donor-lenovo-tb351fu-video.txt` |
+| Lenovo TB351FU | `video` | `TB351FU_ROW_OPEN_USER_M15125.2_A16_ZUI_17.5.10.199_ST_260713` (Android 16 / ZUI 17.5, verified against SHA-1 pins in `proprietary-files-donor-lenovo-tb351fu-video.txt`) |
 | Infinix X6853 | `ims` | `X6853-16.3.0.145SP06(OP005PF001AZ)` (`rama-firmware-dumps/infinix/Infinix-X6853`, commit `1eeb7da5f40c6ec2276c8d4495b8c59c9f1de559`) |
 
 Obtain firmware from a source you are entitled to use. Unpack sparse/super images and
