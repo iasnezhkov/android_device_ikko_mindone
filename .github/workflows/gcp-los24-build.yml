@@ -18,12 +18,11 @@ on:
           - userdebug
           - user
       machine_type:
-        description: GCE machine profile matching project CPU quotas (C2D<=100, C3<=24)
+        description: GCE machine profile matching project CPU quotas (CPUS_ALL_REGIONS<=32, C3<=24)
         required: true
-        default: c2d-standard-56
+        default: c2d-standard-32
         type: choice
         options:
-          - c2d-standard-56
           - c2d-standard-32
           - c3-standard-22
       provisioning_model:
