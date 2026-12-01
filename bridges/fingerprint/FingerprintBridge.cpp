@@ -7,11 +7,13 @@
 #include "FingerprintBridge.h"
 #include "SessionBridge.h"
 
+#include <aidl/android/hardware/biometrics/common/ComponentInfo.h>
 #include <android-base/logging.h>
 #include <android-base/properties.h>
 
 namespace mindone {
 
+using ::aidl::android::hardware::biometrics::common::ComponentInfo;
 using ::aidl::android::hardware::biometrics::common::SensorStrength;
 using ::aidl::android::hardware::biometrics::fingerprint::FingerprintSensorType;
 using ::aidl::android::hardware::biometrics::fingerprint::ISession;
@@ -41,6 +43,13 @@ ndk::ScopedAStatus FingerprintBridge::getSensorProps(std::vector<SensorProps>* o
     p.commonProps.sensorId = kSensorId;
     p.commonProps.sensorStrength = SensorStrength::STRONG;
     p.commonProps.maxEnrollmentsPerUser = kMaxEnrollments;
+    ComponentInfo comp;
+    comp.componentId = "fingerprintSensor";
+    comp.hardwareVersion = "vendor/id0";
+    comp.firmwareVersion = "hidl-2.1";
+    comp.serialNumber = "";
+    comp.softwareVersion = "1.0";
+    p.commonProps.componentInfo = {std::move(comp)};
     p.sensorType = sensorTypeFromProp();
     SensorLocation loc;
     p.sensorLocations = {loc};

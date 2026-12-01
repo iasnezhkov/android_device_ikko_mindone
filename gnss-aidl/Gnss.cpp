@@ -48,13 +48,15 @@ Gnss::~Gnss() { closeSession(true); }
 ndk::ScopedAStatus Gnss::setCallback(const std::shared_ptr<A::IGnssCallback>& callback) {
     if (!callback)
         return ndk::ScopedAStatus::fromServiceSpecificError(ERROR_INVALID_ARGUMENT);
-    if (callbacksInFlight)
+    if (GnssCallback::isDispatching() || GnssMeasurement::isDispatching() || callbacksInFlight)
         return extensionError();
     std::unique_lock lock(mMutex, std::try_to_lock);
     if (!lock)
         return ndk::ScopedAStatus::fromServiceSpecificError(ERROR_GENERIC);
-    if (mBridge)
-        return ndk::ScopedAStatus::fromServiceSpecificError(ERROR_ALREADY_INIT);
+    if (mBridge) {
+        auto closed = resetLocked();
+        static_cast<void>(closed.isOk());
+    }
     mClient = callback->asBinder();
     auto* cookie = new std::weak_ptr<Gnss>(ref<Gnss>());
     if (AIBinder_linkToDeath(mClient.get(), mDeath.get(), cookie) != STATUS_OK) {
@@ -107,17 +109,7 @@ ndk::ScopedAStatus Gnss::setCallback(const std::shared_ptr<A::IGnssCallback>& ca
     return result;
 }
 
-ndk::ScopedAStatus Gnss::closeSession(bool wait, const void* cookie) {
-    if (!wait && (GnssCallback::isDispatching() || GnssMeasurement::isDispatching() ||
-                  callbacksInFlight))
-        return ndk::ScopedAStatus::fromServiceSpecificError(ERROR_GENERIC);
-    std::unique_lock lock(mMutex, std::defer_lock);
-    if (wait)
-        lock.lock();
-    else if (!lock.try_lock())
-        return ndk::ScopedAStatus::fromServiceSpecificError(ERROR_GENERIC);
-    if (cookie && cookie != mCookie)
-        return ndk::ScopedAStatus::ok();
+ndk::ScopedAStatus Gnss::resetLocked() {
     auto measurement = mMeasurement->shutdown();
     auto navigation = mNavigation->shutdown();
     auto psds = mPsds->shutdown();
@@ -145,6 +137,20 @@ ndk::ScopedAStatus Gnss::closeSession(bool wait, const void* cookie) {
     if (!navigation.isOk())
         return navigation;
     return result;
+}
+
+ndk::ScopedAStatus Gnss::closeSession(bool wait, const void* cookie) {
+    if (!wait && (GnssCallback::isDispatching() || GnssMeasurement::isDispatching() ||
+                  callbacksInFlight))
+        return ndk::ScopedAStatus::fromServiceSpecificError(ERROR_GENERIC);
+    std::unique_lock lock(mMutex, std::defer_lock);
+    if (wait)
+        lock.lock();
+    else if (!lock.try_lock())
+        return ndk::ScopedAStatus::fromServiceSpecificError(ERROR_GENERIC);
+    if (cookie && cookie != mCookie)
+        return ndk::ScopedAStatus::ok();
+    return resetLocked();
 }
 
 ndk::ScopedAStatus Gnss::close() { return closeSession(false); }

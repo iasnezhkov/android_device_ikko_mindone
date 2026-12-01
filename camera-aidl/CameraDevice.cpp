@@ -10,6 +10,7 @@
 #include "CameraDeviceSession.h"
 #include "CharacteristicsFixup.h"
 #include "MetadataEdit.h"
+#include <aidl/android/hardware/camera/common/Status.h>
 #include <aidl/android/hardware/camera/device/BnCameraDevice.h>
 #include <android/hardware/camera/device/3.5/ICameraDevice.h>
 #include <android/hardware/camera/device/3.7/ICameraDevice.h>
@@ -92,14 +93,26 @@ class CameraDevice : public ad::BnCameraDevice {
         *supported = false;
         hc::Status value = hc::Status::INTERNAL_ERROR;
         auto receive = [&](auto code, bool query) { value = code; *supported = query; };
+        constexpr int32_t kIllegalArg = static_cast<int32_t>(
+                ::aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT);
         auto cast37 = hd::V3_7::ICameraDevice::castFrom(mBackend);
         if (!cast37.isOk()) return status(hc::Status::INTERNAL_ERROR);
         ::android::sp<hd::V3_7::ICameraDevice> backend37 = cast37;
         if (backend37) {
             hd::V3_7::StreamConfiguration converted;
             auto conversion = convertStreams(streams, &converted);
-            if (!conversion.isOk()) return conversion;
+            if (!conversion.isOk()) {
+                if (conversion.getServiceSpecificError() == kIllegalArg) {
+                    *supported = false;
+                    return ScopedAStatus::ok();
+                }
+                return conversion;
+            }
             auto result = backend37->isStreamCombinationSupported_3_7(converted, receive);
+            if (result.isOk() && value == hc::Status::ILLEGAL_ARGUMENT) {
+                *supported = false;
+                return ScopedAStatus::ok();
+            }
             return status(result.isOk() ? value : hc::Status::INTERNAL_ERROR);
         }
         auto cast35 = hd::V3_5::ICameraDevice::castFrom(mBackend);
@@ -108,8 +121,18 @@ class CameraDevice : public ad::BnCameraDevice {
         if (!backend35) return status(hc::Status::OPERATION_NOT_SUPPORTED);
         hd::V3_4::StreamConfiguration converted;
         auto conversion = convertStreams(streams, &converted, mMaximumResolution.enabled());
-        if (!conversion.isOk()) return conversion;
+        if (!conversion.isOk()) {
+            if (conversion.getServiceSpecificError() == kIllegalArg) {
+                *supported = false;
+                return ScopedAStatus::ok();
+            }
+            return conversion;
+        }
         auto result = backend35->isStreamCombinationSupported(converted, receive);
+        if (result.isOk() && value == hc::Status::ILLEGAL_ARGUMENT) {
+            *supported = false;
+            return ScopedAStatus::ok();
+        }
         return status(result.isOk() ? value : hc::Status::INTERNAL_ERROR);
     }
     ScopedAStatus open(const std::shared_ptr<ad::ICameraDeviceCallback>& callback,

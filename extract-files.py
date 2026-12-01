@@ -72,6 +72,23 @@ def fixup_speech_vol_audio_param(ctx, file, file_path, *args, **kwargs):
     tune_speech_vol_audio_param(file_path)
 
 
+def fixup_volte_imcb_verno(ctx, file, file_path, *args, **kwargs):
+    data = bytearray(Path(file_path).read_bytes())
+    patches = (
+        (0x3b4dc, bytes.fromhex('3f3d0271'), bytes.fromhex('3f2d0271')),
+        (0x58370, bytes.fromhex('e8118052'), bytes.fromhex('68118052')),
+        (0x08448, bytes.fromhex('ec118052'), bytes.fromhex('6c118052')),
+        (0x08808, bytes.fromhex('ea118052'), bytes.fromhex('6a118052')),
+        (0x3b53c, bytes.fromhex('e4118052'), bytes.fromhex('64118052')),
+    )
+    for offset, expected, replacement in patches:
+        actual = bytes(data[offset:offset + 4])
+        if actual != expected:
+            raise ValueError(f'volte_imcb mismatch at {hex(offset)}: {actual.hex()}')
+        data[offset:offset + 4] = replacement
+    Path(file_path).write_bytes(data)
+
+
 blob_fixups: blob_fixups_user_type = {
     'system_ext/priv-app/ImsService/ImsService.apk': blob_fixup()
         .apktool_unpack('ims-patches')
@@ -497,6 +514,9 @@ DONOR_FIXUPS['vendor/lib64/mt6789/libmtkcam_grallocutils.so'] = (
     blob_fixup()
     .replace_needed('android.hardware.graphics.common-V5-ndk.so', 'android.hardware.graphics.common-V7-ndk.so')
     .replace_needed('libgralloc_extra.so', 'libgrextra_cam.so')
+)
+DONOR_FIXUPS['vendor/bin/volte_imcb'] = blob_fixup().call(
+    fixup_volte_imcb_verno, need_tmp_dir=False
 )
 
 donor_paths = set()

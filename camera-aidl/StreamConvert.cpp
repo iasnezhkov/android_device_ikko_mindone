@@ -64,7 +64,7 @@ ndk::ScopedAStatus convertStreams(const ad::StreamConfiguration& source,
                             (maximumResolution &&
                              mode == PixelMode::ANDROID_SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
                 });
-        if (s.groupId != -1 || !knownModes) {
+        if (s.groupId > 0 || !knownModes) {
             return ndk::ScopedAStatus::fromServiceSpecificError(static_cast<int32_t>(
                     ::aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
         }

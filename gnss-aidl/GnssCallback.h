@@ -61,6 +61,9 @@ class GnssCallback final : public H::V2_1::IGnssCallback {
     std::shared_ptr<A::IGnssCallback> mCallback;
     const int32_t mSupportedCapabilities;
     A::IGnssCallback::GnssSystemInfo mSystemInfo;
+    bool mHasSystemInfoYear = false;
+    bool mHasSystemInfoName = false;
+    bool mSystemInfoSent = false;
     std::atomic<bool> mLocationEnabled{false};
     std::atomic<bool> mSvStatusEnabled{false};
     std::atomic<bool> mNmeaEnabled{false};

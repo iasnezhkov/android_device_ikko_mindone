@@ -257,6 +257,7 @@ impl Reactor {
     fn collect(&mut self) {
         let outputs = self.core.drain();
         let reset = outputs.iter().any(|output| matches!(output, Output::Indication(Indication::ModemReset { .. })));
+        if reset { self.disconnect(); }
         let mut queues = lock(&self.shared.queues);
         for output in outputs {
             match output {
@@ -267,14 +268,14 @@ impl Reactor {
             }
         }
         drop(queues);
-        if reset { self.disconnect(); }
     }
 
     fn disconnect(&mut self) {
+        let now = self.now();
         self.endpoints.clear();
         self.blocked.fill(false);
         self.disconnected = true;
-        self.retry_at = self.now().saturating_add(self.backoff);
+        self.retry_at = now.saturating_add(self.backoff);
         self.backoff = self.backoff.saturating_mul(2).min(MAX_BACKOFF_MS);
     }
 

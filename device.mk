@@ -97,6 +97,7 @@ PRODUCT_PACKAGES += \
     fastbootd
 
 PRODUCT_PACKAGES += \
+    android.hardware.drm-service-lazy.clearkey \
     android.hardware.dumpstate-service.mindone \
     android.hardware.gatekeeper-service.mindone \
     android.hardware.biometrics.fingerprint-service.mindone \

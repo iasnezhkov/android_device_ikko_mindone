@@ -6,7 +6,7 @@
 # Source: rama-firmware-dumps/infinix/Infinix-X6853 commit 1eeb7da5f40c6ec2276c8d4495b8c59c9f1de559
 
 vendor/bin/volte_imsm_93|f3c33c1e79ecc849b7239ec93abcbfdb3ee4b445
-vendor/bin/volte_imcb|a29deb59a6da7da7d175a94e1239ce9f941b4e92
+vendor/bin/volte_imcb|a29deb59a6da7da7d175a94e1239ce9f941b4e92|9f42559765cf9bdb3d10be58a40409c73df87dd9
 vendor/bin/volte_stack|0a9b86192e40332941b18d57cfbbdc3521842676
 vendor/bin/volte_ua|5e5ce5c4a71508e8e0d9ac11f1a4f571d05720c1
 vendor/lib64/libvolte_core_shr.so|aba816957ff8054f7c2425d69d1ce86d8af3b544

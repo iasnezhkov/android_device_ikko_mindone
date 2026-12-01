@@ -105,6 +105,7 @@ class Gnss final : public A::BnGnss {
     }
 
   private:
+    ndk::ScopedAStatus resetLocked();
     ndk::ScopedAStatus closeSession(bool wait, const void* cookie = nullptr);
     ndk::ScopedAStatus stream(int index, bool enabled);
     template <typename F>

@@ -1,0 +1,25 @@
+diff --git a/smali/com/mediatek/wfo/ril/MwiRIL.smali b/smali/com/mediatek/wfo/ril/MwiRIL.smali
+--- a/smali/com/mediatek/wfo/ril/MwiRIL.smali
++++ b/smali/com/mediatek/wfo/ril/MwiRIL.smali
+@@ -5159,7 +5159,7 @@
+     if-eqz v2, :cond_1
+ 
+     .line 741
+-    const/4 v2, 0x7
++    const/16 v2, 0x8
+ 
+     new-array v2, v2, [Ljava/lang/String;
+ 
+@@ -5242,6 +5242,12 @@
+ 
+     aput-object v5, v2, v6
+ 
++    const-string v5, "802.11n"
++
++    const/4 v6, 0x7
++
++    aput-object v5, v2, v6
++
+     .line 750
+     iget-object v5, p0, Lcom/mediatek/wfo/ril/MwiRIL;->mRadioProxyEx:Lvendor/mediatek/hardware/mtkradioex/ims/IMtkRadioExIms;
+ 

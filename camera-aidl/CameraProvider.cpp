@@ -313,17 +313,29 @@ ScopedAStatus CameraProvider::getConcurrentCameraIds(
 ScopedAStatus CameraProvider::isConcurrentStreamCombinationSupported(
         const std::vector<ap::CameraIdAndStreamCombination>& configs, bool* supported) {
     *supported = false;
+    constexpr int32_t kIllegalArg = static_cast<int32_t>(
+            ::aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT);
     ::android::hardware::hidl_vec<hp::V2_6::CameraIdAndStreamCombination> converted;
     converted.resize(configs.size());
     for (size_t i = 0; i < configs.size(); ++i) {
         converted[i].cameraId = configs[i].cameraId;
         auto result = convertStreams(configs[i].streamConfiguration,
                                      &converted[i].streamConfiguration);
-        if (!result.isOk()) return result;
+        if (!result.isOk()) {
+            if (result.getServiceSpecificError() == kIllegalArg) {
+                *supported = false;
+                return ScopedAStatus::ok();
+            }
+            return result;
+        }
     }
     hc::Status value = hc::Status::INTERNAL_ERROR;
     auto result = mBackend->isConcurrentStreamCombinationSupported(converted,
             [&](auto backendStatus, bool query) { value = backendStatus; *supported = query; });
+    if (result.isOk() && value == hc::Status::ILLEGAL_ARGUMENT) {
+        *supported = false;
+        return ScopedAStatus::ok();
+    }
     return status(result.isOk() ? value : hc::Status::INTERNAL_ERROR);
 }
 

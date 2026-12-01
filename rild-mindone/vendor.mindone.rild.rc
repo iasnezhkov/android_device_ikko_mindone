@@ -13,7 +13,7 @@ service vendor.ril-daemon-mindone /vendor/bin/hw/rild-mindone -l libmtk-ril.so
     user radio
     group radio net_admin net_raw cache inet misc audio log readproc wakelock sdcard_r sdcard_rw system
     capabilities BLOCK_SUSPEND NET_ADMIN NET_RAW WAKE_ALARM
-    oneshot
+    restart_period 5
     disabled
 
 on property:vendor.ril.mtk=1

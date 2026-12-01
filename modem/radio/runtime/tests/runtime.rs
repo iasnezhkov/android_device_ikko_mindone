@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(3);
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> { mutex.lock().unwrap() }
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[derive(Default)]
 struct Pipe { incoming: VecDeque<u8>, outgoing: Vec<u8>, hung_up: bool }
@@ -26,6 +28,8 @@ struct State {
     pipes: BTreeMap<u8, Pipe>,
     opens: Vec<(u64, u8)>,
     closes: Vec<u8>,
+    poll_opens: usize,
+    poll_closes: usize,
     commands: Vec<(u8, String)>,
     unanswered: Vec<(u8, String)>,
     interests: Vec<Vec<Interest>>,
@@ -45,9 +49,10 @@ struct Bus { state: Mutex<State>, changed: Condvar, now: AtomicU64 }
 impl Bus {
     fn new() -> Arc<Self> {
         Arc::new(Self { state: Mutex::new(State { pipes: BTreeMap::new(), opens: Vec::new(), closes: Vec::new(),
-            commands: Vec::new(), unanswered: Vec::new(), interests: Vec::new(), short: usize::MAX, block: false,
-            blocked: BTreeSet::new(), silent: false, gated: false, entered: false, signaled: false,
-            panic_poll: false, failures: 0 }), changed: Condvar::new(), now: AtomicU64::new(0) })
+            poll_opens: 0, poll_closes: 0, commands: Vec::new(), unanswered: Vec::new(), interests: Vec::new(),
+            short: usize::MAX, block: false, blocked: BTreeSet::new(), silent: false, gated: false,
+            entered: false, signaled: false, panic_poll: false, failures: 0 }),
+            changed: Condvar::new(), now: AtomicU64::new(0) })
     }
 
     fn update(&self, action: impl FnOnce(&mut State)) {
@@ -59,8 +64,12 @@ impl Bus {
 
     fn wait(&self, condition: impl Fn(&State) -> bool) {
         let state = lock(&self.state);
-        let (state, result) = self.changed.wait_timeout_while(state, WAIT, |state| !condition(state)).unwrap();
-        assert!(!result.timed_out() || condition(&state), "Modem condition timed out; commands: {:?}", state.commands);
+        let (state, result) = self.changed.wait_timeout_while(state, WAIT, |state| !condition(state))
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ok = !result.timed_out() || condition(&state);
+        let commands = if ok { Vec::new() } else { state.commands.clone() };
+        drop(state);
+        assert!(ok, "Modem condition timed out; commands: {commands:?}");
     }
 
     fn advance(&self, now: u64) {
@@ -159,8 +168,10 @@ impl Poller for MemoryPoller {
         let mut state = lock(&self.0.state);
         state.interests.push(interests.to_vec());
         state.entered = true;
+        state.poll_opens = state.opens.len();
+        state.poll_closes = state.closes.len();
         self.0.changed.notify_all();
-        while state.gated { state = self.0.changed.wait(state).unwrap(); }
+        while state.gated { state = self.0.changed.wait(state).unwrap_or_else(|p| p.into_inner()); }
         let panic_poll = state.panic_poll;
         if panic_poll { drop(state); panic!("Scripted reactor panic"); }
         let events = |state: &State| interests.iter().filter_map(|interest| {
@@ -171,7 +182,8 @@ impl Poller for MemoryPoller {
             })
         }).collect::<Vec<_>>();
         if !state.signaled && events(&state).is_empty() {
-            let (next, _) = self.0.changed.wait_timeout(state, timeout.unwrap_or(Duration::MAX).min(Duration::from_millis(20))).unwrap();
+            let (next, _) = self.0.changed.wait_timeout(state, timeout.unwrap_or(Duration::MAX).min(Duration::from_millis(20)))
+                .unwrap_or_else(|p| p.into_inner());
             state = next;
         }
         state.signaled = false;
@@ -269,7 +281,7 @@ fn hangup_reopens_every_endpoint_and_restores_filter() {
     bus.update(|state| { state.pipes.get_mut(&6).unwrap().hung_up = true; });
     let deliveries = until(&runtime, |deliveries| deliveries.contains(&Delivery::Indication(Indication::RadioStateChanged(Radio::Unavailable))));
     assert!(deliveries.contains(&Delivery::Indication(Indication::ModemReset { generation: 1 })));
-    bus.wait(|state| state.closes.len() == 5);
+    bus.wait(|state| state.poll_closes == 5);
     bus.advance(100);
     until(&runtime, |deliveries| deliveries.contains(&Delivery::Indication(Indication::RadioStateChanged(Radio::Off))));
     bus.wait(|state| state.commands.iter().filter(|entry| entry.1 == "AT+ESCREENSTATE=1").count() == 2);
@@ -359,12 +371,13 @@ fn reconnect_backoff_is_bounded() {
     bus.update(|state| { state.failures = 12; });
     let runtime = start(&bus, OUTPUT_CAPACITY);
     until(&runtime, |deliveries| deliveries.contains(&Delivery::Indication(Indication::ModemReset { generation: 1 })));
+    bus.wait(|state| state.poll_opens == 1);
     let mut now = 0;
     for delay in [100, 200, 400, 800, 1600, 3200, 5000, 5000] {
         let count = lock(&bus.state).opens.len();
         now += delay;
         bus.advance(now);
-        bus.wait(|state| state.opens.len() > count);
+        bus.wait(|state| state.poll_opens > count);
     }
     let times: Vec<_> = lock(&bus.state).opens.iter().map(|entry| entry.0).collect();
     assert_eq!(times, [0,100,300,700,1500,3100,6300,11300,16300]);

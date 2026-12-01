@@ -256,26 +256,42 @@ Return<void> GnssCallback::gnssRequestLocationCb_2_0(bool independentFromGnss,
 
 Return<void> GnssCallback::gnssSetSystemInfoCb(const H::V1_0::IGnssCallback::GnssSystemInfo& info) {
     A::IGnssCallback::GnssSystemInfo result;
+    bool send = false;
     {
         std::lock_guard lock(mMutex);
         mSystemInfo.yearOfHw = info.yearOfHw;
-        result = mSystemInfo;
+        mHasSystemInfoYear = true;
+        if (mHasSystemInfoName && !mSystemInfoSent) {
+            mSystemInfoSent = true;
+            send = true;
+            result = mSystemInfo;
+        }
     }
-    if (auto target = callback()) {
-        target->gnssSetSystemInfoCb(result);
+    if (send) {
+        if (auto target = callback()) {
+            target->gnssSetSystemInfoCb(result);
+        }
     }
     return Void();
 }
 
 Return<void> GnssCallback::gnssNameCb(const hidl_string& name) {
     A::IGnssCallback::GnssSystemInfo result;
+    bool send = false;
     {
         std::lock_guard lock(mMutex);
         mSystemInfo.name.assign(name.c_str(), name.size());
-        result = mSystemInfo;
+        mHasSystemInfoName = true;
+        if (mHasSystemInfoYear && !mSystemInfoSent) {
+            mSystemInfoSent = true;
+            send = true;
+            result = mSystemInfo;
+        }
     }
-    if (auto target = callback()) {
-        target->gnssSetSystemInfoCb(result);
+    if (send) {
+        if (auto target = callback()) {
+            target->gnssSetSystemInfoCb(result);
+        }
     }
     return Void();
 }

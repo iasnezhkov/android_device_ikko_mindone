@@ -24,3 +24,10 @@ vendor/bin/hw/mtkfusionrild
 vendor/etc/init/mtkrild.rc
 vendor/lib64/libmtkmipc-ril.so
 vendor/lib64/libviamipc-ril.so
+vendor/lib64/libcarrierconfig.so
+vendor/lib64/libvia-ril.so
+vendor/lib64/libreference-ril.so
+vendor/lib64/libril.so
+vendor/lib64/librilutils.so
+vendor/lib64/libsimlock.so
+vendor/lib64/libsimmelock.so

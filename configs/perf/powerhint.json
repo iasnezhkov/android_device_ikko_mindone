@@ -123,6 +123,11 @@
     { "PowerHint": "SUSTAINED_PERFORMANCE", "Node": "CPUBigClusterMaxFreq", "Value": "1600000", "Duration": 0 },
     { "PowerHint": "SUSTAINED_PERFORMANCE", "Node": "OTHER", "Value": "REFRESH_60FPS", "Duration": 0 },
 
+    { "PowerHint": "FIXED_PERFORMANCE", "Node": "CPULittleClusterMinFreq", "Value": "1500000", "Duration": 0 },
+    { "PowerHint": "FIXED_PERFORMANCE", "Node": "CPULittleClusterMaxFreq", "Value": "1500000", "Duration": 0 },
+    { "PowerHint": "FIXED_PERFORMANCE", "Node": "CPUBigClusterMinFreq", "Value": "1600000", "Duration": 0 },
+    { "PowerHint": "FIXED_PERFORMANCE", "Node": "CPUBigClusterMaxFreq", "Value": "1600000", "Duration": 0 },
+
     { "PowerHint": "EXPENSIVE_RENDERING", "Node": "CPULittleClusterMinFreq", "Value": "1200000", "Duration": 0 },
     { "PowerHint": "EXPENSIVE_RENDERING", "Node": "CPUBigClusterMinFreq", "Value": "1300000", "Duration": 0 },
     { "PowerHint": "EXPENSIVE_RENDERING", "Node": "GPUMinFreqIndex", "Value": "25", "Duration": 0 },

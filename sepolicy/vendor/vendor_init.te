@@ -12,6 +12,8 @@ set_prop(vendor_init, vendor_dp_prop)
 set_prop(vendor_init, vendor_mindone_camera_prop)
 
 allow vendor_init rootdisk_sysdev:lnk_file read;
+allow vendor_init userdata_sysdev:lnk_file read;
+allow vendor_init sysfs_dm:file w_file_perms;
 allow vendor_init sysfs_mindone_rcu_expedited:file w_file_perms;
 allow vendor_init sysfs_mindone_lru_gen_min_ttl:file w_file_perms;
 allow vendor_init sysfs_transparent_hugepage:file w_file_perms;
