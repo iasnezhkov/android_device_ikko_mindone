@@ -1,16 +1,29 @@
 // SPDX-FileCopyrightText: 2026 The LineageOS Project
 // SPDX-License-Identifier: Apache-2.0
 
+#include "CameraPolicy.h"
 #include "SensorOwner.h"
 
+#include <array>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <memory>
+#include <set>
 #include <vector>
 
 using mindone::camera::HandoverSteps;
 using mindone::camera::SensorOwner;
+using mindone::camera::kDefaultStillJpegQuality;
+using mindone::camera::kDefaultThumbnailJpegQuality;
+using mindone::camera::kDngColorMatrix1;
+using mindone::camera::kDngColorMatrix2;
+using mindone::camera::kDngForwardMatrix1;
+using mindone::camera::kDngForwardMatrix2;
+using mindone::camera::kDngMatrixDenom;
 using mindone::camera::retryHandover;
+using mindone::camera::validOutputStreamBuffer;
+using mindone::camera::validStreamUseCase;
 
 int main() {
     using Clock = SensorOwner::Clock;
@@ -95,6 +108,53 @@ int main() {
 
         auto exhausted = retryHandover(steps, SensorOwner::kTiming, t + std::chrono::milliseconds(300));
         assert(!exhausted.open && exhausted.reopens == 0 && closes == 1);
+    }
+
+    {
+        for (int64_t uc = 0; uc <= 5; ++uc) {
+            assert(validStreamUseCase(uc));
+        }
+        assert(!validStreamUseCase(-1));
+        assert(!validStreamUseCase(6));
+        assert(!validStreamUseCase(0x10000));
+
+        const std::set<int32_t> configured = {0, 2};
+        assert(validOutputStreamBuffer(configured, 0, 1, true));
+        assert(validOutputStreamBuffer(configured, 2, 0, false));
+        assert(!validOutputStreamBuffer(configured, -1, 0, true));
+        assert(!validOutputStreamBuffer(configured, 1, 1, false));
+        assert(!validOutputStreamBuffer(configured, 0, 0, true));
+
+        assert(kDefaultStillJpegQuality == 96);
+        assert(kDefaultThumbnailJpegQuality == 90);
+
+        auto matVec = [](const std::array<int32_t, 9>& m, const std::array<double, 3>& v) {
+            std::array<double, 3> out = {0.0, 0.0, 0.0};
+            for (size_t r = 0; r < 3; ++r) {
+                for (size_t c = 0; c < 3; ++c) {
+                    out[r] += (static_cast<double>(m[r * 3 + c]) / kDngMatrixDenom) * v[c];
+                }
+            }
+            return out;
+        };
+        const std::array<double, 3> ones = {1.0, 1.0, 1.0};
+        const std::array<double, 3> d50 = {0.96422, 1.00000, 0.82521};
+        const std::array<double, 3> d65 = {0.95047, 1.00000, 1.08883};
+        const std::array<double, 3> stda = {1.09850, 1.00000, 0.35585};
+        for (const auto& fm : {kDngForwardMatrix1, kDngForwardMatrix2}) {
+            const auto mapped = matVec(fm, ones);
+            for (size_t i = 0; i < 3; ++i) {
+                assert(std::fabs(mapped[i] - d50[i]) < 1e-4);
+            }
+        }
+        const auto n1 = matVec(kDngColorMatrix1, d65);
+        assert(n1[0] > 0.2 && n1[1] > 0.9 && n1[2] > 0.2);
+        assert(n1[1] / n1[0] > 2.0 && n1[1] / n1[0] < 3.0);
+        assert(n1[1] / n1[2] > 1.5 && n1[1] / n1[2] < 2.5);
+        const auto n2 = matVec(kDngColorMatrix2, stda);
+        assert(n2[0] > 0.2 && n2[1] > 0.9 && n2[2] > 0.15);
+        assert(n2[1] / n2[0] > 1.3 && n2[1] / n2[0] < 2.2);
+        assert(n2[1] / n2[2] > 2.8 && n2[1] / n2[2] < 4.5);
     }
 
     return 0;

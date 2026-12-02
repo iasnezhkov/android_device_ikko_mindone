@@ -1,0 +1,947 @@
+From 4964c9c261add6235f4307f5bc801d808c3bfba0 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Thu, 3 Dec 2026 00:55:59 +0900
+Subject: [PATCH] mindone: add 50MP maximum-resolution photo capture to
+ Aperture
+
+Detect Camera2 ULTRA_HIGH_RESOLUTION_SENSOR and SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION JPEG sizes (8192x6144 on IMX766), expose a 50MP toggle in Photo mode secondary top bar with an IslandView indicator, and capture full-resolution JPEGs via Camera2 SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION with QPD PDAF preview convergence, OIS, high-quality ISP modes, JPEG quality 97, and lossless EXIF front-camera mirroring.
+---
+ .../org/lineageos/aperture/CameraActivity.kt  |  82 +++-
+ .../aperture/MindOneMaxResCapturer.kt         | 441 ++++++++++++++++++
+ .../org/lineageos/aperture/models/Camera.kt   |  32 ++
+ .../org/lineageos/aperture/models/Event.kt    |  11 +
+ .../lineageos/aperture/models/IslandItem.kt   |   2 +
+ .../repositories/PreferencesRepository.kt     |   5 +
+ .../lineageos/aperture/ui/views/IslandView.kt |   2 +
+ .../aperture/viewmodels/CameraViewModel.kt    | 120 ++++-
+ app/src/main/res/layout/activity_camera.xml   |   7 +
+ app/src/main/res/values/strings.xml           |   2 +
+ 10 files changed, 701 insertions(+), 3 deletions(-)
+ create mode 100644 app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+index feaed0e..e2cfa40 100644
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -75,10 +75,13 @@ import coil3.request.fallback
+ import coil3.size.Scale
+ import coil3.video.VideoFrameDecoder
+ import com.google.android.material.snackbar.Snackbar
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.collect
+ import kotlinx.coroutines.flow.collectLatest
++import kotlinx.coroutines.flow.combine
+ import kotlinx.coroutines.guava.await
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
+@@ -164,6 +167,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+ 
+     // Views
+     private val aspectRatioButton by lazy { findViewById<Button>(R.id.aspectRatioButton) }
++    private val maxResolutionButton by lazy { findViewById<Button>(R.id.maxResolutionButton) }
+     private val cameraModeSelectorLayout by lazy { findViewById<CameraModeSelectorLayout>(R.id.cameraModeSelectorLayout) }
+     private val capturePreviewLayout by lazy { findViewById<CapturePreviewLayout>(R.id.capturePreviewLayout) }
+     private val countDownView by lazy { findViewById<CountDownView>(R.id.countDownView) }
+@@ -459,6 +463,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+ 
+         // Set secondary top bar button callbacks
+         aspectRatioButton.setOnClickListener { viewModel.cyclePhotoAspectRatio() }
++        maxResolutionButton.setOnClickListener { viewModel.togglePhotoMaxResolution() }
+         videoQualityButton.setOnClickListener { viewModel.cycleVideoQuality() }
+         videoFrameRateButton.setOnClickListener { viewModel.cycleVideoFrameRate() }
+         videoDynamicRangeButton.setOnClickListener { viewModel.cycleVideoDynamicRange() }
+@@ -702,6 +707,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                     is Event.FlipCameraAnimation ->
+                         (flipCameraButton.drawable as AnimatedVectorDrawable).start()
+ 
++                    is Event.CaptureMaxResPhoto -> captureMaxResPhoto(event.request)
++
+                     is Event.PhotoCaptureStatus -> when (event) {
+                         is Event.PhotoCaptureStatus.CaptureStarted -> {
+                             viewFinder.foreground = ColorDrawable(Color.BLACK)
+@@ -729,6 +736,23 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                             }
+                         }
+ 
++                        is Event.PhotoCaptureStatus.MaxResImageSaved -> {
++                            if (!viewModel.inSingleCaptureMode.value) {
++                                onCapturedMedia(event.savedUri)
++                            } else {
++                                event.savedUri?.let {
++                                    openCapturePreview(it, MediaType.PHOTO)
++                                }
++                                event.photoOutputStream?.use {
++                                    openCapturePreview(
++                                        ByteArrayInputStream(
++                                            event.photoOutputStream.toByteArray()
++                                        )
++                                    )
++                                }
++                            }
++                        }
++
+                         is Event.PhotoCaptureStatus.Error -> {
+                             // Do nothing
+                         }
+@@ -904,7 +928,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+             viewModel.cameraState.collectLatest { cameraState ->
+                 // Update secondary bar buttons
+                 timerButton.isEnabled = cameraState == CameraState.IDLE
+-                aspectRatioButton.isEnabled = cameraState == CameraState.IDLE
++                aspectRatioButton.isEnabled =
++                    cameraState == CameraState.IDLE && !viewModel.photoMaxResolution.value
++                maxResolutionButton.isEnabled = cameraState == CameraState.IDLE
+                 effectButton.isEnabled = cameraState == CameraState.IDLE
+                 settingsButton.isEnabled = cameraState == CameraState.IDLE
+ 
+@@ -1248,6 +1274,27 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+             }
+         }
+ 
++        launch {
++            combine(
++                viewModel.isPhotoMaxResolutionSupported,
++                viewModel.photoMaxResolution,
++                viewModel.photoMaxResolutionSize,
++            ) { supported, enabled, size ->
++                Triple(supported, enabled, size)
++            }.collectLatest { (supported, enabled, size) ->
++                maxResolutionButton.isVisible = supported
++                val mp = size?.let { ((it.width.toLong() * it.height.toLong()) / 1_000_000L).toInt() }
++                    ?: 50
++                maxResolutionButton.text = getString(
++                    if (enabled) R.string.photo_max_res_on else R.string.photo_max_res_off,
++                    mp,
++                )
++                maxResolutionButton.alpha = if (enabled) 1.0f else 0.55f
++                aspectRatioButton.isEnabled =
++                    viewModel.cameraState.value == CameraState.IDLE && !enabled
++            }
++        }
++
+         launch {
+             viewModel.videoQuality.collectLatest { videoQuality ->
+                 // Update secondary bar buttons
+@@ -1499,6 +1546,39 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         }
+     }
+ 
++    private fun captureMaxResPhoto(request: MindOneMaxResCapturer.Request) {
++        lifecycleScope.launch {
++            previewBlurView.freeze()
++            previewBlurView.isVisible = true
++            viewModel.cameraController.unbind()
++            delay(200L)
++            try {
++                val result = MindOneMaxResCapturer.capture(
++                    context = this@CameraActivity,
++                    request = request,
++                    onCaptureStarted = { viewModel.onMaxResCaptureStarted() },
++                )
++                viewModel.onMaxResPhotoSaved(result)
++            } catch (e: CancellationException) {
++                viewModel.onMaxResPhotoFailed(e)
++                throw e
++            } catch (t: Throwable) {
++                viewModel.onMaxResPhotoFailed(t)
++                Toast.makeText(
++                    this@CameraActivity,
++                    R.string.error_other_recoverable_error,
++                    Toast.LENGTH_SHORT,
++                ).show()
++            } finally {
++                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
++                    viewModel.currentCameraConfiguration?.let { config ->
++                        bindCameraUseCases(config)
++                    }
++                }
++            }
++        }
++    }
++
+     /**
+      * Rebind cameraProvider use cases
+      */
+diff --git a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+new file mode 100644
+index 0000000..3141a8b
+--- /dev/null
++++ b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+@@ -0,0 +1,441 @@
++/*
++ * SPDX-FileCopyrightText: 2026 The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++package org.lineageos.aperture
++
++import android.annotation.SuppressLint
++import android.content.ContentValues
++import android.content.Context
++import android.graphics.ImageFormat
++import android.hardware.camera2.CameraCaptureSession
++import android.hardware.camera2.CameraCharacteristics
++import android.hardware.camera2.CameraDevice
++import android.hardware.camera2.CameraManager
++import android.hardware.camera2.CameraMetadata
++import android.hardware.camera2.CaptureFailure
++import android.hardware.camera2.CaptureRequest
++import android.hardware.camera2.CaptureResult
++import android.hardware.camera2.TotalCaptureResult
++import android.hardware.camera2.params.OutputConfiguration
++import android.hardware.camera2.params.SessionConfiguration
++import android.location.Location
++import android.media.ImageReader
++import android.net.Uri
++import android.os.Build
++import android.os.Environment
++import android.os.Handler
++import android.os.HandlerThread
++import android.provider.MediaStore
++import android.util.Log
++import android.util.Size
++import androidx.exifinterface.media.ExifInterface
++import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeout
++import org.lineageos.aperture.models.FlashMode
++import java.io.ByteArrayOutputStream
++import java.text.SimpleDateFormat
++import java.util.Locale
++import java.util.concurrent.Executor
++
++object MindOneMaxResCapturer {
++    private const val LOG_TAG = "MindOneMaxResCapturer"
++    private const val PREVIEW_WIDTH = 1280
++    private const val PREVIEW_HEIGHT = 960
++    private const val PREVIEW_CONVERGE_TIMEOUT_MS = 750L
++    private const val PREVIEW_MIN_FRAMES = 6
++    private const val CAPTURE_TIMEOUT_MS = 8000L
++    private const val JPEG_QUALITY: Byte = 97
++    private const val FILENAME_FORMAT = "yyyy-MM-dd-HH-mm-ss-SSS"
++    private val STORAGE_DESTINATION = "${Environment.DIRECTORY_DCIM}/Camera"
++
++    data class Request(
++        val cameraId: String,
++        val size: Size,
++        val sensorOrientation: Int,
++        val isFront: Boolean,
++        val mirrorFront: Boolean,
++        val deviceRotationDegrees: Int,
++        val flashMode: FlashMode,
++        val evIndex: Int,
++        val location: Location?,
++        val inSingleCaptureMode: Boolean,
++    )
++
++    data class Result(
++        val savedUri: Uri?,
++        val photoOutputStream: ByteArrayOutputStream?,
++    )
++
++    @SuppressLint("MissingPermission")
++    suspend fun capture(
++        context: Context,
++        request: Request,
++        onCaptureStarted: () -> Unit,
++    ): Result = withContext(Dispatchers.IO) {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
++            throw IllegalStateException("Maximum resolution capture requires Android 12+")
++        }
++
++        val cameraManager = context.getSystemService(CameraManager::class.java)
++            ?: throw IllegalStateException("CameraManager unavailable")
++        val characteristics = cameraManager.getCameraCharacteristics(request.cameraId)
++        val hasFlash = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
++        val availableOis = characteristics.get(
++            CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION
++        ) ?: IntArray(0)
++        val supportsOis = availableOis.contains(
++            CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
++        )
++
++        val thread = HandlerThread("ApertureMaxRes").apply { start() }
++        val handler = Handler(thread.looper)
++        val executor = Executor { command -> handler.post(command) }
++
++        var cameraDevice: CameraDevice? = null
++        var captureSession: CameraCaptureSession? = null
++        var previewReader: ImageReader? = null
++        var jpegReader: ImageReader? = null
++
++        try {
++            val deviceDeferred = CompletableDeferred<CameraDevice>()
++            cameraManager.openCamera(
++                request.cameraId,
++                executor,
++                object : CameraDevice.StateCallback() {
++                    override fun onOpened(camera: CameraDevice) {
++                        cameraDevice = camera
++                        if (!deviceDeferred.complete(camera)) {
++                            camera.close()
++                        }
++                    }
++
++                    override fun onDisconnected(camera: CameraDevice) {
++                        camera.close()
++                        deviceDeferred.completeExceptionally(
++                            IllegalStateException("Camera ${request.cameraId} disconnected")
++                        )
++                    }
++
++                    override fun onError(camera: CameraDevice, error: Int) {
++                        camera.close()
++                        deviceDeferred.completeExceptionally(
++                            IllegalStateException("Camera ${request.cameraId} open error $error")
++                        )
++                    }
++                },
++            )
++
++            val device = withTimeout(CAPTURE_TIMEOUT_MS) { deviceDeferred.await() }
++
++            val pReader = ImageReader.newInstance(
++                PREVIEW_WIDTH,
++                PREVIEW_HEIGHT,
++                ImageFormat.YUV_420_888,
++                4,
++            ).also { previewReader = it }
++            pReader.setOnImageAvailableListener({ reader ->
++                reader.acquireLatestImage()?.close()
++            }, handler)
++
++            val jpegDeferred = CompletableDeferred<ByteArray>()
++            val jReader = ImageReader.newInstance(
++                request.size.width,
++                request.size.height,
++                ImageFormat.JPEG,
++                2,
++            ).also { jpegReader = it }
++            jReader.setOnImageAvailableListener({ reader ->
++                val image = reader.acquireNextImage() ?: return@setOnImageAvailableListener
++                try {
++                    val buffer = image.planes[0].buffer
++                    val bytes = ByteArray(buffer.remaining())
++                    buffer.get(bytes)
++                    jpegDeferred.complete(bytes)
++                } catch (t: Throwable) {
++                    jpegDeferred.completeExceptionally(t)
++                } finally {
++                    image.close()
++                }
++            }, handler)
++
++            val previewConfig = OutputConfiguration(pReader.surface).apply {
++                addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_DEFAULT)
++            }
++            val jpegConfig = OutputConfiguration(jReader.surface).apply {
++                addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
++            }
++
++            val sessionDeferred = CompletableDeferred<CameraCaptureSession>()
++            val sessionConfig = SessionConfiguration(
++                SessionConfiguration.SESSION_REGULAR,
++                listOf(previewConfig, jpegConfig),
++                executor,
++                object : CameraCaptureSession.StateCallback() {
++                    override fun onConfigured(session: CameraCaptureSession) {
++                        captureSession = session
++                        if (!sessionDeferred.complete(session)) {
++                            session.close()
++                        }
++                    }
++
++                    override fun onConfigureFailed(session: CameraCaptureSession) {
++                        sessionDeferred.completeExceptionally(
++                            IllegalStateException("Failed to configure 50MP capture session")
++                        )
++                    }
++                },
++            )
++            device.createCaptureSession(sessionConfig)
++
++            val session = withTimeout(CAPTURE_TIMEOUT_MS) { sessionDeferred.await() }
++
++            val previewRequest = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
++                addTarget(pReader.surface)
++                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
++                set(
++                    CaptureRequest.CONTROL_AF_MODE,
++                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
++                )
++                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, request.evIndex)
++                applyFlash(this, request.flashMode, hasFlash)
++                if (supportsOis) {
++                    set(
++                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
++                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON,
++                    )
++                }
++            }.build()
++
++            val convergedDeferred = CompletableDeferred<Unit>()
++            var frameCount = 0
++            session.setRepeatingRequest(
++                previewRequest,
++                object : CameraCaptureSession.CaptureCallback() {
++                    override fun onCaptureCompleted(
++                        session: CameraCaptureSession,
++                        req: CaptureRequest,
++                        result: TotalCaptureResult,
++                    ) {
++                        frameCount++
++                        if (frameCount < PREVIEW_MIN_FRAMES) return
++                        val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
++                        val afState = result.get(CaptureResult.CONTROL_AF_STATE)
++                        val aeOk = aeState == null ||
++                            aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
++                            aeState == CaptureResult.CONTROL_AE_STATE_LOCKED ||
++                            aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
++                        val afOk = afState == null ||
++                            afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
++                            afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
++                            afState == CaptureResult.CONTROL_AF_STATE_INACTIVE ||
++                            afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
++                        if (aeOk && afOk) {
++                            convergedDeferred.complete(Unit)
++                        }
++                    }
++                },
++                handler,
++            )
++
++            runCatching {
++                withTimeout(PREVIEW_CONVERGE_TIMEOUT_MS) {
++                    convergedDeferred.await()
++                }
++            }
++
++            val jpegOrientation = if (request.isFront) {
++                (request.sensorOrientation - request.deviceRotationDegrees + 360) % 360
++            } else {
++                (request.sensorOrientation + request.deviceRotationDegrees) % 360
++            }
++
++            val stillRequest = device.createCaptureRequest(
++                CameraDevice.TEMPLATE_STILL_CAPTURE
++            ).apply {
++                addTarget(jReader.surface)
++                set(
++                    CaptureRequest.SENSOR_PIXEL_MODE,
++                    CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION,
++                )
++                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
++                set(
++                    CaptureRequest.CONTROL_AF_MODE,
++                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
++                )
++                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, request.evIndex)
++                applyFlash(this, request.flashMode, hasFlash)
++                set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY)
++                set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
++                if (!request.inSingleCaptureMode && request.location != null) {
++                    set(CaptureRequest.JPEG_GPS_LOCATION, request.location)
++                }
++                if (supportsOis) {
++                    set(
++                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
++                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON,
++                    )
++                }
++                set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
++                set(
++                    CaptureRequest.NOISE_REDUCTION_MODE,
++                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY,
++                )
++                set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
++                set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
++            }.build()
++
++            session.stopRepeating()
++            session.capture(
++                stillRequest,
++                object : CameraCaptureSession.CaptureCallback() {
++                    override fun onCaptureStarted(
++                        session: CameraCaptureSession,
++                        req: CaptureRequest,
++                        timestamp: Long,
++                        frameNumber: Long,
++                    ) {
++                        onCaptureStarted()
++                    }
++
++                    override fun onCaptureFailed(
++                        session: CameraCaptureSession,
++                        req: CaptureRequest,
++                        failure: CaptureFailure,
++                    ) {
++                        jpegDeferred.completeExceptionally(
++                            IllegalStateException("50MP capture failed: reason ${failure.reason}")
++                        )
++                    }
++                },
++                handler,
++            )
++
++            val jpegBytes = withTimeout(CAPTURE_TIMEOUT_MS) { jpegDeferred.await() }
++            Log.i(
++                LOG_TAG,
++                "Captured ${request.size.width}x${request.size.height} JPEG (${jpegBytes.size} bytes)",
++            )
++
++            saveJpeg(context, request, jpegBytes)
++        } finally {
++            runCatching { captureSession?.close() }
++            runCatching { cameraDevice?.close() }
++            runCatching { previewReader?.close() }
++            runCatching { jpegReader?.close() }
++            thread.quitSafely()
++        }
++    }
++
++    private fun applyFlash(
++        builder: CaptureRequest.Builder,
++        flashMode: FlashMode,
++        hasFlash: Boolean,
++    ) {
++        if (!hasFlash) {
++            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
++            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
++            return
++        }
++        when (flashMode) {
++            FlashMode.ON -> {
++                builder.set(
++                    CaptureRequest.CONTROL_AE_MODE,
++                    CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH,
++                )
++                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
++            }
++
++            FlashMode.AUTO -> {
++                builder.set(
++                    CaptureRequest.CONTROL_AE_MODE,
++                    CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH,
++                )
++                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
++            }
++
++            FlashMode.TORCH -> {
++                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
++                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
++            }
++
++            FlashMode.OFF,
++            FlashMode.SCREEN -> {
++                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
++                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
++            }
++        }
++    }
++
++    private fun saveJpeg(
++        context: Context,
++        request: Request,
++        jpegBytes: ByteArray,
++    ): Result {
++        if (request.inSingleCaptureMode) {
++            val stream = ByteArrayOutputStream(jpegBytes.size)
++            stream.write(jpegBytes)
++            return Result(savedUri = null, photoOutputStream = stream)
++        }
++
++        val timestamp = System.currentTimeMillis()
++        val displayName = SimpleDateFormat(FILENAME_FORMAT, Locale.US).format(timestamp)
++        val resolver = context.contentResolver
++        val contentValues = ContentValues().apply {
++            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
++            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++                put(MediaStore.Images.Media.RELATIVE_PATH, STORAGE_DESTINATION)
++                put(MediaStore.Images.Media.IS_PENDING, 1)
++            }
++            put(MediaStore.Images.Media.DATE_TAKEN, timestamp)
++        }
++
++        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
++            ?: throw IllegalStateException("Failed to create MediaStore entry")
++
++        try {
++            resolver.openOutputStream(uri)?.use { out ->
++                out.write(jpegBytes)
++            } ?: throw IllegalStateException("Failed to open MediaStore output stream")
++
++            if (request.isFront && request.mirrorFront) {
++                resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
++                    val exif = ExifInterface(pfd.fileDescriptor)
++                    val flipped = when (
++                        exif.getAttributeInt(
++                            ExifInterface.TAG_ORIENTATION,
++                            ExifInterface.ORIENTATION_NORMAL,
++                        )
++                    ) {
++                        ExifInterface.ORIENTATION_ROTATE_90 -> ExifInterface.ORIENTATION_TRANSVERSE
++                        ExifInterface.ORIENTATION_ROTATE_180 -> ExifInterface.ORIENTATION_FLIP_VERTICAL
++                        ExifInterface.ORIENTATION_ROTATE_270 -> ExifInterface.ORIENTATION_TRANSPOSE
++                        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> ExifInterface.ORIENTATION_NORMAL
++                        ExifInterface.ORIENTATION_FLIP_VERTICAL -> ExifInterface.ORIENTATION_ROTATE_180
++                        ExifInterface.ORIENTATION_TRANSPOSE -> ExifInterface.ORIENTATION_ROTATE_270
++                        ExifInterface.ORIENTATION_TRANSVERSE -> ExifInterface.ORIENTATION_ROTATE_90
++                        else -> ExifInterface.ORIENTATION_FLIP_HORIZONTAL
++                    }
++                    exif.setAttribute(ExifInterface.TAG_ORIENTATION, flipped.toString())
++                    exif.saveAttributes()
++                }
++            }
++
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++                val done = ContentValues().apply {
++                    put(MediaStore.Images.Media.IS_PENDING, 0)
++                }
++                resolver.update(uri, done, null, null)
++            }
++        } catch (t: Throwable) {
++            resolver.delete(uri, null, null)
++            throw t
++        }
++
++        return Result(savedUri = uri, photoOutputStream = null)
++    }
++}
+diff --git a/app/src/main/java/org/lineageos/aperture/models/Camera.kt b/app/src/main/java/org/lineageos/aperture/models/Camera.kt
+index 0847e6f..5e581b6 100644
+--- a/app/src/main/java/org/lineageos/aperture/models/Camera.kt
++++ b/app/src/main/java/org/lineageos/aperture/models/Camera.kt
+@@ -5,9 +5,11 @@
+ 
+ package org.lineageos.aperture.models
+ 
++import android.graphics.ImageFormat
+ import android.hardware.camera2.CameraCharacteristics
+ import android.hardware.camera2.CameraMetadata
+ import android.os.Build
++import android.util.Size
+ import androidx.annotation.OptIn
+ import androidx.camera.camera2.interop.Camera2CameraInfo
+ import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+@@ -56,6 +58,36 @@ class Camera private constructor(
+      */
+     val cameraId: String = camera2CameraInfo.cameraId
+ 
++    val sensorOrientation: Int = camera2CameraInfo.getCameraCharacteristic(
++        CameraCharacteristics.SENSOR_ORIENTATION
++    ) ?: 90
++
++    val maxResolutionPhotoSize: Size? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++        val capabilities = camera2CameraInfo.getCameraCharacteristic(
++            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
++        ) ?: IntArray(0)
++        val hasUltraHighRes = capabilities.contains(
++            CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR
++        )
++        val activeRect = camera2CameraInfo.getCameraCharacteristic(
++            CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE
++        )
++        val activeArea = activeRect?.let { it.width().toLong() * it.height().toLong() } ?: 0L
++        if (hasUltraHighRes && activeArea > 0L) {
++            val map = camera2CameraInfo.getCameraCharacteristic(
++                CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION
++            )
++            val sizes = (map?.getOutputSizes(ImageFormat.JPEG).orEmpty().toList() +
++                map?.getHighResolutionOutputSizes(ImageFormat.JPEG).orEmpty().toList())
++            sizes.filter { it.width.toLong() * it.height.toLong() > activeArea }
++                .maxByOrNull { it.width.toLong() * it.height.toLong() }
++        } else {
++            null
++        }
++    } else {
++        null
++    }
++
+     /**
+      * The [CameraFacing] of this camera.
+      */
+diff --git a/app/src/main/java/org/lineageos/aperture/models/Event.kt b/app/src/main/java/org/lineageos/aperture/models/Event.kt
+index 1cf881f..0e4d95c 100644
+--- a/app/src/main/java/org/lineageos/aperture/models/Event.kt
++++ b/app/src/main/java/org/lineageos/aperture/models/Event.kt
+@@ -5,8 +5,10 @@
+ 
+ package org.lineageos.aperture.models
+ 
++import android.net.Uri
+ import androidx.camera.core.ImageCapture
+ import androidx.camera.core.ImageCaptureException
++import org.lineageos.aperture.MindOneMaxResCapturer
+ import java.io.ByteArrayOutputStream
+ 
+ /**
+@@ -29,6 +31,10 @@ sealed interface Event {
+      */
+     data object FlipCameraAnimation : Event
+ 
++    data class CaptureMaxResPhoto(
++        val request: MindOneMaxResCapturer.Request,
++    ) : Event
++
+     /**
+      * Photo capture event.
+      */
+@@ -40,6 +46,11 @@ sealed interface Event {
+             val photoOutputStream: ByteArrayOutputStream?,
+         ) : PhotoCaptureStatus
+ 
++        data class MaxResImageSaved(
++            val savedUri: Uri?,
++            val photoOutputStream: ByteArrayOutputStream?,
++        ) : PhotoCaptureStatus
++
+         data class Error(
+             val exception: ImageCaptureException,
+         ) : PhotoCaptureStatus
+diff --git a/app/src/main/java/org/lineageos/aperture/models/IslandItem.kt b/app/src/main/java/org/lineageos/aperture/models/IslandItem.kt
+index ad3c02f..b0e2b15 100644
+--- a/app/src/main/java/org/lineageos/aperture/models/IslandItem.kt
++++ b/app/src/main/java/org/lineageos/aperture/models/IslandItem.kt
+@@ -41,6 +41,8 @@ sealed interface IslandItem : UniqueItem<IslandItem> {
+         val withJpeg: Boolean,
+     ) : IslandItem
+ 
++    data object PhotoMaxResolution : IslandItem
++
+     /**
+      * The video mic is muted. Only shown in video camera mode.
+      */
+diff --git a/app/src/main/java/org/lineageos/aperture/repositories/PreferencesRepository.kt b/app/src/main/java/org/lineageos/aperture/repositories/PreferencesRepository.kt
+index 0d249b8..6facab0 100644
+--- a/app/src/main/java/org/lineageos/aperture/repositories/PreferencesRepository.kt
++++ b/app/src/main/java/org/lineageos/aperture/repositories/PreferencesRepository.kt
+@@ -266,6 +266,11 @@ class PreferencesRepository(
+         ),
+     ).asPreferenceHolder()
+ 
++    val photoMaxResolution = primitivePreference(
++        key = "photo_max_resolution",
++        defaultValue = false,
++    ).asPreferenceHolder()
++
+     /**
+      * Whether bright screen should be enabled.
+      */
+diff --git a/app/src/main/java/org/lineageos/aperture/ui/views/IslandView.kt b/app/src/main/java/org/lineageos/aperture/ui/views/IslandView.kt
+index 3930c84..5525a0a 100644
+--- a/app/src/main/java/org/lineageos/aperture/ui/views/IslandView.kt
++++ b/app/src/main/java/org/lineageos/aperture/ui/views/IslandView.kt
+@@ -76,6 +76,8 @@ class IslandView @JvmOverloads constructor(
+                             false -> R.drawable.ic_raw_on
+                         }
+ 
++                        is IslandItem.PhotoMaxResolution -> R.drawable.ic_hd
++
+                         is IslandItem.VideoMicMuted -> R.drawable.ic_mic_off
+                     }
+                 )
+diff --git a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+index c758c65..6b191d3 100644
+--- a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
++++ b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+@@ -58,6 +58,7 @@ import kotlinx.coroutines.flow.shareIn
+ import kotlinx.coroutines.flow.stateIn
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.sync.Mutex
++import org.lineageos.aperture.MindOneMaxResCapturer
+ import org.lineageos.aperture.ext.applicationContext
+ import org.lineageos.aperture.ext.broadcastReceiverFlow
+ import org.lineageos.aperture.ext.flashMode
+@@ -660,6 +661,49 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+             initialValue = preferencesRepository.photoEffect.value,
+         )
+ 
++    val currentCameraConfiguration: CameraConfiguration?
++        get() = _cameraConfiguration.value
++
++    @OptIn(ExperimentalCoroutinesApi::class)
++    val isPhotoMaxResolutionSupported = cameraConfiguration
++        .mapLatest { cameraConfiguration ->
++            cameraConfiguration is CameraConfiguration.Photo &&
++                    cameraConfiguration.camera.maxResolutionPhotoSize != null &&
++                    cameraConfiguration.photoOutputFormat == PhotoOutputFormat.JPEG &&
++                    cameraConfiguration.extensionMode == ExtensionMode.NONE
++        }
++        .flowOn(Dispatchers.IO)
++        .stateIn(
++            scope = viewModelScope,
++            started = SharingStarted.Eagerly,
++            initialValue = false,
++        )
++
++    @OptIn(ExperimentalCoroutinesApi::class)
++    val photoMaxResolutionSize = cameraConfiguration
++        .mapLatest { cameraConfiguration ->
++            (cameraConfiguration as? CameraConfiguration.Photo)?.camera?.maxResolutionPhotoSize
++        }
++        .flowOn(Dispatchers.IO)
++        .stateIn(
++            scope = viewModelScope,
++            started = SharingStarted.Eagerly,
++            initialValue = null,
++        )
++
++    val photoMaxResolution = combine(
++        isPhotoMaxResolutionSupported,
++        preferencesRepository.photoMaxResolution,
++    ) { supported, enabled ->
++        supported && enabled
++    }
++        .flowOn(Dispatchers.IO)
++        .stateIn(
++            scope = viewModelScope,
++            started = SharingStarted.Eagerly,
++            initialValue = false,
++        )
++
+     /**
+      * Whether the user should be able to select a photo effect.
+      */
+@@ -850,7 +894,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+         videoMicMode,
+         batteryIntent,
+         thermalStatus,
+-    ) { cameraConfiguration, videoMicMode, batteryIntent, thermalStatus ->
++        photoMaxResolution,
++    ) { cameraConfiguration, videoMicMode, batteryIntent, thermalStatus, photoMaxResolution ->
+         buildList {
+             when (thermalStatus) {
+                 ThermalStatus.NONE,
+@@ -888,7 +933,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+                 when (cameraConfiguration) {
+                     is CameraConfiguration.Photo -> {
+                         when (cameraConfiguration.photoOutputFormat) {
+-                            PhotoOutputFormat.JPEG -> {}
++                            PhotoOutputFormat.JPEG -> {
++                                if (photoMaxResolution) {
++                                    add(IslandItem.PhotoMaxResolution)
++                                }
++                            }
+ 
+                             PhotoOutputFormat.JPEG_ULTRA_HDR -> add(
+                                 IslandItem.PhotoJpegUltraHdr
+@@ -1030,6 +1079,33 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+             return
+         }
+ 
++        val activeConfig = _cameraConfiguration.value as? CameraConfiguration.Photo
++        val maxResSize = activeConfig?.camera?.maxResolutionPhotoSize
++        if (photoMaxResolution.value && activeConfig != null && maxResSize != null) {
++            cameraState.value = CameraState.TAKING_PHOTO
++            val evIndex = Int.mapToRange(
++                activeConfig.camera.exposureCompensationRange,
++                exposureCompensationLevel.value,
++            )
++            emitEvent(
++                Event.CaptureMaxResPhoto(
++                    MindOneMaxResCapturer.Request(
++                        cameraId = activeConfig.camera.cameraId,
++                        size = maxResSize,
++                        sensorOrientation = activeConfig.camera.sensorOrientation,
++                        isFront = activeConfig.camera.cameraFacing == CameraFacing.FRONT,
++                        mirrorFront = preferencesRepository.photoFfcMirror.value,
++                        deviceRotationDegrees = screenRotation.value.offset,
++                        flashMode = flashMode.value,
++                        evIndex = evIndex,
++                        location = location.value.takeUnless { inSingleCaptureMode.value },
++                        inSingleCaptureMode = inSingleCaptureMode.value,
++                    )
++                )
++            )
++            return
++        }
++
+         cameraState.value = CameraState.TAKING_PHOTO
+ 
+         val photoOutputStream = if (inSingleCaptureMode.value) {
+@@ -1459,6 +1535,46 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+             )
+         }
+ 
++    fun onMaxResCaptureStarted() {
++        emitEvent(Event.PhotoCaptureStatus.CaptureStarted)
++        cameraSoundsUtils.playShutterClick()
++    }
++
++    fun onMaxResPhotoSaved(result: MindOneMaxResCapturer.Result) {
++        if (!inSingleCaptureMode.value) {
++            result.savedUri?.let {
++                mediaRepository.broadcastNewPicture(it)
++            }
++        }
++        cameraState.value = CameraState.IDLE
++        emitEvent(
++            Event.PhotoCaptureStatus.MaxResImageSaved(
++                result.savedUri,
++                result.photoOutputStream,
++            )
++        )
++    }
++
++    fun onMaxResPhotoFailed(error: Throwable) {
++        Log.e(LOG_TAG, "50MP photo capture failed", error)
++        cameraState.value = CameraState.IDLE
++    }
++
++    fun togglePhotoMaxResolution() {
++        val next = !preferencesRepository.photoMaxResolution.value
++        preferencesRepository.photoMaxResolution.value = next
++        if (next) {
++            updateConfiguration<CameraConfiguration.Photo> { cameraConfiguration ->
++                if (cameraConfiguration.photoAspectRatio == AspectRatio.RATIO_4_3) {
++                    cameraConfiguration
++                } else {
++                    preferencesRepository.photoAspectRatio.value = AspectRatio.RATIO_4_3
++                    cameraConfiguration.copy(photoAspectRatio = AspectRatio.RATIO_4_3)
++                }
++            }
++        }
++    }
++
+     /**
+      * Cycle the photo aspect ratio.
+      */
+diff --git a/app/src/main/res/layout/activity_camera.xml b/app/src/main/res/layout/activity_camera.xml
+index 7b53e01..bb6b6b9 100644
+--- a/app/src/main/res/layout/activity_camera.xml
++++ b/app/src/main/res/layout/activity_camera.xml
+@@ -148,6 +148,13 @@
+                 android:drawableTop="@drawable/ic_aspect_ratio"
+                 android:text="@string/aspect_ratio_4_3" />
+ 
++            <Button
++                android:id="@+id/maxResolutionButton"
++                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
++                android:drawableTop="@drawable/ic_hd"
++                android:visibility="gone"
++                tools:text="50MP OFF" />
++
+             <Button
+                 android:id="@+id/effectButton"
+                 style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index b4997eb..32c3c27 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -27,6 +27,8 @@
+ 
+     <string name="aspect_ratio_4_3" translatable="false">4:3</string>
+     <string name="aspect_ratio_16_9" translatable="false">16:9</string>
++    <string name="photo_max_res_on"><xliff:g example="50" id="mp">%d</xliff:g>MP ON</string>
++    <string name="photo_max_res_off"><xliff:g example="50" id="mp">%d</xliff:g>MP OFF</string>
+ 
+     <string name="video_quality_sd" translatable="false">480p</string>
+     <string name="video_quality_hd" translatable="false">720p</string>
+-- 
+2.54.0 (Apple Git-157)
+

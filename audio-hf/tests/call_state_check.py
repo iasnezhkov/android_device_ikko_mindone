@@ -24,9 +24,12 @@ def main():
     in_enum = re.search(r"enum input_device \{.*?\n\};", audio_hw, re.S).group()
     fns = [
         extract(audio_hw, "static enum output_device output_device_from_mask("),
+        extract(audio_hw, "static enum output_device voice_output_device_from_mask("),
         extract(audio_hw, "static enum input_device input_device_from_mask("),
         extract(audio_hw, "static int input_pcm_device("),
+        extract(audio_hw, "static int voice_route_switch("),
         extract(audio_hw, "static enum output_device voice_output_device("),
+        extract(audio_hw, "static int out_set_route("),
         extract(audio_hw, "static int in_set_route("),
         extract(audio_hw, "static int set_mode("),
         extract(audio_hw, "static audio_patch_handle_t alloc_patch_handle("),

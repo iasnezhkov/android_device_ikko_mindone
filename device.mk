@@ -109,6 +109,9 @@ PRODUCT_PACKAGES += \
     android.hardware.camera.provider-service.mindone \
     libcameracustom.camera.isp
 
+PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)/camcolor/color.conf:$(TARGET_COPY_OUT_VENDOR)/etc/camera/color.conf
+
 PRODUCT_PACKAGES += \
     android.hardware.gnss-service.mindone
 

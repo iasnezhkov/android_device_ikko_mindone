@@ -9,6 +9,8 @@ get_prop(mtk_hal_camera, vendor_mindone_camera_prop)
 
 allow mtk_hal_camera vendor_camera_color_file:dir r_dir_perms;
 allow mtk_hal_camera vendor_camera_color_file:file r_file_perms;
+allow mtk_hal_camera vendor_configs_file:dir r_dir_perms;
+allow mtk_hal_camera vendor_configs_file:file r_file_perms;
 
 allow mtk_hal_camera fwk_sensor_service:service_manager find;
 

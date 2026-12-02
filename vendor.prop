@@ -7,7 +7,6 @@ aaudio.mmap_policy=1
 ro.vendor.mtk_audio_alac_support=1
 ro.vendor.mtk_audio_ape_support=1
 ro.vendor.mtk_audio_tuning_tool_ver=V1
-ro.vendor.mtk_hifiaudio_support=1
 
 bluetooth.profile.a2dp.source.enabled?=true
 bluetooth.profile.asha.central.enabled?=true
@@ -56,6 +55,8 @@ vendor.dp.cam_pq_support=2
 vendor.mtk.camera.app.fd.video=1
 persist.vendor.camera.gyro_shim=true
 persist.vendor.camera.maxres=2
+persist.vendor.camera.color.enable=true
+vendor.debug.camera.threshold_4Cell=1600
 
 persist.vendor.connsys.chipid=-1
 persist.vendor.connsys.dynamic.dump=0

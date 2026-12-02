@@ -7,13 +7,16 @@
 
 #include "CameraDeviceSession.h"
 #include "CameraDeviceCallback.h"
+#include "CameraPolicy.h"
 #include "HighFps.h"
+#include "MetadataEdit.h"
 #include <aidl/android/hardware/camera/device/BnCameraDeviceSession.h>
 #include <aidlcommonsupport/NativeHandle.h>
 #include <android/hardware/camera/device/3.7/ICameraDeviceSession.h>
 #include <log/log.h>
 #include <algorithm>
 #include <map>
+#include <set>
 namespace mindone::camera {
 namespace hc = ::android::hardware::camera::common::V1_0;
 using ndk::ScopedAStatus;
@@ -80,6 +83,8 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
         if (closed) {
             std::lock_guard<std::mutex> lock(mQueues->resultMutex);
             mQueues->backend.reset();
+            mConfiguredStreams.clear();
+            mInputSizes.clear();
             mClosed = true;
             mRetry = false;
             mHold.reset();
@@ -109,9 +114,12 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
         }
         if (!configured.isOk()) return configured;
         mRetry = false;
+        mConfiguredStreams.clear();
         mInputSizes.clear();
         for (const auto& stream : source.streams) {
-            if (stream.streamType == ad::StreamType::INPUT) {
+            if (stream.streamType == ad::StreamType::OUTPUT) {
+                mConfiguredStreams.insert(stream.id);
+            } else if (stream.streamType == ad::StreamType::INPUT) {
                 mInputSizes[stream.id] = {stream.width, stream.height};
             }
         }
@@ -234,6 +242,19 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
             !mQueues->oisModes.setDefaultRequest(type, &metadata->metadata)) {
             value = hc::Status::INTERNAL_ERROR;
         }
+        if (result.isOk() && value == hc::Status::OK &&
+            (type == ad::RequestTemplate::STILL_CAPTURE ||
+             type == ad::RequestTemplate::VIDEO_SNAPSHOT) &&
+            !metadata->metadata.empty()) {
+            const uint8_t quality = kDefaultStillJpegQuality;
+            const uint8_t thumbQuality = kDefaultThumbnailJpegQuality;
+            if (!editMetadata(&metadata->metadata, 2, 16, [&](camera_metadata_t* edit) {
+                    return store(edit, ANDROID_JPEG_QUALITY, &quality, 1) &&
+                           store(edit, ANDROID_JPEG_THUMBNAIL_QUALITY, &thumbQuality, 1);
+                })) {
+                value = hc::Status::INTERNAL_ERROR;
+            }
+        }
         return status(result.isOk() ? value : hc::Status::INTERNAL_ERROR);
     }
     ScopedAStatus flush() override {
@@ -301,14 +322,14 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
             const auto& s = requests[i];
             auto& t = full[i];
             auto& base = t.v3_4.v3_2;
-            if (s.inputWidth < 0 || s.inputHeight < 0 ||
+            if (s.inputWidth < 0 || s.inputHeight < 0 || s.outputBuffers.empty() ||
                     (!m34 && !s.physicalCameraSettings.empty())) {
                 return status(hc::Status::ILLEGAL_ARGUMENT);
             }
-            if (!m37 && s.inputBuffer.streamId != -1) {
+            if (s.inputBuffer.streamId != -1) {
                 auto dimensions = mInputSizes.find(s.inputBuffer.streamId);
                 if (dimensions == mInputSizes.end() ||
-                        dimensions->second != std::make_pair(s.inputWidth, s.inputHeight)) {
+                        (!m37 && dimensions->second != std::make_pair(s.inputWidth, s.inputHeight))) {
                     return status(hc::Status::ILLEGAL_ARGUMENT);
                 }
             }
@@ -322,7 +343,10 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
             }
             base.outputBuffers.resize(s.outputBuffers.size());
             for (size_t j = 0; j < s.outputBuffers.size(); ++j) {
-                if (!buffer(s.outputBuffers[j], &base.outputBuffers[j])) {
+                const auto& outBuf = s.outputBuffers[j];
+                if (!validOutputStreamBuffer(mConfiguredStreams, outBuf.streamId, outBuf.bufferId,
+                                             ::android::isAidlNativeHandleEmpty(outBuf.buffer)) ||
+                    !buffer(outBuf, &base.outputBuffers[j])) {
                     return status(hc::Status::ILLEGAL_ARGUMENT);
                 }
             }
@@ -349,9 +373,11 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
                 frames.push_back(full[i].v3_4.v3_2.frameNumber);
             }
             if (pixelModes.enabled() && !pixelModes.mapRequests(frames, &settings)) {
+                ALOGW("Rejecting capture batch: pixel mode mapping failed");
                 return status(hc::Status::ILLEGAL_ARGUMENT);
             }
             if (oisModes.enabled() && !oisModes.mapRequests(frames, &settings)) {
+                ALOGW("Rejecting capture batch: OIS mode mapping failed");
                 if (pixelModes.enabled()) pixelModes.keep(frames, 0);
                 return status(hc::Status::ILLEGAL_ARGUMENT);
             }
@@ -408,6 +434,7 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
     bool mBackendOpen = true;
     bool mClosed = false;
     bool mHighFpsStreams = false;
+    std::set<int32_t> mConfiguredStreams;
     std::map<int32_t, std::pair<int32_t, int32_t>> mInputSizes;
     ::android::sp<hd::V3_3::ICameraDeviceSession> m33;
     ::android::sp<hd::V3_4::ICameraDeviceSession> m34;

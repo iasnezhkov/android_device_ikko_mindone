@@ -2475,8 +2475,9 @@ const V4L2Device::DeviceInfos& V4L2Device::getDeviceInfosForType(V4L2Device::Typ
     static std::map<Type, DeviceInfos> sDeviceInfosCache;
 
     std::lock_guard lock(sDeviceInfosCacheLock);
-    if (sDeviceInfosCache.find(type) != sDeviceInfosCache.end()) {
-        return sDeviceInfosCache[type];
+    auto it = sDeviceInfosCache.find(type);
+    if (it != sDeviceInfosCache.end()) {
+        return it->second;
     }
 
     v4l2_buf_type bufType;
@@ -2510,9 +2511,13 @@ const V4L2Device::DeviceInfos& V4L2Device::getDeviceInfosForType(V4L2Device::Typ
         device->closeDevice();
     }
 
-    sDeviceInfosCache[type] = deviceInfos;
+    if (deviceInfos.empty()) {
+        return sNoDevices;
+    }
 
-    return sDeviceInfosCache[type];
+    auto inserted = sDeviceInfosCache.emplace(type, std::move(deviceInfos));
+
+    return inserted.first->second;
 }
 
 std::string V4L2Device::getDevicePathFor(Type type, uint32_t pixFmt) {

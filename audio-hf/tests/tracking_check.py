@@ -86,13 +86,16 @@ static int speech_rx_pump(struct mindone_audio_device *device, const char *value
         structures = "\n".join(re.search(r"struct " + name + r" \{.*?\n\};", implementation, re.S).group()
                                for name in ("mindone_audio_device", "mindone_stream_out", "mindone_stream_in"))
         signatures = (
-            "static enum output_device output_device_from_mask(", "static enum input_device input_device_from_mask(",
+            "static enum output_device output_device_from_mask(",
+            "static enum output_device voice_output_device_from_mask(",
+            "static enum input_device input_device_from_mask(",
             "static const char *output_path_name(", "static const char *output_path_off_name(",
             "static int input_pcm_device(",
             "static int endpoint_acquire(", "static int endpoint_release(",
             "static int apply_output_route(", "static int teardown_output_route(",
             "static int voice_route_disable(", "static int voice_route_enable(",
             "static int voice_route_change_analog(",
+            "static int voice_route_switch(",
             "static int do_out_standby(", "static int out_standby(", "static int out_set_route(", "static int out_set_parameters(",
             "static int start_output_stream(", "static ssize_t out_write(",
             "static int set_mode(", "int mindone_audio_set_mode(", "int mindone_audio_set_sco(",
@@ -104,9 +107,9 @@ static int speech_rx_pump(struct mindone_audio_device *device, const char *value
             "static int plan_endpoint_transition(", "static struct mindone_audio_route_state endpoint_snapshot(",
             "static int check_endpoint_transition(", "static int apply_endpoint_transition(",
             "static int check_output_patch("))
-        methods = [extract(implementation, signature) for signature in signatures[:4]]
+        methods = [extract(implementation, signature) for signature in signatures[:5]]
         methods.append("#if defined(MINDONE_AUDIO_RUST_ROUTES)\n" + planning + "\n#endif")
-        methods.extend(extract(implementation, signature) for signature in signatures[4:])
+        methods.extend(extract(implementation, signature) for signature in signatures[5:])
         native = "static int open_output_stream(" in implementation
         opening = extract(implementation, "static int open_output_stream(" if native else
                           "static int adev_open_output_stream(")

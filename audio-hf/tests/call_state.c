@@ -23,6 +23,14 @@ typedef uint32_t audio_devices_t;
 typedef int32_t audio_mode_t;
 typedef int32_t audio_io_handle_t;
 typedef int32_t audio_patch_handle_t;
+typedef uint32_t audio_output_flags_t;
+
+enum {
+    AUDIO_OUTPUT_FLAG_NONE = 0,
+    AUDIO_OUTPUT_FLAG_PRIMARY = 0x2,
+    AUDIO_OUTPUT_FLAG_DEEP_BUFFER = 0x8,
+    AUDIO_OUTPUT_FLAG_FAST = 0x4,
+};
 
 enum {
     AUDIO_MODE_NORMAL = 0,
@@ -65,7 +73,10 @@ struct audio_port_config {
 PRODUCTION_ENUMS
 
 struct mindone_stream_out {
+    pthread_mutex_t lock;
+    struct mindone_audio_device *dev;
     audio_io_handle_t io_handle;
+    audio_output_flags_t flags;
     audio_devices_t device;
     enum output_device routed_device;
     bool standby;
@@ -99,6 +110,7 @@ struct mindone_audio_device {
     int n_ins;
 };
 
+static unsigned int g_out_standby_calls;
 static unsigned int g_standby_calls;
 static unsigned int g_input_route_calls;
 static unsigned int g_voice_enable_calls;
@@ -107,6 +119,14 @@ static unsigned int g_voice_change_analog_calls;
 static unsigned int g_voice_change_sco_calls;
 static enum output_device g_last_voice_enable_out;
 static int g_voice_enable_rc;
+
+static int do_out_standby(struct mindone_stream_out *out)
+{
+    ++g_out_standby_calls;
+    out->standby = true;
+    out->routed_device = OUT_DEVICE_NONE;
+    return 0;
+}
 
 static void do_in_standby(struct mindone_stream_in *in)
 {
@@ -181,6 +201,7 @@ static void reset_env(struct mindone_audio_device *adev, struct mindone_stream_i
     in->io_handle = 42;
     adev->ins[0] = in;
     adev->n_ins = 1;
+    g_out_standby_calls = 0;
     g_standby_calls = 0;
     g_input_route_calls = 0;
     g_voice_enable_calls = 0;
@@ -256,6 +277,83 @@ int main(void)
     assert(adev.in_call && g_voice_enable_calls == 2);
     assert(g_last_voice_enable_out == OUT_DEVICE_EARPIECE);
 
-    puts("PASS audio-hf call_state_check: DMIC/AMIC reopen, early-media patch, voice_output_device, release handle, set_mode post-teardown retry");
+    reset_env(&adev, &in);
+    struct mindone_stream_out primary_out;
+    struct mindone_stream_out deep_out;
+    memset(&primary_out, 0, sizeof(primary_out));
+    memset(&deep_out, 0, sizeof(deep_out));
+    pthread_mutex_init(&primary_out.lock, NULL);
+    pthread_mutex_init(&deep_out.lock, NULL);
+    primary_out.dev = &adev;
+    primary_out.io_handle = 13;
+    primary_out.flags = AUDIO_OUTPUT_FLAG_PRIMARY;
+    primary_out.device = AUDIO_DEVICE_OUT_EARPIECE;
+    primary_out.standby = true;
+    primary_out.next = &deep_out;
+    deep_out.dev = &adev;
+    deep_out.io_handle = 29;
+    deep_out.flags = AUDIO_OUTPUT_FLAG_DEEP_BUFFER;
+    deep_out.device = AUDIO_DEVICE_OUT_SPEAKER;
+    deep_out.standby = true;
+    adev.outs = &primary_out;
+
+    assert(set_mode(&adev, AUDIO_MODE_IN_CALL) == 0);
+    assert(adev.in_call && adev.voice_out_device == OUT_DEVICE_EARPIECE);
+
+    assert(out_set_route(&deep_out, AUDIO_DEVICE_OUT_SPEAKER) == 0);
+    assert(adev.voice_out_device == OUT_DEVICE_EARPIECE);
+    assert(g_voice_change_analog_calls == 0);
+
+    assert(out_set_route(&primary_out, AUDIO_DEVICE_OUT_SPEAKER) == 0);
+    assert(adev.voice_out_device == OUT_DEVICE_SPEAKER);
+    assert(g_voice_change_analog_calls == 1);
+
+    assert(out_set_route(&primary_out, AUDIO_DEVICE_OUT_EARPIECE) == 0);
+    assert(adev.voice_out_device == OUT_DEVICE_EARPIECE);
+    assert(g_voice_change_analog_calls == 2);
+
+    assert(out_set_route(&primary_out, AUDIO_DEVICE_OUT_WIRED_HEADSET) == 0);
+    assert(adev.voice_out_device == OUT_DEVICE_WIRED_HEADSET);
+    assert(g_voice_change_analog_calls == 3);
+
+    assert(out_set_route(&primary_out, AUDIO_DEVICE_OUT_SPEAKER | AUDIO_DEVICE_OUT_WIRED_HEADSET) == 0);
+    assert(adev.voice_out_device == OUT_DEVICE_WIRED_HEADSET);
+    assert(g_voice_change_analog_calls == 3);
+
+    primary_out.standby = false;
+    primary_out.routed_device = OUT_DEVICE_WIRED_HEADSET;
+    assert(out_set_route(&primary_out, AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET) == 0);
+    assert(primary_out.standby && g_out_standby_calls == 1);
+    assert(adev.voice_out_device == OUT_DEVICE_BT_SCO);
+    assert(g_voice_change_sco_calls == 1);
+
+    assert(out_set_route(&primary_out, AUDIO_DEVICE_OUT_SPEAKER | AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET) == 0);
+    assert(adev.voice_out_device == OUT_DEVICE_BT_SCO);
+    assert(g_voice_change_sco_calls == 1);
+
+    struct audio_port_config psrc = { .type = AUDIO_PORT_TYPE_MIX, .ext.mix.handle = 13 };
+    struct audio_port_config psnk = { .type = AUDIO_PORT_TYPE_DEVICE, .ext.device.type = AUDIO_DEVICE_OUT_SPEAKER };
+    audio_patch_handle_t ph = AUDIO_PATCH_HANDLE_NONE;
+    assert(create_audio_patch(&adev, 1, &psrc, 1, &psnk, &ph) == 0);
+    assert(adev.voice_out_device == OUT_DEVICE_SPEAKER);
+    assert(g_voice_change_sco_calls == 2);
+
+    struct audio_port_config dsrc = { .type = AUDIO_PORT_TYPE_MIX, .ext.mix.handle = 29 };
+    struct audio_port_config dsnk = { .type = AUDIO_PORT_TYPE_DEVICE, .ext.device.type = AUDIO_DEVICE_OUT_EARPIECE };
+    assert(create_audio_patch(&adev, 1, &dsrc, 1, &dsnk, &ph) == 0);
+    assert(adev.voice_out_device == OUT_DEVICE_SPEAKER);
+    assert(g_voice_change_analog_calls == 3);
+
+    audio_patch_handle_t explicit_vh = AUDIO_PATCH_HANDLE_NONE;
+    struct audio_port_config ex_src = { .type = AUDIO_PORT_TYPE_DEVICE, .ext.device.type = AUDIO_DEVICE_IN_VOICE_CALL };
+    struct audio_port_config ex_snk = { .type = AUDIO_PORT_TYPE_DEVICE, .ext.device.type = AUDIO_DEVICE_OUT_EARPIECE };
+    assert(create_audio_patch(&adev, 1, &ex_src, 1, &ex_snk, &explicit_vh) == 0);
+    assert(adev.voice_out_device == OUT_DEVICE_EARPIECE);
+    assert(g_voice_change_analog_calls == 4);
+    assert(out_set_route(&primary_out, AUDIO_DEVICE_OUT_SPEAKER) == 0);
+    assert(adev.voice_out_device == OUT_DEVICE_EARPIECE);
+    assert(g_voice_change_analog_calls == 4);
+
+    puts("PASS audio-hf call_state_check: DMIC/AMIC reopen, early-media patch, voice_output_device, release handle, set_mode post-teardown retry, primary output call routing");
     return 0;
 }

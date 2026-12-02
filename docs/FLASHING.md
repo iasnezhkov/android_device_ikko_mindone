@@ -136,7 +136,7 @@ or substitute another device's TEE.
   Expected SHA-256 fingerprint:
   `57:D3:4B:5C:31:E6:81:46:37:ED:0D:11:9B:2B:2A:14:99:72:12:D4:EC:E0:E0:1B:7F:81:41:14:FF:23:0A:2C`.
   Community RC builds check for subsequent updates at
-  `https://mindone.nonbiri.dev/updater/lineageos.json`.
+  `https://nonbiri.dev/mindone/mindone.json`.
 
 ### Unlock the bootloader
 
@@ -182,7 +182,11 @@ enters MediaTek Factory Mode).
    `proinfo`, `seccfg`, `frp`, or `otp`:
    - On the phone: **Apply update → Apply from ADB**
    - On the host: `adb sideload copy-partitions-mindone.zip`
-3. Format user data: **Factory reset → Format data/factory reset → Format data**.
+3. Format user data and reboot Recovery:
+   - **Factory reset → Format data/factory reset → Format data**.
+   - **Mandatory:** choose **Advanced → Reboot to recovery** so Recovery unmaps the logical
+     partitions mapped during `copy-partitions-mindone.zip` (otherwise the A/B ROM sideload
+     refuses with `Logical partitions are mapped. Please reboot recovery before installing an OTA update.`).
 4. Install LineageOS 24:
    - On the phone: **Apply update → Apply from ADB**
    - On the host: `adb sideload lineage-24.0-<YYYYMMDD>-UNOFFICIAL-mindone.zip`
@@ -304,7 +308,8 @@ reaches fastbootd (userspace fastboot, USB `18d1:4ee0`).
 
 🔴 In developer builds built with `WITH_ADB_INSECURE=true`, recovery adb is root without
 authorization (`ro.adb.secure=0`). Published community builds (`WITH_ADB_INSECURE` unset)
-set `ro.adb.secure=1` in both system and recovery and `ro.debuggable=0` in system.
+set `ro.adb.secure=1` in both system and recovery (`userdebug` matches official LineageOS
+defaults; `user` builds also set `ro.debuggable=0` and lock `adb root`).
 
 **`fastboot flash` from a macOS host.** Every write hangs the USB endpoint, and so does `getvar`.
 Read-only commands are fine. Write from a Linux host, or from a VM with real USB passthrough --

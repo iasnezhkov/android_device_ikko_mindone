@@ -118,16 +118,25 @@ c2_status_t V4L2ComponentFactory::createInterface(
 
 c2_status_t V4L2ComponentFactory::createEncodeInterface(
         std::shared_ptr<EncodeInterface>* intfImpl) {
-    if (!mCapabilites) {
-        auto codec = V4L2ComponentName::getCodec(mComponentName);
-        if (!codec) {
-            return C2_CORRUPTED;
+    std::shared_ptr<const SupportedCapabilities> capabilities;
+    {
+        std::lock_guard lock(mCapabilitiesLock);
+        capabilities = mCapabilites;
+        if (!capabilities) {
+            auto codec = V4L2ComponentName::getCodec(mComponentName);
+            if (!codec) {
+                return C2_CORRUPTED;
+            }
+            auto queried = std::make_shared<SupportedCapabilities>(
+                    V4L2Device::queryEncodingCapabilities(*codec));
+            if (!queried->supportedProfiles.empty()) {
+                mCapabilites = queried;
+            }
+            capabilities = std::move(queried);
         }
-        mCapabilites = std::make_unique<SupportedCapabilities>(
-                V4L2Device::queryEncodingCapabilities(*codec));
     }
 
-    *intfImpl = std::make_shared<EncodeInterface>(mComponentName, mReflector, *mCapabilites);
+    *intfImpl = std::make_shared<EncodeInterface>(mComponentName, mReflector, *capabilities);
     if (*intfImpl == nullptr) {
         return C2_NO_MEMORY;
     }
@@ -137,16 +146,25 @@ c2_status_t V4L2ComponentFactory::createEncodeInterface(
 
 c2_status_t V4L2ComponentFactory::createDecodeInterface(
         std::shared_ptr<DecodeInterface>* intfImpl) {
-    if (!mCapabilites) {
-        auto codec = V4L2ComponentName::getCodec(mComponentName);
-        if (!codec) {
-            return C2_CORRUPTED;
+    std::shared_ptr<const SupportedCapabilities> capabilities;
+    {
+        std::lock_guard lock(mCapabilitiesLock);
+        capabilities = mCapabilites;
+        if (!capabilities) {
+            auto codec = V4L2ComponentName::getCodec(mComponentName);
+            if (!codec) {
+                return C2_CORRUPTED;
+            }
+            auto queried = std::make_shared<SupportedCapabilities>(
+                    V4L2Device::queryDecodingCapabilities(*codec));
+            if (!queried->supportedProfiles.empty() || !queried->supportedLevels.empty()) {
+                mCapabilites = queried;
+            }
+            capabilities = std::move(queried);
         }
-        mCapabilites = std::make_unique<SupportedCapabilities>(
-                V4L2Device::queryDecodingCapabilities(*codec));
     }
 
-    *intfImpl = std::make_shared<DecodeInterface>(mComponentName, mReflector, *mCapabilites);
+    *intfImpl = std::make_shared<DecodeInterface>(mComponentName, mReflector, *capabilities);
     if (*intfImpl == nullptr) {
         return C2_NO_MEMORY;
     }

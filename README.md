@@ -70,7 +70,7 @@ against Google's pinned r15 GKI prebuilt (`CI 16990439`).
 
 - **Audit the exact pipeline:** Every step from `repo sync` through signing and target-files
   gates lives in this repository. Each builder VM checks out the exact triggering Git SHA and
-  self-deletes on exit (3-hour hard TTL).
+  self-deletes on exit (4-hour hard TTL).
 - **Isolated signing keys:** Community release keys stay in GCP Secret Manager, unpack only
   into `/dev/shm` (`tmpfs`), and are shredded before VM shutdown. GitHub Actions uses OIDC
   Workload Identity Federation locked to `lineage-24.0` (no static JSON keys; PRs and forks
@@ -156,9 +156,9 @@ kernel/modules.load.system
 kernel/system_dlkm/flatten/lib/modules/*.ko
 ```
 
-The current companion kernel requests 21 first-stage and 192 vendor-DLKM modules,
-a disjoint combined set of 213; recovery requests 107. This device stages 21 entries in
-`kernel/modules.load.ramdisk`, 191 in `kernel/modules.load`, 107 in
+The current companion kernel requests 21 first-stage and 191 vendor-DLKM modules,
+a disjoint combined set of 212; recovery requests 107. This device stages 21 entries in
+`kernel/modules.load.ramdisk`, 190 in `kernel/modules.load`, 107 in
 `kernel/modules.load.recovery` and 24 in `kernel/modules.load.system`. The vendor count
 differs because `libarc4` is staged in `system_dlkm` instead. The unused `subaf`,
 `sub2af`, `main2af`, `main3af`, `spi_mt65xx` and `clk_bringup` modules are absent;

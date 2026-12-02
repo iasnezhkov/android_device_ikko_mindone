@@ -101,7 +101,9 @@ def main():
         for name in ("mindone_audio_device", "mindone_stream_out", "mindone_stream_in"):
             structures.append(re.search(r"struct " + name + r" \{.*?\n\};", implementation, re.S).group())
         methods = [extract(implementation, signature) for signature in (
-            "static enum output_device output_device_from_mask(", "static enum input_device input_device_from_mask(",
+            "static enum output_device output_device_from_mask(",
+            "static enum output_device voice_output_device_from_mask(",
+            "static enum input_device input_device_from_mask(",
             "static int input_pcm_device(",
             "static const char *output_path_name(", "static const char *output_path_off_name(",
             "static int plan_endpoint_transition(", "static struct mindone_audio_route_state endpoint_snapshot(",
@@ -110,6 +112,7 @@ def main():
             "static int apply_output_route(", "static int teardown_output_route(",
             "static int voice_route_disable(", "static int voice_route_enable(",
             "static int voice_route_change_analog(",
+            "static int voice_route_switch(",
             "static int do_out_standby(", "static int out_standby(",
             "static int out_set_route(", "static int start_output_stream(",
             "static ssize_t out_write(",

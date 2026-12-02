@@ -13,7 +13,11 @@ namespace camcolor {
 constexpr size_t kCcmWords = 6;
 constexpr size_t kGgmWords = 192;
 constexpr size_t kG2cxWords = 6;
+constexpr size_t kColorWords = 117;
 constexpr size_t kCurveMax = 33;
+constexpr size_t kCctMax = 6;
+constexpr size_t kIspNvramSize = 0x4d2a30;
+constexpr size_t kMaxCamInfoInstances = 4;
 
 struct CcmParams {
     uint32_t mask;
@@ -21,6 +25,13 @@ struct CcmParams {
     double override_matrix[9];
     double matrix[9];
     double saturation;
+    size_t cct_count;
+    double cct_kelvin[kCctMax];
+    double cct_matrix[kCctMax][9];
+    bool has_iso_desat;
+    double iso_desat_start;
+    double iso_desat_end;
+    double iso_desat_min;
 };
 
 struct GgmParams {
@@ -44,11 +55,37 @@ struct HsbcParams {
     double cr_offset;
 };
 
+struct ColorParams {
+    double contrast;
+    double saturation;
+};
+
 struct Config {
     bool log;
+    bool nvram_patch;
     CcmParams ccm;
     GgmParams ggm;
     HsbcParams hsbc;
+    ColorParams color;
+};
+
+struct NvramPatchStats {
+    bool ynr_capture;
+    bool ee_capture;
+    bool ee_preview;
+    bool nr3d;
+    bool dng_ccm;
+    bool noise_profile;
+};
+
+struct CamInfoSlot {
+    const void* self;
+    int32_t last_ccm_mode;
+};
+
+struct CamInfoTracker {
+    size_t count;
+    CamInfoSlot slots[kMaxCamInfoInstances];
 };
 
 void config_default(Config* config);
@@ -57,11 +94,18 @@ bool config_parse(const char* text, size_t length, Config* config, char* error, 
 bool ccm_is_identity(const CcmParams& params);
 bool ggm_is_identity(const GgmParams& params);
 bool hsbc_is_identity(const HsbcParams& params);
+bool color_is_identity(const ColorParams& params);
 
 void ccm_decode(const uint32_t* regs, int32_t* coefficients);
 void ccm_apply(const CcmParams& params, uint32_t* regs);
+void ccm_apply_frame(const CcmParams& params, int32_t cct_kelvin, uint32_t iso, uint32_t* regs);
 void ggm_apply(const GgmParams& params, uint32_t* regs);
 void g2cx_decode(const uint32_t* regs, int32_t* fields);
 void hsbc_apply(const HsbcParams& params, uint32_t* regs);
+void color_apply(const ColorParams& params, uint32_t* regs);
+
+bool caminfo_should_clear_awb_lock(CamInfoTracker* tracker, const void* self, int32_t ccm_mode,
+                                   int32_t awb_lock);
+void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats);
 
 }

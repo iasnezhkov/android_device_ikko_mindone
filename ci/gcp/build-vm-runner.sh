@@ -300,6 +300,9 @@ if [ -f "$BUILD_ROOT/tools/tf-community-check.py" ]; then
 fi
 
 out/host/linux-x86/bin/add_img_to_target_files -a --path out/host/linux-x86 "$SIGNED_TF"
+if [ -f "$BUILD_ROOT/tools/tf-community-check.py" ]; then
+  python3 "$BUILD_ROOT/tools/tf-community-check.py" "$SIGNED_TF" --updater-uri "$UPDATER_URI"
+fi
 out/host/linux-x86/bin/check_target_files_vintf --path out/host/linux-x86 "$SIGNED_TF"
 
 out/host/linux-x86/bin/ota_from_target_files \

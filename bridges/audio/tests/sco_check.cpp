@@ -267,6 +267,7 @@ int main() {
         cfg->portConfigs.push_back(AudioPortConfig{10, AudioPortExt{AudioPortExt::device}});
         cfg->portConfigs.push_back(AudioPortConfig{20, AudioPortExt{AudioPortExt::device}});
         cfg->portConfigs.push_back(AudioPortConfig{30, AudioPortExt{AudioPortExt::device}});
+        cfg->portConfigs.push_back(AudioPortConfig{40, AudioPortExt{AudioPortExt::mix}});
         std::shared_ptr<Module> patchMod =
                 ndk::SharedRefBase::make<ModuleMindone>(std::move(cfg), backend);
         AudioPatch outPatch;
@@ -274,16 +275,30 @@ int main() {
         assert(patchMod->setAudioPatch(emptyPatch, &outPatch).isOk());
         assert(sco_test_patch_create_count() == 0);
 
+        AudioPatch mixPatch{2, {40}, {20}};
+        assert(patchMod->setAudioPatch(mixPatch, &outPatch).isOk());
+        assert(sco_test_patch_create_count() == 1);
+        assert(sco_test_patch_release_count() == 0);
+
+        sco_test_set_patch_create_error(-EINVAL);
+        assert(patchMod->setAudioPatch(AudioPatch{2, {40}, {30}}, &outPatch).isOk());
+        sco_test_set_patch_create_error(-EIO);
+        auto mixErr = patchMod->setAudioPatch(AudioPatch{2, {40}, {20}}, &outPatch);
+        assert(!mixErr.isOk() && mixErr.getExceptionCode() == EX_ILLEGAL_STATE);
+        sco_test_set_patch_create_error(0);
+        assert(patchMod->resetAudioPatch(2).isOk());
+        assert(sco_test_patch_release_count() == 0);
+
         AudioPatch callPatch1{7, {10}, {20}};
         assert(patchMod->setAudioPatch(callPatch1, &outPatch).isOk());
-        assert(sco_test_patch_create_count() == 1);
+        assert(sco_test_patch_create_count() == 2);
         assert(sco_test_patch_release_count() == 0);
 
         AudioPatch callPatch2{7, {10}, {30}};
         assert(patchMod->setAudioPatch(callPatch2, &outPatch).isOk());
-        assert(sco_test_patch_create_count() == 2);
+        assert(sco_test_patch_create_count() == 3);
         assert(sco_test_patch_release_count() == 1);
-        assert(sco_test_last_released_handle() == 1);
+        assert(sco_test_last_released_handle() == 2);
         assert(!sco_test_released_before_create());
 
         sco_test_set_patch_create_error(-EIO);
@@ -295,7 +310,7 @@ int main() {
 
         assert(patchMod->resetAudioPatch(7).isOk());
         assert(sco_test_patch_release_count() == 2);
-        assert(sco_test_last_released_handle() == 2);
+        assert(sco_test_last_released_handle() == 3);
     }
     assert(sco_test_close_count() == 1);
     std::cout << "PASS bridges/audio SCO & patch wiring: getBluetooth, setScoConfig WB/NB pre-call & "

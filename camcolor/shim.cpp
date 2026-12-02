@@ -21,17 +21,30 @@
 #define CAMCOLOR_CONFIG_PATH "/data/vendor/camera/color.conf"
 #endif
 
+#ifndef CAMCOLOR_DEFAULT_CONFIG_PATH
+#define CAMCOLOR_DEFAULT_CONFIG_PATH "/vendor/etc/camera/color.conf"
+#endif
+
 #define CAMCOLOR_EXPORT __attribute__((visibility("default")))
 #define CAMCOLOR_HIDDEN __attribute__((visibility("hidden")))
+
+struct NVRAM_CAMERA_ISP_PARAM_STRUCT;
+struct NVRAM_CAMERA_3A_STRUCT;
+struct NVRAM_CAMERA_SHADING_STRUCT;
+struct AE_PLINETABLE_T;
 
 namespace {
 
 constexpr char kTag[] = "mindone.camcolor";
 constexpr char kRealLibrary[] = "libcameracustom.camera.isp_mtk.so";
 constexpr char kEnableProperty[] = "persist.vendor.camera.color.enable";
-constexpr char kConfigPath[] = CAMCOLOR_CONFIG_PATH;
+constexpr char kOverrideConfigPath[] = CAMCOLOR_CONFIG_PATH;
+constexpr char kDefaultConfigPath[] = CAMCOLOR_DEFAULT_CONFIG_PATH;
+constexpr unsigned int kImx766SensorId = 0x0766;
 
 constexpr char kCreateInstance[] = "_ZN11NSIspTuning15IspTuningCustom14createInstanceEjji";
+constexpr char kGetCameraDefaultPara[] =
+        "_Z20GetCameraDefaultParajjP29NVRAM_CAMERA_ISP_PARAM_STRUCTP22NVRAM_CAMERA_3A_STRUCTP27NVRAM_CAMERA_SHADING_STRUCTP15AE_PLINETABLE_T";
 constexpr char kVtable[] = "_ZTVN11NSIspTuning17CTIspTuningCustomE";
 constexpr char kRefineCamInfo[] = "_ZN11NSIspTuning15IspTuningCustom14refine_CamInfoERNS_13RAWIspCamInfoE";
 constexpr char kRefineCcm[] =
@@ -44,6 +57,9 @@ constexpr char kUserSettingHsbc[] =
         "_ZN11NSIspTuning15IspTuningCustom16userSetting_HSBCERKNS_17IspUsrSelectLevelERNS_16ISP_NVRAM_G2CX_TE";
 constexpr char kMapZoom[] = "_ZN11NSIspTuning15IspTuningCustom23map_zoom_value_to_indexEi";
 
+constexpr size_t kSlotCreateInstance = 0;
+constexpr size_t kSlotGetCameraDefaultPara = 12;
+
 constexpr size_t kVtableWords = 52;
 constexpr size_t kAddressPoint = 2;
 constexpr size_t kSlotRefineCamInfo = 5;
@@ -52,7 +68,15 @@ constexpr size_t kSlotRefineGgm = 17;
 constexpr size_t kSlotRefineColor = 27;
 constexpr size_t kSlotUserSettingHsbc = 39;
 constexpr size_t kSlotMapZoom = 49;
-constexpr size_t kProfileOffset = 0x24;
+
+constexpr size_t kProfileOffset = 0x0024;
+constexpr size_t kCctOffset = 0x00f4;
+constexpr size_t kAwbLockOffset = 0x016c;
+constexpr size_t kP1IsoOffset = 0x04b0;
+constexpr size_t kP2IsoOffset = 0x04c8;
+constexpr size_t kColorCorrectionModeOffset = 0x1818;
+constexpr size_t kTonemapModeOffset = 0x1828;
+
 constexpr size_t kMaxConfigBytes = 64 * 1024;
 constexpr int64_t kReloadIntervalNs = 1000000000;
 constexpr int64_t kLogIntervalNs = 1000000000;
@@ -73,7 +97,10 @@ constexpr bool same_string(const char* a, const char* b) {
     return *a == *b && (*a == '\0' || same_string(a + 1, b + 1));
 }
 
-static_assert(same_string(kSymbolNames[0], kCreateInstance), "createInstance must be slot 0");
+static_assert(same_string(kSymbolNames[kSlotCreateInstance], kCreateInstance),
+              "createInstance must be slot 0");
+static_assert(same_string(kSymbolNames[kSlotGetCameraDefaultPara], kGetCameraDefaultPara),
+              "GetCameraDefaultPara must be slot 12");
 
 }
 
@@ -84,14 +111,17 @@ CAMCOLOR_HIDDEN void* camcolor_resolve(size_t index);
 
 namespace {
 
+using CamInfoFn = void (*)(void*, void*);
 using RefineFn = void (*)(void*, unsigned char, const void*, void*);
 using HsbcFn = void (*)(void*, const void*, void*);
 
 pthread_once_t g_load_once = PTHREAD_ONCE_INIT;
 void* g_real = nullptr;
 const void* g_real_vtable = nullptr;
+CamInfoFn g_real_cam_info = nullptr;
 RefineFn g_real_ccm = nullptr;
 RefineFn g_real_ggm = nullptr;
+RefineFn g_real_color = nullptr;
 HsbcFn g_real_hsbc = nullptr;
 
 pthread_once_t g_hooks_once = PTHREAD_ONCE_INIT;
@@ -99,6 +129,9 @@ bool g_hooks_ready = false;
 void* g_real_vptr = nullptr;
 void* g_hook_vptr = nullptr;
 alignas(16) void* g_hook_table[kVtableWords];
+
+pthread_mutex_t g_cam_info_lock = PTHREAD_MUTEX_INITIALIZER;
+camcolor::CamInfoTracker g_cam_info_tracker;
 
 pthread_mutex_t g_enable_lock = PTHREAD_MUTEX_INITIALIZER;
 const prop_info* g_enable_info = nullptr;
@@ -112,6 +145,7 @@ struct ConfigState {
     bool initialized;
     bool checked;
     bool have_signature;
+    int active_source;
     int last_errno;
     int64_t last_check_ns;
     dev_t dev;
@@ -127,6 +161,7 @@ char g_config_text[kMaxConfigBytes + 1];
 
 int64_t g_log_ccm = 0;
 int64_t g_log_ggm = 0;
+int64_t g_log_color = 0;
 int64_t g_log_hsbc = 0;
 int64_t g_log_vptr = 0;
 
@@ -160,8 +195,10 @@ void load_real() {
         }
     }
     g_real_vtable = dlsym(handle, kVtable);
+    g_real_cam_info = reinterpret_cast<CamInfoFn>(dlsym(handle, kRefineCamInfo));
     g_real_ccm = reinterpret_cast<RefineFn>(dlsym(handle, kRefineCcm));
     g_real_ggm = reinterpret_cast<RefineFn>(dlsym(handle, kRefineGgm));
+    g_real_color = reinterpret_cast<RefineFn>(dlsym(handle, kRefineColor));
     g_real_hsbc = reinterpret_cast<HsbcFn>(dlsym(handle, kUserSettingHsbc));
     g_real = handle;
     for (size_t i = 0; i < kSymbolCount; ++i) {
@@ -206,16 +243,16 @@ bool color_enabled() {
     return value;
 }
 
-void use_identity(const char* reason, const char* detail) {
-    __android_log_print(ANDROID_LOG_WARN, kTag, "%s %s: %s; colour layer is identity", kConfigPath,
+void use_identity(const char* path, const char* reason, const char* detail) {
+    __android_log_print(ANDROID_LOG_WARN, kTag, "%s %s: %s; colour layer is identity", path,
                         reason, detail);
     camcolor::config_default(&g_config.config);
 }
 
-void load_file_locked() {
-    const int fd = open(kConfigPath, O_RDONLY | O_CLOEXEC);
+void load_file_locked(const char* path) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        use_identity("open", strerror(errno));
+        use_identity(path, "open", strerror(errno));
         return;
     }
     size_t length = 0;
@@ -236,26 +273,30 @@ void load_file_locked() {
     }
     close(fd);
     if (failed) {
-        use_identity("read", strerror(errno));
+        use_identity(path, "read", strerror(errno));
         return;
     }
     if (length > kMaxConfigBytes) {
-        use_identity("size", "larger than 64 KiB");
+        use_identity(path, "size", "larger than 64 KiB");
         return;
     }
     char error[160];
     camcolor::Config parsed;
     if (!camcolor::config_parse(g_config_text, length, &parsed, error, sizeof(error))) {
-        use_identity("rejected", error);
+        use_identity(path, "rejected", error);
         return;
     }
     g_config.config = parsed;
     __android_log_print(ANDROID_LOG_INFO, kTag,
-                        "%s loaded: ccm mask %#x %s, ggm mask %#x %s, hsbc %s, log %d", kConfigPath,
-                        parsed.ccm.mask, camcolor::ccm_is_identity(parsed.ccm) ? "identity" : "active",
-                        parsed.ggm.mask, camcolor::ggm_is_identity(parsed.ggm) ? "identity" : "active",
+                        "%s loaded: ccm mask %#x %s (cct=%zu), ggm mask %#x %s, color %s, "
+                        "hsbc %s, nvram %d, log %d",
+                        path, parsed.ccm.mask,
+                        camcolor::ccm_is_identity(parsed.ccm) ? "identity" : "active",
+                        parsed.ccm.cct_count, parsed.ggm.mask,
+                        camcolor::ggm_is_identity(parsed.ggm) ? "identity" : "active",
+                        camcolor::color_is_identity(parsed.color) ? "identity" : "active",
                         camcolor::hsbc_is_identity(parsed.hsbc) ? "identity" : "active",
-                        parsed.log ? 1 : 0);
+                        parsed.nvram_patch ? 1 : 0, parsed.log ? 1 : 0);
 }
 
 void reload_locked() {
@@ -270,29 +311,42 @@ void reload_locked() {
     g_config.checked = true;
     g_config.last_check_ns = now;
     struct stat st;
-    if (stat(kConfigPath, &st) != 0) {
-        const int error = errno;
+    const char* path = nullptr;
+    int source = 0;
+    int error = 0;
+    if (stat(kOverrideConfigPath, &st) == 0) {
+        path = kOverrideConfigPath;
+        source = 1;
+    } else if (stat(kDefaultConfigPath, &st) == 0) {
+        path = kDefaultConfigPath;
+        source = 2;
+    } else {
+        error = errno;
+    }
+    if (path == nullptr) {
         if (g_config.have_signature || g_config.last_errno != error) {
-            __android_log_print(ANDROID_LOG_INFO, kTag, "%s: %s; colour layer is identity",
-                                kConfigPath, strerror(error));
+            __android_log_print(ANDROID_LOG_INFO, kTag, "%s / %s: %s; colour layer is identity",
+                                kOverrideConfigPath, kDefaultConfigPath, strerror(error));
         }
         g_config.have_signature = false;
+        g_config.active_source = 0;
         g_config.last_errno = error;
         camcolor::config_default(&g_config.config);
         return;
     }
     const int64_t mtime = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
-    if (g_config.have_signature && st.st_dev == g_config.dev && st.st_ino == g_config.ino &&
-        st.st_size == g_config.size && mtime == g_config.mtime_ns) {
+    if (g_config.have_signature && g_config.active_source == source && st.st_dev == g_config.dev &&
+        st.st_ino == g_config.ino && st.st_size == g_config.size && mtime == g_config.mtime_ns) {
         return;
     }
     g_config.have_signature = true;
+    g_config.active_source = source;
     g_config.last_errno = 0;
     g_config.dev = st.st_dev;
     g_config.ino = st.st_ino;
     g_config.size = st.st_size;
     g_config.mtime_ns = mtime;
-    load_file_locked();
+    load_file_locked(path);
 }
 
 void current_config(camcolor::Config* out) {
@@ -302,22 +356,45 @@ void current_config(camcolor::Config* out) {
     pthread_mutex_unlock(&g_config_lock);
 }
 
-uint32_t profile_of(const void* info) {
-    uint32_t profile;
-    memcpy(&profile, static_cast<const char*>(info) + kProfileOffset, sizeof(profile));
-    return profile;
+template <class T>
+T read_info_field(const void* info, size_t offset) {
+    T value{};
+    memcpy(&value, static_cast<const char*>(info) + offset, sizeof(value));
+    return value;
 }
 
-void log_ccm(unsigned index, uint32_t profile, const uint32_t* before, const uint32_t* after) {
+uint32_t profile_of(const void* info) {
+    return read_info_field<uint32_t>(info, kProfileOffset);
+}
+
+int32_t cct_of(const void* info) {
+    return read_info_field<int32_t>(info, kCctOffset);
+}
+
+uint32_t iso_of(const void* info) {
+    const uint32_t p2 = read_info_field<uint32_t>(info, kP2IsoOffset);
+    return p2 != 0 ? p2 : read_info_field<uint32_t>(info, kP1IsoOffset);
+}
+
+int32_t color_correction_mode_of(const void* info) {
+    return read_info_field<int32_t>(info, kColorCorrectionModeOffset);
+}
+
+uint8_t tonemap_mode_of(const void* info) {
+    return read_info_field<uint8_t>(info, kTonemapModeOffset);
+}
+
+void log_ccm(unsigned index, uint32_t profile, int32_t cct, uint32_t iso, const uint32_t* before,
+             const uint32_t* after) {
     int32_t a[9];
     int32_t b[9];
     camcolor::ccm_decode(before, a);
     camcolor::ccm_decode(after, b);
     __android_log_print(ANDROID_LOG_INFO, kTag,
-                        "ccm index %u profile %u: [%d %d %d|%d %d %d|%d %d %d] -> "
+                        "ccm index %u profile %u cct %d iso %u: [%d %d %d|%d %d %d|%d %d %d] -> "
                         "[%d %d %d|%d %d %d|%d %d %d]",
-                        index, profile, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], b[0], b[1],
-                        b[2], b[3], b[4], b[5], b[6], b[7], b[8]);
+                        index, profile, cct, iso, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                        a[8], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]);
 }
 
 void log_ggm(unsigned index, uint32_t profile, const uint32_t* before, const uint32_t* after) {
@@ -333,6 +410,14 @@ void log_ggm(unsigned index, uint32_t profile, const uint32_t* before, const uin
                         index, profile, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9]);
 }
 
+void log_color(unsigned index, uint32_t profile, uint32_t sat_before, uint32_t sat_after,
+               uint32_t con_before, uint32_t con_after) {
+    __android_log_print(ANDROID_LOG_INFO, kTag,
+                        "color index %u profile %u: sat %u->%u contrast %u->%u", index, profile,
+                        sat_before & 0x3ff, sat_after & 0x3ff, con_before & 0x3ff,
+                        con_after & 0x3ff);
+}
+
 void log_hsbc(const uint32_t* before, const uint32_t* after) {
     int32_t a[12];
     int32_t b[12];
@@ -345,6 +430,23 @@ void log_hsbc(const uint32_t* before, const uint32_t* after) {
                         b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]);
 }
 
+void hook_refine_cam_info(void* self, void* info) {
+    g_real_cam_info(self, info);
+    if (!color_enabled() || info == nullptr) {
+        return;
+    }
+    const int32_t mode = color_correction_mode_of(info);
+    const int32_t awb_lock = read_info_field<int32_t>(info, kAwbLockOffset);
+    pthread_mutex_lock(&g_cam_info_lock);
+    const bool clear_lock =
+            camcolor::caminfo_should_clear_awb_lock(&g_cam_info_tracker, self, mode, awb_lock);
+    pthread_mutex_unlock(&g_cam_info_lock);
+    if (clear_lock) {
+        const int32_t zero = 0;
+        memcpy(static_cast<char*>(info) + kAwbLockOffset, &zero, sizeof(zero));
+    }
+}
+
 void hook_refine_ccm(void* self, unsigned char index, const void* info, void* data) {
     if (!color_enabled()) {
         g_real_ccm(self, index, info, data);
@@ -353,6 +455,9 @@ void hook_refine_ccm(void* self, unsigned char index, const void* info, void* da
     uint32_t before[camcolor::kCcmWords];
     memcpy(before, data, sizeof(before));
     g_real_ccm(self, index, info, data);
+    if (info != nullptr && color_correction_mode_of(info) == 0) {
+        return;
+    }
     uint32_t regs[camcolor::kCcmWords];
     memcpy(regs, data, sizeof(regs));
     if (memcmp(before, regs, sizeof(regs)) != 0) {
@@ -363,10 +468,12 @@ void hook_refine_ccm(void* self, unsigned char index, const void* info, void* da
     if (index >= 32 || (config.ccm.mask & (1u << index)) == 0 || camcolor::ccm_is_identity(config.ccm)) {
         return;
     }
-    camcolor::ccm_apply(config.ccm, regs);
+    const int32_t cct = info != nullptr ? cct_of(info) : 0;
+    const uint32_t iso = info != nullptr ? iso_of(info) : 0;
+    camcolor::ccm_apply_frame(config.ccm, cct, iso, regs);
     memcpy(data, regs, sizeof(regs));
     if (config.log && should_log(&g_log_ccm)) {
-        log_ccm(index, profile_of(info), before, regs);
+        log_ccm(index, info != nullptr ? profile_of(info) : 0, cct, iso, before, regs);
     }
 }
 
@@ -378,6 +485,9 @@ void hook_refine_ggm(void* self, unsigned char index, const void* info, void* da
     uint32_t before[camcolor::kGgmWords];
     memcpy(before, data, sizeof(before));
     g_real_ggm(self, index, info, data);
+    if (info != nullptr && tonemap_mode_of(info) == 0) {
+        return;
+    }
     uint32_t regs[camcolor::kGgmWords];
     memcpy(regs, data, sizeof(regs));
     if (memcmp(before, regs, sizeof(regs)) != 0) {
@@ -391,7 +501,32 @@ void hook_refine_ggm(void* self, unsigned char index, const void* info, void* da
     camcolor::ggm_apply(config.ggm, regs);
     memcpy(data, regs, sizeof(regs));
     if (config.log && should_log(&g_log_ggm)) {
-        log_ggm(index, profile_of(info), before, regs);
+        log_ggm(index, info != nullptr ? profile_of(info) : 0, before, regs);
+    }
+}
+
+void hook_refine_color(void* self, unsigned char index, const void* info, void* data) {
+    g_real_color(self, index, info, data);
+    if (!color_enabled() || index != 0 || data == nullptr) {
+        return;
+    }
+    if (info != nullptr && color_correction_mode_of(info) == 0) {
+        return;
+    }
+    camcolor::Config config;
+    current_config(&config);
+    if (camcolor::color_is_identity(config.color)) {
+        return;
+    }
+    uint32_t regs[6];
+    memcpy(regs, data, sizeof(regs));
+    const uint32_t sat_before = regs[4];
+    const uint32_t con_before = regs[5];
+    camcolor::color_apply(config.color, regs);
+    memcpy(data, regs, sizeof(regs));
+    if (config.log && should_log(&g_log_color)) {
+        log_color(index, info != nullptr ? profile_of(info) : 0, sat_before, regs[4], con_before,
+                  regs[5]);
     }
 }
 
@@ -446,8 +581,10 @@ void prepare_hooks() {
         }
     }
     memcpy(g_hook_table, vtable, sizeof(g_hook_table));
+    g_hook_table[kAddressPoint + kSlotRefineCamInfo] = reinterpret_cast<void*>(hook_refine_cam_info);
     g_hook_table[kAddressPoint + kSlotRefineCcm] = reinterpret_cast<void*>(hook_refine_ccm);
     g_hook_table[kAddressPoint + kSlotRefineGgm] = reinterpret_cast<void*>(hook_refine_ggm);
+    g_hook_table[kAddressPoint + kSlotRefineColor] = reinterpret_cast<void*>(hook_refine_color);
     g_hook_table[kAddressPoint + kSlotUserSettingHsbc] = reinterpret_cast<void*>(hook_user_setting_hsbc);
     g_real_vptr = const_cast<void**>(vtable) + kAddressPoint;
     g_hook_vptr = g_hook_table + kAddressPoint;
@@ -509,6 +646,36 @@ extern "C" void* camcolor_resolve(size_t index) {
     return address;
 }
 
+CAMCOLOR_EXPORT unsigned int GetCameraDefaultPara(
+        unsigned int sensor_id, unsigned int module_id,
+        NVRAM_CAMERA_ISP_PARAM_STRUCT* isp, NVRAM_CAMERA_3A_STRUCT* a3,
+        NVRAM_CAMERA_SHADING_STRUCT* shading, AE_PLINETABLE_T* ae) {
+    using DefaultParaFn = unsigned int (*)(unsigned int, unsigned int,
+                                           NVRAM_CAMERA_ISP_PARAM_STRUCT*,
+                                           NVRAM_CAMERA_3A_STRUCT*,
+                                           NVRAM_CAMERA_SHADING_STRUCT*,
+                                           AE_PLINETABLE_T*);
+    const DefaultParaFn real_fn =
+            reinterpret_cast<DefaultParaFn>(camcolor_resolve(kSlotGetCameraDefaultPara));
+    const unsigned int result = real_fn(sensor_id, module_id, isp, a3, shading, ae);
+    if (result == 0 && sensor_id == kImx766SensorId && isp != nullptr && color_enabled()) {
+        camcolor::Config config;
+        current_config(&config);
+        if (config.nvram_patch) {
+            camcolor::NvramPatchStats stats;
+            camcolor::nvram_patch_isp(reinterpret_cast<uint8_t*>(isp), camcolor::kIspNvramSize,
+                                      &stats);
+            __android_log_print(
+                    ANDROID_LOG_INFO, kTag,
+                    "nvram patch sensor %#x: ynr=%d ee_cap=%d ee_pre=%d nr3d=%d dng=%d noise=%d",
+                    sensor_id, stats.ynr_capture ? 1 : 0, stats.ee_capture ? 1 : 0,
+                    stats.ee_preview ? 1 : 0, stats.nr3d ? 1 : 0, stats.dng_ccm ? 1 : 0,
+                    stats.noise_profile ? 1 : 0);
+        }
+    }
+    return result;
+}
+
 namespace NSIspTuning {
 
 class CAMCOLOR_EXPORT IspTuningCustom {
@@ -523,7 +690,7 @@ NSIspTuning::IspTuningCustom* NSIspTuning::IspTuningCustom::createInstance(unsig
                                                                           unsigned int sensor_id,
                                                                           int sensor_index) {
     using Create = IspTuningCustom* (*)(unsigned int, unsigned int, int);
-    const Create create = reinterpret_cast<Create>(camcolor_resolve(0));
+    const Create create = reinterpret_cast<Create>(camcolor_resolve(kSlotCreateInstance));
     IspTuningCustom* object = create(sensor_dev, sensor_id, sensor_index);
     if (object != nullptr) {
         session(object);

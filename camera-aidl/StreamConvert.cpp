@@ -3,8 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#define LOG_TAG "mindone.camera.aidl"
+
 #include "StreamConvert.h"
+#include "CameraPolicy.h"
 #include <aidl/android/hardware/camera/common/Status.h>
+#include <log/log.h>
 #include <algorithm>
 namespace mindone::camera {
 ndk::ScopedAStatus convertStreams(const ad::StreamConfiguration& source,
@@ -17,10 +21,13 @@ ndk::ScopedAStatus convertStreams(const ad::StreamConfiguration& source,
     target->streams.resize(source.streams.size());
     for (size_t i = 0; i < source.streams.size(); ++i) {
         const auto& s = source.streams[i];
+        const int64_t dynamicRange = static_cast<int64_t>(s.dynamicRangeProfile);
+        const int64_t useCase = static_cast<int64_t>(s.useCase);
         if (s.width <= 0 || s.height <= 0 || s.bufferSize < 0 || s.groupId < -1 ||
-            static_cast<int64_t>(s.dynamicRangeProfile) != 1 ||
-            static_cast<int64_t>(s.useCase) != 0 ||
-            (static_cast<uint64_t>(s.usage) >> 32) != 0) {
+            dynamicRange != 1 || !validStreamUseCase(useCase)) {
+            ALOGW("Rejecting stream %d (%dx%d fmt %d buf %d grp %d dr %lld useCase %lld)",
+                  s.id, s.width, s.height, static_cast<int32_t>(s.format), s.bufferSize,
+                  s.groupId, static_cast<long long>(dynamicRange), static_cast<long long>(useCase));
             return ndk::ScopedAStatus::fromServiceSpecificError(static_cast<int32_t>(
                     ::aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
         }
@@ -28,7 +35,8 @@ ndk::ScopedAStatus convertStreams(const ad::StreamConfiguration& source,
         t.v3_4 = {{s.id, static_cast<hd::V3_2::StreamType>(s.streamType),
                    static_cast<uint32_t>(s.width), static_cast<uint32_t>(s.height),
                    static_cast<::android::hardware::graphics::common::V1_0::PixelFormat>(s.format),
-                   static_cast<uint32_t>(s.usage), static_cast<int32_t>(s.dataSpace),
+                   static_cast<uint32_t>(static_cast<uint64_t>(s.usage) & 0xffffffffu),
+                   static_cast<int32_t>(s.dataSpace),
                    static_cast<hd::V3_2::StreamRotation>(s.rotation)},
                   s.physicalCameraId, static_cast<uint32_t>(s.bufferSize)};
         t.groupId = s.groupId;
@@ -48,6 +56,7 @@ ndk::ScopedAStatus convertStreams(const ad::StreamConfiguration& source,
     auto result = convertStreams(source, &full);
     if (!result.isOk()) return result;
     if (full.multiResolutionInputImage) {
+        ALOGW("Rejecting multi-resolution input configuration on HIDL 3.4 backend");
         return ndk::ScopedAStatus::fromServiceSpecificError(static_cast<int32_t>(
                 ::aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
     }
@@ -65,6 +74,9 @@ ndk::ScopedAStatus convertStreams(const ad::StreamConfiguration& source,
                              mode == PixelMode::ANDROID_SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
                 });
         if (s.groupId > 0 || !knownModes) {
+            ALOGW("Rejecting stream %d (%ux%u grp %d knownModes %d maxRes %d)",
+                  s.v3_4.v3_2.id, s.v3_4.v3_2.width, s.v3_4.v3_2.height, s.groupId,
+                  knownModes ? 1 : 0, maximumResolution ? 1 : 0);
             return ndk::ScopedAStatus::fromServiceSpecificError(static_cast<int32_t>(
                     ::aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
         }

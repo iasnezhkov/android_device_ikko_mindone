@@ -334,6 +334,213 @@ void test_ggm() {
     CHECK((mid[0] & 0x3ff) == 767);
 }
 
+void test_cct_and_iso_desat() {
+    const char text[] =
+            "nvram.patch = 1\n"
+            "ccm.mask = 0x08\n"
+            "ccm.cct.0 = 6500 1.62 -0.61 -0.01, -0.45 1.52 -0.07, 0.08 -0.58 1.50\n"
+            "ccm.cct.1 = 2856 1.38 -0.34 -0.04, -0.48 1.49 -0.01, 0.02 -0.92 1.90\n"
+            "ccm.cct.2 = 4000 1.54 -0.49 -0.05, -0.51 1.56 -0.05, 0.06 -0.72 1.66\n"
+            "ccm.iso_desat = 1600 6400 0.85\n"
+            "color.contrast = 1.1\n"
+            "color.saturation = 0.9\n";
+    camcolor::Config config;
+    char error[128] = {};
+    CHECK(camcolor::config_parse(text, strlen(text), &config, error, sizeof(error)));
+    CHECK(config.nvram_patch);
+    CHECK(!camcolor::ccm_is_identity(config.ccm));
+    CHECK(!camcolor::color_is_identity(config.color));
+    CHECK(config.ccm.cct_count == 3);
+    CHECK(config.ccm.cct_kelvin[0] == 2856.0 && config.ccm.cct_kelvin[1] == 4000.0 &&
+          config.ccm.cct_kelvin[2] == 6500.0);
+
+    uint32_t regs[camcolor::kCcmWords] = {};
+    int32_t decoded[9];
+    camcolor::ccm_apply_frame(config.ccm, 2856, 100, regs);
+    camcolor::ccm_decode(regs, decoded);
+    CHECK(abs(decoded[0] - 707) <= 1 && abs(decoded[8] - 973) <= 1);
+    for (int r = 0; r < 3; ++r) {
+        CHECK(abs((decoded[r * 3] + decoded[r * 3 + 1] + decoded[r * 3 + 2]) - 512) <= 2);
+    }
+
+    uint32_t mid[camcolor::kCcmWords] = {};
+    camcolor::ccm_apply_frame(config.ccm, 5000, 100, mid);
+    camcolor::ccm_decode(mid, decoded);
+    CHECK(decoded[0] > 788 && decoded[0] < 830);
+    for (int r = 0; r < 3; ++r) {
+        CHECK(abs((decoded[r * 3] + decoded[r * 3 + 1] + decoded[r * 3 + 2]) - 512) <= 2);
+    }
+
+    uint32_t high_iso[camcolor::kCcmWords] = {};
+    camcolor::ccm_apply_frame(config.ccm, 6500, 6400, high_iso);
+    int32_t low_dec[9];
+    uint32_t low_iso[camcolor::kCcmWords] = {};
+    camcolor::ccm_apply_frame(config.ccm, 6500, 100, low_iso);
+    camcolor::ccm_decode(low_iso, low_dec);
+    camcolor::ccm_decode(high_iso, decoded);
+    CHECK(decoded[0] < low_dec[0] && decoded[4] < low_dec[4] && decoded[8] < low_dec[8]);
+    for (int r = 0; r < 3; ++r) {
+        CHECK(abs((decoded[r * 3] + decoded[r * 3 + 1] + decoded[r * 3 + 2]) - 512) <= 2);
+    }
+
+    uint32_t cregs[6] = {0, 0, 0, 0, 0x04000086u, 0x000000a4u};
+    camcolor::color_apply(config.color, cregs);
+    CHECK((cregs[4] & 0xfffffc00u) == 0x04000000u);
+    CHECK((cregs[4] & 0x3ffu) == static_cast<uint32_t>(lround(134 * 0.9)));
+    CHECK((cregs[5] & 0x3ffu) == static_cast<uint32_t>(lround(164 * 1.1)));
+
+    const char bad_dup[] =
+            "ccm.cct.0 = 4000 1 0 0 0 1 0 0 0 1\n"
+            "ccm.cct.1 = 4000 1 0 0 0 1 0 0 0 1\n";
+    CHECK(!camcolor::config_parse(bad_dup, strlen(bad_dup), &config, error, sizeof(error)));
+
+    const char bad_desat[] = "ccm.iso_desat = 3200 1600 0.8\n";
+    CHECK(!camcolor::config_parse(bad_desat, strlen(bad_desat), &config, error, sizeof(error)));
+}
+
+void test_shipped_config() {
+    FILE* fp = fopen("camcolor/color.conf", "rb");
+    if (fp == nullptr) {
+        fp = fopen("device/ikko/mindone/camcolor/color.conf", "rb");
+    }
+    CHECK(fp != nullptr);
+    if (fp == nullptr) {
+        return;
+    }
+    char buf[8192];
+    const size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+    camcolor::Config config;
+    char error[160] = {};
+    CHECK(camcolor::config_parse(buf, n, &config, error, sizeof(error)));
+    CHECK(config.nvram_patch);
+    CHECK(config.ccm.mask == 0x08 && config.ccm.cct_count == 4);
+    CHECK(config.ccm.has_iso_desat);
+    CHECK(config.ggm.mask == 0x08 && config.ggm.curve_points >= 5);
+}
+
+void test_caminfo_awb_lock_fix() {
+    camcolor::CamInfoTracker tracker = {};
+    int inst0 = 0;
+    int inst1 = 0;
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst0, 1, 1));
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst0, 0, 1));
+    CHECK(camcolor::caminfo_should_clear_awb_lock(&tracker, &inst0, 1, 1));
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst0, 1, 1));
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst0, 0, 0));
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst0, 2, 0));
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst1, 0, 1));
+    CHECK(camcolor::caminfo_should_clear_awb_lock(&tracker, &inst1, 2, 1));
+}
+
+void test_nvram_patch_isp() {
+    uint8_t* buf = static_cast<uint8_t*>(calloc(1, camcolor::kIspNvramSize));
+    CHECK(buf != nullptr);
+    if (buf == nullptr) {
+        return;
+    }
+    auto put_u32 = [&](size_t off, uint32_t v) { memcpy(buf + off, &v, sizeof(v)); };
+    auto get_u32 = [&](size_t off) {
+        uint32_t v = 0;
+        memcpy(&v, buf + off, sizeof(v));
+        return v;
+    };
+    auto put_i32 = [&](size_t off, int32_t v) { memcpy(buf + off, &v, sizeof(v)); };
+    auto get_i32 = [&](size_t off) {
+        int32_t v = 0;
+        memcpy(&v, buf + off, sizeof(v));
+        return v;
+    };
+    auto put_f64 = [&](size_t off, double v) { memcpy(buf + off, &v, sizeof(v)); };
+    auto get_f64 = [&](size_t off) {
+        double v = 0.0;
+        memcpy(&v, buf + off, sizeof(v));
+        return v;
+    };
+
+    camcolor::NvramPatchStats stats;
+    camcolor::nvram_patch_isp(buf, camcolor::kIspNvramSize - 1, &stats);
+    CHECK(!stats.ynr_capture && !stats.ee_capture && !stats.ee_preview && !stats.nr3d &&
+          !stats.dng_ccm && !stats.noise_profile);
+
+    camcolor::nvram_patch_isp(buf, camcolor::kIspNvramSize, &stats);
+    CHECK(!stats.ynr_capture && !stats.ee_capture && !stats.ee_preview && !stats.nr3d &&
+          !stats.dng_ccm && !stats.noise_profile);
+
+    put_u32(0x28394 + 14 * 4, 0x23181109u);
+    put_u32(0x28394 + 2 * 208 + 14 * 4, 0x23181109u);
+    put_u32(0x28394 + 3 * 208 + 14 * 4, 0x100b0804u);
+
+    put_u32(0x109054 + 7 * 4, 0x00320000u);
+    put_u32(0x109054 + 14 * 4, 0x4b4b4b0cu);
+    put_u32(0x109054 + 4 * 136 + 7 * 4, 0x000b0000u);
+
+    put_u32(0x107f54 + 3 * 4, 0x1fe60e16u);
+    put_u32(0x107f54 + 7 * 4, 0x00dc0000u);
+
+    put_u32(0x13d574, 0x00100f10u);
+    put_u32(0x13d574 + 4, 0xc0000000u);
+    put_u32(0x13d574 + 8, 0x421083e0u);
+    put_u32(0x13d574 + 1 * 132, 0u);
+    put_u32(0x13d574 + 1 * 132 + 4, 0x80000000u);
+    put_u32(0x13d574 + 2 * 132, 0u);
+    put_u32(0x13d574 + 2 * 132 + 4, 0x80000000u);
+    put_u32(0x13d574 + 4 * 132, 0x00100f10u);
+    put_u32(0x13d574 + 4 * 132 + 4, 0xc0000000u);
+    put_u32(0x13d574 + 4 * 132 + 8, 0x42108720u);
+    for (size_t iso = 5; iso <= 7; ++iso) {
+        put_u32(0x13d574 + iso * 132, 0u);
+        put_u32(0x13d574 + iso * 132 + 4, 0x80000000u);
+    }
+
+    put_u32(0x2b7e44, 1u);
+    put_u32(0x2b7e48, 0x1ece034eu);
+    put_i32(0x2b7ea8, 1342);
+
+    put_u32(0x4d29ac, 3u);
+    put_f64(0x4d29b0 + 24, -2.336529e-4);
+
+    camcolor::nvram_patch_isp(buf, camcolor::kIspNvramSize, &stats);
+    CHECK(stats.ynr_capture && stats.ee_capture && stats.ee_preview && stats.nr3d &&
+          stats.dng_ccm && stats.noise_profile);
+
+    const uint32_t ynr0 = get_u32(0x28394 + 14 * 4) & 0xffu;
+    const uint32_t ynr1 = get_u32(0x28394 + 1 * 208 + 14 * 4) & 0xffu;
+    const uint32_t ynr2 = get_u32(0x28394 + 2 * 208 + 14 * 4) & 0xffu;
+    const uint32_t ynr3 = get_u32(0x28394 + 3 * 208 + 14 * 4) & 0xffu;
+    CHECK(ynr0 < ynr1 && ynr1 < ynr2 && ynr2 <= ynr3);
+
+    CHECK((get_u32(0x109054 + 14 * 4) & 0xffffff00u) == 0x4b4b4b00u);
+    CHECK((get_u32(0x109054 + 14 * 4) & 0xffu) == 16u);
+    CHECK((get_u32(0x107f54 + 3 * 4) & 0xffu) == 12u);
+
+    CHECK(get_u32(0x13d574 + 1 * 132 + 8) == 0x421083e0u);
+    CHECK(get_u32(0x13d574 + 2 * 132 + 8) == 0x421083e0u);
+    CHECK(get_u32(0x13d574 + 5 * 132 + 8) == 0x42108720u);
+    CHECK(get_u32(0x13d574 + 7 * 132 + 8) == 0x42108720u);
+
+    for (size_t i = 0; i < 4; ++i) {
+        uint32_t regs[6];
+        for (size_t w = 0; w < 6; ++w) {
+            regs[w] = get_u32(0x2b7e48 + (i * 6 + w) * 4);
+        }
+        int32_t coeff[9];
+        camcolor::ccm_decode(regs, coeff);
+        for (int r = 0; r < 3; ++r) {
+            CHECK(coeff[r * 3] + coeff[r * 3 + 1] + coeff[r * 3 + 2] == 512);
+        }
+        CHECK(get_i32(0x2b7ea8 + (i * 3 + 1) * 4) == 512);
+    }
+    for (size_t ch = 0; ch < 4; ++ch) {
+        CHECK(get_f64(0x4d29b0 + (ch * 4 + 0) * 8) > 0.0);
+        CHECK(get_f64(0x4d29b0 + (ch * 4 + 1) * 8) >= 0.0);
+        CHECK(get_f64(0x4d29b0 + (ch * 4 + 2) * 8) > 0.0);
+        CHECK(get_f64(0x4d29b0 + (ch * 4 + 3) * 8) >= 0.0);
+    }
+    free(buf);
+}
+
 }
 
 int main() {
@@ -343,6 +550,10 @@ int main() {
     test_ccm_gain();
     test_hsbc_against_vendor();
     test_ggm();
+    test_cct_and_iso_desat();
+    test_shipped_config();
+    test_caminfo_awb_lock_fix();
+    test_nvram_patch_isp();
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

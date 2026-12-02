@@ -218,6 +218,23 @@ static enum output_device output_device_from_mask(audio_devices_t device)
     return OUT_DEVICE_SPEAKER;
 }
 
+static enum output_device voice_output_device_from_mask(audio_devices_t device)
+{
+    if (device & (AUDIO_DEVICE_OUT_BLUETOOTH_SCO |
+                  AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET |
+                  AUDIO_DEVICE_OUT_BLUETOOTH_SCO_CARKIT))
+        return OUT_DEVICE_BT_SCO;
+    if (device & AUDIO_DEVICE_OUT_WIRED_HEADSET)
+        return OUT_DEVICE_WIRED_HEADSET;
+    if (device & AUDIO_DEVICE_OUT_WIRED_HEADPHONE)
+        return OUT_DEVICE_WIRED_HEADPHONE;
+    if (device & AUDIO_DEVICE_OUT_EARPIECE)
+        return OUT_DEVICE_EARPIECE;
+    if (device & AUDIO_DEVICE_OUT_SPEAKER)
+        return OUT_DEVICE_SPEAKER;
+    return OUT_DEVICE_NONE;
+}
+
 static const char *output_path_name(enum output_device d)
 {
     switch (d) {
@@ -1510,6 +1527,20 @@ static int voice_route_change_analog(struct mindone_audio_device *adev, enum out
     return 0;
 }
 
+static int voice_route_switch(struct mindone_audio_device *adev, enum output_device out)
+{
+    if (out == OUT_DEVICE_NONE)
+        return 0;
+    if (adev->in_call) {
+        if (adev->voice_out_device == out)
+            return 0;
+        if (out == OUT_DEVICE_BT_SCO || adev->voice_out_device == OUT_DEVICE_BT_SCO)
+            return voice_route_change_sco(adev, out);
+        return voice_route_change_analog(adev, out);
+    }
+    return voice_route_enable(adev, out);
+}
+
 static enum output_device voice_output_device(struct mindone_audio_device *adev)
 {
     if (adev->voice_pending_out_device != OUT_DEVICE_NONE)
@@ -1600,14 +1631,25 @@ static int out_set_route(struct mindone_stream_out *out, audio_devices_t new_mas
                 out->routed_device = new_dev;
         }
     }
-    if (!rc && !restart)
+    if (!rc && !restart) {
         out->device = new_mask;
+        if ((out->flags & AUDIO_OUTPUT_FLAG_PRIMARY) &&
+            adev->voice_patch_handle == AUDIO_PATCH_HANDLE_NONE &&
+            (adev->in_call || adev->mode == AUDIO_MODE_IN_CALL)) {
+            rc = voice_route_switch(adev, voice_output_device_from_mask(new_mask));
+        }
+    }
     pthread_mutex_unlock(&adev->lock);
     if (restart) {
         rc = do_out_standby(out);
         if (!rc) {
             pthread_mutex_lock(&adev->lock);
             out->device = new_mask;
+            if ((out->flags & AUDIO_OUTPUT_FLAG_PRIMARY) &&
+                adev->voice_patch_handle == AUDIO_PATCH_HANDLE_NONE &&
+                (adev->in_call || adev->mode == AUDIO_MODE_IN_CALL)) {
+                rc = voice_route_switch(adev, voice_output_device_from_mask(new_mask));
+            }
             pthread_mutex_unlock(&adev->lock);
         }
     }
@@ -2817,7 +2859,8 @@ static int create_audio_patch(struct mindone_audio_device *adev,
             pthread_mutex_unlock(&adev->lock);
             return -EINVAL;
         }
-        enum output_device d = output_device_from_mask(sinks[0].ext.device.type);
+        audio_devices_t sink_mask = sinks[0].ext.device.type;
+        enum output_device d = output_device_from_mask(sink_mask);
 
         if (sources[0].type == AUDIO_PORT_TYPE_DEVICE &&
             sources[0].ext.device.type == AUDIO_DEVICE_IN_VOICE_CALL) {
@@ -2827,16 +2870,7 @@ static int create_audio_patch(struct mindone_audio_device *adev,
             }
             if (adev->in_call || adev->mode == AUDIO_MODE_IN_CALL ||
                 adev->mode == AUDIO_MODE_RINGTONE) {
-                int rc = 0;
-
-                if (adev->in_call && adev->voice_out_device != d) {
-                    if (d == OUT_DEVICE_BT_SCO || adev->voice_out_device == OUT_DEVICE_BT_SCO)
-                        rc = voice_route_change_sco(adev, d);
-                    else
-                        rc = voice_route_change_analog(adev, d);
-                } else if (!adev->in_call) {
-                    rc = voice_route_enable(adev, d);
-                }
+                int rc = voice_route_switch(adev, d);
                 if (rc) {
                     pthread_mutex_unlock(&adev->lock);
                     return rc;
@@ -2872,6 +2906,7 @@ static int create_audio_patch(struct mindone_audio_device *adev,
                 return planning_rc;
             }
 #endif
+            bool primary_selected = false;
             for (struct mindone_stream_out *o = adev->outs; o; o = o->next) {
                 bool mine = false;
 
@@ -2881,6 +2916,8 @@ static int create_audio_patch(struct mindone_audio_device *adev,
                         mine = true;
                 if (!mine)
                     continue;
+                if (o->flags & AUDIO_OUTPUT_FLAG_PRIMARY)
+                    primary_selected = true;
                 if (!o->standby && o->routed_device != OUT_DEVICE_NONE) {
                     if ((d == OUT_DEVICE_BT_SCO) != (o->routed_device == OUT_DEVICE_BT_SCO)) {
                         o->reopen_pending = true;
@@ -2893,7 +2930,16 @@ static int create_audio_patch(struct mindone_audio_device *adev,
                         o->routed_device = d;
                     }
                 }
-                o->device = sinks[0].ext.device.type;
+                o->device = sink_mask;
+            }
+            if (primary_selected &&
+                adev->voice_patch_handle == AUDIO_PATCH_HANDLE_NONE &&
+                (adev->in_call || adev->mode == AUDIO_MODE_IN_CALL)) {
+                int rc = voice_route_switch(adev, voice_output_device_from_mask(sink_mask));
+                if (rc) {
+                    pthread_mutex_unlock(&adev->lock);
+                    return rc;
+                }
             }
         }
     } else if (sources[0].type == AUDIO_PORT_TYPE_DEVICE) {

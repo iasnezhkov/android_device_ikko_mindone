@@ -6,6 +6,7 @@
 #define LOG_TAG "mindone.camera.aidl"
 
 #include "CharacteristicsFixup.h"
+#include "CameraPolicy.h"
 #include "HighFps.h"
 #include "MetadataEdit.h"
 
@@ -41,8 +42,8 @@ constexpr int32_t kMaximumResolutionFormats[] = {
 
 constexpr int64_t kMinJpegBufferSize =
         256 * 1024 + sizeof(::aidl::android::hardware::camera::device::CameraBlob);
-constexpr size_t kExtraEntries = 16;
-constexpr size_t kExtraData = 4096;
+constexpr size_t kExtraEntries = 32;
+constexpr size_t kExtraData = 8192;
 
 struct MaximumResolutionTables {
     int32_t factor = 0;
@@ -328,6 +329,54 @@ bool fixOis(camera_metadata_t* metadata) {
                                 ANDROID_LENS_OPTICAL_STABILIZATION_MODE);
 }
 
+bool fixStreamUseCases(camera_metadata_t* metadata) {
+    const int64_t useCases[] = {
+            ANDROID_SCALER_AVAILABLE_STREAM_USE_CASES_DEFAULT,
+            ANDROID_SCALER_AVAILABLE_STREAM_USE_CASES_PREVIEW,
+            ANDROID_SCALER_AVAILABLE_STREAM_USE_CASES_STILL_CAPTURE,
+            ANDROID_SCALER_AVAILABLE_STREAM_USE_CASES_VIDEO_RECORD,
+            ANDROID_SCALER_AVAILABLE_STREAM_USE_CASES_PREVIEW_VIDEO_STILL,
+            ANDROID_SCALER_AVAILABLE_STREAM_USE_CASES_VIDEO_CALL,
+    };
+    return store(metadata, ANDROID_SCALER_AVAILABLE_STREAM_USE_CASES, useCases,
+                 std::size(useCases)) &&
+           appendValue<uint8_t>(metadata, ANDROID_REQUEST_AVAILABLE_CAPABILITIES,
+                                ANDROID_REQUEST_AVAILABLE_CAPABILITIES_STREAM_USE_CASE) &&
+           appendValue<int32_t>(metadata, ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS,
+                                ANDROID_SCALER_AVAILABLE_STREAM_USE_CASES);
+}
+
+bool storeRationalMatrix(camera_metadata_t* metadata, uint32_t tag,
+                         const std::array<int32_t, 9>& numerators, int32_t denominator) {
+    camera_metadata_rational_t matrix[9];
+    for (size_t i = 0; i < 9; ++i) {
+        matrix[i] = {numerators[i], denominator};
+    }
+    return store(metadata, tag, matrix, 9);
+}
+
+bool fixDngColor(camera_metadata_t* metadata) {
+    camera_metadata_ro_entry_t entry;
+    if (find_camera_metadata_ro_entry(metadata, ANDROID_SENSOR_COLOR_TRANSFORM1, &entry) != 0) {
+        return true;
+    }
+    const std::array<int32_t, 9> identity = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const uint8_t illuminant1 = ANDROID_SENSOR_REFERENCE_ILLUMINANT1_D65;
+    const uint8_t illuminant2 = ANDROID_SENSOR_REFERENCE_ILLUMINANT1_STANDARD_A;
+    return store(metadata, ANDROID_SENSOR_REFERENCE_ILLUMINANT1, &illuminant1, 1) &&
+           store(metadata, ANDROID_SENSOR_REFERENCE_ILLUMINANT2, &illuminant2, 1) &&
+           storeRationalMatrix(metadata, ANDROID_SENSOR_COLOR_TRANSFORM1, kDngColorMatrix1,
+                               kDngMatrixDenom) &&
+           storeRationalMatrix(metadata, ANDROID_SENSOR_COLOR_TRANSFORM2, kDngColorMatrix2,
+                               kDngMatrixDenom) &&
+           storeRationalMatrix(metadata, ANDROID_SENSOR_FORWARD_MATRIX1, kDngForwardMatrix1,
+                               kDngMatrixDenom) &&
+           storeRationalMatrix(metadata, ANDROID_SENSOR_FORWARD_MATRIX2, kDngForwardMatrix2,
+                               kDngMatrixDenom) &&
+           storeRationalMatrix(metadata, ANDROID_SENSOR_CALIBRATION_TRANSFORM1, identity, 1) &&
+           storeRationalMatrix(metadata, ANDROID_SENSOR_CALIBRATION_TRANSFORM2, identity, 1);
+}
+
 }
 
 bool fixCharacteristics(std::vector<uint8_t>* bytes, bool maximumResolution, bool ois) {
@@ -342,6 +391,7 @@ bool fixCharacteristics(std::vector<uint8_t>* bytes, bool maximumResolution, boo
                fixDurations(metadata, ANDROID_SCALER_AVAILABLE_STALL_DURATIONS, outputs,
                             &Duration::stall, false) &&
                store(metadata, ANDROID_SENSOR_READOUT_TIMESTAMP, &readout, 1) &&
+               fixDngColor(metadata) && fixStreamUseCases(metadata) &&
                (!addTables || addMaximumResolution(metadata, tables)) && fixKeyLists(metadata) &&
                (!highFpsEnabled() || fixHighFps(metadata)) && (!ois || fixOis(metadata));
     });

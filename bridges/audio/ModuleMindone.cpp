@@ -6,6 +6,7 @@
 #include "ModuleMindone.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <utility>
 
 #include <android-base/logging.h>
@@ -84,12 +85,17 @@ ndk::ScopedAStatus ModuleMindone::setAudioPatch(const AudioPatch& in_requested,
         const auto config = findConfig(id);
         return config != configs.end() && config->ext.getTag() == AudioPortExt::device;
     };
+    const auto isMix = [&](int32_t id) {
+        const auto config = findConfig(id);
+        return config != configs.end() && config->ext.getTag() == AudioPortExt::mix;
+    };
     const auto convert = [&](const std::vector<int32_t>& ids, bool isInput,
+                             AudioPortExt::Tag expectedTag,
                              std::vector<audio_port_config>* ports) {
         ports->clear();
         for (int32_t id : ids) {
             const auto config = findConfig(id);
-            if (config == configs.end() || config->ext.getTag() != AudioPortExt::device) {
+            if (config == configs.end() || config->ext.getTag() != expectedTag) {
                 return false;
             }
             audio_port_config port = {};
@@ -120,10 +126,18 @@ ndk::ScopedAStatus ModuleMindone::setAudioPatch(const AudioPatch& in_requested,
                         _aidl_return->sourcePortConfigIds.end(), isDevice) &&
             std::all_of(_aidl_return->sinkPortConfigIds.begin(),
                         _aidl_return->sinkPortConfigIds.end(), isDevice);
+    const bool mixToDevicePatch =
+            !devicePatch &&
+            !_aidl_return->sourcePortConfigIds.empty() &&
+            !_aidl_return->sinkPortConfigIds.empty() &&
+            std::all_of(_aidl_return->sourcePortConfigIds.begin(),
+                        _aidl_return->sourcePortConfigIds.end(), isMix) &&
+            std::all_of(_aidl_return->sinkPortConfigIds.begin(),
+                        _aidl_return->sinkPortConfigIds.end(), isDevice);
     std::vector<audio_port_config> sources;
     std::vector<audio_port_config> sinks;
-    if (devicePatch && (!convert(_aidl_return->sourcePortConfigIds, true, &sources) ||
-                        !convert(_aidl_return->sinkPortConfigIds, false, &sinks))) {
+    if (devicePatch && (!convert(_aidl_return->sourcePortConfigIds, true, AudioPortExt::device, &sources) ||
+                        !convert(_aidl_return->sinkPortConfigIds, false, AudioPortExt::device, &sinks))) {
         return rollback();
     }
     auto existing = mLegacyPatches.find(_aidl_return->id);
@@ -139,9 +153,24 @@ ndk::ScopedAStatus ModuleMindone::setAudioPatch(const AudioPatch& in_requested,
         } else {
             mLegacyPatches[_aidl_return->id] = handle;
         }
-    } else if (existing != mLegacyPatches.end()) {
-        if (mBackend->releaseAudioPatch(existing->second) != 0) return rollback();
-        mLegacyPatches.erase(existing);
+    } else {
+        if (existing != mLegacyPatches.end()) {
+            if (mBackend->releaseAudioPatch(existing->second) != 0) return rollback();
+            mLegacyPatches.erase(existing);
+        }
+        if (mixToDevicePatch &&
+            convert(_aidl_return->sourcePortConfigIds, false, AudioPortExt::mix, &sources) &&
+            convert(_aidl_return->sinkPortConfigIds, false, AudioPortExt::device, &sinks)) {
+            audio_port_config combinedSink = sinks[0];
+            for (size_t i = 1; i < sinks.size(); ++i) {
+                combinedSink.ext.device.type = static_cast<audio_devices_t>(
+                        combinedSink.ext.device.type | sinks[i].ext.device.type);
+            }
+            const std::vector<audio_port_config> singleSink = {combinedSink};
+            audio_patch_handle_t handle = AUDIO_PATCH_HANDLE_NONE;
+            const int rc = mBackend->createAudioPatch(sources, singleSink, &handle);
+            if (rc != 0 && rc != -EINVAL) return rollback();
+        }
     }
     return status;
 }
