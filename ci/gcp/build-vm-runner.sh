@@ -155,7 +155,31 @@ cat >.repo/local_manifests/mindone.xml <<EOF
 </manifest>
 EOF
 
-repo sync -c -j16 --force-sync --no-clone-bundle --no-tags </dev/null
+repo_sync_with_retry() {
+  local jobs="$1"
+  local attempt=1
+  local max_attempts=5
+  while true; do
+    if repo sync -c -j"$jobs" --force-sync --no-clone-bundle --no-tags </dev/null; then
+      return 0
+    fi
+    if [ "$attempt" -ge "$max_attempts" ]; then
+      echo "FATAL: repo sync failed after ${attempt} attempts" >&2
+      return 1
+    fi
+    local delay=$((attempt * 30))
+    if [ "$jobs" -gt 4 ]; then
+      jobs=$((jobs / 2))
+    else
+      jobs=2
+    fi
+    echo "WARN: repo sync attempt ${attempt}/${max_attempts} failed; retrying in ${delay}s with -j${jobs}" >&2
+    sleep "$delay"
+    attempt=$((attempt + 1))
+  done
+}
+
+repo_sync_with_retry 8
 
 if [ -n "$DEVICE_SHA" ] && [ "$(git -C device/ikko/mindone rev-parse HEAD)" != "$DEVICE_SHA" ]; then
   git -C device/ikko/mindone fetch --depth=1 mindone-gh "$DEVICE_SHA"
@@ -195,7 +219,7 @@ if [ "$BUILD_KERNEL" = "1" ]; then
   mkdir -p "$BUILD_ROOT/kleaf"
   cd "$BUILD_ROOT/kleaf"
   repo init -u "$KERNEL_MANIFEST_REPO" -b "$KERNEL_MANIFEST_BRANCH" --depth=1 </dev/null
-  repo sync -c -j"$(nproc)" --force-sync --no-clone-bundle --no-tags </dev/null
+  repo_sync_with_retry 8
   bash ./build_mindone.sh
   if [ -d "$BUILD_ROOT/kleaf/common/.git" ]; then
     RESOLVED_KERNEL_SHA="$(git -C "$BUILD_ROOT/kleaf/common" rev-parse HEAD)"
