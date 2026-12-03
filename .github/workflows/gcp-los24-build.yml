@@ -60,6 +60,11 @@ on:
         required: true
         default: "12"
         type: string
+      package_base_url:
+        description: Optional OTA package base URL override (e.g. https://dl.nonbiri.dev/releases/<tag>; empty uses GitHub Releases)
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: mindone-gcp-los24-build
@@ -88,6 +93,7 @@ jobs:
       SCRATCH_DISK: ${{ inputs.scratch_disk }}
       BUILD_KERNEL: ${{ inputs.build_kernel }}
       MAX_MONTHLY_RUNS: ${{ inputs.max_monthly_runs }}
+      PACKAGE_BASE_URL: ${{ inputs.package_base_url }}
       RUNNER_SCRIPT: ci/gcp/build-vm-runner.sh
 
     steps:
@@ -156,6 +162,11 @@ jobs:
               exit 1
               ;;
           esac
+          META="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},run_id=${GITHUB_RUN_ID},build_variant=${BUILD_VARIANT},device_sha=${GITHUB_SHA},build_kernel=${BUILD_KERNEL}"
+          if [ -n "$PACKAGE_BASE_URL" ]; then
+            echo "$PACKAGE_BASE_URL" | grep -Eq '^https://[A-Za-z0-9._~:/?#@!$*+;=()-]+$'
+            META="${META},package_base_url=${PACKAGE_BASE_URL}"
+          fi
           gcloud compute instances create "$VM_NAME" \
             --project="$GCP_PROJECT_ID" \
             --zone="$GCP_ZONE" \
@@ -167,7 +178,7 @@ jobs:
             --max-run-duration=4h \
             --service-account="$GCP_BUILDER_SA" \
             --scopes=https://www.googleapis.com/auth/cloud-platform \
-            --metadata="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},run_id=${GITHUB_RUN_ID},build_variant=${BUILD_VARIANT},device_sha=${GITHUB_SHA},build_kernel=${BUILD_KERNEL}" \
+            --metadata="$META" \
             --metadata-from-file="startup-script=${RUNNER_SCRIPT}" \
             "${EXTRA_FLAGS[@]}"
 

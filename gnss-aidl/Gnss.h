@@ -44,15 +44,15 @@ class Gnss final : public A::BnGnss {
         return makeExtension(mBackend, result, nullable);               \
     }
     GNSS_EXTENSION(getExtensionGnssConfiguration, A::IGnssConfiguration, false)
-    GNSS_EXTENSION(getExtensionGnssBatching, A::IGnssBatching, true)
-    GNSS_EXTENSION(getExtensionGnssGeofence, A::IGnssGeofence, true)
+    GNSS_EXTENSION(getExtensionGnssBatching, A::IGnssBatching, false)
+    GNSS_EXTENSION(getExtensionGnssGeofence, A::IGnssGeofence, false)
     GNSS_EXTENSION(getExtensionGnssDebug, A::IGnssDebug, false)
 #undef GNSS_EXTENSION
     ndk::ScopedAStatus getExtensionMeasurementCorrections(
             std::shared_ptr<MC::IMeasurementCorrectionsInterface>* result) override {
         if (!mCorrections->available()) {
             result->reset();
-            return ndk::ScopedAStatus::ok();
+            return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
         }
         *result = mCorrections;
         return ndk::ScopedAStatus::ok();
@@ -60,7 +60,7 @@ class Gnss final : public A::BnGnss {
     ndk::ScopedAStatus getExtensionPsds(std::shared_ptr<A::IGnssPsds>* result) override {
         if (!mPsds->available()) {
             result->reset();
-            return ndk::ScopedAStatus::ok();
+            return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
         }
         *result = mPsds;
         return ndk::ScopedAStatus::ok();
@@ -69,7 +69,7 @@ class Gnss final : public A::BnGnss {
             std::shared_ptr<A::IGnssNavigationMessageInterface>* result) override {
         if (!mNavigation->available()) {
             result->reset();
-            return ndk::ScopedAStatus::ok();
+            return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
         }
         *result = mNavigation;
         return ndk::ScopedAStatus::ok();
