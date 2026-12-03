@@ -73,7 +73,7 @@ void test_defaults() {
     CHECK(camcolor::ggm_is_identity(config.ggm));
     CHECK(camcolor::hsbc_is_identity(config.hsbc));
     CHECK(config.ccm.mask == 0x08);
-    CHECK(config.ggm.mask == 0x08);
+    CHECK(config.ggm.mask == 0x20);
     CHECK(!config.log);
     const char empty[] = "  \n\n   \n";
     char error[128];
@@ -416,8 +416,9 @@ void test_shipped_config() {
     CHECK(camcolor::config_parse(buf, n, &config, error, sizeof(error)));
     CHECK(config.nvram_patch);
     CHECK(config.ccm.mask == 0x08 && config.ccm.cct_count == 4);
+    CHECK(config.ccm.saturation > 1.0 && config.ccm.saturation <= 1.15);
     CHECK(config.ccm.has_iso_desat);
-    CHECK(config.ggm.mask == 0x08 && config.ggm.curve_points >= 5);
+    CHECK(config.ggm.mask == 0x20 && config.ggm.curve_points >= 5);
 }
 
 void test_caminfo_awb_lock_fix() {
@@ -606,6 +607,75 @@ void test_nvram_patch_ae_pline() {
     free(buf);
 }
 
+void test_nvram_patch_3a() {
+    uint8_t* buf = static_cast<uint8_t*>(calloc(1, camcolor::k3aNvramSize));
+    CHECK(buf != nullptr);
+    if (buf == nullptr) {
+        return;
+    }
+    auto put_gain = [&](size_t off, int32_t r, int32_t g, int32_t b) {
+        memcpy(buf + off, &r, sizeof(r));
+        memcpy(buf + off + 4, &g, sizeof(g));
+        memcpy(buf + off + 8, &b, sizeof(b));
+    };
+    auto get_i32 = [&](size_t off) {
+        int32_t v = 0;
+        memcpy(&v, buf + off, sizeof(v));
+        return v;
+    };
+
+    camcolor::Awb3aPatchStats stats;
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize - 1, &stats);
+    CHECK(stats.tables_patched == 0);
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+    CHECK(stats.tables_patched == 0);
+
+    for (size_t i = 0; i < 5; ++i) {
+        const size_t base = 0x17a8e8 + i * 0x3858;
+        put_gain(base + 0x054, 1369, 512, 1017);
+        put_gain(base + 0x140 + 0 * 12, 512, 512, 512);
+        put_gain(base + 0x140 + 1 * 12, 852, 512, 2096);
+        put_gain(base + 0x140 + 2 * 12, 946, 512, 1864);
+        put_gain(base + 0x140 + 3 * 12, 1183, 512, 1516);
+        put_gain(base + 0x140 + 4 * 12, 1282, 512, 1456);
+        put_gain(base + 0x140 + 5 * 12, 1212, 512, 1261);
+        put_gain(base + 0x140 + 6 * 12, 1369, 512, 1017);
+        put_gain(base + 0x140 + 7 * 12, 512, 512, 512);
+        put_gain(base + 0x1b4 + 0 * 12, 1369, 512, 1017);
+        put_gain(base + 0x1b4 + 1 * 12, 1210, 512, 1261);
+        put_gain(base + 0x1b4 + 2 * 12, 1137, 512, 1337);
+        put_gain(base + 0x1b4 + 3 * 12, 1204, 512, 955);
+        put_gain(base + 0x1b4 + 4 * 12, 1113, 512, 1160);
+        for (size_t k = 0; k < 16; ++k) {
+            put_gain(base + 0x1064 + k * 0x78, 1369, 512, 1017);
+        }
+    }
+
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+    CHECK(stats.tables_patched == 5);
+    for (size_t i = 0; i < 5; ++i) {
+        const size_t base = 0x17a8e8 + i * 0x3858;
+        CHECK(get_i32(base + 0x054) == 1291 && get_i32(base + 0x058) == 512 &&
+              get_i32(base + 0x05c) == 962);
+        CHECK(get_i32(base + 0x140) == 512 && get_i32(base + 0x148) == 512);
+        CHECK(get_i32(base + 0x140 + 1 * 12) == 803 &&
+              get_i32(base + 0x140 + 1 * 12 + 8) == 1983);
+        CHECK(get_i32(base + 0x140 + 5 * 12) == 1143 &&
+              get_i32(base + 0x140 + 5 * 12 + 8) == 1193);
+        CHECK(get_i32(base + 0x140 + 6 * 12) == 1291 &&
+              get_i32(base + 0x140 + 6 * 12 + 8) == 962);
+        CHECK(get_i32(base + 0x140 + 7 * 12) == 512 &&
+              get_i32(base + 0x140 + 7 * 12 + 8) == 512);
+        CHECK(get_i32(base + 0x1b4) == 1291 && get_i32(base + 0x1bc) == 962);
+        CHECK(get_i32(base + 0x1064 + 15 * 0x78) == 1291 &&
+              get_i32(base + 0x1064 + 15 * 0x78 + 8) == 962);
+    }
+
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+    CHECK(stats.tables_patched == 0);
+    free(buf);
+}
+
 }
 
 int main() {
@@ -619,6 +689,7 @@ int main() {
     test_shipped_config();
     test_caminfo_awb_lock_fix();
     test_nvram_patch_isp();
+    test_nvram_patch_3a();
     test_nvram_patch_ae_pline();
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);

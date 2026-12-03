@@ -16,6 +16,7 @@
 
 #include <v4l2_codec2/common/Common.h>
 #include <v4l2_codec2/common/H264.h>
+#include <v4l2_codec2/common/KeyFrameConfig.h>
 #include <v4l2_codec2/common/VideoTypes.h>
 
 using android::hardware::graphics::common::V1_0::BufferUsage;
@@ -405,11 +406,7 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
 }
 
 uint32_t EncodeInterface::getKeyFramePeriod() const {
-    if (mKeyFramePeriodUs->value < 0 || mKeyFramePeriodUs->value == INT64_MAX) {
-        return 0;
-    }
-    double period = mKeyFramePeriodUs->value / 1e6 * mFrameRate->value;
-    return static_cast<uint32_t>(std::max(std::min(std::round(period), double(UINT32_MAX)), 1.));
+    return computeKeyFramePeriod(mKeyFramePeriodUs->value, mFrameRate->value);
 }
 
 }

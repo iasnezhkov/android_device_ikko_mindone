@@ -1,43 +1,82 @@
-From 4964c9c261add6235f4307f5bc801d808c3bfba0 Mon Sep 17 00:00:00 2001
-From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
-Date: Thu, 3 Dec 2026 00:55:59 +0900
-Subject: [PATCH] mindone: add 50MP maximum-resolution photo capture to
- Aperture
+From a1c1923544c6545be5653c5dfafe0bed050a21fc Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Fri, 4 Dec 2026 04:31:29 +0900
+Subject: [PATCH] Aperture: add MindOne 50MP maximum-resolution photo capture
+ with persistent Camera2 session
 
-Detect Camera2 ULTRA_HIGH_RESOLUTION_SENSOR and SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION JPEG sizes (8192x6144 on IMX766), expose a 50MP toggle in Photo mode secondary top bar with an IslandView indicator, and capture full-resolution JPEGs via Camera2 SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION with QPD PDAF preview convergence, OIS, high-quality ISP modes, JPEG quality 97, and lossless EXIF front-camera mirroring.
 ---
- .../org/lineageos/aperture/CameraActivity.kt  |  82 +++-
- .../aperture/MindOneMaxResCapturer.kt         | 451 ++++++++++++++++++
- .../org/lineageos/aperture/models/Camera.kt   |  32 ++
- .../org/lineageos/aperture/models/Event.kt    |  11 +
- .../lineageos/aperture/models/IslandItem.kt   |   2 +
- .../repositories/PreferencesRepository.kt     |   5 +
- .../lineageos/aperture/ui/views/IslandView.kt |   2 +
- .../aperture/viewmodels/CameraViewModel.kt    | 120 ++++-
- app/src/main/res/layout/activity_camera.xml   |   7 +
- app/src/main/res/values/strings.xml           |   2 +
- 10 files changed, 711 insertions(+), 3 deletions(-)
+ .../org/lineageos/aperture/CameraActivity.kt  |  389 +++++-
+ .../aperture/MindOneMaxResCapturer.kt         | 1242 +++++++++++++++++
+ .../org/lineageos/aperture/models/Camera.kt   |   32 +
+ .../org/lineageos/aperture/models/Event.kt    |   11 +
+ .../lineageos/aperture/models/IslandItem.kt   |    2 +
+ .../repositories/PreferencesRepository.kt     |    5 +
+ .../lineageos/aperture/ui/views/GridView.kt   |   30 +-
+ .../lineageos/aperture/ui/views/IslandView.kt |    2 +
+ .../aperture/ui/views/PreviewBlurView.kt      |    7 +-
+ .../aperture/viewmodels/CameraViewModel.kt    |  187 ++-
+ app/src/main/res/layout/activity_camera.xml   |   32 +
+ app/src/main/res/values/strings.xml           |    2 +
+ 12 files changed, 1921 insertions(+), 20 deletions(-)
  create mode 100644 app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
 
 diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
-index feaed0e..e2cfa40 100644
+index feaed0e..150ec79 100644
 --- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
 +++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
-@@ -75,10 +75,13 @@ import coil3.request.fallback
+@@ -5,6 +5,8 @@
+ 
+ package org.lineageos.aperture
+ 
++import android.animation.Animator
++import android.animation.AnimatorListenerAdapter
+ import android.animation.ValueAnimator
+ import android.app.KeyguardManager
+ import android.content.ClipData
+@@ -13,7 +15,9 @@ import android.content.Intent
+ import android.content.pm.ActivityInfo
+ import android.graphics.BitmapFactory
+ import android.graphics.Color
++import android.graphics.Matrix
+ import android.graphics.Rect
++import android.graphics.SurfaceTexture
+ import android.graphics.drawable.AnimatedVectorDrawable
+ import android.graphics.drawable.ColorDrawable
+ import android.icu.text.DecimalFormat
+@@ -25,9 +29,12 @@ import android.os.Looper
+ import android.os.Message
+ import android.provider.MediaStore
+ import android.util.Log
++import android.util.Size
+ import android.view.GestureDetector
+ import android.view.KeyEvent
+ import android.view.MotionEvent
++import android.view.TextureView
++import android.view.View
+ import android.view.ViewGroup
+ import android.view.WindowManager
+ import android.widget.Button
+@@ -75,13 +82,19 @@ import coil3.request.fallback
  import coil3.size.Scale
  import coil3.video.VideoFrameDecoder
  import com.google.android.material.snackbar.Snackbar
 +import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.CompletableDeferred
  import kotlinx.coroutines.CoroutineScope
  import kotlinx.coroutines.Dispatchers
 +import kotlinx.coroutines.delay
  import kotlinx.coroutines.flow.collect
  import kotlinx.coroutines.flow.collectLatest
 +import kotlinx.coroutines.flow.combine
++import kotlinx.coroutines.flow.distinctUntilChanged
  import kotlinx.coroutines.guava.await
  import kotlinx.coroutines.launch
  import kotlinx.coroutines.withContext
-@@ -164,6 +167,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
++import kotlinx.coroutines.withTimeoutOrNull
+ import org.lineageos.aperture.ext.camera2CameraControl
+ import org.lineageos.aperture.ext.flashMode
+ import org.lineageos.aperture.ext.mapToRange
+@@ -164,6 +177,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
  
      // Views
      private val aspectRatioButton by lazy { findViewById<Button>(R.id.aspectRatioButton) }
@@ -45,7 +84,26 @@ index feaed0e..e2cfa40 100644
      private val cameraModeSelectorLayout by lazy { findViewById<CameraModeSelectorLayout>(R.id.cameraModeSelectorLayout) }
      private val capturePreviewLayout by lazy { findViewById<CapturePreviewLayout>(R.id.capturePreviewLayout) }
      private val countDownView by lazy { findViewById<CountDownView>(R.id.countDownView) }
-@@ -459,6 +463,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -195,9 +209,18 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+     private val videoRecordingStateButton by lazy { findViewById<ImageButton>(R.id.videoRecordingStateButton) }
+     private val videoDynamicRangeButton by lazy { findViewById<Button>(R.id.videoDynamicRangeButton) }
+     private val viewFinder by lazy { findViewById<PreviewView>(R.id.viewFinder) }
++    private val maxResViewFinder by lazy { findViewById<TextureView>(R.id.maxResViewFinder) }
++    private val shutterFlashView by lazy { findViewById<View>(R.id.shutterFlashView) }
+     private val viewFinderFocus by lazy { findViewById<ImageView>(R.id.viewFinderFocus) }
+     private val zoomLevel by lazy { findViewById<HorizontalSlider>(R.id.zoomLevel) }
+ 
++    private val maxResSession = MindOneMaxResCapturer.Session()
++    @Volatile
++    private var maxResSurfaceTexture: SurfaceTexture? = null
++    private var maxResSurfaceReady = CompletableDeferred<SurfaceTexture>()
++    private var maxResTapX = Float.NaN
++    private var maxResTapY = Float.NaN
++
+     // System services
+     private val keyguardManager by lazy { getSystemService(KeyguardManager::class.java) }
+ 
+@@ -459,6 +482,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
  
          // Set secondary top bar button callbacks
          aspectRatioButton.setOnClickListener { viewModel.cyclePhotoAspectRatio() }
@@ -53,7 +111,94 @@ index feaed0e..e2cfa40 100644
          videoQualityButton.setOnClickListener { viewModel.cycleVideoQuality() }
          videoFrameRateButton.setOnClickListener { viewModel.cycleVideoFrameRate() }
          videoDynamicRangeButton.setOnClickListener { viewModel.cycleVideoDynamicRange() }
-@@ -702,6 +707,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -498,12 +522,86 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+             secondaryTopBarLayout.slideDown()
+         }
+ 
++        maxResViewFinder.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
++            override fun onSurfaceTextureAvailable(
++                surface: SurfaceTexture,
++                width: Int,
++                height: Int,
++            ) {
++                maxResSurfaceTexture = surface
++                applyMaxResViewFinderTransform(width, height)
++                maxResSurfaceReady.complete(surface)
++            }
++
++            override fun onSurfaceTextureSizeChanged(
++                surface: SurfaceTexture,
++                width: Int,
++                height: Int,
++            ) {
++                applyMaxResViewFinderTransform(width, height)
++            }
++
++            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
++                if (maxResSurfaceTexture === surface) {
++                    maxResSurfaceTexture = null
++                }
++                if (maxResSurfaceReady.isCompleted) {
++                    maxResSurfaceReady = CompletableDeferred()
++                }
++                return true
++            }
++
++            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
++        }
++
++        maxResViewFinder.setOnTouchListener { _, event ->
++            if (event.actionMasked == MotionEvent.ACTION_UP) {
++                maxResTapX = event.x
++                maxResTapY = event.y
++            }
++            gestureDetector.onTouchEvent(event)
++        }
++        maxResViewFinder.setOnClickListener {
++            val tapX = maxResTapX
++            val tapY = maxResTapY
++            maxResTapX = Float.NaN
++            maxResTapY = Float.NaN
++            if (!tapX.isNaN() && !tapY.isNaN() && maxResSession.isActive) {
++                maxResSession.triggerTapToFocus(
++                    tapX,
++                    tapY,
++                    maxResViewFinder.width,
++                    maxResViewFinder.height,
++                )
++                viewFinderFocus.x = tapX - (viewFinderFocus.width / 2f)
++                viewFinderFocus.y = tapY - (viewFinderFocus.height / 2f)
++                viewFinderFocus.isVisible = true
++                handler.removeMessages(MSG_HIDE_FOCUS_RING)
++                ValueAnimator.ofInt(0.px, 8.px, 0.px).apply {
++                    duration = 350L
++                    addUpdateListener { anim ->
++                        viewFinderFocus.setPadding(anim.animatedValue as Int)
++                    }
++                }.start()
++                handler.sendMessageDelayed(
++                    handler.obtainMessage(MSG_HIDE_FOCUS_RING),
++                    700L,
++                )
++            }
++            viewModel.setExposureCompensationLevel(0.5f)
++            exposureLevel.isVisible = true
++            handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
++            handler.sendMessageDelayed(handler.obtainMessage(MSG_HIDE_EXPOSURE_SLIDER), 2000)
++            secondaryTopBarLayout.slideDown()
++        }
++
+         // Observe preview stream state
+         viewFinder.previewStreamState.observe(this) {
+             when (it) {
+                 PreviewView.StreamState.STREAMING -> {
+                     // Show grid
+                     gridView.alpha = 1f
++                    gridView.customSurfaceView = null
+                     gridView.previewView = viewFinder
+ 
+                     // Hide preview blur
+@@ -702,14 +800,31 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                      is Event.FlipCameraAnimation ->
                          (flipCameraButton.drawable as AnimatedVectorDrawable).start()
  
@@ -61,8 +206,37 @@ index feaed0e..e2cfa40 100644
 +
                      is Event.PhotoCaptureStatus -> when (event) {
                          is Event.PhotoCaptureStatus.CaptureStarted -> {
-                             viewFinder.foreground = ColorDrawable(Color.BLACK)
-@@ -729,6 +736,23 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+-                            viewFinder.foreground = ColorDrawable(Color.BLACK)
+-                            ValueAnimator.ofInt(0, 255, 0).apply {
+-                                addUpdateListener { anim ->
+-                                    viewFinder.foreground.alpha = anim.animatedValue as Int
+-                                }
+-                            }.start()
++                            if (maxResViewFinder.isVisible) {
++                                shutterFlashView.isVisible = true
++                                ValueAnimator.ofFloat(0f, 1f, 0f).apply {
++                                    addUpdateListener { anim ->
++                                        shutterFlashView.alpha = anim.animatedValue as Float
++                                    }
++                                    addListener(object : AnimatorListenerAdapter() {
++                                        override fun onAnimationEnd(animation: Animator) {
++                                            shutterFlashView.alpha = 0f
++                                            shutterFlashView.isVisible = false
++                                        }
++                                    })
++                                }.start()
++                            } else {
++                                viewFinder.foreground = ColorDrawable(Color.BLACK)
++                                ValueAnimator.ofInt(0, 255, 0).apply {
++                                    addUpdateListener { anim ->
++                                        viewFinder.foreground.alpha = anim.animatedValue as Int
++                                    }
++                                }.start()
++                            }
+                         }
+ 
+                         is Event.PhotoCaptureStatus.ImageSaved -> {
+@@ -729,6 +844,23 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                              }
                          }
  
@@ -86,7 +260,54 @@ index feaed0e..e2cfa40 100644
                          is Event.PhotoCaptureStatus.Error -> {
                              // Do nothing
                          }
-@@ -904,7 +928,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -738,8 +870,44 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         }
+ 
+         launch {
+-            viewModel.cameraConfiguration.collectLatest { cameraConfiguration ->
+-                bindCameraUseCases(cameraConfiguration)
++            try {
++                combine(
++                    viewModel.cameraConfiguration,
++                    viewModel.photoMaxResolution,
++                ) { cameraConfiguration, useMaxRes ->
++                    cameraConfiguration to useMaxRes
++                }.distinctUntilChanged { old, new ->
++                    val oldPhoto = old.first as? CameraConfiguration.Photo
++                    val newPhoto = new.first as? CameraConfiguration.Photo
++                    if (old.second && new.second && oldPhoto != null && newPhoto != null &&
++                        oldPhoto.camera.maxResolutionPhotoSize != null &&
++                        newPhoto.camera.maxResolutionPhotoSize != null
++                    ) {
++                        oldPhoto.camera.cameraId == newPhoto.camera.cameraId &&
++                            oldPhoto.camera.maxResolutionPhotoSize ==
++                            newPhoto.camera.maxResolutionPhotoSize
++                    } else {
++                        old == new
++                    }
++                }.collectLatest { (cameraConfiguration, useMaxRes) ->
++                    val photoConfig = cameraConfiguration as? CameraConfiguration.Photo
++                    val maxResSize = photoConfig?.camera?.maxResolutionPhotoSize
++                    if (useMaxRes && photoConfig != null && maxResSize != null) {
++                        bindMaxResSession(photoConfig, maxResSize)
++                    } else {
++                        if (maxResSession.isActive || maxResViewFinder.isVisible) {
++                            previewBlurView.freezeBitmap(maxResViewFinder.bitmap)
++                            previewBlurView.isVisible = true
++                            maxResSession.close()
++                            gridView.customSurfaceView = null
++                            maxResViewFinder.isVisible = false
++                        }
++                        bindCameraUseCases(cameraConfiguration)
++                    }
++                }
++            } finally {
++                maxResSession.close()
++                gridView.customSurfaceView = null
+             }
+         }
+ 
+@@ -904,7 +1072,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
              viewModel.cameraState.collectLatest { cameraState ->
                  // Update secondary bar buttons
                  timerButton.isEnabled = cameraState == CameraState.IDLE
@@ -97,7 +318,33 @@ index feaed0e..e2cfa40 100644
                  effectButton.isEnabled = cameraState == CameraState.IDLE
                  settingsButton.isEnabled = cameraState == CameraState.IDLE
  
-@@ -1248,6 +1274,27 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -1013,6 +1183,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                         FlashMode.SCREEN -> R.drawable.ic_flash_screen
+                     }
+                 )
++                if (maxResSession.isActive) {
++                    maxResSession.updatePreview(
++                        flashMode,
++                        viewModel.currentExposureCompensationIndex,
++                    )
++                }
+             }
+         }
+ 
+@@ -1189,6 +1365,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                         false -> EXPOSURE_LEVEL_FORMATTER.format(ev).toString()
+                     }
+                 }
++                if (maxResSession.isActive) {
++                    maxResSession.updatePreview(
++                        viewModel.flashMode.value,
++                        Int.mapToRange(range, level),
++                    )
++                }
+             }
+         }
+ 
+@@ -1248,6 +1430,27 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
              }
          }
  
@@ -125,13 +372,142 @@ index feaed0e..e2cfa40 100644
          launch {
              viewModel.videoQuality.collectLatest { videoQuality ->
                  // Update secondary bar buttons
-@@ -1499,6 +1546,39 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -1499,6 +1702,174 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
          }
      }
  
++    private fun applyMaxResViewFinderTransform(viewWidth: Int, viewHeight: Int) {
++        if (viewWidth <= 0 || viewHeight <= 0) return
++        val bufAspect = MindOneMaxResCapturer.PREVIEW_HEIGHT.toFloat() /
++            MindOneMaxResCapturer.PREVIEW_WIDTH.toFloat()
++        val viewAspect = viewWidth.toFloat() / viewHeight.toFloat()
++        val scaleX: Float
++        val scaleY: Float
++        if (viewAspect > bufAspect) {
++            scaleX = 1f
++            scaleY = viewAspect / bufAspect
++        } else {
++            scaleX = bufAspect / viewAspect
++            scaleY = 1f
++        }
++        val matrix = Matrix()
++        matrix.setScale(scaleX, scaleY, viewWidth / 2f, viewHeight / 2f)
++        maxResViewFinder.setTransform(matrix)
++    }
++
++    private suspend fun bindMaxResSession(
++        photoConfig: CameraConfiguration.Photo,
++        maxResSize: Size,
++    ) {
++        val wasMaxResActive = maxResSession.isActive || maxResViewFinder.isVisible
++        if (wasMaxResActive) {
++            previewBlurView.freezeBitmap(maxResViewFinder.bitmap)
++        } else {
++            previewBlurView.freeze()
++        }
++        previewBlurView.isVisible = true
++        gridView.alpha = 0f
++        zoomLevel.isVisible = false
++
++        if (maxResSession.isActive) {
++            maxResSession.close()
++        } else {
++            viewModel.cameraController.unbind()
++            delay(150L)
++        }
++
++        maxResViewFinder.isVisible = true
++        val surfaceTexture = maxResSurfaceTexture
++            ?: maxResViewFinder.surfaceTexture
++            ?: withTimeoutOrNull(3000L) { maxResSurfaceReady.await() }
++        if (surfaceTexture == null) {
++            maxResViewFinder.isVisible = false
++            bindCameraUseCases(photoConfig)
++            return
++        }
++        applyMaxResViewFinderTransform(maxResViewFinder.width, maxResViewFinder.height)
++
++        val evIndex = viewModel.currentExposureCompensationIndex
++        try {
++            maxResSession.open(
++                context = this@CameraActivity,
++                cameraId = photoConfig.camera.cameraId,
++                maxResSize = maxResSize,
++                surfaceTexture = surfaceTexture,
++                flashMode = viewModel.flashMode.value,
++                evIndex = evIndex,
++                onFirstFrame = {
++                    runOnUiThread {
++                        gridView.alpha = 1f
++                        gridView.previewView = null
++                        gridView.customSurfaceView = maxResViewFinder
++                        previewBlurView.isVisible = false
++                        if ((launchedViaVoiceIntent || assistantIntent?.cameraOpenOnly != null)
++                            && assistantIntent?.cameraOpenOnly != true
++                        ) {
++                            shutterButton.performClick()
++                        }
++                    }
++                },
++                onDisconnected = {
++                    lifecycleScope.launch {
++                        maxResSession.close()
++                        gridView.customSurfaceView = null
++                        maxResViewFinder.isVisible = false
++                        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
++                            viewModel.cameraState.value == CameraState.IDLE
++                        ) {
++                            viewModel.currentCameraConfiguration?.let { config ->
++                                bindCameraUseCases(config)
++                            }
++                        }
++                    }
++                },
++            )
++        } catch (e: CancellationException) {
++            throw e
++        } catch (t: Throwable) {
++            Log.e(LOG_TAG, "Failed to open persistent 50MP session", t)
++            maxResSession.close()
++            gridView.customSurfaceView = null
++            maxResViewFinder.isVisible = false
++            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
++                bindCameraUseCases(photoConfig)
++            }
++        }
++    }
++
 +    private fun captureMaxResPhoto(request: MindOneMaxResCapturer.Request) {
 +        lifecycleScope.launch {
-+            previewBlurView.freeze()
++            if (maxResSession.isActiveFor(request.cameraId)) {
++                try {
++                    val jpegBytes = maxResSession.captureBytes(
++                        request = request,
++                        onCaptureStarted = { viewModel.onMaxResCaptureStarted() },
++                    )
++                    viewModel.saveMaxResJpegAsync(request, jpegBytes)
++                } catch (e: CancellationException) {
++                    viewModel.onMaxResPhotoFailed(e)
++                    throw e
++                } catch (t: Throwable) {
++                    viewModel.onMaxResPhotoFailed(t)
++                    Toast.makeText(
++                        this@CameraActivity,
++                        R.string.error_other_recoverable_error,
++                        Toast.LENGTH_SHORT,
++                    ).show()
++                }
++                return@launch
++            }
++
++            if (maxResSession.isActive || maxResViewFinder.isVisible) {
++                previewBlurView.freezeBitmap(maxResViewFinder.bitmap)
++                maxResSession.close()
++                gridView.customSurfaceView = null
++                maxResViewFinder.isVisible = false
++            } else {
++                previewBlurView.freeze()
++            }
 +            previewBlurView.isVisible = true
 +            viewModel.cameraController.unbind()
 +            delay(100L)
@@ -155,7 +531,13 @@ index feaed0e..e2cfa40 100644
 +            } finally {
 +                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
 +                    viewModel.currentCameraConfiguration?.let { config ->
-+                        bindCameraUseCases(config)
++                        val photoCfg = config as? CameraConfiguration.Photo
++                        val maxSize = photoCfg?.camera?.maxResolutionPhotoSize
++                        if (viewModel.photoMaxResolution.value && photoCfg != null && maxSize != null) {
++                            bindMaxResSession(photoCfg, maxSize)
++                        } else {
++                            bindCameraUseCases(config)
++                        }
 +                    }
 +                }
 +            }
@@ -167,10 +549,10 @@ index feaed0e..e2cfa40 100644
       */
 diff --git a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
 new file mode 100644
-index 0000000..3141a8b
+index 0000000..563e921
 --- /dev/null
 +++ b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
-@@ -0,0 +1,451 @@
+@@ -0,0 +1,1242 @@
 +/*
 + * SPDX-FileCopyrightText: 2026 The LineageOS Project
 + * SPDX-License-Identifier: Apache-2.0
@@ -182,6 +564,8 @@ index 0000000..3141a8b
 +import android.content.ContentValues
 +import android.content.Context
 +import android.graphics.ImageFormat
++import android.graphics.Rect
++import android.graphics.SurfaceTexture
 +import android.hardware.camera2.CameraCaptureSession
 +import android.hardware.camera2.CameraCharacteristics
 +import android.hardware.camera2.CameraDevice
@@ -191,6 +575,7 @@ index 0000000..3141a8b
 +import android.hardware.camera2.CaptureRequest
 +import android.hardware.camera2.CaptureResult
 +import android.hardware.camera2.TotalCaptureResult
++import android.hardware.camera2.params.MeteringRectangle
 +import android.hardware.camera2.params.OutputConfiguration
 +import android.hardware.camera2.params.SessionConfiguration
 +import android.location.Location
@@ -203,25 +588,39 @@ index 0000000..3141a8b
 +import android.provider.MediaStore
 +import android.util.Log
 +import android.util.Size
++import android.view.Surface
 +import androidx.exifinterface.media.ExifInterface
 +import kotlinx.coroutines.CompletableDeferred
 +import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
 +import kotlinx.coroutines.withContext
 +import kotlinx.coroutines.withTimeout
++import kotlinx.coroutines.withTimeoutOrNull
 +import org.lineageos.aperture.models.FlashMode
 +import java.io.ByteArrayOutputStream
++import java.io.File
 +import java.text.SimpleDateFormat
 +import java.util.Locale
 +import java.util.concurrent.Executor
++import java.util.concurrent.atomic.AtomicBoolean
++import java.util.concurrent.atomic.AtomicInteger
++import java.util.concurrent.atomic.AtomicReference
++import kotlin.math.min
++import kotlin.math.roundToInt
 +
 +object MindOneMaxResCapturer {
 +    private const val LOG_TAG = "MindOneMaxResCapturer"
-+    private const val PREVIEW_WIDTH = 1280
-+    private const val PREVIEW_HEIGHT = 960
++    const val PREVIEW_WIDTH = 1280
++    const val PREVIEW_HEIGHT = 960
 +    private const val PREVIEW_CONVERGE_TIMEOUT_MS = 450L
 +    private const val PREVIEW_MIN_FRAMES = 3
++    private const val AF_SETTLE_TIMEOUT_MS = 250L
 +    private const val CAPTURE_TIMEOUT_MS = 8000L
-+    private const val JPEG_QUALITY: Byte = 97
++    private const val CLOSE_TIMEOUT_MS = 1500L
++    private const val TAP_FOCUS_RESET_MS = 4000L
++    private const val JPEG_QUALITY: Byte = 95
 +    private const val FILENAME_FORMAT = "yyyy-MM-dd-HH-mm-ss-SSS"
 +    private val STORAGE_DESTINATION = "${Environment.DIRECTORY_DCIM}/Camera"
 +
@@ -242,6 +641,616 @@ index 0000000..3141a8b
 +        val savedUri: Uri?,
 +        val photoOutputStream: ByteArrayOutputStream?,
 +    )
++
++    class Session {
++        private class ActiveSession(
++            val cameraId: String,
++            val device: CameraDevice,
++            val session: CameraCaptureSession,
++            val jpegReader: ImageReader,
++            val previewSurface: Surface,
++            val thread: HandlerThread,
++            val handler: Handler,
++            val closedDeferred: CompletableDeferred<Unit>,
++        )
++
++        private val sessionMutex = Mutex()
++        private val captureMutex = Mutex()
++
++        @Volatile
++        private var active: ActiveSession? = null
++        @Volatile
++        private var hasFlash = false
++        @Volatile
++        private var supportsOis = false
++        @Volatile
++        private var sensorOrientation = 90
++        @Volatile
++        private var isFront = false
++        @Volatile
++        private var activeArray: Rect? = null
++        @Volatile
++        private var maxAfRegions = 0
++        @Volatile
++        private var maxAeRegions = 0
++        @Volatile
++        private var currentFlashMode = FlashMode.OFF
++        @Volatile
++        private var currentEvIndex = 0
++        @Volatile
++        private var meteringRegion: MeteringRectangle? = null
++        @Volatile
++        private var isCapturing = false
++
++        private val lastAfState = AtomicInteger(CaptureResult.CONTROL_AF_STATE_INACTIVE)
++        private val pendingJpeg = AtomicReference<CompletableDeferred<ByteArray>?>(null)
++        private val afSettled = AtomicReference<CompletableDeferred<Unit>?>(null)
++        private val firstFrameDelivered = AtomicBoolean(false)
++        @Volatile
++        private var onFirstFrameCallback: (() -> Unit)? = null
++        private val resetFocusRunnable = Runnable {
++            meteringRegion = null
++            val snap = active ?: return@Runnable
++            if (!isCapturing) {
++                submitRepeating(snap)
++            }
++        }
++
++        private val repeatingCallback = object : CameraCaptureSession.CaptureCallback() {
++            override fun onCaptureCompleted(
++                session: CameraCaptureSession,
++                request: CaptureRequest,
++                result: TotalCaptureResult,
++            ) {
++                if (firstFrameDelivered.compareAndSet(false, true)) {
++                    onFirstFrameCallback?.invoke()
++                }
++                val afState = result.get(CaptureResult.CONTROL_AF_STATE)
++                    ?: CaptureResult.CONTROL_AF_STATE_INACTIVE
++                lastAfState.set(afState)
++                if (afState != CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN &&
++                    afState != CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
++                ) {
++                    afSettled.getAndSet(null)?.complete(Unit)
++                }
++            }
++        }
++
++        val isActive: Boolean
++            get() = active != null
++
++        fun isActiveFor(cameraId: String): Boolean = active?.cameraId == cameraId
++
++        @SuppressLint("MissingPermission")
++        suspend fun open(
++            context: Context,
++            cameraId: String,
++            maxResSize: Size,
++            surfaceTexture: SurfaceTexture,
++            flashMode: FlashMode,
++            evIndex: Int,
++            onFirstFrame: () -> Unit,
++            onDisconnected: () -> Unit,
++        ) = sessionMutex.withLock {
++            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
++                throw IllegalStateException("Maximum resolution capture requires Android 12+")
++            }
++            closeLocked()
++
++            val cameraManager = context.getSystemService(CameraManager::class.java)
++                ?: throw IllegalStateException("CameraManager unavailable")
++            val characteristics = cameraManager.getCameraCharacteristics(cameraId)
++            hasFlash = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
++            val availableOis = characteristics.get(
++                CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION
++            ) ?: IntArray(0)
++            supportsOis = availableOis.contains(
++                CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
++            )
++            sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
++            isFront = characteristics.get(CameraCharacteristics.LENS_FACING) ==
++                CameraCharacteristics.LENS_FACING_FRONT
++            activeArray = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
++            maxAfRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
++            maxAeRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
++            currentFlashMode = flashMode
++            currentEvIndex = evIndex
++            meteringRegion = null
++            lastAfState.set(CaptureResult.CONTROL_AF_STATE_INACTIVE)
++            firstFrameDelivered.set(false)
++            onFirstFrameCallback = onFirstFrame
++
++            val newThread = HandlerThread("ApertureMaxResSession").apply { start() }
++            val newHandler = Handler(newThread.looper)
++            val executor = Executor { command -> newHandler.post(command) }
++
++            val devClosed = CompletableDeferred<Unit>()
++            val deviceDeferred = CompletableDeferred<CameraDevice>()
++            val sessionDeferred = CompletableDeferred<CameraCaptureSession>()
++            val disconnectedNotified = AtomicBoolean(false)
++
++            val openedDeviceRef = AtomicReference<CameraDevice?>(null)
++            val openedSessionRef = AtomicReference<CameraCaptureSession?>(null)
++            var pSurface: Surface? = null
++            var jReader: ImageReader? = null
++
++            try {
++                cameraManager.openCamera(
++                    cameraId,
++                    executor,
++                    object : CameraDevice.StateCallback() {
++                        override fun onOpened(camera: CameraDevice) {
++                            openedDeviceRef.set(camera)
++                            if (!deviceDeferred.complete(camera)) {
++                                if (openedDeviceRef.compareAndSet(camera, null)) {
++                                    runCatching { camera.close() }
++                                }
++                            }
++                        }
++
++                        override fun onClosed(camera: CameraDevice) {
++                            devClosed.complete(Unit)
++                        }
++
++                        override fun onDisconnected(camera: CameraDevice) {
++                            deviceDeferred.completeExceptionally(
++                                IllegalStateException("Camera $cameraId disconnected")
++                            )
++                            val cur = active
++                            if (cur != null && cur.device === camera) {
++                                active = null
++                                pendingJpeg.getAndSet(null)?.completeExceptionally(
++                                    IllegalStateException("Camera $cameraId disconnected")
++                                )
++                                afSettled.getAndSet(null)?.cancel()
++                                runCatching { camera.close() }
++                                if (disconnectedNotified.compareAndSet(false, true)) {
++                                    onDisconnected()
++                                }
++                            } else {
++                                if (openedDeviceRef.compareAndSet(camera, null)) {
++                                    runCatching { camera.close() }
++                                } else {
++                                    runCatching { camera.close() }
++                                }
++                            }
++                        }
++
++                        override fun onError(camera: CameraDevice, error: Int) {
++                            deviceDeferred.completeExceptionally(
++                                IllegalStateException("Camera $cameraId error $error")
++                            )
++                            val cur = active
++                            if (cur != null && cur.device === camera) {
++                                active = null
++                                pendingJpeg.getAndSet(null)?.completeExceptionally(
++                                    IllegalStateException("Camera $cameraId error $error")
++                                )
++                                afSettled.getAndSet(null)?.cancel()
++                                runCatching { camera.close() }
++                                if (disconnectedNotified.compareAndSet(false, true)) {
++                                    onDisconnected()
++                                }
++                            } else {
++                                if (openedDeviceRef.compareAndSet(camera, null)) {
++                                    runCatching { camera.close() }
++                                } else {
++                                    runCatching { camera.close() }
++                                }
++                            }
++                        }
++                    },
++                )
++
++                val device = withTimeout(CAPTURE_TIMEOUT_MS) { deviceDeferred.await() }
++
++                surfaceTexture.setDefaultBufferSize(PREVIEW_WIDTH, PREVIEW_HEIGHT)
++                pSurface = Surface(surfaceTexture)
++
++                jReader = ImageReader.newInstance(
++                    maxResSize.width,
++                    maxResSize.height,
++                    ImageFormat.JPEG,
++                    2,
++                )
++                jReader.setOnImageAvailableListener({ reader ->
++                    val image = reader.acquireNextImage() ?: return@setOnImageAvailableListener
++                    try {
++                        val buffer = image.planes[0].buffer
++                        val bytes = ByteArray(buffer.remaining())
++                        buffer.get(bytes)
++                        pendingJpeg.getAndSet(null)?.complete(bytes)
++                    } catch (t: Throwable) {
++                        pendingJpeg.getAndSet(null)?.completeExceptionally(t)
++                    } finally {
++                        image.close()
++                    }
++                }, newHandler)
++
++                val previewConfig = OutputConfiguration(pSurface).apply {
++                    addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_DEFAULT)
++                }
++                val jpegConfig = OutputConfiguration(jReader.surface).apply {
++                    addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
++                }
++
++                val sessionConfig = SessionConfiguration(
++                    SessionConfiguration.SESSION_REGULAR,
++                    listOf(previewConfig, jpegConfig),
++                    executor,
++                    object : CameraCaptureSession.StateCallback() {
++                        override fun onConfigured(session: CameraCaptureSession) {
++                            openedSessionRef.set(session)
++                            if (!sessionDeferred.complete(session)) {
++                                if (openedSessionRef.compareAndSet(session, null)) {
++                                    runCatching { session.close() }
++                                }
++                            }
++                        }
++
++                        override fun onConfigureFailed(session: CameraCaptureSession) {
++                            sessionDeferred.completeExceptionally(
++                                IllegalStateException("Failed to configure 50MP session")
++                            )
++                        }
++                    },
++                )
++                device.createCaptureSession(sessionConfig)
++
++                val session = withTimeout(CAPTURE_TIMEOUT_MS) { sessionDeferred.await() }
++
++                val snap = ActiveSession(
++                    cameraId = cameraId,
++                    device = device,
++                    session = session,
++                    jpegReader = jReader,
++                    previewSurface = pSurface,
++                    thread = newThread,
++                    handler = newHandler,
++                    closedDeferred = devClosed,
++                )
++                active = snap
++                session.setRepeatingRequest(
++                    buildPreviewRequest(snap),
++                    repeatingCallback,
++                    newHandler,
++                )
++            } catch (t: Throwable) {
++                deviceDeferred.cancel()
++                sessionDeferred.cancel()
++                if (active != null) {
++                    closeLocked()
++                } else {
++                    onFirstFrameCallback = null
++                    firstFrameDelivered.set(false)
++                    meteringRegion = null
++                    val lateSession = openedSessionRef.getAndSet(null)
++                    val lateDevice = openedDeviceRef.getAndSet(null)
++                    closeResources(
++                        session = lateSession,
++                        device = lateDevice,
++                        jReader = jReader,
++                        pSurface = pSurface,
++                        devClosed = devClosed,
++                        t = newThread,
++                    )
++                }
++                throw t
++            }
++        }
++
++        fun updatePreview(flashMode: FlashMode, evIndex: Int) {
++            currentFlashMode = flashMode
++            currentEvIndex = evIndex
++            val snap = active ?: return
++            snap.handler.post {
++                if (!isCapturing && active === snap) {
++                    submitRepeating(snap)
++                }
++            }
++        }
++
++        fun triggerTapToFocus(
++            touchX: Float,
++            touchY: Float,
++            viewWidth: Int,
++            viewHeight: Int,
++        ) {
++            val rect = activeArray ?: return
++            val snap = active ?: return
++            if (viewWidth <= 0 || viewHeight <= 0) return
++            val bufAspect = PREVIEW_HEIGHT.toFloat() / PREVIEW_WIDTH.toFloat()
++            val viewAspect = viewWidth.toFloat() / viewHeight.toFloat()
++            var ux = touchX / viewWidth.toFloat()
++            var uy = touchY / viewHeight.toFloat()
++            if (viewAspect > bufAspect) {
++                val scaleY = viewAspect / bufAspect
++                uy = (uy - 0.5f) / scaleY + 0.5f
++            } else {
++                val scaleX = bufAspect / viewAspect
++                ux = (ux - 0.5f) / scaleX + 0.5f
++            }
++            ux = ux.coerceIn(0f, 1f)
++            uy = uy.coerceIn(0f, 1f)
++            if (isFront) {
++                ux = 1f - ux
++            }
++            val (sx, sy) = when (sensorOrientation) {
++                90 -> uy to (1f - ux)
++                180 -> (1f - ux) to (1f - uy)
++                270 -> (1f - uy) to ux
++                else -> ux to uy
++            }
++            val cx = rect.left + (sx * rect.width()).roundToInt()
++            val cy = rect.top + (sy * rect.height()).roundToInt()
++            val half = (min(rect.width(), rect.height()) * 0.08f).roundToInt().coerceAtLeast(32)
++            val left = (cx - half).coerceIn(rect.left, rect.right - 2)
++            val top = (cy - half).coerceIn(rect.top, rect.bottom - 2)
++            val right = (cx + half).coerceIn(left + 1, rect.right)
++            val bottom = (cy + half).coerceIn(top + 1, rect.bottom)
++            meteringRegion = MeteringRectangle(
++                left,
++                top,
++                right - left,
++                bottom - top,
++                MeteringRectangle.METERING_WEIGHT_MAX,
++            )
++
++            snap.handler.removeCallbacks(resetFocusRunnable)
++            snap.handler.post {
++                if (isCapturing || active !== snap) return@post
++                runCatching {
++                    val triggerReq = buildPreviewRequestBuilder(snap).apply {
++                        set(
++                            CaptureRequest.CONTROL_AF_TRIGGER,
++                            CaptureRequest.CONTROL_AF_TRIGGER_START,
++                        )
++                    }.build()
++                    snap.session.capture(triggerReq, repeatingCallback, snap.handler)
++                    snap.session.setRepeatingRequest(
++                        buildPreviewRequest(snap),
++                        repeatingCallback,
++                        snap.handler,
++                    )
++                }
++            }
++            snap.handler.postDelayed(resetFocusRunnable, TAP_FOCUS_RESET_MS)
++        }
++
++        suspend fun captureBytes(
++            request: Request,
++            onCaptureStarted: () -> Unit,
++        ): ByteArray = captureMutex.withLock {
++            withContext(Dispatchers.IO) {
++                val snap = active
++                if (snap == null || snap.cameraId != request.cameraId) {
++                    throw IllegalStateException("Persistent 50MP session not open for ${request.cameraId}")
++                }
++
++                currentFlashMode = request.flashMode
++                currentEvIndex = request.evIndex
++
++                val curAf = lastAfState.get()
++                if (curAf == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN ||
++                    curAf == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
++                ) {
++                    val settle = CompletableDeferred<Unit>()
++                    afSettled.set(settle)
++                    withTimeoutOrNull(AF_SETTLE_TIMEOUT_MS) { settle.await() }
++                    afSettled.compareAndSet(settle, null)
++                }
++
++                if (active !== snap) {
++                    throw IllegalStateException("Persistent 50MP session closed during AF settle")
++                }
++
++                val jpegDeferred = CompletableDeferred<ByteArray>()
++                pendingJpeg.getAndSet(jpegDeferred)?.cancel()
++                isCapturing = true
++
++                val jpegOrientation = if (request.isFront) {
++                    (request.sensorOrientation - request.deviceRotationDegrees + 360) % 360
++                } else {
++                    (request.sensorOrientation + request.deviceRotationDegrees) % 360
++                }
++
++                try {
++                    val stillRequest = snap.device.createCaptureRequest(
++                        CameraDevice.TEMPLATE_STILL_CAPTURE
++                    ).apply {
++                        addTarget(snap.jpegReader.surface)
++                        set(
++                            CaptureRequest.SENSOR_PIXEL_MODE,
++                            CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION,
++                        )
++                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
++                        set(
++                            CaptureRequest.CONTROL_AF_MODE,
++                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
++                        )
++                        set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, request.evIndex)
++                        applyFlash(this, request.flashMode, hasFlash)
++                        meteringRegion?.let { region ->
++                            if (maxAfRegions > 0) {
++                                set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
++                            }
++                            if (maxAeRegions > 0) {
++                                set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
++                            }
++                        }
++                        set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY)
++                        set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
++                        if (!request.inSingleCaptureMode && request.location != null) {
++                            set(CaptureRequest.JPEG_GPS_LOCATION, request.location)
++                        }
++                        if (supportsOis) {
++                            set(
++                                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
++                                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON,
++                            )
++                        }
++                        set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
++                        set(
++                            CaptureRequest.NOISE_REDUCTION_MODE,
++                            CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY,
++                        )
++                        set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
++                        set(
++                            CaptureRequest.HOT_PIXEL_MODE,
++                            CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY,
++                        )
++                    }.build()
++
++                    snap.session.stopRepeating()
++                    snap.session.capture(
++                        stillRequest,
++                        object : CameraCaptureSession.CaptureCallback() {
++                            override fun onCaptureStarted(
++                                session: CameraCaptureSession,
++                                req: CaptureRequest,
++                                timestamp: Long,
++                                frameNumber: Long,
++                            ) {
++                                onCaptureStarted()
++                            }
++
++                            override fun onCaptureFailed(
++                                session: CameraCaptureSession,
++                                req: CaptureRequest,
++                                failure: CaptureFailure,
++                            ) {
++                                pendingJpeg.getAndSet(null)?.completeExceptionally(
++                                    IllegalStateException(
++                                        "50MP capture failed: reason ${failure.reason}"
++                                    )
++                                )
++                            }
++                        },
++                        snap.handler,
++                    )
++
++                    val jpegBytes = withTimeout(CAPTURE_TIMEOUT_MS) { jpegDeferred.await() }
++                    Log.i(
++                        LOG_TAG,
++                        "Captured ${request.size.width}x${request.size.height} JPEG (${jpegBytes.size} bytes)",
++                    )
++                    jpegBytes
++                } finally {
++                    pendingJpeg.compareAndSet(jpegDeferred, null)
++                    isCapturing = false
++                    if (active === snap) {
++                        runCatching {
++                            snap.session.setRepeatingRequest(
++                                buildPreviewRequest(snap),
++                                repeatingCallback,
++                                snap.handler,
++                            )
++                        }
++                    }
++                }
++            }
++        }
++
++        suspend fun close() = withContext(NonCancellable) {
++            sessionMutex.withLock {
++                closeLocked()
++            }
++        }
++
++        private suspend fun closeLocked() = withContext(NonCancellable) {
++            val snap = active
++            active = null
++            onFirstFrameCallback = null
++            firstFrameDelivered.set(false)
++            meteringRegion = null
++            pendingJpeg.getAndSet(null)?.cancel()
++            afSettled.getAndSet(null)?.cancel()
++            snap?.handler?.removeCallbacks(resetFocusRunnable)
++
++            captureMutex.withLock {
++                isCapturing = false
++            }
++
++            if (snap != null) {
++                closeResources(
++                    session = snap.session,
++                    device = snap.device,
++                    jReader = snap.jpegReader,
++                    pSurface = snap.previewSurface,
++                    devClosed = snap.closedDeferred,
++                    t = snap.thread,
++                )
++            }
++        }
++
++        private suspend fun closeResources(
++            session: CameraCaptureSession?,
++            device: CameraDevice?,
++            jReader: ImageReader?,
++            pSurface: Surface?,
++            devClosed: CompletableDeferred<Unit>?,
++            t: HandlerThread?,
++        ) = withContext(Dispatchers.IO + NonCancellable) {
++            runCatching { session?.stopRepeating() }
++            runCatching { session?.close() }
++            if (device != null) {
++                runCatching { device.close() }
++                if (devClosed != null) {
++                    withTimeoutOrNull(CLOSE_TIMEOUT_MS) { devClosed.await() }
++                }
++            }
++            runCatching { jReader?.close() }
++            runCatching { pSurface?.release() }
++            if (t != null) {
++                t.quitSafely()
++                runCatching { t.join(500L) }
++            }
++        }
++
++        private fun submitRepeating(snap: ActiveSession) {
++            if (active !== snap) return
++            runCatching {
++                snap.session.setRepeatingRequest(
++                    buildPreviewRequest(snap),
++                    repeatingCallback,
++                    snap.handler,
++                )
++            }
++        }
++
++        private fun buildPreviewRequestBuilder(snap: ActiveSession): CaptureRequest.Builder =
++            snap.device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
++                addTarget(snap.previewSurface)
++                set(
++                    CaptureRequest.SENSOR_PIXEL_MODE,
++                    CameraMetadata.SENSOR_PIXEL_MODE_DEFAULT,
++                )
++                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
++                set(
++                    CaptureRequest.CONTROL_AF_MODE,
++                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
++                )
++                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentEvIndex)
++                applyFlash(this, currentFlashMode, hasFlash)
++                meteringRegion?.let { region ->
++                    if (maxAfRegions > 0) {
++                        set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
++                    }
++                    if (maxAeRegions > 0) {
++                        set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
++                    }
++                }
++                if (supportsOis) {
++                    set(
++                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
++                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON,
++                    )
++                }
++            }
++
++        private fun buildPreviewRequest(snap: ActiveSession): CaptureRequest =
++            buildPreviewRequestBuilder(snap).build()
++    }
 +
 +    @SuppressLint("MissingPermission")
 +    suspend fun capture(
@@ -268,33 +1277,43 @@ index 0000000..3141a8b
 +        val handler = Handler(thread.looper)
 +        val executor = Executor { command -> handler.post(command) }
 +
-+        var cameraDevice: CameraDevice? = null
-+        var captureSession: CameraCaptureSession? = null
++        val devClosed = CompletableDeferred<Unit>()
++        val deviceDeferred = CompletableDeferred<CameraDevice>()
++        val sessionDeferred = CompletableDeferred<CameraCaptureSession>()
++        val cameraDeviceRef = AtomicReference<CameraDevice?>(null)
++        val captureSessionRef = AtomicReference<CameraCaptureSession?>(null)
 +        var previewReader: ImageReader? = null
 +        var jpegReader: ImageReader? = null
 +
 +        try {
-+            val deviceDeferred = CompletableDeferred<CameraDevice>()
 +            cameraManager.openCamera(
 +                request.cameraId,
 +                executor,
 +                object : CameraDevice.StateCallback() {
 +                    override fun onOpened(camera: CameraDevice) {
-+                        cameraDevice = camera
++                        cameraDeviceRef.set(camera)
 +                        if (!deviceDeferred.complete(camera)) {
-+                            camera.close()
++                            if (cameraDeviceRef.compareAndSet(camera, null)) {
++                                runCatching { camera.close() }
++                            }
 +                        }
 +                    }
 +
++                    override fun onClosed(camera: CameraDevice) {
++                        devClosed.complete(Unit)
++                    }
++
 +                    override fun onDisconnected(camera: CameraDevice) {
-+                        camera.close()
++                        cameraDeviceRef.compareAndSet(camera, null)
++                        runCatching { camera.close() }
 +                        deviceDeferred.completeExceptionally(
 +                            IllegalStateException("Camera ${request.cameraId} disconnected")
 +                        )
 +                    }
 +
 +                    override fun onError(camera: CameraDevice, error: Int) {
-+                        camera.close()
++                        cameraDeviceRef.compareAndSet(camera, null)
++                        runCatching { camera.close() }
 +                        deviceDeferred.completeExceptionally(
 +                            IllegalStateException("Camera ${request.cameraId} open error $error")
 +                        )
@@ -342,16 +1361,17 @@ index 0000000..3141a8b
 +                addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
 +            }
 +
-+            val sessionDeferred = CompletableDeferred<CameraCaptureSession>()
 +            val sessionConfig = SessionConfiguration(
 +                SessionConfiguration.SESSION_REGULAR,
 +                listOf(previewConfig, jpegConfig),
 +                executor,
 +                object : CameraCaptureSession.StateCallback() {
 +                    override fun onConfigured(session: CameraCaptureSession) {
-+                        captureSession = session
++                        captureSessionRef.set(session)
 +                        if (!sessionDeferred.complete(session)) {
-+                            session.close()
++                            if (captureSessionRef.compareAndSet(session, null)) {
++                                runCatching { session.close() }
++                            }
 +                        }
 +                    }
 +
@@ -494,22 +1514,35 @@ index 0000000..3141a8b
 +                "Captured ${request.size.width}x${request.size.height} JPEG (${jpegBytes.size} bytes)",
 +            )
 +
-+            runCatching { captureSession?.close() }
-+            captureSession = null
-+            runCatching { cameraDevice?.close() }
-+            cameraDevice = null
-+            runCatching { previewReader?.close() }
-+            previewReader = null
-+            runCatching { jpegReader?.close() }
-+            jpegReader = null
++            withContext(Dispatchers.IO + NonCancellable) {
++                runCatching { captureSessionRef.getAndSet(null)?.close() }
++                val devToClose = cameraDeviceRef.getAndSet(null)
++                if (devToClose != null) {
++                    runCatching { devToClose.close() }
++                    withTimeoutOrNull(CLOSE_TIMEOUT_MS) { devClosed.await() }
++                }
++                runCatching { previewReader?.close() }
++                previewReader = null
++                runCatching { jpegReader?.close() }
++                jpegReader = null
++            }
 +
 +            saveJpeg(context, request, jpegBytes)
 +        } finally {
-+            runCatching { captureSession?.close() }
-+            runCatching { cameraDevice?.close() }
-+            runCatching { previewReader?.close() }
-+            runCatching { jpegReader?.close() }
-+            thread.quitSafely()
++            deviceDeferred.cancel()
++            sessionDeferred.cancel()
++            withContext(Dispatchers.IO + NonCancellable) {
++                runCatching { captureSessionRef.getAndSet(null)?.close() }
++                val devToClose = cameraDeviceRef.getAndSet(null)
++                if (devToClose != null) {
++                    runCatching { devToClose.close() }
++                    withTimeoutOrNull(CLOSE_TIMEOUT_MS) { devClosed.await() }
++                }
++                runCatching { previewReader?.close() }
++                runCatching { jpegReader?.close() }
++                thread.quitSafely()
++                runCatching { thread.join(500L) }
++            }
 +        }
 +    }
 +
@@ -553,14 +1586,163 @@ index 0000000..3141a8b
 +        }
 +    }
 +
-+    private fun saveJpeg(
++    private fun mirrorOrientation(orientation: Int): Int = when (orientation) {
++        ExifInterface.ORIENTATION_ROTATE_90 -> ExifInterface.ORIENTATION_TRANSPOSE
++        ExifInterface.ORIENTATION_ROTATE_180 -> ExifInterface.ORIENTATION_FLIP_VERTICAL
++        ExifInterface.ORIENTATION_ROTATE_270 -> ExifInterface.ORIENTATION_TRANSVERSE
++        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> ExifInterface.ORIENTATION_NORMAL
++        ExifInterface.ORIENTATION_FLIP_VERTICAL -> ExifInterface.ORIENTATION_ROTATE_180
++        ExifInterface.ORIENTATION_TRANSPOSE -> ExifInterface.ORIENTATION_ROTATE_90
++        ExifInterface.ORIENTATION_TRANSVERSE -> ExifInterface.ORIENTATION_ROTATE_270
++        else -> ExifInterface.ORIENTATION_FLIP_HORIZONTAL
++    }
++
++    private fun readU16(bytes: ByteArray, offset: Int, littleEndian: Boolean): Int {
++        val b0 = bytes[offset].toInt() and 0xFF
++        val b1 = bytes[offset + 1].toInt() and 0xFF
++        return if (littleEndian) b0 or (b1 shl 8) else (b0 shl 8) or b1
++    }
++
++    private fun writeU16(bytes: ByteArray, offset: Int, value: Int, littleEndian: Boolean) {
++        if (littleEndian) {
++            bytes[offset] = (value and 0xFF).toByte()
++            bytes[offset + 1] = ((value ushr 8) and 0xFF).toByte()
++        } else {
++            bytes[offset] = ((value ushr 8) and 0xFF).toByte()
++            bytes[offset + 1] = (value and 0xFF).toByte()
++        }
++    }
++
++    private fun readU32(bytes: ByteArray, offset: Int, littleEndian: Boolean): Long {
++        val b0 = (bytes[offset].toInt() and 0xFF).toLong()
++        val b1 = (bytes[offset + 1].toInt() and 0xFF).toLong()
++        val b2 = (bytes[offset + 2].toInt() and 0xFF).toLong()
++        val b3 = (bytes[offset + 3].toInt() and 0xFF).toLong()
++        return if (littleEndian) {
++            b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
++        } else {
++            (b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3
++        }
++    }
++
++    private fun patchIfdOrientation(
++        bytes: ByteArray,
++        tiffEnd: Int,
++        ifdAbs: Int,
++        littleEndian: Boolean,
++    ): Boolean {
++        if (ifdAbs < 0 || ifdAbs + 2 > tiffEnd) return false
++        val count = readU16(bytes, ifdAbs, littleEndian)
++        val entriesEnd = ifdAbs + 2 + count * 12
++        if (entriesEnd > tiffEnd) return false
++        for (i in 0 until count) {
++            val entry = ifdAbs + 2 + i * 12
++            val tag = readU16(bytes, entry, littleEndian)
++            if (tag == 0x0112) {
++                val type = readU16(bytes, entry + 2, littleEndian)
++                val valCount = readU32(bytes, entry + 4, littleEndian)
++                if (type != 3 || valCount != 1L) return false
++                val cur = readU16(bytes, entry + 8, littleEndian)
++                writeU16(bytes, entry + 8, mirrorOrientation(cur), littleEndian)
++                return true
++            }
++        }
++        return false
++    }
++
++    fun patchExifOrientationInPlace(bytes: ByteArray): Boolean {
++        if (bytes.size < 16) return false
++        if ((bytes[0].toInt() and 0xFF) != 0xFF || (bytes[1].toInt() and 0xFF) != 0xD8) {
++            return false
++        }
++        var pos = 2
++        while (pos + 4 <= bytes.size) {
++            if ((bytes[pos].toInt() and 0xFF) != 0xFF) return false
++            while (pos < bytes.size && (bytes[pos].toInt() and 0xFF) == 0xFF) {
++                pos++
++            }
++            if (pos >= bytes.size) return false
++            val marker = bytes[pos].toInt() and 0xFF
++            pos++
++            if (marker == 0xDA || marker == 0xD9) return false
++            if (marker == 0x01 || marker in 0xD0..0xD7) continue
++            if (pos + 2 > bytes.size) return false
++            val segLen = readU16(bytes, pos, littleEndian = false)
++            if (segLen < 2 || pos + segLen > bytes.size) return false
++            val segStart = pos + 2
++            val segEnd = pos + segLen
++            if (marker == 0xE1 && segStart + 14 <= segEnd &&
++                bytes[segStart] == 'E'.code.toByte() &&
++                bytes[segStart + 1] == 'x'.code.toByte() &&
++                bytes[segStart + 2] == 'i'.code.toByte() &&
++                bytes[segStart + 3] == 'f'.code.toByte() &&
++                bytes[segStart + 4] == 0.toByte() &&
++                bytes[segStart + 5] == 0.toByte()
++            ) {
++                val tiffStart = segStart + 6
++                val littleEndian = when {
++                    bytes[tiffStart] == 'I'.code.toByte() &&
++                        bytes[tiffStart + 1] == 'I'.code.toByte() -> true
++                    bytes[tiffStart] == 'M'.code.toByte() &&
++                        bytes[tiffStart + 1] == 'M'.code.toByte() -> false
++                    else -> return false
++                }
++                if (readU16(bytes, tiffStart + 2, littleEndian) != 42) return false
++                val ifd0Rel = readU32(bytes, tiffStart + 4, littleEndian)
++                if (ifd0Rel < 8L || ifd0Rel > (segEnd - tiffStart).toLong()) return false
++                val ifd0Abs = tiffStart + ifd0Rel.toInt()
++                val patched = patchIfdOrientation(bytes, segEnd, ifd0Abs, littleEndian)
++                if (!patched) return false
++                val ifd0Count = readU16(bytes, ifd0Abs, littleEndian)
++                val nextPtrPos = ifd0Abs + 2 + ifd0Count * 12
++                if (nextPtrPos + 4 <= segEnd) {
++                    val ifd1Rel = readU32(bytes, nextPtrPos, littleEndian)
++                    if (ifd1Rel >= 8L && ifd1Rel <= (segEnd - tiffStart).toLong()) {
++                        patchIfdOrientation(bytes, segEnd, tiffStart + ifd1Rel.toInt(), littleEndian)
++                    }
++                }
++                return true
++            }
++            pos = segEnd
++        }
++        return false
++    }
++
++    private fun mirrorViaExifFallback(context: Context, jpegBytes: ByteArray): ByteArray {
++        val tempFile = File.createTempFile("maxres_mirror_", ".jpg", context.cacheDir)
++        return try {
++            tempFile.writeBytes(jpegBytes)
++            val exif = ExifInterface(tempFile)
++            val flipped = mirrorOrientation(
++                exif.getAttributeInt(
++                    ExifInterface.TAG_ORIENTATION,
++                    ExifInterface.ORIENTATION_NORMAL,
++                )
++            )
++            exif.setAttribute(ExifInterface.TAG_ORIENTATION, flipped.toString())
++            exif.saveAttributes()
++            tempFile.readBytes()
++        } finally {
++            tempFile.delete()
++        }
++    }
++
++    fun saveJpeg(
 +        context: Context,
 +        request: Request,
 +        jpegBytes: ByteArray,
 +    ): Result {
++        val needsMirror = request.isFront && request.mirrorFront
++        val patchedInPlace = needsMirror && patchExifOrientationInPlace(jpegBytes)
++
 +        if (request.inSingleCaptureMode) {
-+            val stream = ByteArrayOutputStream(jpegBytes.size)
-+            stream.write(jpegBytes)
++            val outBytes = if (needsMirror && !patchedInPlace) {
++                runCatching { mirrorViaExifFallback(context, jpegBytes) }.getOrDefault(jpegBytes)
++            } else {
++                jpegBytes
++            }
++            val stream = ByteArrayOutputStream(outBytes.size)
++            stream.write(outBytes)
 +            return Result(savedUri = null, photoOutputStream = stream)
 +        }
 +
@@ -585,24 +1767,15 @@ index 0000000..3141a8b
 +                out.write(jpegBytes)
 +            } ?: throw IllegalStateException("Failed to open MediaStore output stream")
 +
-+            if (request.isFront && request.mirrorFront) {
++            if (needsMirror && !patchedInPlace) {
 +                resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
 +                    val exif = ExifInterface(pfd.fileDescriptor)
-+                    val flipped = when (
++                    val flipped = mirrorOrientation(
 +                        exif.getAttributeInt(
 +                            ExifInterface.TAG_ORIENTATION,
 +                            ExifInterface.ORIENTATION_NORMAL,
 +                        )
-+                    ) {
-+                        ExifInterface.ORIENTATION_ROTATE_90 -> ExifInterface.ORIENTATION_TRANSVERSE
-+                        ExifInterface.ORIENTATION_ROTATE_180 -> ExifInterface.ORIENTATION_FLIP_VERTICAL
-+                        ExifInterface.ORIENTATION_ROTATE_270 -> ExifInterface.ORIENTATION_TRANSPOSE
-+                        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> ExifInterface.ORIENTATION_NORMAL
-+                        ExifInterface.ORIENTATION_FLIP_VERTICAL -> ExifInterface.ORIENTATION_ROTATE_180
-+                        ExifInterface.ORIENTATION_TRANSPOSE -> ExifInterface.ORIENTATION_ROTATE_270
-+                        ExifInterface.ORIENTATION_TRANSVERSE -> ExifInterface.ORIENTATION_ROTATE_90
-+                        else -> ExifInterface.ORIENTATION_FLIP_HORIZONTAL
-+                    }
++                    )
 +                    exif.setAttribute(ExifInterface.TAG_ORIENTATION, flipped.toString())
 +                    exif.saveAttributes()
 +                }
@@ -742,6 +1915,58 @@ index 0d249b8..6facab0 100644
      /**
       * Whether bright screen should be enabled.
       */
+diff --git a/app/src/main/java/org/lineageos/aperture/ui/views/GridView.kt b/app/src/main/java/org/lineageos/aperture/ui/views/GridView.kt
+index 9011d12..0b77064 100644
+--- a/app/src/main/java/org/lineageos/aperture/ui/views/GridView.kt
++++ b/app/src/main/java/org/lineageos/aperture/ui/views/GridView.kt
+@@ -38,12 +38,15 @@ class GridView(context: Context?, attributeSet: AttributeSet?) : View(context, a
+             field = value
+             invalidate()
+         }
++    var customSurfaceView: View? = null
++        set(value) {
++            field = value
++            invalidate()
++        }
+ 
+     override fun onDraw(canvas: Canvas) {
+         super.onDraw(canvas)
+ 
+-        val previewView = previewView ?: return
+-
+         val size = when (mode) {
+             GridMode.OFF -> 0
+             GridMode.ON_3 -> 3
+@@ -55,12 +58,23 @@ class GridView(context: Context?, attributeSet: AttributeSet?) : View(context, a
+             return
+         }
+ 
+-        val surface = previewView.children.firstOrNull {
+-            it is TextureView || it is SurfaceView
+-        } ?: throw Exception("Unable to get preview image surface!")
+-
+-        val width = (surface.scaleX * surface.width).roundToInt().coerceIn(0, previewView.width)
+-        val height = (surface.scaleY * surface.height).roundToInt().coerceIn(0, previewView.height)
++        val width: Int
++        val height: Int
++        val customView = customSurfaceView
++        if (customView != null) {
++            width = customView.width.coerceAtLeast(0)
++            height = customView.height.coerceAtLeast(0)
++            if (width <= 0 || height <= 0) {
++                return
++            }
++        } else {
++            val previewView = previewView ?: return
++            val surface = previewView.children.firstOrNull {
++                it is TextureView || it is SurfaceView
++            } ?: return
++            width = (surface.scaleX * surface.width).roundToInt().coerceIn(0, previewView.width)
++            height = (surface.scaleY * surface.height).roundToInt().coerceIn(0, previewView.height)
++        }
+ 
+         val wOffset = (this.width - width) / 2F
+         val hOffset = (this.height - height) / 2F
 diff --git a/app/src/main/java/org/lineageos/aperture/ui/views/IslandView.kt b/app/src/main/java/org/lineageos/aperture/ui/views/IslandView.kt
 index 3930c84..5525a0a 100644
 --- a/app/src/main/java/org/lineageos/aperture/ui/views/IslandView.kt
@@ -755,24 +1980,66 @@ index 3930c84..5525a0a 100644
                          is IslandItem.VideoMicMuted -> R.drawable.ic_mic_off
                      }
                  )
+diff --git a/app/src/main/java/org/lineageos/aperture/ui/views/PreviewBlurView.kt b/app/src/main/java/org/lineageos/aperture/ui/views/PreviewBlurView.kt
+index 3f11297..1e3ff91 100644
+--- a/app/src/main/java/org/lineageos/aperture/ui/views/PreviewBlurView.kt
++++ b/app/src/main/java/org/lineageos/aperture/ui/views/PreviewBlurView.kt
+@@ -6,6 +6,7 @@
+ package org.lineageos.aperture.ui.views
+ 
+ import android.content.Context
++import android.graphics.Bitmap
+ import android.graphics.RenderEffect
+ import android.graphics.Shader
+ import android.os.Build
+@@ -29,7 +30,11 @@ class PreviewBlurView @JvmOverloads constructor(
+     }
+ 
+     fun freeze() {
+-        previewView?.takeUnless { it.height <= 0 || it.width <= 0 }?.bitmap?.also {
++        freezeBitmap(previewView?.takeUnless { it.height <= 0 || it.width <= 0 }?.bitmap)
++    }
++
++    fun freezeBitmap(bitmap: Bitmap?) {
++        bitmap?.also {
+             setImageBitmap(
+                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                     it
 diff --git a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
-index c758c65..6b191d3 100644
+index c758c65..b32d937 100644
 --- a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
 +++ b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
-@@ -58,6 +58,7 @@ import kotlinx.coroutines.flow.shareIn
+@@ -35,6 +35,7 @@ import androidx.lifecycle.asFlow
+ import androidx.lifecycle.viewModelScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.ExperimentalCoroutinesApi
++import kotlinx.coroutines.NonCancellable
+ import kotlinx.coroutines.channels.awaitClose
+ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.MutableSharedFlow
+@@ -58,6 +59,8 @@ import kotlinx.coroutines.flow.shareIn
  import kotlinx.coroutines.flow.stateIn
  import kotlinx.coroutines.launch
  import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
 +import org.lineageos.aperture.MindOneMaxResCapturer
  import org.lineageos.aperture.ext.applicationContext
  import org.lineageos.aperture.ext.broadcastReceiverFlow
  import org.lineageos.aperture.ext.flashMode
-@@ -660,6 +661,49 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -660,6 +663,57 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
              initialValue = preferencesRepository.photoEffect.value,
          )
  
 +    val currentCameraConfiguration: CameraConfiguration?
 +        get() = _cameraConfiguration.value
++
++    val currentExposureCompensationIndex: Int
++        get() = _cameraConfiguration.value?.let {
++            Int.mapToRange(
++                it.camera.exposureCompensationRange,
++                exposureCompensationLevel.value,
++            )
++        } ?: 0
 +
 +    @OptIn(ExperimentalCoroutinesApi::class)
 +    val isPhotoMaxResolutionSupported = cameraConfiguration
@@ -817,7 +2084,7 @@ index c758c65..6b191d3 100644
      /**
       * Whether the user should be able to select a photo effect.
       */
-@@ -850,7 +894,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -850,7 +904,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
          videoMicMode,
          batteryIntent,
          thermalStatus,
@@ -827,7 +2094,7 @@ index c758c65..6b191d3 100644
          buildList {
              when (thermalStatus) {
                  ThermalStatus.NONE,
-@@ -888,7 +933,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -888,7 +943,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                  when (cameraConfiguration) {
                      is CameraConfiguration.Photo -> {
                          when (cameraConfiguration.photoOutputFormat) {
@@ -840,7 +2107,7 @@ index c758c65..6b191d3 100644
  
                              PhotoOutputFormat.JPEG_ULTRA_HDR -> add(
                                  IslandItem.PhotoJpegUltraHdr
-@@ -1030,6 +1079,33 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1030,6 +1089,33 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
              return
          }
  
@@ -874,7 +2141,7 @@ index c758c65..6b191d3 100644
          cameraState.value = CameraState.TAKING_PHOTO
  
          val photoOutputStream = if (inSingleCaptureMode.value) {
-@@ -1459,6 +1535,46 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1459,6 +1545,103 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
              )
          }
  
@@ -903,7 +2170,64 @@ index c758c65..6b191d3 100644
 +        cameraState.value = CameraState.IDLE
 +    }
 +
++    private val maxResSaveMutex = Mutex()
++    private val pendingMaxResSaves = AtomicInteger(0)
++
++    fun saveMaxResJpegAsync(
++        request: MindOneMaxResCapturer.Request,
++        jpegBytes: ByteArray,
++    ) {
++        if (request.inSingleCaptureMode) {
++            viewModelScope.launch(Dispatchers.IO + NonCancellable) {
++                maxResSaveMutex.withLock {
++                    runCatching {
++                        MindOneMaxResCapturer.saveJpeg(applicationContext, request, jpegBytes)
++                    }.onSuccess { result ->
++                        onMaxResPhotoSaved(result)
++                    }.onFailure { err ->
++                        onMaxResPhotoFailed(err)
++                    }
++                }
++            }
++            return
++        }
++        val inFlight = pendingMaxResSaves.incrementAndGet()
++        val releaseImmediately = inFlight <= 2
++        if (releaseImmediately) {
++            cameraState.value = CameraState.IDLE
++        }
++        viewModelScope.launch(Dispatchers.IO + NonCancellable) {
++            try {
++                maxResSaveMutex.withLock {
++                    runCatching {
++                        MindOneMaxResCapturer.saveJpeg(applicationContext, request, jpegBytes)
++                    }.onSuccess { result ->
++                        result.savedUri?.let {
++                            mediaRepository.broadcastNewPicture(it)
++                        }
++                        emitEvent(
++                            Event.PhotoCaptureStatus.MaxResImageSaved(
++                                result.savedUri,
++                                result.photoOutputStream,
++                            )
++                        )
++                    }.onFailure { err ->
++                        Log.e(LOG_TAG, "50MP photo save failed", err)
++                    }
++                }
++            } finally {
++                pendingMaxResSaves.decrementAndGet()
++                if (!releaseImmediately) {
++                    cameraState.value = CameraState.IDLE
++                }
++            }
++        }
++    }
++
 +    fun togglePhotoMaxResolution() {
++        if (!canRestartCamera()) {
++            return
++        }
 +        val next = !preferencesRepository.photoMaxResolution.value
 +        preferencesRepository.photoMaxResolution.value = next
 +        if (next) {
@@ -922,10 +2246,42 @@ index c758c65..6b191d3 100644
       * Cycle the photo aspect ratio.
       */
 diff --git a/app/src/main/res/layout/activity_camera.xml b/app/src/main/res/layout/activity_camera.xml
-index 7b53e01..bb6b6b9 100644
+index 7b53e01..1cf31ef 100644
 --- a/app/src/main/res/layout/activity_camera.xml
 +++ b/app/src/main/res/layout/activity_camera.xml
-@@ -148,6 +148,13 @@
+@@ -24,6 +24,31 @@
+         app:layout_constraintTop_toTopOf="parent"
+         app:scaleType="fillCenter" />
+ 
++    <TextureView
++        android:id="@+id/maxResViewFinder"
++        android:layout_width="0dp"
++        android:layout_height="0dp"
++        android:soundEffectsEnabled="false"
++        android:visibility="gone"
++        app:layout_constraintBottom_toBottomOf="@+id/viewFinder"
++        app:layout_constraintEnd_toEndOf="@+id/viewFinder"
++        app:layout_constraintStart_toStartOf="@+id/viewFinder"
++        app:layout_constraintTop_toTopOf="@+id/viewFinder" />
++
++    <View
++        android:id="@+id/shutterFlashView"
++        android:layout_width="0dp"
++        android:layout_height="0dp"
++        android:alpha="0"
++        android:background="@android:color/black"
++        android:clickable="false"
++        android:focusable="false"
++        android:visibility="gone"
++        app:layout_constraintBottom_toBottomOf="@+id/viewFinder"
++        app:layout_constraintEnd_toEndOf="@+id/viewFinder"
++        app:layout_constraintStart_toStartOf="@+id/viewFinder"
++        app:layout_constraintTop_toTopOf="@+id/viewFinder" />
++
+     <org.lineageos.aperture.ui.views.PreviewBlurView
+         android:id="@+id/previewBlurView"
+         android:layout_width="0dp"
+@@ -148,6 +173,13 @@
                  android:drawableTop="@drawable/ic_aspect_ratio"
                  android:text="@string/aspect_ratio_4_3" />
  

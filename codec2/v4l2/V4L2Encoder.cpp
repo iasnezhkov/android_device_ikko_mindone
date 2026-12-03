@@ -18,8 +18,10 @@
 #include <media/stagefright/foundation/ColorUtils.h>
 #include <ui/Rect.h>
 
+#include <v4l2_codec2/common/Common.h>
 #include <v4l2_codec2/common/EncodeHelpers.h>
 #include <v4l2_codec2/common/Fourcc.h>
+#include <v4l2_codec2/common/KeyFrameConfig.h>
 #include <v4l2_codec2/components/BitstreamBuffer.h>
 #include <v4l2_codec2/v4l2/V4L2Device.h>
 
@@ -238,7 +240,6 @@ bool V4L2Encoder::initialize(C2Config::profile_t outputProfile, std::optional<ui
                              std::optional<uint32_t> peakBitrate) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
-    ALOG_ASSERT(keyFramePeriod > 0);
 
     mVisibleSize = visibleSize;
     mKeyFramePeriod = keyFramePeriod;
@@ -323,7 +324,7 @@ void V4L2Encoder::handleEncodeRequest() {
             return;
         }
     }
-    mKeyFrameCounter = (mKeyFrameCounter + 1) % mKeyFramePeriod;
+    mKeyFrameCounter = nextKeyFrameCounter(mKeyFrameCounter, mKeyFramePeriod);
 
     uint64_t index = encodeRequest.video_frame->index();
     uint64_t timestamp = encodeRequest.video_frame->timestamp();
@@ -386,6 +387,7 @@ void V4L2Encoder::handleFlushRequest() {
     for (auto& buf : mOutputBuffers) {
         buf = nullptr;
     }
+    mKeyFrameCounter = 0;
 
     if (mState != State::ERROR) {
         setState(State::WAITING_FOR_INPUT_FRAME);
@@ -625,8 +627,16 @@ bool V4L2Encoder::configureDevice(C2Config::profile_t outputProfile,
 
     }
 
-    mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG, {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_MB_RC_ENABLE, 1),
-                                                V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, 0)});
+    if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
+                              {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_MB_RC_ENABLE, 1)})) {
+        ALOGW("Failed enabling macroblock bitrate control");
+    }
+
+    const int32_t gopSize = clampV4L2GopSize(mKeyFramePeriod);
+    if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
+                              {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, gopSize)})) {
+        ALOGW("Failed setting GOP size to %" PRId32, gopSize);
+    }
 
     mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
                          {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_HEADER_MODE,
@@ -643,6 +653,17 @@ bool V4L2Encoder::configureDevice(C2Config::profile_t outputProfile,
     if (outputProfile >= C2Config::PROFILE_AVC_BASELINE &&
         outputProfile <= C2Config::PROFILE_AVC_ENHANCED_MULTIVIEW_DEPTH_HIGH) {
         return configureH264(outputProfile, outputH264Level);
+    }
+
+    if (isValidProfileForCodec(VideoCodec::HEVC, outputProfile)) {
+        mInjectParamsBeforeIDR = false;
+        if (mDevice->isCtrlExposed(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR)) {
+            if (!mDevice->setExtCtrls(
+                        V4L2_CTRL_CLASS_MPEG,
+                        {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1)})) {
+                ALOGW("Failed enabling SPS/PPS prepend to IDR for HEVC");
+            }
+        }
     }
 
     return true;

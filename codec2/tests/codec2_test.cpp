@@ -27,6 +27,7 @@
 #include <base/threading/thread.h>
 #include <base/threading/thread_checker.h>
 #include <base/time/time.h>
+#include <v4l2_codec2/common/KeyFrameConfig.h>
 #include <v4l2_codec2/common/VideoPixelFormat.h>
 #include <v4l2_codec2/v4l2/MdpReplay.h>
 
@@ -295,11 +296,51 @@ void testMdpReplayStateMachine() {
     assert(!engine.ready());
 }
 
+void testKeyFrameConfig() {
+    assert(android::computeKeyFramePeriod(-1, 30.0f) == 0u);
+    assert(android::computeKeyFramePeriod(-1000000, 60.0f) == 0u);
+    assert(android::computeKeyFramePeriod(std::numeric_limits<int64_t>::max(), 60.0f) == 0u);
+    assert(android::computeKeyFramePeriod(0, 30.0f) == 1u);
+    assert(android::computeKeyFramePeriod(10000, 30.0f) == 1u);
+    assert(android::computeKeyFramePeriod(1000000, 30.0f) == 30u);
+    assert(android::computeKeyFramePeriod(1000000, 60.0f) == 60u);
+    assert(android::computeKeyFramePeriod(2000000, 30.0f) == 60u);
+    assert(android::computeKeyFramePeriod(std::numeric_limits<int64_t>::max() - 1, 60.0f) ==
+           std::numeric_limits<uint32_t>::max());
+    assert(android::computeKeyFramePeriod(1000000, 0.0f) == 1u);
+    assert(android::computeKeyFramePeriod(1000000, -30.0f) == 1u);
+    assert(android::computeKeyFramePeriod(1000000, std::numeric_limits<float>::quiet_NaN()) == 1u);
+    assert(android::computeKeyFramePeriod(1000000, std::numeric_limits<float>::infinity()) == 1u);
+
+    assert(android::clampV4L2GopSize(0u) == 0);
+    assert(android::clampV4L2GopSize(1u) == 1);
+    assert(android::clampV4L2GopSize(30u) == 30);
+    assert(android::clampV4L2GopSize(65535u) == 65535);
+    assert(android::clampV4L2GopSize(65536u) == 65535);
+    assert(android::clampV4L2GopSize(std::numeric_limits<uint32_t>::max()) == 65535);
+
+    uint32_t c = 0;
+    c = android::nextKeyFrameCounter(c, 0u);
+    assert(c == 1u);
+    c = android::nextKeyFrameCounter(c, 0u);
+    assert(c == 1u);
+    c = android::nextKeyFrameCounter(0u, 1u);
+    assert(c == 0u);
+    c = 0u;
+    for (uint32_t i = 0; i < 30u; ++i) {
+        c = android::nextKeyFrameCounter(c, 30u);
+        assert(c == ((i + 1u) % 30u));
+    }
+    assert(android::nextKeyFrameCounter(std::numeric_limits<uint32_t>::max() - 1u,
+                                        std::numeric_limits<uint32_t>::max()) == 0u);
+}
+
 }
 
 int main() {
     testCompatLayer();
     testVideoPixelFormat();
     testMdpReplayStateMachine();
+    testKeyFrameConfig();
     return 0;
 }

@@ -55,6 +55,21 @@ constexpr size_t kAePlineTableCount = 50;
 constexpr size_t kAePlineTableStride = 0x1928;
 constexpr size_t kAePlineCopyOffset = 4;
 constexpr size_t kAePlineCopyBytes = kAePlineTableStride - kAePlineCopyOffset - 8;
+constexpr size_t kAwbNvramOffset = 0x17a8e8;
+constexpr size_t kAwbNvramStride = 0x3858;
+constexpr size_t kAwbNvramCount = 5;
+constexpr size_t kAwbD65Offset = 0x054;
+constexpr size_t kAwbLightGainOffset = 0x140;
+constexpr size_t kAwbRefGainOffset = 0x1b4;
+constexpr size_t kAwbRefGainCount = 5;
+constexpr size_t kAwbTailGainOffset = 0x1064;
+constexpr size_t kAwbTailGainStride = 0x78;
+constexpr size_t kAwbTailGainCount = 16;
+constexpr int32_t kDonorD65R = 1369;
+constexpr int32_t kDonorD65G = 512;
+constexpr int32_t kDonorD65B = 1017;
+constexpr int32_t kMindoneD65R = 1291;
+constexpr int32_t kMindoneD65B = 962;
 
 struct Field {
     uint8_t reg;
@@ -517,7 +532,7 @@ void config_default(Config* config) {
     for (size_t i = 0; i < 9; ++i) {
         config->ccm.matrix[i] = i % 4 == 0 ? 1.0 : 0.0;
     }
-    config->ggm.mask = 1u << 3;
+    config->ggm.mask = 1u << 5;
     config->ggm.white = 1.0;
     for (size_t c = 0; c < 3; ++c) {
         config->ggm.gamma[c] = 1.0;
@@ -898,6 +913,62 @@ void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats) {
             }
         }
         stats->noise_profile = true;
+    }
+}
+
+void nvram_patch_3a(uint8_t* buf, size_t size, Awb3aPatchStats* stats) {
+    memset(stats, 0, sizeof(*stats));
+    if (buf == nullptr || size < k3aNvramSize) {
+        return;
+    }
+
+    const double scale_r = static_cast<double>(kMindoneD65R) / static_cast<double>(kDonorD65R);
+    const double scale_b = static_cast<double>(kMindoneD65B) / static_cast<double>(kDonorD65B);
+
+    auto scale_gain = [&](uint8_t* ptr) {
+        const int32_t r = read_i32(ptr);
+        const int32_t g = read_i32(ptr + 4);
+        const int32_t b = read_i32(ptr + 8);
+        if (g != kDonorD65G || (r == kDonorD65G && b == kDonorD65G) || r <= 0 || b <= 0) {
+            return;
+        }
+        write_i32(ptr, round_clamp(static_cast<double>(r) * scale_r, 1, 8191));
+        write_i32(ptr + 8, round_clamp(static_cast<double>(b) * scale_b, 1, 8191));
+    };
+
+    for (size_t i = 0; i < kAwbNvramCount; ++i) {
+        uint8_t* base = buf + kAwbNvramOffset + i * kAwbNvramStride;
+        const bool match_d65 = read_i32(base + kAwbD65Offset) == kDonorD65R &&
+                               read_i32(base + kAwbD65Offset + 4) == kDonorD65G &&
+                               read_i32(base + kAwbD65Offset + 8) == kDonorD65B;
+        const bool match_daylight = read_i32(base + kAwbLightGainOffset + 5 * 12) == 1212 &&
+                                    read_i32(base + kAwbLightGainOffset + 5 * 12 + 4) == kDonorD65G &&
+                                    read_i32(base + kAwbLightGainOffset + 5 * 12 + 8) == 1261;
+        const bool match_shade = read_i32(base + kAwbLightGainOffset + 6 * 12) == kDonorD65R &&
+                                 read_i32(base + kAwbLightGainOffset + 6 * 12 + 4) == kDonorD65G &&
+                                 read_i32(base + kAwbLightGainOffset + 6 * 12 + 8) == kDonorD65B;
+        if (!match_d65 || !match_daylight || !match_shade) {
+            continue;
+        }
+
+        write_i32(base + kAwbD65Offset, kMindoneD65R);
+        write_i32(base + kAwbD65Offset + 8, kMindoneD65B);
+
+        for (size_t light = 1; light <= 6; ++light) {
+            scale_gain(base + kAwbLightGainOffset + light * 12);
+        }
+        for (size_t ref = 0; ref < kAwbRefGainCount; ++ref) {
+            scale_gain(base + kAwbRefGainOffset + ref * 12);
+        }
+        for (size_t k = 0; k < kAwbTailGainCount; ++k) {
+            uint8_t* tail = base + kAwbTailGainOffset + k * kAwbTailGainStride;
+            if (read_i32(tail) == kDonorD65R && read_i32(tail + 4) == kDonorD65G &&
+                read_i32(tail + 8) == kDonorD65B) {
+                write_i32(tail, kMindoneD65R);
+                write_i32(tail + 8, kMindoneD65B);
+            }
+        }
+        ++stats->tables_patched;
     }
 }
 
