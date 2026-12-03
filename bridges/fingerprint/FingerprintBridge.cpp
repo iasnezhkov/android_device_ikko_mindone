@@ -51,8 +51,19 @@ ndk::ScopedAStatus FingerprintBridge::getSensorProps(std::vector<SensorProps>* o
     comp.softwareVersion = "1.0";
     p.commonProps.componentInfo = {std::move(comp)};
     p.sensorType = sensorTypeFromProp();
-    SensorLocation loc;
-    p.sensorLocations = {loc};
+    if (p.sensorType == FingerprintSensorType::POWER_BUTTON) {
+        SensorLocation defaultLoc;
+        defaultLoc.display = "";
+        defaultLoc.sensorLocationX = 1080;
+        defaultLoc.sensorLocationY = 732;
+        defaultLoc.sensorRadius = 122;
+        SensorLocation localLoc = defaultLoc;
+        localLoc.display = "local:0";
+        p.sensorLocations = {std::move(defaultLoc), std::move(localLoc)};
+    } else {
+        SensorLocation loc;
+        p.sensorLocations = {loc};
+    }
     p.supportsNavigationGestures = false;
     p.supportsDetectInteraction = false;
     p.halHandlesDisplayTouches = false;
