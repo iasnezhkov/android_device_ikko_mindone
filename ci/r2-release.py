@@ -354,25 +354,31 @@ def verify_public_object(public_base_url, key, local_path):
     if expected_size > 0 and (local_path.suffix.lower() in (".zip", ".bin") or expected_size >= 4096):
         end = min(4095, expected_size - 1)
         expected_prefix = local_path.read_bytes()[: end + 1]
-        conn = (
-            http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=30)
-            if parsed.scheme == "https"
-            else http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=30)
-        )
-        try:
-            conn.request("GET", parsed.path, headers={"Range": f"bytes=0-{end}"})
-            resp = conn.getresponse()
-            got = resp.read()
-            if resp.status != 206:
-                raise RuntimeError(f"Range GET {url} returned HTTP {resp.status}, expected 206")
-            cr = resp.getheader("Content-Range", "")
-            want_cr = f"bytes 0-{end}/{expected_size}"
-            if cr != want_cr:
-                raise RuntimeError(f"Content-Range mismatch for {url}: got {cr!r}, expected {want_cr!r}")
-            if got != expected_prefix:
-                raise RuntimeError(f"Range payload mismatch for {url}")
-        finally:
-            conn.close()
+        for attempt in range(1, 5):
+            conn = (
+                http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=30)
+                if parsed.scheme == "https"
+                else http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=30)
+            )
+            try:
+                conn.request("GET", parsed.path, headers={"Range": f"bytes=0-{end}"})
+                resp = conn.getresponse()
+                if resp.status != 206:
+                    resp.read(4096)
+                    if attempt < 4:
+                        time.sleep(2 * attempt)
+                        continue
+                    raise RuntimeError(f"Range GET {url} returned HTTP {resp.status}, expected 206")
+                got = resp.read()
+                cr = resp.getheader("Content-Range", "")
+                want_cr = f"bytes 0-{end}/{expected_size}"
+                if cr != want_cr:
+                    raise RuntimeError(f"Content-Range mismatch for {url}: got {cr!r}, expected {want_cr!r}")
+                if got != expected_prefix:
+                    raise RuntimeError(f"Range payload mismatch for {url}")
+                break
+            finally:
+                conn.close()
 
 
 def collect_release_files(release_dir):

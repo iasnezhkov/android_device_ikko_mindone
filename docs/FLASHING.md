@@ -118,17 +118,24 @@ or substitute another device's TEE.
   paired with the stock build you updated to.
 - Back up all personal data (including 2FA/TOTP tokens, banking apps, messengers, photos, and
   downloads). Unlocking the bootloader and formatting data wipe `/data`.
-- Use a **Linux** or **Windows** host with current Android `platform-tools` (`adb`, `fastboot`)
-  and a data-capable USB-C cable, and charge the phone to at least 50%.
-  - **Linux:** add udev rules for MediaTek Fastboot (`0e8d:201c`), Recovery ADB (`18d1:d001`,
-    `18d1:4ee7`), and fastbootd (`18d1:4ee0`), then reload udev.
-  - **Windows:** install a WinUSB driver (Google USB Driver or Zadig) for MindOne Fastboot
+- Use a **macOS**, **Linux**, or **Windows** host with a data-capable USB-C cable, and charge
+  the phone to at least 50%.
+  - **Recommended (macOS, Linux, Windows):** desktop Chromium WebUSB installer at
+    `https://nonbiri.dev/mindone/install` (works end-to-end on macOS too; run `adb kill-server`
+    before clicking Connect).
+  - **CLI (`adb`, `fastboot`) on Linux:** add udev rules for MediaTek Fastboot (`0e8d:201c`),
+    Recovery ADB (`18d1:d001`, `18d1:4ee7`), and fastbootd (`18d1:4ee0`), then reload udev.
+  - **CLI on Windows:** install a WinUSB driver (Google USB Driver or Zadig) for MindOne Fastboot
     (`0e8d:201c`) and Recovery ADB.
-  - **macOS:** native `fastboot flash` hangs the MT6789 LK USB endpoint. Use Linux, Windows, or
-    a Linux VM with USB passthrough.
-- Verify every downloaded release artifact against `SHA256SUMS` before flashing:
+  - **CLI on macOS:** native CLI `fastboot flash` hangs on the MT6789 LK USB endpoint; use the
+    Chrome WebUSB installer above (or a Linux VM with USB passthrough).
+- Verify every downloaded release artifact against `SHA256SUMS` (and optionally SLSA provenance)
+  before flashing:
   - Linux: `sha256sum -c SHA256SUMS`
+  - macOS: `shasum -a 256 -c SHA256SUMS`
   - Windows PowerShell: `Get-FileHash <file> -Algorithm SHA256` (compare with `SHA256SUMS`)
+  - SLSA provenance (`gh` >= 2.49, authenticated):
+    `gh attestation verify lineage-24.0-*-UNOFFICIAL-mindone.zip --repo iasnezhkov/android_device_ikko_mindone`
 - Verify the community OTA certificate fingerprint on the ROM package:
   ```sh
   unzip -p lineage-24.0-*.zip META-INF/com/android/otacert | openssl x509 -noout -fingerprint -sha256
@@ -140,6 +147,11 @@ or substitute another device's TEE.
 
 ### Unlock the bootloader
 
+If you use the desktop Chromium WebUSB installer (`https://nonbiri.dev/mindone/install`), it checks
+**OEM unlocking** over ADB, reboots to Fastboot, and walks you through the unlock step
+interactively (including on macOS, where native CLI `fastboot` stalls on MT6789 LK). To unlock
+manually via CLI (Linux or Windows):
+
 1. Enable **Settings → About phone → Build number** (tap 7 times), then open
    **System → Developer options** and enable **OEM unlocking** and **USB debugging**.
 2. Reboot to the bootloader: `adb reboot bootloader`.
@@ -149,14 +161,16 @@ or substitute another device's TEE.
    fastboot getvar unlocked
    ```
    `get_unlock_ability` must report `1`. If `unlocked` is `no`, run
-   `fastboot flashing unlock` and confirm on the phone screen (this erases user data).
+   `fastboot flashing unlock` and press **Volume Up** on the phone screen to confirm
+   (**Volume Down** cancels). Unlocking erases all user data.
 
 ### Install LineageOS 24 (guided installer or manual)
 
-You can use the guided CLI installer `python3 mindone-install.py --release-dir <dir>` (checks
+You can use the guided CLI installer
+`python3 mindone-install.py --release-dir <dir> [--gapps <MindTheGapps.zip>]` (checks
 OS compatibility, verifies all SHA-256 hashes and `release-manifest.json`, enforces the
 6-partition allowlist, and walks through recovery, sideload, and GApps), the desktop Chromium
-WebUSB installer, or run the exact steps manually:
+WebUSB installer (`https://nonbiri.dev/mindone/install`), or run the exact steps manually:
 
 1. Flash the six initial images to the **active** slot (`_a` or `_b` from `fastboot getvar current-slot`):
 
@@ -228,8 +242,13 @@ After Setup Wizard, verify:
   off by default (`gyro_shim` and 50 MP max-resolution are enabled by default).
 - **64-bit only runtime:** LineageOS 24 / Android 17 on MindOne is `arm64-v8a` only; legacy
   32-bit-only APKs will not install.
-- **Play Integrity:** strong hardware attestation does not pass with an unlocked bootloader.
-- **macOS fastboot:** native macOS `fastboot flash` hangs on MT6789 LK; use Linux or Windows.
+- **Play Integrity & Google Wallet tap-to-pay:** NFC hardware works (tag reading and HCE apps that
+  do not require Play Integrity), but **Google Wallet tap-to-pay** and apps enforcing
+  `MEETS_DEVICE_INTEGRITY` or `MEETS_STRONG_INTEGRITY` do not pass on an unlocked bootloader.
+  Following LineageOS policy, this ROM does not ship Play Integrity spoofing or attestation bypasses.
+- **macOS CLI fastboot:** native macOS CLI `fastboot flash` hangs on MT6789 LK; use the Chrome
+  WebUSB installer at `https://nonbiri.dev/mindone/install` (verified end-to-end on macOS) or CLI
+  on Linux/Windows.
 
 When filing a bug report, follow the checklist in
 [`.github/ISSUE_TEMPLATE/problem.md`](../.github/ISSUE_TEMPLATE/problem.md) and attach

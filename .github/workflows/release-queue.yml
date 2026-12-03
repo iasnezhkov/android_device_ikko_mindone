@@ -22,7 +22,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       QUEUE_TAG: unreleased-queue
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -105,9 +105,10 @@ jobs:
       - name: Update rolling draft release queue
         run: |
           set -euo pipefail
-          DRAFT_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate --jq '.[] | select(.draft == true and .tag_name == "unreleased-queue") | .id' | head -n 1 || true)"
+          DRAFT_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate --jq '.[] | select(.draft == true and (.tag_name == "unreleased-queue" or .name == "Next release queue (unreleased)")) | .id' | head -n 1 || true)"
           if [ -n "$DRAFT_ID" ]; then
             gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${DRAFT_ID}" \
+              -f tag_name="$QUEUE_TAG" \
               -f name="Next release queue (unreleased)" \
               -F body=@"$RUNNER_TEMP/queue-notes.md" \
               -F draft=true >/dev/null

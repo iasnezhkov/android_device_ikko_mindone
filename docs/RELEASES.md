@@ -20,7 +20,13 @@ packaging.
   killswitch bound compute usage strictly inside monthly credits.
 - **Kernel builds (GitHub Actions):** built on GitHub-hosted `ubuntu-24.04` runners in the
   companion kernel repository (`android_kernel_ikko_mindone`, branch `android17-6.18`) via Kleaf
-  DDK against Google's pinned `android17-6.18-2026-09_r15` GKI prebuilt (CI `16990439`).
+  DDK against Google's pinned `android17-6.18-2026-09_r15` GKI prebuilt (**Linux 6.18.32**,
+  CI `16990439`).
+- **OTA CDN mirroring (Cloudflare R2):** verified release bundles are mirrored to Cloudflare R2
+  (`https://dl.nonbiri.dev/releases/<tag>/`) with automated `SHA256SUMS` and `HTTP/2 206`
+  byte-range verification via [`ci/r2-release.py`](../ci/r2-release.py) and
+  [`.github/workflows/r2-maintenance.yml`](../.github/workflows/r2-maintenance.yml), serving the
+  built-in LineageOS Updater feed at `https://mindone.nonbiri.dev/updater/lineageos.json`.
 
 ## Key isolation and supply-chain security
 
@@ -48,19 +54,22 @@ packaging.
    (unreleased)` draft with changes grouped by subsystem since the last published tag.
 2. **Cut a release candidate:** A maintainer manually dispatches `Build LineageOS 24 on GCP
    (Ephemeral)` (protected by the `community-release` GitHub Environment) with a release tag
-   such as `lineage-24.0-20261205-rc1`. After the ephemeral VM completes and deletes itself,
-   the workflow downloads the staged bundle, checks `SHA256SUMS` and `release-manifest.json`,
-   generates SLSA build provenance attestations (`actions/attest-build-provenance`), and creates
-   a **Draft GitHub Release**.
+   such as `lineage-24.0-20261203`. After the ephemeral VM completes and deletes itself,
+   the `publish-draft` job downloads the staged bundle, checks `SHA256SUMS` and
+   `release-manifest.json`, generates SLSA build provenance attestations
+   (`actions/attest-build-provenance`), mirrors verified artifacts to Cloudflare R2
+   (`dl.nonbiri.dev`), and creates a **Draft GitHub Release**.
 3. **Verify on real hardware:** The maintainer downloads the Draft Release assets, verifies
    hashes and attestations, installs the package on a physical iKKO MindOne over the inactive
-   A/B slot, and runs live checks (boot, SELinux enforcing, radio/Wi-Fi/camera/audio/charging/
-   thermal). Nothing is published automatically without a hardware pass.
+   A/B slot (or via live streaming OTA from `dl.nonbiri.dev`), and runs live checks (boot,
+   SELinux enforcing, radio/VoLTE/Wi-Fi/camera/audio/charging/thermal). Nothing is published
+   automatically without a hardware pass.
 4. **Publish and re-verify:** The maintainer commits the updated `updater/lineageos.json` from
-   the workflow artifact (validated by `lint.yml`) and publishes the Draft Release. Publishing
-   automatically runs [`.github/workflows/release-verify.yml`](../.github/workflows/release-verify.yml),
-   which re-downloads every public asset, checks `SHA256SUMS`, validates the 13-partition
-   manifest, and cross-checks `updater/lineageos.json`.
+   the workflow artifact (mirrored to `https://mindone.nonbiri.dev/updater/lineageos.json` and
+   validated by `lint.yml`) and publishes the Draft Release. Publishing automatically runs
+   [`.github/workflows/release-verify.yml`](../.github/workflows/release-verify.yml), which
+   re-downloads every public asset, checks `SHA256SUMS`, validates the 13-partition manifest,
+   and cross-checks `updater/lineageos.json`.
 
 ## Verifying a downloaded release
 

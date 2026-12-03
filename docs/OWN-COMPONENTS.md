@@ -21,10 +21,15 @@ Notable device-specific parts:
 - **Microphone.** The codec is wired as a digital mic. The mixer path must not force the analog
   mic type, and `MTKAIF_DMIC` has to be enabled for capture — with the analog type forced, the
   microphone records silence with no error anywhere.
-- **Speaker processing**, applied only on the loudspeaker path: a second-order high-pass at
-  180 Hz (the driver cannot reproduce below it and only gains excursion and distortion from
-  trying) and a limiter with a −1 dB ceiling, shared across channels so peaks do not shift the
-  stereo image. Filter coefficients are computed once per stream, not per buffer.
+- **Dual-speaker stereo & loudspeaker processing:** Media playback drives both the bottom
+  loudspeaker (`aw87339` on `DACR`) and the top earpiece (`DACL` via `RCV Mux`) as a stereo pair,
+  with a second-order 180 Hz Butterworth high-pass filter and a −1 dB limiter shared across
+  channels on the loudspeaker path so peaks do not shift the stereo image. Filter coefficients
+  are computed once per stream, not per buffer.
+- **Bit-perfect USB-C audio (`usb_audio_policy_configuration.xml`):** Declares a dedicated
+  `usb_device output bitperfect` mix port (`AUDIO_OUTPUT_FLAG_BIT_PERFECT`) alongside Android 17's
+  direct-ALSA `StreamUsb` so USB-C DACs (including the iKKO Snap-In Case CS43198) receive
+  44.1–384 kHz PCM and DoP/DSD without Android mixer resampling or frame-drop stutter.
 - **Per-path buffering.** Deep-buffer and low-latency paths use different period sizes rather
   than one compromise. The backend uses tinyalsa v2 throughout, keeping one PCM ABI in
   the AIDL process; startup failures and unavailable capture positions reach callers.

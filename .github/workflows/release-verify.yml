@@ -97,8 +97,6 @@ jobs:
           assert ota_item is not None, "missing ota-package artifact in manifest"
 
           updater_path = workspace / "updater/lineageos.json"
-          if not updater_path.is_file():
-              updater_path = workspace / "updater/mindone.json"
           if updater_path.is_file():
               feed = json.loads(updater_path.read_text(encoding="utf-8"))
               matched = [

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Release tag (e.g. lineage-24.0-20261201-rc1)
+        description: Release tag (e.g. lineage-24.0-20261203)
         required: true
         type: string
       build_variant:
@@ -81,7 +81,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
   id-token: write
   attestations: write
 
@@ -90,6 +90,9 @@ jobs:
     runs-on: ubuntu-24.04
     environment: community-release
     timeout-minutes: 260
+    permissions:
+      contents: read
+      id-token: write
     env:
       GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
       GCP_ZONE: us-central1-a
@@ -113,7 +116,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -234,8 +237,44 @@ jobs:
             --zone="$GCP_ZONE" \
             --quiet || true
 
+  publish-draft:
+    needs: build-rom
+    if: inputs.create_draft_release == true
+    runs-on: ubuntu-24.04
+    environment: community-release
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_ZONE: us-central1-a
+      GCP_ASSETS_BUCKET: ${{ vars.GCP_ASSETS_BUCKET }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      MACHINE_TYPE: ${{ inputs.machine_type }}
+      PROVISIONING_MODEL: ${{ inputs.provisioning_model }}
+      R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ vars.R2_BUCKET }}
+      R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+      R2_KEEP_LATEST: ${{ inputs.r2_keep_latest }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Authenticate to Google Cloud via OIDC
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+
+      - name: Set up gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
       - name: Download and verify staged release bundle
-        if: inputs.create_draft_release == true
         run: |
           set -euo pipefail
           BUNDLE="$RUNNER_TEMP/release-bundle"
@@ -264,7 +303,6 @@ jobs:
           PY
 
       - name: Generate SLSA build provenance attestations
-        if: inputs.create_draft_release == true
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
@@ -275,7 +313,7 @@ jobs:
             ${{ runner.temp }}/release-bundle/SHA256SUMS
 
       - name: Mirror verified release bundle to Cloudflare R2 and prune old tags
-        if: inputs.create_draft_release == true && inputs.mirror_to_r2 == true
+        if: inputs.mirror_to_r2 == true
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -293,6 +331,8 @@ jobs:
           FEED_ARGS=()
           if [ -f updater/lineageos.json ]; then
             FEED_ARGS+=(--feed updater/lineageos.json)
+          elif curl -fsSL https://mindone.nonbiri.dev/updater/lineageos.json -o "$RUNNER_TEMP/live-feed.json"; then
+            FEED_ARGS+=(--feed "$RUNNER_TEMP/live-feed.json")
           fi
           python3 ci/r2-release.py prune \
             --keep-latest "$R2_KEEP_LATEST" \
@@ -301,7 +341,6 @@ jobs:
             --yes
 
       - name: Upload updater feed artifact
-        if: inputs.create_draft_release == true
         uses: actions/upload-artifact@v4
         with:
           name: updater-feed-${{ inputs.release_tag }}
@@ -309,7 +348,6 @@ jobs:
           if-no-files-found: ignore
 
       - name: Create or update Draft GitHub Release
-        if: inputs.create_draft_release == true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -344,15 +382,24 @@ jobs:
             PRERELEASE_FLAG+=(--prerelease)
           fi
 
-          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$RELEASE_TAG" --draft --notes-file "$NOTES_FILE" "${PRERELEASE_FLAG[@]}" --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
-              --draft \
-              --target "$GITHUB_SHA" \
-              --title "LineageOS 24 (${RELEASE_TAG}) for iKKO MindOne" \
-              --notes-file "$NOTES_FILE" \
-              "${PRERELEASE_FLAG[@]}" \
-              --repo "$GITHUB_REPOSITORY"
-          fi
+          for attempt in 1 2 3; do
+            if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              if gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber --repo "$GITHUB_REPOSITORY" && \
+                 gh release edit "$RELEASE_TAG" --draft --notes-file "$NOTES_FILE" "${PRERELEASE_FLAG[@]}" --repo "$GITHUB_REPOSITORY"; then
+                exit 0
+              fi
+            else
+              if gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
+                --draft \
+                --target "$GITHUB_SHA" \
+                --title "LineageOS 24 (${RELEASE_TAG}) for iKKO MindOne" \
+                --notes-file "$NOTES_FILE" \
+                "${PRERELEASE_FLAG[@]}" \
+                --repo "$GITHUB_REPOSITORY"; then
+                exit 0
+              fi
+            fi
+            echo "Draft release attempt $attempt failed, retrying..." >&2
+            sleep $((attempt * 5))
+          done
+          exit 1

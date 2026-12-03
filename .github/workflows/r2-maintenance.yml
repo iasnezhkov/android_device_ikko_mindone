@@ -64,7 +64,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Validate inputs and R2 configuration
         run: |
@@ -97,6 +97,8 @@ jobs:
           FEED_ARGS=()
           if [ -f updater/lineageos.json ]; then
             FEED_ARGS+=(--feed updater/lineageos.json)
+          elif curl -fsSL https://mindone.nonbiri.dev/updater/lineageos.json -o "$RUNNER_TEMP/live-feed.json"; then
+            FEED_ARGS+=(--feed "$RUNNER_TEMP/live-feed.json")
           fi
           YES_ARGS=()
           if [ "$DRY_RUN" != "true" ]; then

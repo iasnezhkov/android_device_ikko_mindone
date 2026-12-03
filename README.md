@@ -19,7 +19,8 @@
 ## 🧬 Why this one is unusual
 
 The device shipped with a Linux 5.10 vendor kernel. The companion kernel project ports
-its device support to Google's **android17-6.18-2026-09_r15 GKI prebuilt**, CI **16990439**.
+its device support to Google's **android17-6.18-2026-09_r15 GKI prebuilt** (**Linux 6.18.32**,
+CI **16990439**, `6.18.32-android17-5-g3bdb5dacc0fd-ab16990439-4k`).
 The core kernel is Google's prebuilt; device drivers are loadable vendor modules built
 through Kleaf, with device DTB/DTBO outputs. Device code is not added to the GKI core.
 
@@ -31,7 +32,7 @@ extraction also handles removed Android 17 APIs without a framework exception fo
 
 | Component maintained here | Implementation |
 |---|---|
-| Audio | AIDL primary service over the local AFE/tinyalsa backend, with modem voice routing and a sound-trigger backend |
+| Audio | AIDL primary service over the local AFE/tinyalsa backend (dual-speaker stereo, 180 Hz HPF, modem voice and BT SCO routing, sound-trigger) plus dedicated bit-perfect USB-C audio (`AUDIO_OUTPUT_FLAG_BIT_PERFECT`) for USB DACs / Snap-In Case |
 | Sensors | AIDL service using `hf_manager` and device calibration |
 | GNSS | AIDL frontend over the legacy receiver backend, with session-controlled receiver power |
 | Camera provider | AIDL frontend over the proprietary HIDL camera backend; proprietary imaging libraries remain required |
@@ -50,9 +51,13 @@ receiver and firmware components. Only extraction lists, source and fixups belon
 
 ## Installing
 
-If you want to install a published Community RC build from Stock Android 15 (with optional
-MindTheGapps 17) instead of building from source, read these guides first:
+Prebuilt Community releases (starting with `lineage-24.0-20261203`) can be installed from
+Stock Android 15 (with optional MindTheGapps 17) directly in Chrome via the browser WebUSB
+installer (works on macOS, Linux, and Windows) or via CLI:
 
+- **Browser WebUSB installer:** [nonbiri.dev/mindone/install](https://nonbiri.dev/mindone/install) (local SHA-256 verification, 6-partition allowlist, interactive bootloader unlock and sideload guide)
+- **GitHub Releases (downloads & SLSA provenance):** [github.com/iasnezhkov/android_device_ikko_mindone/releases](https://github.com/iasnezhkov/android_device_ikko_mindone/releases)
+- **OTA updates (Cloudflare R2 streaming HTTP 206):** built-in LineageOS Updater reads `https://mindone.nonbiri.dev/updater/lineageos.json` and streams from `https://dl.nonbiri.dev/releases/<tag>/`
 - [First-time installation from Stock Android 15 + GApps](docs/FLASHING.md#first-time-installation-from-stock-android-15-community-rc--gapps)
 - [Known issues](docs/FLASHING.md#known-issues)
 - [Return to Stock Android 15](docs/FLASHING.md#return-to-stock-android-15)
@@ -66,7 +71,7 @@ Community ROM releases are built on ephemeral **Google Compute Engine** Ubuntu 2
 [`.github/workflows/gcp-los24-build.yml`](.github/workflows/gcp-los24-build.yml) and builder
 script [`ci/gcp/build-vm-runner.sh`](ci/gcp/build-vm-runner.sh). The companion 6.18 kernel
 releases are built on GitHub-hosted `ubuntu-24.04` runners in `android_kernel_ikko_mindone`
-against Google's pinned r15 GKI prebuilt (`CI 16990439`).
+against Google's pinned r15 GKI prebuilt (**Linux 6.18.32**, `CI 16990439`).
 
 - **Audit the exact pipeline:** Every step from `repo sync` through signing and target-files
   gates lives in this repository. Each builder VM checks out the exact triggering Git SHA and
@@ -75,9 +80,12 @@ against Google's pinned r15 GKI prebuilt (`CI 16990439`).
   into `/dev/shm` (`tmpfs`), and are shredded before VM shutdown. GitHub Actions uses OIDC
   Workload Identity Federation locked to `lineage-24.0` (no static JSON keys; PRs and forks
   cannot access GCP).
-- **Verifiable outputs:** Every release carries `SHA256SUMS`, `release-manifest.json` (13 ROM
-  partitions, zero stock firmware), CMS whole-file signatures, and SLSA build provenance
-  (`gh attestation verify <asset> --repo iasnezhkov/android_device_ikko_mindone`).
+- **Verifiable outputs & R2 OTA mirroring:** Every release carries `SHA256SUMS`,
+  `release-manifest.json` (13 ROM partitions, zero stock firmware), CMS whole-file signatures,
+  and SLSA build provenance (`gh attestation verify <asset> --repo iasnezhkov/android_device_ikko_mindone`).
+  Verified bundles are mirrored to Cloudflare R2 (`dl.nonbiri.dev`) with `HTTP/2 206` byte-range
+  verification and retention pruning via [`ci/r2-release.py`](ci/r2-release.py) and
+  [`.github/workflows/r2-maintenance.yml`](.github/workflows/r2-maintenance.yml).
 - **Hardware gate before publication:** Changes accumulate in the rolling draft queue
   (`.github/workflows/release-queue.yml`). Candidate builds land as Draft Releases, pass
   testing on a physical MindOne first, and trigger `.github/workflows/release-verify.yml`
@@ -116,16 +124,16 @@ The extraction lists pin file hashes; a matching model name alone is insufficien
 Keep those files outside Git. Donor bootloaders and complete donor partitions are not
 installation inputs for this phone.
 
-Set the donor roots to those unpacked directories, then extract the MindOne files:
+Set the donor roots to those unpacked directories, then extract the MindOne files (add
+`MINDONE_COMMUNITY_BUILD=true` for a firmware-free community build without stock radio/TEE
+partitions; see [docs/BLOBS.md](docs/BLOBS.md)):
 
 ```sh
+export MINDONE_COMMUNITY_BUILD=true
 export MINDONE_DONOR_A075F_ROOT="$A075F_ROOT"
-export MINDONE_DONOR_GROUPS=graphics,radio,video,drm,connsys
 export MINDONE_DONOR_LENOVO_TB351FU_ROOT="$TB351FU_ROOT"
-export MINDONE_DONOR_LENOVO_TB351FU_GROUPS=video
 export MINDONE_DONOR_X6853_ROOT="$X6853_ROOT"
-export MINDONE_DONOR_X6853_GROUPS=ims
-(cd device/ikko/mindone && ./extract-files.py --adb)
+(cd device/ikko/mindone && ./extract-files.py "$STOCK_MINDONE_ROOT")
 ```
 
 `A075F_ROOT`, `TB351FU_ROOT` and `X6853_ROOT` are local directories you supply.
@@ -156,14 +164,13 @@ kernel/modules.load.system
 kernel/system_dlkm/flatten/lib/modules/*.ko
 ```
 
-The current companion kernel requests 21 first-stage and 191 vendor-DLKM modules,
-a disjoint combined set of 212; recovery requests 107. This device stages 21 entries in
-`kernel/modules.load.ramdisk`, 190 in `kernel/modules.load`, 107 in
-`kernel/modules.load.recovery` and 24 in `kernel/modules.load.system`. The vendor count
-differs because `libarc4` is staged in `system_dlkm` instead. The unused `subaf`,
-`sub2af`, `main2af`, `main3af`, `spi_mt65xx` and `clk_bringup` modules are absent;
-`mainaf` and `ois_mindone` remain.
-Counts exclude blank/comment lines and describe requested loading.
+This device stages **21** first-stage modules in `kernel/modules.load.ramdisk`, **189**
+vendor-DLKM modules in `kernel/modules.load` (a disjoint combined set of **210** source-built
+vendor modules), **107** in `kernel/modules.load.recovery`, and **24** Google-signed GKI modules
+in `kernel/modules.load.system` (`libarc4.ko` is staged in `system_dlkm`, total 234 loaded
+modules). The unused `subaf`, `sub2af`, `main2af`, `main3af`, `spi_mt65xx`, `clk_bringup`,
+`clk_disable_unused`, and `mindone_ufs_screen` modules are absent; `mainaf` and `ois_mindone`
+remain. Counts exclude blank/comment lines and describe requested loading.
 
 The load lists select the actual staged modules. Keep exactly one `.dtb` in `kernel/dtb/`;
 concatenating multiple device trees can prevent boot. Preserve the paired DTBO and the
@@ -188,12 +195,12 @@ installed system before it can be installed as an update.
 
 | Area | Implementation |
 |---|---|
-| Audio | AIDL primary service over the AFE/tinyalsa backend, with media, cellular earpiece/speaker, headset microphone and modem Bluetooth SCO routing; restarts together with audioserver; codec gains and the receiver mux use the upstream mt6358 control names of the paired kernel |
-| Video | In-tree V4L2 Codec2 with AVC/HEVC encoding and AVC, HEVC, VP8, VP9, MPEG-4 and H.263 decoding |
-| Camera | AIDL frontend over the stock camera backend, default sensor pixel mode and separate stock MDP/gralloc libraries beside donor graphics; recordable RGBA8888 EGL configs for CameraX video processing; camera IDs 0 and 1 share the flip IMX766 with its DW9800W autofocus actuator and 0x5A30 OIS sysfs control, serialized through a single-thread provider callback queue; gyro shim (`persist.vendor.camera.gyro_shim=true`) and 50 MP max-resolution (`persist.vendor.camera.maxres=2`) are enabled by default, while 60 fps (`hfps60`) and flip exclusivity stay off by default |
+| Audio | AIDL primary service over the AFE/tinyalsa backend with **dual-speaker stereo** (bottom speaker + top earpiece via `DACL -> RCV Mux`, 180 Hz HPF, -1 dB limiter), cellular earpiece/speakerphone, headset mic, and modem Bluetooth HFP/SCO routing; plus dedicated **bit-perfect USB-C audio** (`AUDIO_OUTPUT_FLAG_BIT_PERFECT` + direct-ALSA `StreamUsb`) for USB DACs and the iKKO Snap-In Case (`CS43198`) |
+| Video | In-tree V4L2 Codec2 with AVC/HEVC encoding (up to 2K / 60 fps) and AVC, HEVC, VP8, VP9, MPEG-4 and H.263 decoding |
+| Camera | AIDL frontend over the stock camera backend, default sensor pixel mode and separate stock MDP/gralloc libraries beside donor graphics; recordable RGBA8888 EGL configs for CameraX video processing; camera IDs 0 and 1 share the flip IMX766 with its DW9800W soft-landing autofocus actuator and 0x5A30 hardware OIS (`ois_mindone`), serialized through a single-thread provider callback queue; `camcolor` ISP/DNG calibration (`persist.vendor.camera.color.enable=true`), gyro shim (`persist.vendor.camera.gyro_shim=true`), and true 50 MP default capture (`persist.vendor.camera.maxres=2`) are enabled by default, while 60 fps (`hfps60`) and flip exclusivity stay off by default |
 | GNSS | AIDL extensions and session-controlled receiver power |
-| Display | 96 Hz default and VFP-only 60 Hz idle mode, SurfaceFlinger idle/touch timers, LiveDisplay calibration and Night Light integration; refresh rate capped to 60 Hz from thermal status SEVERE |
-| Radio / IMS / secure element | Selected donor AIDL radio, 64-bit IMS, Wi-Fi-calling helper and radio-backed AIDL secure-element service; a phone's radio powers off after 30 s without a subscription, never during calls or emergency modes |
+| Display | Notch-free 1080×1240, true 96 Hz default and VFP-only 60 Hz idle mode, hardware `HWVSYNC_ON`, SurfaceFlinger idle/touch timers, LiveDisplay calibration and Night Light integration; refresh rate capped to 60 Hz from thermal status SEVERE |
+| Radio / IMS / secure element | Selected donor AIDL radio, 64-bit IMS (**4G VoLTE and VoWiFi**, live-verified on SoftBank Japan), Wi-Fi-calling helper and radio-backed AIDL secure-element service; radio powers off after 30 s without a subscription, never during calls or emergency modes |
 | Wi-Fi | Upstream open-source `libwifi-hal-mediatek`, MediaTek gen4m private supplicant commands, and `wens`-signed Linux `wireless-regdb` 2026.09.03 in `/vendor/firmware` with cfg80211 keyring verification |
 | Tethering offload | AIDL service with native MDDP connection-mode support; USB tethering uses NCM |
 | USB-C and charging control | Type-C and USB PD through the kernel's TCPM, whose power supply the health HAL reads like the other chargers; LineageOS Health service with charging-control toggle and bypass through the charger's charge-disable control |
@@ -218,7 +225,11 @@ keep legacy services reachable through the selected AIDL interfaces.
 ## ⚡ Device requirements
 
 Use an unlocked bootloader and preserve a verified stock firmware/partition-table backup
-and a signed known-good restore package before the initial installation.
+and a signed known-good restore package before the initial installation. As on official
+LineageOS and other unlocked custom ROMs, NFC hardware works, but **Google Wallet
+tap-to-pay** and apps requiring strict Play Integrity (`MEETS_DEVICE_INTEGRITY` /
+`MEETS_STRONG_INTEGRITY`) will not pass on an unlocked bootloader; this ROM does not ship
+Play Integrity spoofing.
 
 Deliver the paired `boot`, `vendor_boot`, `vendor_dlkm`, `system_dlkm` and DTBO
 inside a full signed ROM. Sign the complete target-files archive and generate the full OTA without `--partial`, using the Android releasetools in [docs/FLASHING.md](docs/FLASHING.md#signing). The signing
