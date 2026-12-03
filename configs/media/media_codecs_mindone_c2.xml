@@ -4,6 +4,7 @@
     SPDX-License-Identifier: Apache-2.0
 -->
 <MediaCodecs>
+    <Include href="media_codecs_performance_c2.xml" />
     <Decoders>
         <MediaCodec name="c2.v4l2.avc.decoder" type="video/avc" rank="1">
             <Limit name="alignment" value="2x2" />
@@ -14,7 +15,9 @@
             <Limit name="bitrate" range="1-100000000" />
             <Feature name="adaptive-playback" />
             <Limit name="concurrent-instances" max="16" />
+            <Limit name="performance-point-1280x720" value="120" />
             <Limit name="performance-point-1920x1088" value="60" />
+            <Limit name="performance-point-2560x1440" value="30" />
         </MediaCodec>
         <MediaCodec name="c2.v4l2.hevc.decoder" type="video/hevc" rank="1">
             <Limit name="alignment" value="2x2" />
@@ -25,6 +28,7 @@
             <Limit name="bitrate" range="1-100000000" />
             <Feature name="adaptive-playback" />
             <Limit name="concurrent-instances" max="16" />
+            <Limit name="performance-point-1280x720" value="120" />
             <Limit name="performance-point-1920x1088" value="60" />
             <Limit name="performance-point-2560x1440" value="30" />
         </MediaCodec>
@@ -37,6 +41,7 @@
             <Limit name="bitrate" range="1-40000000" />
             <Feature name="adaptive-playback" />
             <Limit name="concurrent-instances" max="16" />
+            <Limit name="performance-point-1920x1088" value="30" />
         </MediaCodec>
         <MediaCodec name="c2.v4l2.vp9.decoder" type="video/x-vnd.on2.vp9" rank="1">
             <Limit name="alignment" value="2x2" />
@@ -47,6 +52,9 @@
             <Limit name="bitrate" range="1-100000000" />
             <Feature name="adaptive-playback" />
             <Limit name="concurrent-instances" max="16" />
+            <Limit name="performance-point-1280x720" value="120" />
+            <Limit name="performance-point-1920x1088" value="60" />
+            <Limit name="performance-point-2560x1440" value="30" />
         </MediaCodec>
         <MediaCodec name="c2.v4l2.mpeg4.decoder" type="video/mp4v-es" rank="1">
             <Limit name="alignment" value="2x2" />
@@ -57,12 +65,15 @@
             <Limit name="bitrate" range="1-60000000" />
             <Feature name="adaptive-playback" />
             <Limit name="concurrent-instances" max="16" />
+            <Limit name="performance-point-1280x720" value="120" />
+            <Limit name="performance-point-1920x1088" value="60" />
         </MediaCodec>
         <MediaCodec name="c2.v4l2.h263.decoder" type="video/3gpp" rank="1">
             <Limit name="size" min="128x96" max="1408x1152" />
             <Limit name="bitrate" range="1-60000000" />
             <Feature name="adaptive-playback" />
             <Limit name="concurrent-instances" max="16" />
+            <Limit name="performance-point-1280x720" value="60" />
         </MediaCodec>
     </Decoders>
     <Encoders>
@@ -74,6 +85,7 @@
             <Limit name="blocks-per-second" range="100-432000" />
             <Limit name="bitrate" range="1-100000000" />
             <Limit name="concurrent-instances" max="4" />
+            <Limit name="performance-point-1920x1088" value="30" />
             <Feature name="bitrate-modes" value="VBR,CBR,CQ" />
         </MediaCodec>
         <MediaCodec name="c2.v4l2.hevc.encoder" type="video/hevc" rank="1">
@@ -84,6 +96,7 @@
             <Limit name="blocks-per-second" range="100-432000" />
             <Limit name="bitrate" range="1-100000000" />
             <Limit name="concurrent-instances" max="4" />
+            <Limit name="performance-point-1920x1088" value="30" />
             <Feature name="bitrate-modes" value="VBR,CBR,CQ" />
         </MediaCodec>
     </Encoders>

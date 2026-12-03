@@ -22,6 +22,13 @@ namespace hc = ::android::hardware::camera::common::V1_0;
 using ndk::ScopedAStatus;
 using MetadataQueue = ::aidl::android::hardware::common::fmq::MQDescriptor<int8_t,
         ::aidl::android::hardware::common::fmq::SynchronizedReadWrite>;
+static void stripLegacyUnsupportedRequestTags(std::vector<uint8_t>* bytes) {
+    constexpr uint32_t kControlAutoframing = 0x10037;
+    if (bytes->empty() || peek<uint8_t>(*bytes, kControlAutoframing).empty()) return;
+    editMetadata(bytes, 0, 0, [&](camera_metadata_t* edit) {
+        return store(edit, kControlAutoframing, nullptr, 0);
+    });
+}
 static ScopedAStatus status(hc::Status value) {
     if (value == hc::Status::OK) return ScopedAStatus::ok();
     int32_t mapped = static_cast<int32_t>(value);
@@ -381,7 +388,18 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
                 if (pixelModes.enabled()) pixelModes.keep(frames, 0);
                 return status(hc::Status::ILLEGAL_ARGUMENT);
             }
-            for (size_t i = 0; i < full.size(); ++i) full[i].v3_4.v3_2.settings = settings[i];
+            for (size_t i = 0; i < full.size(); ++i) {
+                stripLegacyUnsupportedRequestTags(&settings[i]);
+                full[i].v3_4.v3_2.settings = settings[i];
+            }
+        } else {
+            for (size_t i = 0; i < full.size(); ++i) {
+                const auto& source = full[i].v3_4.v3_2.settings;
+                if (source.size() == 0) continue;
+                std::vector<uint8_t> bytes(source.begin(), source.end());
+                stripLegacyUnsupportedRequestTags(&bytes);
+                if (bytes.size() != source.size()) full[i].v3_4.v3_2.settings = bytes;
+            }
         }
         ::android::hardware::hidl_vec<hd::V3_2::BufferCache> removals;
         removals.resize(caches.size());

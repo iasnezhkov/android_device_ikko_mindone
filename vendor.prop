@@ -24,7 +24,7 @@ bluetooth.profile.pbap.server.enabled?=true
 bluetooth.profile.sap.server.enabled?=true
 persist.bluetooth.a2dp_offload.cap=sbc-aac
 persist.bluetooth.a2dp_offload.disabled=true
-ro.bluetooth.a2dp_offload.supported=true
+ro.bluetooth.a2dp_offload.supported=false
 ro.vendor.mtk.bt_sap_enable=true
 vendor.bluetooth.ldac.abr=true
 
@@ -130,9 +130,9 @@ persist.vendor.factory.GB2312=yes
 ro.vendor.mtk_fast_charging_support=1
 
 ro.hardware.gatekeeper=trustkernel
+ro.vendor.mindone.fp.type=side
 
 debug.renderengine.backend=skiaglthreaded
-ro.gfx.driver.0=com.mediatek.mt6789.gamedriver
 ro.hardware.egl=meow
 ro.vendor.arm.egl.configs.r8_g8_b8_a8_32bit_fixed.recordable=true
 ro.hardware.hwcomposer=mtk_common
@@ -259,7 +259,6 @@ log.tag.CAM_CUS_MSDK=I
 log.tag.DualAfAssist=I
 log.tag.mtkcam-FeatureSettingPolicy=I
 log.tag.android.hardware.camera.provider-service.mindone=I
-log.tag.fp.lvl=0x51030CF1
 
 debug.stagefright.c2inputsurface=-1
 

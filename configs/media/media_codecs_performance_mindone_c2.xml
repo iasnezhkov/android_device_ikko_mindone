@@ -6,11 +6,53 @@
 <MediaCodecs>
     <Decoders>
         <MediaCodec name="c2.v4l2.avc.decoder" type="video/avc" update="true">
-            <Limit name="measured-frame-rate-1920x1080" range="78-78" />
+            <Limit name="measured-frame-rate-320x240" range="426-938" />
+            <Limit name="measured-frame-rate-720x480" range="193-424" />
+            <Limit name="measured-frame-rate-1280x720" range="138-304" />
+            <Limit name="measured-frame-rate-1920x1080" range="55-122" />
         </MediaCodec>
         <MediaCodec name="c2.v4l2.hevc.decoder" type="video/hevc" update="true">
-            <Limit name="measured-frame-rate-1920x1080" range="83-83" />
-            <Limit name="measured-frame-rate-2560x1440" range="62-62" />
+            <Limit name="measured-frame-rate-352x288" range="484-1065" />
+            <Limit name="measured-frame-rate-640x360" range="362-796" />
+            <Limit name="measured-frame-rate-720x480" range="241-530" />
+            <Limit name="measured-frame-rate-1280x720" range="184-405" />
+            <Limit name="measured-frame-rate-1920x1080" range="69-160" />
+            <Limit name="measured-frame-rate-2560x1440" range="45-95" />
+        </MediaCodec>
+        <MediaCodec name="c2.v4l2.vp8.decoder" type="video/x-vnd.on2.vp8" update="true">
+            <Limit name="measured-frame-rate-320x180" range="161-355" />
+            <Limit name="measured-frame-rate-640x360" range="132-292" />
+            <Limit name="measured-frame-rate-1280x720" range="65-142" />
+            <Limit name="measured-frame-rate-1920x1080" range="23-79" />
+        </MediaCodec>
+        <MediaCodec name="c2.v4l2.vp9.decoder" type="video/x-vnd.on2.vp9" update="true">
+            <Limit name="measured-frame-rate-320x180" range="237-522" />
+            <Limit name="measured-frame-rate-640x360" range="170-373" />
+            <Limit name="measured-frame-rate-1280x720" range="89-196" />
+            <Limit name="measured-frame-rate-1920x1080" range="55-121" />
+        </MediaCodec>
+        <MediaCodec name="c2.v4l2.mpeg4.decoder" type="video/mp4v-es" update="true">
+            <Limit name="measured-frame-rate-176x144" range="350-1056" />
+            <Limit name="measured-frame-rate-480x360" range="136-759" />
+            <Limit name="measured-frame-rate-1280x720" range="54-119" />
+        </MediaCodec>
+        <MediaCodec name="c2.v4l2.h263.decoder" type="video/3gpp" update="true">
+            <Limit name="measured-frame-rate-176x144" range="274-602" />
+            <Limit name="measured-frame-rate-352x288" range="233-513" />
         </MediaCodec>
     </Decoders>
+    <Encoders>
+        <MediaCodec name="c2.v4l2.avc.encoder" type="video/avc" update="true">
+            <Limit name="measured-frame-rate-320x240" range="130-286" />
+            <Limit name="measured-frame-rate-720x480" range="75-166" />
+            <Limit name="measured-frame-rate-1280x720" range="50-111" />
+            <Limit name="measured-frame-rate-1920x1080" range="36-80" />
+        </MediaCodec>
+        <MediaCodec name="c2.v4l2.hevc.encoder" type="video/hevc" update="true">
+            <Limit name="measured-frame-rate-320x240" range="129-283" />
+            <Limit name="measured-frame-rate-720x480" range="75-166" />
+            <Limit name="measured-frame-rate-1280x720" range="51-113" />
+            <Limit name="measured-frame-rate-1920x1080" range="44-96" />
+        </MediaCodec>
+    </Encoders>
 </MediaCodecs>

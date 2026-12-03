@@ -136,7 +136,7 @@ or substitute another device's TEE.
   Expected SHA-256 fingerprint:
   `57:D3:4B:5C:31:E6:81:46:37:ED:0D:11:9B:2B:2A:14:99:72:12:D4:EC:E0:E0:1B:7F:81:41:14:FF:23:0A:2C`.
   Community RC builds check for subsequent updates at
-  `https://nonbiri.dev/mindone/mindone.json`.
+  `https://mindone.nonbiri.dev/updater/lineageos.json`.
 
 ### Unlock the bootloader
 

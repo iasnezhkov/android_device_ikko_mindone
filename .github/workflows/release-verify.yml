@@ -96,16 +96,18 @@ jobs:
           assert "mindone-install.py" in names, "missing mindone-install.py"
           assert ota_item is not None, "missing ota-package artifact in manifest"
 
-          updater_path = workspace / "updater/mindone.json"
+          updater_path = workspace / "updater/lineageos.json"
+          if not updater_path.is_file():
+              updater_path = workspace / "updater/mindone.json"
           if updater_path.is_file():
               feed = json.loads(updater_path.read_text(encoding="utf-8"))
               matched = [
                   (entry, f) for entry in feed for f in entry.get("files", [])
                   if f.get("filename") == ota_item["name"]
               ]
-              assert matched, f"updater/mindone.json has no entry for {ota_item['name']}"
+              assert matched, f"{updater_path.name} has no entry for {ota_item['name']}"
               entry, entry_file = matched[0]
-              sdk = entry.get("os_sdk_level")
+              sdk = entry_file.get("os_sdk_level", entry.get("os_sdk_level"))
               assert isinstance(sdk, int) and sdk >= 35, f"updater os_sdk_level invalid: {sdk!r}"
               assert entry_file.get("sha256") == ota_item["sha256"], "updater sha256 mismatch"
               assert entry_file.get("size") == ota_item["size"], "updater size mismatch"

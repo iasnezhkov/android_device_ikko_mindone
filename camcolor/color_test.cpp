@@ -541,6 +541,71 @@ void test_nvram_patch_isp() {
     free(buf);
 }
 
+void test_nvram_patch_ae_pline() {
+    uint8_t* buf = static_cast<uint8_t*>(calloc(1, camcolor::kAePlineSize));
+    CHECK(buf != nullptr);
+    if (buf == nullptr) {
+        return;
+    }
+    auto put_u32 = [&](size_t off, uint32_t v) { memcpy(buf + off, &v, sizeof(v)); };
+    auto get_u32 = [&](size_t off) {
+        uint32_t v = 0;
+        memcpy(&v, buf + off, sizeof(v));
+        return v;
+    };
+    auto put_i32 = [&](size_t off, int32_t v) { memcpy(buf + off, &v, sizeof(v)); };
+    auto get_i32 = [&](size_t off) {
+        int32_t v = 0;
+        memcpy(&v, buf + off, sizeof(v));
+        return v;
+    };
+
+    camcolor::AePlinePatchStats stats;
+    camcolor::nvram_patch_ae_pline(buf, camcolor::kAePlineSize - 1, &stats);
+    CHECK(!stats.custom1_pline);
+    camcolor::nvram_patch_ae_pline(buf, camcolor::kAePlineSize, &stats);
+    CHECK(!stats.custom1_pline);
+
+    const size_t base = 0x10e0;
+    const size_t stride = 0x1928;
+    const size_t slot1 = base + 1 * stride;
+    const size_t slot5 = base + 5 * stride;
+
+    put_i32(slot1 + 0, 1);
+    put_u32(slot1 + 4, 162u);
+    put_i32(slot1 + 8, -20);
+    put_i32(slot1 + 12, 103);
+    put_i32(slot1 + 16, -57);
+    put_u32(slot1 + 32, 91u);
+    put_u32(slot1 + 32 + 100 * 16, 25003u);
+    put_u32(slot1 + 0xca0 + 100 * 16, 29996u);
+    put_u32(slot1 + stride - 8, 0x11223344u);
+
+    put_i32(slot5 + 0, 5);
+    put_u32(slot5 + 4, 132u);
+    put_i32(slot5 + 8, -20);
+    put_i32(slot5 + 12, 117);
+    put_i32(slot5 + 16, -15);
+    put_u32(slot5 + 32, 68u);
+    put_u32(slot5 + 0xca0 + 100 * 16, 40001u);
+    put_u32(slot5 + stride - 8, 0x55667788u);
+
+    camcolor::nvram_patch_ae_pline(buf, camcolor::kAePlineSize, &stats);
+    CHECK(stats.custom1_pline);
+    CHECK(get_i32(slot5 + 0) == 5);
+    CHECK(get_u32(slot5 + 4) == 162u);
+    CHECK(get_i32(slot5 + 12) == 103);
+    CHECK(get_i32(slot5 + 16) == -57);
+    CHECK(get_u32(slot5 + 32) == 91u);
+    CHECK(get_u32(slot5 + 32 + 100 * 16) == 25003u);
+    CHECK(get_u32(slot5 + 0xca0 + 100 * 16) == 29996u);
+    CHECK(get_u32(slot5 + stride - 8) == 0x55667788u);
+
+    camcolor::nvram_patch_ae_pline(buf, camcolor::kAePlineSize, &stats);
+    CHECK(!stats.custom1_pline);
+    free(buf);
+}
+
 }
 
 int main() {
@@ -554,6 +619,7 @@ int main() {
     test_shipped_config();
     test_caminfo_awb_lock_fix();
     test_nvram_patch_isp();
+    test_nvram_patch_ae_pline();
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

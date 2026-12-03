@@ -86,7 +86,7 @@ jobs:
               "",
               f"- Queue HEAD: `{git('rev-parse', '--short', 'HEAD')[1]}`",
               f"- Pending commits: `{len(commits)}`",
-              "- Promotion path: trigger `Build LineageOS 24 on GCP (Ephemeral)` -> verify Draft Release on hardware -> update `updater/mindone.json` -> publish.",
+              "- Promotion path: trigger `Build LineageOS 24 on GCP (Ephemeral)` -> verify Draft Release on hardware -> update `updater/lineageos.json` -> publish.",
               "",
           ]
           if not commits:

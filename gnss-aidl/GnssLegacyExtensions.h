@@ -6,8 +6,10 @@
 #pragma once
 
 #include <aidl/android/hardware/gnss/BnGnssNavigationMessageInterface.h>
+#include <aidl/android/hardware/gnss/BnGnssPowerIndication.h>
 #include <aidl/android/hardware/gnss/BnGnssPsds.h>
 #include <aidl/android/hardware/gnss/IGnssNavigationMessageCallback.h>
+#include <aidl/android/hardware/gnss/IGnssPowerIndicationCallback.h>
 #include <aidl/android/hardware/gnss/IGnssPsdsCallback.h>
 #include <android/binder_ibinder.h>
 #include <android/hardware/gnss/1.0/IGnssNavigationMessage.h>
@@ -221,6 +223,17 @@ class GnssPsds final : public A::BnGnssPsds {
     std::shared_ptr<CallbackSlot<A::IGnssPsdsCallback>> mCallback;
     LegacyClient<GnssPsds> mClient;
     bool mEnabled = false;
+};
+
+class GnssPowerIndication final : public A::BnGnssPowerIndication {
+  public:
+    ndk::ScopedAStatus setCallback(
+            const std::shared_ptr<A::IGnssPowerIndicationCallback>& callback) override {
+        if (!callback) return extensionError(A::IGnss::ERROR_INVALID_ARGUMENT);
+        auto sent = callback->setCapabilitiesCb(0);
+        return sent.isOk() ? ndk::ScopedAStatus::ok() : extensionError();
+    }
+    ndk::ScopedAStatus requestGnssPowerStats() override { return ndk::ScopedAStatus::ok(); }
 };
 
 }

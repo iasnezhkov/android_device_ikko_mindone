@@ -6,6 +6,7 @@ allow hal_dumpstate_default vendor_shell_exec:file rx_file_perms;
 allow hal_dumpstate_default vendor_toolbox_exec:file rx_file_perms;
 
 allow hal_dumpstate_default proc_modules:file { getattr open read };
+allow hal_dumpstate_default proc_version:file { getattr open read };
 allow hal_dumpstate_default proc_gpufreqv2:dir search;
 allow hal_dumpstate_default proc_gpufreqv2:file { getattr open read };
 allow hal_dumpstate_default proc_ged:dir { getattr open read search };

@@ -143,15 +143,15 @@ class GnssMeasurementCorrections final : public MC::BnMeasurementCorrectionsInte
             return invalid();
         if (constellation < 1 || constellation > 7) return unsupported();
         if (!sdkSvid(constellation, source.svid)) return invalid();
-        if ((flags & ~7) || source.excessPathInfos.size() > 1) return unsupported();
+        if (flags & ~0x17) return unsupported();
+        if ((flags & 0x10) && !std::isfinite(source.combinedAttenuationDb)) return invalid();
         const float frequency = static_cast<float>(source.carrierFrequencyHz);
-        if (frequency >= 0x1p63f || static_cast<int64_t>(frequency) != source.carrierFrequencyHz)
-            return unsupported();
+        if (!std::isfinite(frequency) || frequency <= 0) return invalid();
         auto& legacy = result.v1_0;
         result.constellation = static_cast<H::V2_0::GnssConstellationType>(constellation);
         legacy.svid = static_cast<uint16_t>(source.svid);
         legacy.carrierFrequencyHz = frequency;
-        legacy.singleSatCorrectionFlags = flags;
+        legacy.singleSatCorrectionFlags = flags & 7;
         if (flags & 1) {
             if (!range(source.probSatIsLos, 0, 1)) return invalid();
             legacy.probSatIsLos = source.probSatIsLos;
@@ -164,39 +164,40 @@ class GnssMeasurementCorrections final : public MC::BnMeasurementCorrectionsInte
             if (!nonnegative(source.combinedExcessPathLengthUncertaintyMeters)) return invalid();
             legacy.excessPathLengthUncertaintyMeters = source.combinedExcessPathLengthUncertaintyMeters;
         }
-        if (!source.excessPathInfos.empty()) {
-            const auto& path = source.excessPathInfos.front();
+        for (const auto& path : source.excessPathInfos) {
             const int32_t pathFlags = path.excessPathInfoFlags;
-            if (pathFlags & ~7) return unsupported();
+            if (pathFlags & ~0x0f) return unsupported();
             if (pathFlags & 1) {
                 if (!nonnegative(path.excessPathLengthMeters)) return invalid();
-                if ((flags & 2) && legacy.excessPathLengthMeters != path.excessPathLengthMeters)
-                    return unsupported();
-                legacy.singleSatCorrectionFlags |= 2;
-                legacy.excessPathLengthMeters = path.excessPathLengthMeters;
+                if (!(legacy.singleSatCorrectionFlags & 2)) {
+                    legacy.singleSatCorrectionFlags |= 2;
+                    legacy.excessPathLengthMeters = path.excessPathLengthMeters;
+                }
             }
             if (pathFlags & 2) {
                 if (!nonnegative(path.excessPathLengthUncertaintyMeters)) return invalid();
-                if ((flags & 4) && legacy.excessPathLengthUncertaintyMeters !=
-                                      path.excessPathLengthUncertaintyMeters) return unsupported();
-                legacy.singleSatCorrectionFlags |= 4;
-                legacy.excessPathLengthUncertaintyMeters = path.excessPathLengthUncertaintyMeters;
+                if (!(legacy.singleSatCorrectionFlags & 4)) {
+                    legacy.singleSatCorrectionFlags |= 4;
+                    legacy.excessPathLengthUncertaintyMeters = path.excessPathLengthUncertaintyMeters;
+                }
             }
             if (pathFlags & 4) {
                 const auto& plane = path.reflectingPlane;
                 if (!position(plane.latitudeDegrees, plane.longitudeDegrees, plane.altitudeMeters) ||
                     !range(plane.reflectingPlaneAzimuthDegrees, 0, 360)) return invalid();
-                legacy.singleSatCorrectionFlags |= 8;
-                legacy.reflectingPlane.latitudeDegrees = plane.latitudeDegrees;
-                legacy.reflectingPlane.longitudeDegrees = plane.longitudeDegrees;
-                legacy.reflectingPlane.altitudeMeters = plane.altitudeMeters;
-                legacy.reflectingPlane.azimuthDegrees = plane.reflectingPlaneAzimuthDegrees;
+                if ((capabilities & 4) && !(legacy.singleSatCorrectionFlags & 8)) {
+                    legacy.singleSatCorrectionFlags |= 8;
+                    legacy.reflectingPlane.latitudeDegrees = plane.latitudeDegrees;
+                    legacy.reflectingPlane.longitudeDegrees = plane.longitudeDegrees;
+                    legacy.reflectingPlane.altitudeMeters = plane.altitudeMeters;
+                    legacy.reflectingPlane.azimuthDegrees = plane.reflectingPlaneAzimuthDegrees;
+                }
             }
+            if ((pathFlags & 8) && !std::isfinite(path.attenuationDb)) return invalid();
         }
         const auto mappedFlags = legacy.singleSatCorrectionFlags;
         if (((mappedFlags & 1) && !(capabilities & 1)) ||
-            ((mappedFlags & 6) && !(capabilities & 2)) ||
-            ((mappedFlags & 8) && !(capabilities & 4))) return unsupported();
+            ((mappedFlags & 6) && !(capabilities & 2))) return unsupported();
         return ndk::ScopedAStatus::ok();
     }
     void reset() {

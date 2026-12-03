@@ -29,6 +29,7 @@ Gnss::Gnss(::android::sp<H::V2_1::IGnss> backend)
     : mBackend(std::move(backend)),
       mNavigation(ndk::SharedRefBase::make<GnssNavigationMessage>(mBackend)),
       mPsds(ndk::SharedRefBase::make<GnssPsds>(mBackend)),
+      mPowerIndication(ndk::SharedRefBase::make<GnssPowerIndication>()),
       mCorrections(ndk::SharedRefBase::make<GnssMeasurementCorrections>(mBackend)),
       mMeasurement(ndk::SharedRefBase::make<GnssMeasurement>(mBackend)),
       mAGnss(ndk::SharedRefBase::make<AGnss>(mBackend)),

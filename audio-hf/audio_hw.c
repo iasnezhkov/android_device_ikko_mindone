@@ -67,6 +67,8 @@ _Static_assert(sizeof(struct pcm_config) == 64, "tinyalsa v2 LP64 configuration 
 #define IN_SAMPLING_RATE    48000
 #define IN_PERIOD_SIZE      960
 #define IN_PERIOD_COUNT     4
+#define IN_FAST_PERIOD_SIZE 240
+#define IN_FAST_PERIOD_COUNT 4
 #define IN_CHANNEL_COUNT    2
 
 #define IN_DIGITAL_GAIN_Q8  3072
@@ -2647,8 +2649,13 @@ static int open_input_stream(struct mindone_audio_device *adev, audio_io_handle_
 
     in->config.channels = IN_CHANNEL_COUNT;
     in->config.rate = IN_SAMPLING_RATE;
-    in->config.period_size = IN_PERIOD_SIZE;
-    in->config.period_count = IN_PERIOD_COUNT;
+    if (flags & AUDIO_INPUT_FLAG_FAST) {
+        in->config.period_size = IN_FAST_PERIOD_SIZE;
+        in->config.period_count = IN_FAST_PERIOD_COUNT;
+    } else {
+        in->config.period_size = IN_PERIOD_SIZE;
+        in->config.period_count = IN_PERIOD_COUNT;
+    }
     in->config.format = PCM_FORMAT_S16_LE;
     in->hw_config = in->config;
 

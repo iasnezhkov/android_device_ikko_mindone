@@ -7,7 +7,7 @@ Subject: [PATCH] mindone: add 50MP maximum-resolution photo capture to
 Detect Camera2 ULTRA_HIGH_RESOLUTION_SENSOR and SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION JPEG sizes (8192x6144 on IMX766), expose a 50MP toggle in Photo mode secondary top bar with an IslandView indicator, and capture full-resolution JPEGs via Camera2 SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION with QPD PDAF preview convergence, OIS, high-quality ISP modes, JPEG quality 97, and lossless EXIF front-camera mirroring.
 ---
  .../org/lineageos/aperture/CameraActivity.kt  |  82 +++-
- .../aperture/MindOneMaxResCapturer.kt         | 441 ++++++++++++++++++
+ .../aperture/MindOneMaxResCapturer.kt         | 451 ++++++++++++++++++
  .../org/lineageos/aperture/models/Camera.kt   |  32 ++
  .../org/lineageos/aperture/models/Event.kt    |  11 +
  .../lineageos/aperture/models/IslandItem.kt   |   2 +
@@ -16,7 +16,7 @@ Detect Camera2 ULTRA_HIGH_RESOLUTION_SENSOR and SCALER_STREAM_CONFIGURATION_MAP_
  .../aperture/viewmodels/CameraViewModel.kt    | 120 ++++-
  app/src/main/res/layout/activity_camera.xml   |   7 +
  app/src/main/res/values/strings.xml           |   2 +
- 10 files changed, 701 insertions(+), 3 deletions(-)
+ 10 files changed, 711 insertions(+), 3 deletions(-)
  create mode 100644 app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
 
 diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
@@ -134,7 +134,7 @@ index feaed0e..e2cfa40 100644
 +            previewBlurView.freeze()
 +            previewBlurView.isVisible = true
 +            viewModel.cameraController.unbind()
-+            delay(200L)
++            delay(100L)
 +            try {
 +                val result = MindOneMaxResCapturer.capture(
 +                    context = this@CameraActivity,
@@ -170,7 +170,7 @@ new file mode 100644
 index 0000000..3141a8b
 --- /dev/null
 +++ b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
-@@ -0,0 +1,441 @@
+@@ -0,0 +1,451 @@
 +/*
 + * SPDX-FileCopyrightText: 2026 The LineageOS Project
 + * SPDX-License-Identifier: Apache-2.0
@@ -218,8 +218,8 @@ index 0000000..3141a8b
 +    private const val LOG_TAG = "MindOneMaxResCapturer"
 +    private const val PREVIEW_WIDTH = 1280
 +    private const val PREVIEW_HEIGHT = 960
-+    private const val PREVIEW_CONVERGE_TIMEOUT_MS = 750L
-+    private const val PREVIEW_MIN_FRAMES = 6
++    private const val PREVIEW_CONVERGE_TIMEOUT_MS = 450L
++    private const val PREVIEW_MIN_FRAMES = 3
 +    private const val CAPTURE_TIMEOUT_MS = 8000L
 +    private const val JPEG_QUALITY: Byte = 97
 +    private const val FILENAME_FORMAT = "yyyy-MM-dd-HH-mm-ss-SSS"
@@ -403,6 +403,7 @@ index 0000000..3141a8b
 +                            aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
 +                        val afOk = afState == null ||
 +                            afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
++                            afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED ||
 +                            afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
 +                            afState == CaptureResult.CONTROL_AF_STATE_INACTIVE ||
 +                            afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
@@ -492,6 +493,15 @@ index 0000000..3141a8b
 +                LOG_TAG,
 +                "Captured ${request.size.width}x${request.size.height} JPEG (${jpegBytes.size} bytes)",
 +            )
++
++            runCatching { captureSession?.close() }
++            captureSession = null
++            runCatching { cameraDevice?.close() }
++            cameraDevice = null
++            runCatching { previewReader?.close() }
++            previewReader = null
++            runCatching { jpegReader?.close() }
++            jpegReader = null
 +
 +            saveJpeg(context, request, jpegBytes)
 +        } finally {

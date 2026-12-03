@@ -128,30 +128,9 @@ blob_fixups: blob_fixups_user_type = {
         .replace_needed('libsensorndkbridge.so', 'android.hardware.sensors@1.0-convert-shared.so')
         .replace_needed('libmnl.so', 'libmnl_mtk.so'),
     (
-        'vendor/firmware/ocs72xxx_cf.bin'
-    ): blob_fixup()
-        .binary_regex_replace(b"\x5F\x00\x00\x00", b"\x40\x00\x00\x00")
-        .binary_regex_replace(
-            b"\x01\x0D\x02\x1C\x03\x08\x04\x09\x05\x0E\x06\x08\x07\x56\x08\x87\x09\x12\x0A\xCA\x0B\x26",
-            b"\x01\x0D\x02\x1C\x03\x06\x04\x09\x05\x0A\x06\x06\x07\x56\x08\x87\x09\x12\x0A\xCA\x0B\x26",
-        )
-        .binary_regex_replace(
-            b"\x01\x0D\x02\x1C\x03\x08\x04\x09\x05\x0E\x06\x08",
-            b"\x01\x0D\x02\x1C\x03\x06\x04\x09\x05\x0A\x06\x06",
-        ),
-    (
-        'vendor/lib64/libcodec2_mtk_venc.so',
-        'vendor/lib64/libcodec2_mtk_vdec.so',
-    ): blob_fixup()
-        .replace_needed('libformatter.so', 'libformatter_mtk.so'),
-    (
         'vendor/lib64/libformatter_mtk.so',
     ): blob_fixup()
         .fix_soname(),
-    (
-        'vendor/lib64/android.hardware.power-service-mediatek.so'
-    ): blob_fixup()
-        .replace_needed('android.hardware.power-V2-ndk_platform.so', 'android.hardware.power-V2-ndk.so'),
     (
         'vendor/lib64/hw/hwcomposer.mtk_common.so'
     ): blob_fixup()
@@ -193,10 +172,6 @@ blob_fixups: blob_fixups_user_type = {
     ): blob_fixup()
         .add_needed('liblog.so'),
     (
-        'vendor/lib64/libGsFace_ca.so',
-    ): blob_fixup()
-        .add_needed('libteec.so'),
-    (
         'vendor/lib64/libcam.utils.sensorprovider.so',
         'vendor/lib64/libaalservice.so',
     ): blob_fixup()
@@ -209,8 +184,6 @@ blob_fixups: blob_fixups_user_type = {
         .fix_soname()
         .add_needed('libcutils.so'),
     (
-        'vendor/bin/nfcstackp-vendor',
-        'vendor/bin/STFlashTool',
         'vendor/lib64/libnvram.so',
         'vendor/lib64/libsysenv.so',
     ): blob_fixup()
@@ -220,8 +193,6 @@ blob_fixups: blob_fixups_user_type = {
         .add_needed('libaudioclient_shim.so'),
     (
         'vendor/lib64/libspeech_enh_lib.so',
-        'vendor/lib64/hw/sensors.mt6789.so',
-        'vendor/lib64/hw/audio.r_submix.mt6789.so',
     ): blob_fixup()
         .fix_soname(),
     (
@@ -285,11 +256,6 @@ blob_fixups: blob_fixups_user_type = {
         .fix_soname()
         .replace_needed('libkeymaster_portable.so', 'libkeymaster_portable_mtk.so'),
     (
-        'vendor/bin/hw/android.hardware.media.c2@1.2-mediatek',
-    ): blob_fixup()
-        .replace_needed('libavservices_minijail_vendor.so', 'libavservices_minijail.so')
-        .add_needed('libstagefright_foundation-v33.so'),
-    (
         'vendor/bin/hw/mtkfusionrild',
         'vendor/lib64/libmtkcam_stdutils.so',
         'vendor/lib64/hw/android.hardware.camera.provider@2.6-impl-mediatek.so',
@@ -307,10 +273,6 @@ blob_fixups: blob_fixups_user_type = {
         'vendor/etc/init/init.volte_md_status.rc'
     ): blob_fixup()
         .binary_regex_replace(b'system/vendor', b'vendor'),
-    (
-        'vendor/etc/sensors/hals.conf'
-    ): blob_fixup()
-        .regex_replace('android.hardware.sensors@2.X-subhal-mediatek.so', 'android.hardware.sensors@2.0-subhal-impl-1.0.so'),
     (
         'vendor/etc/init/mtklog.rc'
     ): blob_fixup()

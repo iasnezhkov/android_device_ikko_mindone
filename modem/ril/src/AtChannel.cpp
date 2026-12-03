@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: Apache-2.0 */
-// See AtChannel.h for design provenance (ported from reference-ril's atchannel.c).
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
 #include "AtChannel.h"
 
 #include <errno.h>

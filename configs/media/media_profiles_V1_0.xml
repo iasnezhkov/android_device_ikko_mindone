@@ -294,7 +294,7 @@ SPDX-License-Identifier: Apache-2.0
                    sampleRate="48000"
                    channels="2" />
         </EncoderProfile>
-        <ImageEncoding quality="95" />
+        <ImageEncoding quality="90" />
         <ImageEncoding quality="80" />
         <ImageEncoding quality="70" />
         <ImageDecoding memCap="20000000" />
@@ -520,7 +520,7 @@ SPDX-License-Identifier: Apache-2.0
                    sampleRate="48000"
                    channels="2" />
         </EncoderProfile>
-        <ImageEncoding quality="95" />
+        <ImageEncoding quality="90" />
         <ImageEncoding quality="80" />
         <ImageEncoding quality="70" />
         <ImageDecoding memCap="20000000" />
@@ -533,7 +533,7 @@ SPDX-License-Identifier: Apache-2.0
         minBitRate="64000" maxBitRate="50000000"
         minFrameWidth="176" maxFrameWidth="2560"
         minFrameHeight="144" maxFrameHeight="1440"
-        minFrameRate="15" maxFrameRate="60" />
+        minFrameRate="15" maxFrameRate="120" />
     <VideoEncoderCap name="h263" enabled="true"
         minBitRate="64000" maxBitRate="2000000"
         minFrameWidth="176" maxFrameWidth="640"
@@ -569,6 +569,6 @@ SPDX-License-Identifier: Apache-2.0
         minBitRate="5525" maxBitRate="12200"
         minSampleRate="8000" maxSampleRate="8000"
         minChannels="1" maxChannels="1" />
-    <VideoDecoderCap name="wmv" enabled="true"/>
-    <AudioDecoderCap name="wma" enabled="true"/>
+    <VideoDecoderCap name="wmv" enabled="false"/>
+    <AudioDecoderCap name="wma" enabled="false"/>
 </MediaSettings>

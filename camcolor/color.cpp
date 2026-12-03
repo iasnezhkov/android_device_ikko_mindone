@@ -50,6 +50,11 @@ constexpr size_t kDngCcmOffset = 0x2b7e48;
 constexpr size_t kDngAwbOffset = 0x2b7ea8;
 constexpr size_t kNoiseRefOffset = 0x4d29ac;
 constexpr size_t kNoiseProfileOffset = 0x4d29b0;
+constexpr size_t kAePlineTableOffset = 0x10e0;
+constexpr size_t kAePlineTableCount = 50;
+constexpr size_t kAePlineTableStride = 0x1928;
+constexpr size_t kAePlineCopyOffset = 4;
+constexpr size_t kAePlineCopyBytes = kAePlineTableStride - kAePlineCopyOffset - 8;
 
 struct Field {
     uint8_t reg;
@@ -893,6 +898,32 @@ void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats) {
             }
         }
         stats->noise_profile = true;
+    }
+}
+
+void nvram_patch_ae_pline(uint8_t* buf, size_t size, AePlinePatchStats* stats) {
+    memset(stats, 0, sizeof(*stats));
+    if (buf == nullptr || size < kAePlineSize) {
+        return;
+    }
+
+    const uint8_t* src = nullptr;
+    uint8_t* dst = nullptr;
+    for (size_t i = 0; i < kAePlineTableCount; ++i) {
+        uint8_t* entry = buf + kAePlineTableOffset + i * kAePlineTableStride;
+        const int32_t eid = read_i32(entry);
+        const uint32_t total = read_u32(entry + 4);
+        const int32_t max_bv = read_i32(entry + 12);
+        const int32_t min_bv = read_i32(entry + 16);
+        if (src == nullptr && eid == 1 && total == 162u && max_bv == 103 && min_bv == -57) {
+            src = entry;
+        } else if (dst == nullptr && eid == 5 && total == 132u && max_bv == 117 && min_bv == -15) {
+            dst = entry;
+        }
+    }
+    if (src != nullptr && dst != nullptr) {
+        memcpy(dst + kAePlineCopyOffset, src + kAePlineCopyOffset, kAePlineCopyBytes);
+        stats->custom1_pline = true;
     }
 }
 

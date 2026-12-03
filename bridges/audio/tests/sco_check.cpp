@@ -311,10 +311,62 @@ int main() {
         assert(patchMod->resetAudioPatch(7).isOk());
         assert(sco_test_patch_release_count() == 2);
         assert(sco_test_last_released_handle() == 3);
+
+        using ::aidl::android::media::audio::common::AudioDeviceDescription;
+        using ::aidl::android::media::audio::common::AudioPort;
+        auto makePort = [](int32_t id, AudioPortExt::Tag tag, const char* connection) {
+            AudioPort port{};
+            port.id = id;
+            port.ext.tag = tag;
+            if (connection != nullptr) {
+                port.ext.deviceExt.device.type.connection = connection;
+            }
+            return port;
+        };
+        AudioPort connected{};
+        assert(patchMod->connectExternalDevice(
+                makePort(6, AudioPortExt::device, AudioDeviceDescription::CONNECTION_BT_SCO),
+                &connected).isOk());
+        assert(connected.id == 106);
+        assert(patchMod->connectExternalDevice(
+                makePort(12, AudioPortExt::device, AudioDeviceDescription::CONNECTION_BT_SCO),
+                &connected).isOk());
+        assert(connected.id == 112);
+        assert(patchMod->connectExternalDevice(
+                makePort(4, AudioPortExt::device, AudioDeviceDescription::CONNECTION_ANALOG),
+                &connected).isOk());
+        assert(connected.id == 104);
+        assert(patchMod->connectExternalDevice(
+                makePort(2, AudioPortExt::device, ""), &connected).isOk());
+        assert(connected.id == 102);
+
+        for (const char* unsupported : {AudioDeviceDescription::CONNECTION_USB,
+                                        AudioDeviceDescription::CONNECTION_BT_A2DP}) {
+            auto st = patchMod->connectExternalDevice(
+                    makePort(20, AudioPortExt::device, unsupported), &connected);
+            assert(!st.isOk());
+            assert(st.getExceptionCode() == EX_ILLEGAL_ARGUMENT);
+        }
+        auto nonDeviceStatus = patchMod->connectExternalDevice(
+                makePort(30, AudioPortExt::mix, AudioDeviceDescription::CONNECTION_BT_SCO),
+                &connected);
+        assert(!nonDeviceStatus.isOk());
+        assert(nonDeviceStatus.getExceptionCode() == EX_ILLEGAL_ARGUMENT);
+
+        class ExposedModuleMindone : public ModuleMindone {
+          public:
+            using ModuleMindone::ModuleMindone;
+            using ModuleMindone::populateConnectedDevicePort;
+        };
+        ExposedModuleMindone exposed(std::make_unique<Module::Configuration>(), backend);
+        auto nullPortStatus = exposed.populateConnectedDevicePort(nullptr, 1);
+        assert(!nullPortStatus.isOk());
+        assert(nullPortStatus.getExceptionCode() == EX_ILLEGAL_ARGUMENT);
     }
     assert(sco_test_close_count() == 1);
-    std::cout << "PASS bridges/audio SCO & patch wiring: getBluetooth, setScoConfig WB/NB pre-call & "
-                 "in-call rollback/retry, reopen flags, partial/error/SWB guards, setHfpConfig, "
+    std::cout << "PASS bridges/audio SCO, external device ports & patch wiring: getBluetooth, "
+                 "populateConnectedDevicePort (bt-sco/analog/guards), setScoConfig WB/NB pre-call "
+                 "& in-call rollback/retry, reopen flags, partial/error/SWB guards, setHfpConfig, "
                  "setAudioPatch/resetAudioPatch\n";
     return 0;
 }

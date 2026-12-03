@@ -17,6 +17,7 @@ constexpr size_t kColorWords = 117;
 constexpr size_t kCurveMax = 33;
 constexpr size_t kCctMax = 6;
 constexpr size_t kIspNvramSize = 0x4d2a30;
+constexpr size_t kAePlineSize = 0x53bf0;
 constexpr size_t kMaxCamInfoInstances = 4;
 
 struct CcmParams {
@@ -78,6 +79,10 @@ struct NvramPatchStats {
     bool noise_profile;
 };
 
+struct AePlinePatchStats {
+    bool custom1_pline;
+};
+
 struct CamInfoSlot {
     const void* self;
     int32_t last_ccm_mode;
@@ -107,5 +112,6 @@ void color_apply(const ColorParams& params, uint32_t* regs);
 bool caminfo_should_clear_awb_lock(CamInfoTracker* tracker, const void* self, int32_t ccm_mode,
                                    int32_t awb_lock);
 void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats);
+void nvram_patch_ae_pline(uint8_t* buf, size_t size, AePlinePatchStats* stats);
 
 }

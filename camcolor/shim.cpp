@@ -658,19 +658,30 @@ CAMCOLOR_EXPORT unsigned int GetCameraDefaultPara(
     const DefaultParaFn real_fn =
             reinterpret_cast<DefaultParaFn>(camcolor_resolve(kSlotGetCameraDefaultPara));
     const unsigned int result = real_fn(sensor_id, module_id, isp, a3, shading, ae);
-    if (result == 0 && sensor_id == kImx766SensorId && isp != nullptr && color_enabled()) {
+    if (sensor_id == kImx766SensorId && (isp != nullptr || ae != nullptr) && color_enabled()) {
         camcolor::Config config;
         current_config(&config);
         if (config.nvram_patch) {
-            camcolor::NvramPatchStats stats;
-            camcolor::nvram_patch_isp(reinterpret_cast<uint8_t*>(isp), camcolor::kIspNvramSize,
-                                      &stats);
-            __android_log_print(
-                    ANDROID_LOG_INFO, kTag,
-                    "nvram patch sensor %#x: ynr=%d ee_cap=%d ee_pre=%d nr3d=%d dng=%d noise=%d",
-                    sensor_id, stats.ynr_capture ? 1 : 0, stats.ee_capture ? 1 : 0,
-                    stats.ee_preview ? 1 : 0, stats.nr3d ? 1 : 0, stats.dng_ccm ? 1 : 0,
-                    stats.noise_profile ? 1 : 0);
+            if (isp != nullptr) {
+                camcolor::NvramPatchStats stats;
+                camcolor::nvram_patch_isp(reinterpret_cast<uint8_t*>(isp), camcolor::kIspNvramSize,
+                                          &stats);
+                __android_log_print(
+                        ANDROID_LOG_INFO, kTag,
+                        "nvram patch sensor %#x: ynr=%d ee_cap=%d ee_pre=%d nr3d=%d dng=%d "
+                        "noise=%d",
+                        sensor_id, stats.ynr_capture ? 1 : 0, stats.ee_capture ? 1 : 0,
+                        stats.ee_preview ? 1 : 0, stats.nr3d ? 1 : 0, stats.dng_ccm ? 1 : 0,
+                        stats.noise_profile ? 1 : 0);
+            }
+            if (ae != nullptr) {
+                camcolor::AePlinePatchStats stats;
+                camcolor::nvram_patch_ae_pline(reinterpret_cast<uint8_t*>(ae),
+                                               camcolor::kAePlineSize, &stats);
+                __android_log_print(ANDROID_LOG_INFO, kTag,
+                                    "ae pline patch sensor %#x: custom1=%d", sensor_id,
+                                    stats.custom1_pline ? 1 : 0);
+            }
         }
     }
     return result;

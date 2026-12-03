@@ -56,11 +56,11 @@ packaging.
    hashes and attestations, installs the package on a physical iKKO MindOne over the inactive
    A/B slot, and runs live checks (boot, SELinux enforcing, radio/Wi-Fi/camera/audio/charging/
    thermal). Nothing is published automatically without a hardware pass.
-4. **Publish and re-verify:** The maintainer commits the updated `updater/mindone.json` from
+4. **Publish and re-verify:** The maintainer commits the updated `updater/lineageos.json` from
    the workflow artifact (validated by `lint.yml`) and publishes the Draft Release. Publishing
    automatically runs [`.github/workflows/release-verify.yml`](../.github/workflows/release-verify.yml),
    which re-downloads every public asset, checks `SHA256SUMS`, validates the 13-partition
-   manifest, and cross-checks `updater/mindone.json`.
+   manifest, and cross-checks `updater/lineageos.json`.
 
 ## Verifying a downloaded release
 

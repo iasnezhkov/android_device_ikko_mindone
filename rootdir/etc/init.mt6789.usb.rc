@@ -31,7 +31,6 @@ on post-fs
     mkdir /config/usb_gadget/g1/functions/hid.gs0
     mkdir /config/usb_gadget/g1/functions/ncm.gs9
     mkdir /config/usb_gadget/g1/functions/uvc.0
-    write /config/usb_gadget/g1/functions/ncm.gs6/ifname ncm%d
     mkdir /config/usb_gadget/g1/configs/b.1 0770 shell shell
     mkdir /config/usb_gadget/g1/configs/b.1/strings/0x409 0770 shell shell
     write /config/usb_gadget/g1/os_desc/b_vendor_code 0x1
@@ -45,7 +44,6 @@ on post-fs
     mount functionfs ptp /dev/usb-ffs/ptp rmode=0770,fmode=0660,uid=1024,gid=1024,no_disconnect=1
     setprop sys.usb.mtp.device_type 3
 
-    mkdir /config/usb_gadget/g1/functions/ncm.gs9
     write /config/usb_gadget/g1/functions/ncm.gs9/os_desc/interface.ncm/compatible_id WINNCM
     write /config/usb_gadget/g1/functions/ncm.gs9/ifname ncm%d
 
@@ -182,15 +180,15 @@ on post-fs
     chown system system /config/usb_gadget/g1/functions/mtp.gs0/os_desc/interface.MTP
     chown system system /config/usb_gadget/g1/functions/mtp.gs0/os_desc/interface.MTP/compatible_id
     chown system system /config/usb_gadget/g1/functions/mtp.gs0/os_desc/interface.MTP/sub_compatible_id
-    chown system system /config/usb_gadget/g1/functions/ncm.gs6
-    chown system system /config/usb_gadget/g1/functions/ncm.gs6/dev_addr
-    chown system system /config/usb_gadget/g1/functions/ncm.gs6/host_addr
-    chown system system /config/usb_gadget/g1/functions/ncm.gs6/ifname
-    chown system system /config/usb_gadget/g1/functions/ncm.gs6/os_desc
-    chown system system /config/usb_gadget/g1/functions/ncm.gs6/os_desc/interface.ncm
-    chown system system /config/usb_gadget/g1/functions/ncm.gs6/os_desc/interface.ncm/compatible_id
-    chown system system /config/usb_gadget/g1/functions/ncm.gs6/os_desc/interface.ncm/sub_compatible_id
-    chown system system /config/usb_gadget/g1/functions/ncm.gs6/qmult
+    chown system system /config/usb_gadget/g1/functions/ncm.gs9
+    chown system system /config/usb_gadget/g1/functions/ncm.gs9/dev_addr
+    chown system system /config/usb_gadget/g1/functions/ncm.gs9/host_addr
+    chown system system /config/usb_gadget/g1/functions/ncm.gs9/ifname
+    chown system system /config/usb_gadget/g1/functions/ncm.gs9/os_desc
+    chown system system /config/usb_gadget/g1/functions/ncm.gs9/os_desc/interface.ncm
+    chown system system /config/usb_gadget/g1/functions/ncm.gs9/os_desc/interface.ncm/compatible_id
+    chown system system /config/usb_gadget/g1/functions/ncm.gs9/os_desc/interface.ncm/sub_compatible_id
+    chown system system /config/usb_gadget/g1/functions/ncm.gs9/qmult
     chown system system /config/usb_gadget/g1/functions/ptp.gs1
     chown system system /config/usb_gadget/g1/functions/ptp.gs1/os_desc
     chown system system /config/usb_gadget/g1/functions/ptp.gs1/os_desc/interface.MTP

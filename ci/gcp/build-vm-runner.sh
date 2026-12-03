@@ -24,7 +24,7 @@ KEY_SECRET="$(meta key_secret "mindone-community-keys")"
 VENDOR_TARBALL="$(meta vendor_tarball "blobs/proprietary_vendor_ikko_mindone.tar.zst")"
 TOOLS_TARBALL="$(meta tools_tarball "scripts/mindone-release-tools.tar.zst")"
 BUILD_KERNEL="$(meta build_kernel "0")"
-UPDATER_URI="$(meta updater_uri "https://nonbiri.dev/mindone/mindone.json")"
+UPDATER_URI="$(meta updater_uri "https://mindone.nonbiri.dev/updater/lineageos.json")"
 PACKAGE_BASE_URL="$(meta package_base_url "https://github.com/iasnezhkov/android_device_ikko_mindone/releases/download/${RELEASE_TAG}")"
 USE_CCACHE="$(meta use_ccache "1")"
 
@@ -363,7 +363,7 @@ if [ -f "$BUILD_ROOT/tools/gitlab-release-prep.py" ]; then
   )
   [ -n "$RESOLVED_DEVICE_SHA" ] && PREP_ARGS+=(--device-sha "$RESOLVED_DEVICE_SHA")
   [ -n "$RESOLVED_KERNEL_SHA" ] && PREP_ARGS+=(--kernel-sha "$RESOLVED_KERNEL_SHA")
-  [ -f device/ikko/mindone/updater/mindone.json ] && PREP_ARGS+=(--existing-feed device/ikko/mindone/updater/mindone.json)
+  [ -f device/ikko/mindone/updater/lineageos.json ] && PREP_ARGS+=(--existing-feed device/ikko/mindone/updater/lineageos.json)
   [ -n "$COPY_PARTS_ZIP" ] && PREP_ARGS+=(--copy-partitions "$COPY_PARTS_ZIP")
   [ -f "$BUILD_ROOT/tools/mindone-install.py" ] && PREP_ARGS+=(--installer "$BUILD_ROOT/tools/mindone-install.py")
   python3 "$BUILD_ROOT/tools/gitlab-release-prep.py" "${PREP_ARGS[@]}"

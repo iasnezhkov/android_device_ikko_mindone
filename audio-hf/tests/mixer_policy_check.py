@@ -350,6 +350,15 @@ def check_bridge_and_rust_linkage(device_root, errors):
     module_cpp = (bridge_dir / "ModuleMindone.cpp").read_text(encoding="utf-8")
     if "ModuleMindone::getBluetooth(" not in module_cpp or "BluetoothMindone" not in module_cpp:
         errors.append("bridges/audio/ModuleMindone.cpp: must override getBluetooth with BluetoothMindone")
+    for token in (
+        "ModuleMindone::populateConnectedDevicePort(",
+        "AudioDeviceDescription::CONNECTION_BT_SCO",
+        "AudioDeviceDescription::CONNECTION_ANALOG",
+    ):
+        if token not in module_cpp:
+            errors.append(
+                f"bridges/audio/ModuleMindone.cpp: missing external device port support {token!r}"
+            )
 
     bt_cpp_path = bridge_dir / "BluetoothMindone.cpp"
     if not bt_cpp_path.is_file():

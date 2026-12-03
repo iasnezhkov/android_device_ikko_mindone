@@ -30,6 +30,9 @@ class ModuleMindone : public Module {
             const ::aidl::android::hardware::audio::common::SourceMetadata& sourceMetadata,
             const std::optional<::aidl::android::media::audio::common::AudioOffloadInfo>& offloadInfo,
             std::shared_ptr<StreamOut>* result) override;
+    ndk::ScopedAStatus populateConnectedDevicePort(
+            ::aidl::android::media::audio::common::AudioPort* audioPort,
+            int32_t nextPortId) override;
     ndk::ScopedAStatus getTelephony(std::shared_ptr<ITelephony>* telephony) override;
     ndk::ScopedAStatus getBluetooth(std::shared_ptr<IBluetooth>* bluetooth) override;
     ndk::ScopedAStatus setAudioPatch(const AudioPatch& in_requested,

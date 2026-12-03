@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -25,9 +26,19 @@ namespace aidl::android::media::audio::common {
 
 struct AudioOffloadInfo {};
 struct MicrophoneInfo {};
-struct AudioDeviceDescription {};
+struct AudioDeviceDescription {
+    static constexpr const char* CONNECTION_ANALOG = "analog";
+    static constexpr const char* CONNECTION_BT_A2DP = "bt-a2dp";
+    static constexpr const char* CONNECTION_BT_SCO = "bt-sco";
+    static constexpr const char* CONNECTION_USB = "usb";
+
+    std::string connection;
+};
 struct AudioDevice {
     AudioDeviceDescription type;
+};
+struct AudioPortDeviceExt {
+    AudioDevice device;
 };
 
 struct AudioPortExt {
@@ -38,7 +49,20 @@ struct AudioPortExt {
     };
 
     Tag getTag() const { return tag; }
+    template <Tag T>
+    const AudioPortDeviceExt& get() const {
+        return deviceExt;
+    }
+
+    AudioPortExt(Tag t = unspecified) : tag(t) {}
+
     Tag tag = unspecified;
+    AudioPortDeviceExt deviceExt{};
+};
+
+struct AudioPort {
+    int32_t id = 0;
+    AudioPortExt ext;
 };
 
 struct AudioPortConfig {
@@ -123,6 +147,18 @@ class Module : public ndk::SharedRefBase {
     virtual ndk::ScopedAStatus setMasterVolume(float) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
     }
+    virtual ndk::ScopedAStatus connectExternalDevice(
+            const ::aidl::android::media::audio::common::AudioPort& in_template,
+            ::aidl::android::media::audio::common::AudioPort* _aidl_return) {
+        if (_aidl_return == nullptr) {
+            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        }
+        *_aidl_return = in_template;
+        auto status = populateConnectedDevicePort(_aidl_return, in_template.id + 100);
+        if (!status.isOk()) return status;
+        _aidl_return->id = in_template.id + 100;
+        return ndk::ScopedAStatus::ok();
+    }
 
   protected:
     const Configuration& getConfig() const { return *mConfig; }
@@ -143,6 +179,19 @@ class Module : public ndk::SharedRefBase {
             const ::aidl::android::hardware::audio::common::SourceMetadata&,
             const std::optional<::aidl::android::media::audio::common::AudioOffloadInfo>&,
             std::shared_ptr<StreamOut>*) = 0;
+    virtual ndk::ScopedAStatus populateConnectedDevicePort(
+            ::aidl::android::media::audio::common::AudioPort* audioPort, int32_t) {
+        if (audioPort == nullptr ||
+            audioPort->ext.getTag() != ::aidl::android::media::audio::common::AudioPortExt::device) {
+            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        }
+        const auto& devicePort =
+                audioPort->ext.get<::aidl::android::media::audio::common::AudioPortExt::device>();
+        if (!devicePort.device.type.connection.empty()) {
+            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        }
+        return ndk::ScopedAStatus::ok();
+    }
     virtual ndk::ScopedAStatus updateAudioMode(
             ::aidl::android::media::audio::common::AudioMode) = 0;
 

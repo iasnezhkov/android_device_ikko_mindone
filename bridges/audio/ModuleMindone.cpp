@@ -19,8 +19,10 @@
 
 using aidl::android::hardware::audio::common::SinkMetadata;
 using aidl::android::hardware::audio::common::SourceMetadata;
+using aidl::android::media::audio::common::AudioDeviceDescription;
 using aidl::android::media::audio::common::AudioMode;
 using aidl::android::media::audio::common::AudioOffloadInfo;
+using aidl::android::media::audio::common::AudioPort;
 using aidl::android::media::audio::common::AudioPortConfig;
 using aidl::android::media::audio::common::AudioPortExt;
 using aidl::android::media::audio::common::MicrophoneInfo;
@@ -43,6 +45,20 @@ ndk::ScopedAStatus ModuleMindone::createOutputStream(
         const std::optional<AudioOffloadInfo>& offloadInfo, std::shared_ptr<StreamOut>* result) {
     return createStreamInstance<StreamOutMindone>(result, std::move(context), sourceMetadata,
                                                  offloadInfo, mBackend);
+}
+
+ndk::ScopedAStatus ModuleMindone::populateConnectedDevicePort(AudioPort* audioPort, int32_t) {
+    if (audioPort == nullptr || audioPort->ext.getTag() != AudioPortExt::device) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
+    const auto& connection =
+            audioPort->ext.get<AudioPortExt::device>().device.type.connection;
+    if (connection.empty() ||
+        connection == AudioDeviceDescription::CONNECTION_ANALOG ||
+        connection == AudioDeviceDescription::CONNECTION_BT_SCO) {
+        return ndk::ScopedAStatus::ok();
+    }
+    return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
 }
 
 ndk::ScopedAStatus ModuleMindone::getTelephony(std::shared_ptr<ITelephony>* telephony) {

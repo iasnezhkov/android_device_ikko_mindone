@@ -36,7 +36,7 @@ const std::unordered_map<uint8_t, SensorTypeInfo>& table() {
             kReportingModeContinuous, "", false}},
         {SENSOR_TYPE_PROXIMITY, {T::PROXIMITY, "android.sensor.proximity",
             5.0f , 5.0f , 0.75f, 0, 0, 0, 0,
-            kReportingModeOnChange, "", false}},
+            kReportingModeOnChange | kFlagWakeUp, "", false}},
         {SENSOR_TYPE_RELATIVE_HUMIDITY, {T::RELATIVE_HUMIDITY, "android.sensor.relative_humidity",
             100.0f, 0.1f, 0.02f, 100000, 0, 0, 0,
             kReportingModeOnChange, "", false}},

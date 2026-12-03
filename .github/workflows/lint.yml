@@ -133,22 +133,22 @@ jobs:
                   assert isinstance(entry.get("datetime"), int) and entry["datetime"] > 0
                   assert isinstance(entry.get("type"), str) and entry["type"]
                   assert isinstance(entry.get("version"), str) and entry["version"]
-                  sdk = entry.get("os_sdk_level")
-                  assert isinstance(sdk, int) and sdk >= 35, f"{feed}: os_sdk_level must be >= 35, got {sdk!r}"
-                  props = entry.get("ota_property_files")
-                  if props is not None:
-                      assert isinstance(props, str) and props and not props.endswith(","), f"{feed}: invalid ota_property_files"
-                      seen = set()
-                      for token in props.split(","):
-                          parts = token.split(":")
-                          assert len(parts) == 3 and parts[0] and parts[1].isdigit() and parts[2].isdigit(), (
-                              f"{feed}: malformed ota_property_files token {token!r}"
-                          )
-                          seen.add(parts[0])
-                      assert required_props.issubset(seen), f"{feed}: missing ota_property_files keys {required_props - seen}"
                   files = entry.get("files")
                   assert isinstance(files, list) and files, f"{feed}: entry must list at least one file"
                   for item in files:
+                      sdk = item.get("os_sdk_level", entry.get("os_sdk_level"))
+                      assert isinstance(sdk, int) and sdk >= 35, f"{feed}: os_sdk_level must be >= 35, got {sdk!r}"
+                      props = item.get("ota_property_files", entry.get("ota_property_files"))
+                      if props is not None:
+                          assert isinstance(props, str) and props and not props.endswith(","), f"{feed}: invalid ota_property_files"
+                          seen = set()
+                          for token in props.split(","):
+                              parts = token.split(":")
+                              assert len(parts) == 3 and parts[0] and parts[1].isdigit() and parts[2].isdigit(), (
+                                  f"{feed}: malformed ota_property_files token {token!r}"
+                              )
+                              seen.add(parts[0])
+                          assert required_props.issubset(seen), f"{feed}: missing ota_property_files keys {required_props - seen}"
                       assert isinstance(item.get("filename"), str) and item["filename"].endswith(".zip")
                       assert re.fullmatch(r"[0-9a-f]{64}", str(item.get("sha256", "")))
                       assert isinstance(item.get("size"), int) and item["size"] > 0
