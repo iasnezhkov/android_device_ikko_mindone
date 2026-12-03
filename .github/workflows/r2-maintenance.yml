@@ -1,0 +1,200 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+name: R2 & GCS Release Maintenance
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Maintenance action to perform
+        required: true
+        default: list
+        type: choice
+        options:
+          - list
+          - prune
+          - delete-tag
+          - sync-from-gcs
+      release_tag:
+        description: Release tag (required for delete-tag and sync-from-gcs)
+        required: false
+        default: ""
+        type: string
+      keep_latest:
+        description: Number of newest release tags to retain during prune (active updater feed tags are always protected)
+        required: true
+        default: "3"
+        type: string
+      also_gcs:
+        description: Also apply prune or delete-tag to gs://<GCP_ASSETS_BUCKET>/releases/
+        required: true
+        default: false
+        type: boolean
+      dry_run:
+        description: Preview deletions without removing objects
+        required: true
+        default: true
+        type: boolean
+
+concurrency:
+  group: mindone-r2-maintenance
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  maintain:
+    runs-on: ubuntu-24.04
+    environment: community-release
+    timeout-minutes: 45
+    env:
+      ACTION: ${{ inputs.action }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      KEEP_LATEST: ${{ inputs.keep_latest }}
+      ALSO_GCS: ${{ inputs.also_gcs }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      GCP_ASSETS_BUCKET: ${{ vars.GCP_ASSETS_BUCKET }}
+      R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ vars.R2_BUCKET }}
+      R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate inputs and R2 configuration
+        run: |
+          set -euo pipefail
+          echo "$KEEP_LATEST" | grep -Eq '^[1-9][0-9]{0,2}$'
+          if [ "$ACTION" = "delete-tag" ] || [ "$ACTION" = "sync-from-gcs" ]; then
+            echo "$RELEASE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          fi
+          for v in R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
+            if [ -z "${!v}" ]; then
+              echo "FATAL: missing required R2 secret/variable $v" >&2
+              exit 1
+            fi
+          done
+
+      - name: Authenticate to Google Cloud via OIDC
+        if: inputs.action == 'list' || inputs.action == 'sync-from-gcs' || inputs.also_gcs == true
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+
+      - name: Set up gcloud CLI
+        if: inputs.action == 'list' || inputs.action == 'sync-from-gcs' || inputs.also_gcs == true
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Run R2 maintenance
+        run: |
+          set -euo pipefail
+          FEED_ARGS=()
+          if [ -f updater/lineageos.json ]; then
+            FEED_ARGS+=(--feed updater/lineageos.json)
+          fi
+          YES_ARGS=()
+          if [ "$DRY_RUN" != "true" ]; then
+            YES_ARGS+=(--yes)
+          fi
+          case "$ACTION" in
+            list)
+              echo "=== Cloudflare R2 (${R2_BUCKET}) ==="
+              python3 ci/r2-release.py list
+              if [ -n "$GCP_ASSETS_BUCKET" ]; then
+                echo "=== GCS (gs://${GCP_ASSETS_BUCKET}/releases/) ==="
+                gcloud storage ls "gs://${GCP_ASSETS_BUCKET}/releases/" || true
+              fi
+              ;;
+            prune)
+              python3 ci/r2-release.py prune \
+                --keep-latest "$KEEP_LATEST" \
+                "${FEED_ARGS[@]}" \
+                "${YES_ARGS[@]}"
+              ;;
+            delete-tag)
+              python3 ci/r2-release.py delete-tag \
+                --tag "$RELEASE_TAG" \
+                "${YES_ARGS[@]}"
+              ;;
+            sync-from-gcs)
+              BUNDLE="$RUNNER_TEMP/sync-bundle"
+              rm -rf "$BUNDLE"
+              mkdir -p "$BUNDLE"
+              gcloud storage cp -r "gs://${GCP_ASSETS_BUCKET}/releases/${RELEASE_TAG}/*" "$BUNDLE/"
+              (cd "$BUNDLE" && sha256sum -c SHA256SUMS)
+              python3 ci/r2-release.py upload \
+                --release-dir "$BUNDLE" \
+                --release-tag "$RELEASE_TAG" \
+                --public-base-url "$R2_PUBLIC_BASE_URL" \
+                --skip-existing
+              ;;
+          esac
+
+      - name: Optional GCS release cleanup
+        if: inputs.also_gcs == true && (inputs.action == 'prune' || inputs.action == 'delete-tag')
+        run: |
+          set -euo pipefail
+          if [ "$ACTION" = "delete-tag" ]; then
+            TARGET="gs://${GCP_ASSETS_BUCKET}/releases/${RELEASE_TAG}/**"
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "DRY-RUN GCS DELETE: $TARGET"
+              gcloud storage ls "$TARGET" || true
+            else
+              gcloud storage rm -r "gs://${GCP_ASSETS_BUCKET}/releases/${RELEASE_TAG}/"
+            fi
+            exit 0
+          fi
+          python3 - "$GCP_ASSETS_BUCKET" "$KEEP_LATEST" "$DRY_RUN" <<'PY'
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          bucket = sys.argv[1]
+          keep_latest = int(sys.argv[2])
+          dry_run = sys.argv[3] == "true"
+
+          protected = set()
+          feed = Path("updater/lineageos.json")
+          if feed.is_file():
+              data = json.loads(feed.read_text(encoding="utf-8"))
+              entries = data.get("response", []) if isinstance(data, dict) else data
+              for e in entries:
+                  for f in e.get("files", []):
+                      u = str(f.get("url", ""))
+                      if "/releases/" in u:
+                          protected.add(u.split("/releases/", 1)[1].split("/", 1)[0])
+
+          out = subprocess.check_output(
+              ["gcloud", "storage", "ls", f"gs://{bucket}/releases/"],
+              text=True,
+          )
+          tags = sorted(
+              {ln.rstrip("/").rsplit("/", 1)[-1] for ln in out.splitlines() if ln.strip().endswith("/")},
+              reverse=True,
+          )
+          kept = set()
+          non_prot = 0
+          drop = []
+          for t in tags:
+              if t in protected:
+                  kept.add(t)
+              elif non_prot < keep_latest:
+                  kept.add(t)
+                  non_prot += 1
+              else:
+                  drop.append(t)
+          print("GCS kept:", sorted(kept))
+          for t in drop:
+              if dry_run:
+                  print(f"DRY-RUN GCS DELETE gs://{bucket}/releases/{t}/")
+              else:
+                  print(f"DELETE gs://{bucket}/releases/{t}/")
+                  subprocess.check_call(["gcloud", "storage", "rm", "-r", f"gs://{bucket}/releases/{t}/"])
+          PY

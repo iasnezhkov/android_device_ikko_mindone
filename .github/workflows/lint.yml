@@ -220,6 +220,7 @@ jobs:
           python3 -B sensors-hf/tests/state_check.py
           python3 -B volte_md_status/tests/check.py
           python3 -B volte_md_status/tests/android_check_test.py
+          python3 -B ci/r2-release-check.py
 
       - name: Modem mux and radio host checks
         run: |

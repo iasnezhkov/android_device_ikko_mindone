@@ -61,9 +61,19 @@ on:
         default: "12"
         type: string
       package_base_url:
-        description: Optional OTA package base URL override (e.g. https://dl.nonbiri.dev/releases/<tag>; empty uses GitHub Releases)
+        description: Optional OTA package base URL override (empty uses R2_PUBLIC_BASE_URL/releases/<tag> when R2 mirroring is enabled, else GitHub Releases)
         required: false
         default: ""
+        type: string
+      mirror_to_r2:
+        description: Mirror verified release bundle to Cloudflare R2 and prune expired R2 prefixes
+        required: true
+        default: true
+        type: boolean
+      r2_keep_latest:
+        description: Number of newest R2 release tags to keep in addition to tags referenced by updater/lineageos.json
+        required: true
+        default: "3"
         type: string
 
 concurrency:
@@ -94,6 +104,11 @@ jobs:
       BUILD_KERNEL: ${{ inputs.build_kernel }}
       MAX_MONTHLY_RUNS: ${{ inputs.max_monthly_runs }}
       PACKAGE_BASE_URL: ${{ inputs.package_base_url }}
+      MIRROR_TO_R2: ${{ inputs.mirror_to_r2 }}
+      R2_KEEP_LATEST: ${{ inputs.r2_keep_latest }}
+      R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ vars.R2_BUCKET }}
+      R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
       RUNNER_SCRIPT: ci/gcp/build-vm-runner.sh
 
     steps:
@@ -107,6 +122,7 @@ jobs:
           set -euo pipefail
           echo "$RELEASE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
           echo "$MAX_MONTHLY_RUNS" | grep -Eq '^[1-9][0-9]{0,2}$'
+          echo "$R2_KEEP_LATEST" | grep -Eq '^[1-9][0-9]{0,2}$'
           for v in GCP_PROJECT_ID GCP_ASSETS_BUCKET GCP_BUILDER_SA; do
             if [ -z "${!v}" ]; then
               echo "FATAL: missing required repository variable $v" >&2
@@ -163,9 +179,13 @@ jobs:
               ;;
           esac
           META="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},run_id=${GITHUB_RUN_ID},build_variant=${BUILD_VARIANT},device_sha=${GITHUB_SHA},build_kernel=${BUILD_KERNEL}"
-          if [ -n "$PACKAGE_BASE_URL" ]; then
-            echo "$PACKAGE_BASE_URL" | grep -Eq '^https://[A-Za-z0-9._~:/?#@!$*+;=()-]+$'
-            META="${META},package_base_url=${PACKAGE_BASE_URL}"
+          EFFECTIVE_BASE_URL="$PACKAGE_BASE_URL"
+          if [ -z "$EFFECTIVE_BASE_URL" ] && [ "$MIRROR_TO_R2" = "true" ] && [ -n "$R2_PUBLIC_BASE_URL" ]; then
+            EFFECTIVE_BASE_URL="${R2_PUBLIC_BASE_URL%/}/releases/${RELEASE_TAG}"
+          fi
+          if [ -n "$EFFECTIVE_BASE_URL" ]; then
+            echo "$EFFECTIVE_BASE_URL" | grep -Eq '^https://[A-Za-z0-9._~:/?#@!$*+;=()-]+$'
+            META="${META},package_base_url=${EFFECTIVE_BASE_URL}"
           fi
           gcloud compute instances create "$VM_NAME" \
             --project="$GCP_PROJECT_ID" \
@@ -253,6 +273,32 @@ jobs:
             ${{ runner.temp }}/release-bundle/mindone-install.py
             ${{ runner.temp }}/release-bundle/release-manifest.json
             ${{ runner.temp }}/release-bundle/SHA256SUMS
+
+      - name: Mirror verified release bundle to Cloudflare R2 and prune old tags
+        if: inputs.create_draft_release == true && inputs.mirror_to_r2 == true
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$R2_ACCOUNT_ID" ] || [ -z "$R2_BUCKET" ] || [ -z "$R2_ACCESS_KEY_ID" ] || [ -z "$R2_SECRET_ACCESS_KEY" ]; then
+            echo "Skipping R2 mirror: R2_ACCOUNT_ID/R2_BUCKET/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY not configured"
+            exit 0
+          fi
+          python3 ci/r2-release.py upload \
+            --release-dir "$RUNNER_TEMP/release-bundle" \
+            --release-tag "$RELEASE_TAG" \
+            --public-base-url "$R2_PUBLIC_BASE_URL" \
+            --skip-existing
+          FEED_ARGS=()
+          if [ -f updater/lineageos.json ]; then
+            FEED_ARGS+=(--feed updater/lineageos.json)
+          fi
+          python3 ci/r2-release.py prune \
+            --keep-latest "$R2_KEEP_LATEST" \
+            --keep-tag "$RELEASE_TAG" \
+            "${FEED_ARGS[@]}" \
+            --yes
 
       - name: Upload updater feed artifact
         if: inputs.create_draft_release == true
