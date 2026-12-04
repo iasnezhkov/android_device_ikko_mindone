@@ -552,7 +552,7 @@ new file mode 100644
 index 0000000..563e921
 --- /dev/null
 +++ b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
-@@ -0,0 +1,1242 @@
+@@ -0,0 +1,1332 @@
 +/*
 + * SPDX-FileCopyrightText: 2026 The LineageOS Project
 + * SPDX-License-Identifier: Apache-2.0
@@ -606,6 +606,7 @@ index 0000000..563e921
 +import java.util.concurrent.Executor
 +import java.util.concurrent.atomic.AtomicBoolean
 +import java.util.concurrent.atomic.AtomicInteger
++import java.util.concurrent.atomic.AtomicLong
 +import java.util.concurrent.atomic.AtomicReference
 +import kotlin.math.min
 +import kotlin.math.roundToInt
@@ -616,7 +617,7 @@ index 0000000..563e921
 +    const val PREVIEW_HEIGHT = 960
 +    private const val PREVIEW_CONVERGE_TIMEOUT_MS = 450L
 +    private const val PREVIEW_MIN_FRAMES = 3
-+    private const val AF_SETTLE_TIMEOUT_MS = 250L
++    private const val AF_SETTLE_TIMEOUT_MS = 900L
 +    private const val CAPTURE_TIMEOUT_MS = 8000L
 +    private const val CLOSE_TIMEOUT_MS = 1500L
 +    private const val TAP_FOCUS_RESET_MS = 4000L
@@ -683,6 +684,8 @@ index 0000000..563e921
 +        private var isCapturing = false
 +
 +        private val lastAfState = AtomicInteger(CaptureResult.CONTROL_AF_STATE_INACTIVE)
++        private val waitingForAfLock = AtomicBoolean(false)
++        private val afLockMinFrame = AtomicLong(0L)
 +        private val pendingJpeg = AtomicReference<CompletableDeferred<ByteArray>?>(null)
 +        private val afSettled = AtomicReference<CompletableDeferred<Unit>?>(null)
 +        private val firstFrameDelivered = AtomicBoolean(false)
@@ -692,7 +695,7 @@ index 0000000..563e921
 +            meteringRegion = null
 +            val snap = active ?: return@Runnable
 +            if (!isCapturing) {
-+                submitRepeating(snap)
++                cancelAfAndResumeRepeating(snap)
 +            }
 +        }
 +
@@ -708,9 +711,17 @@ index 0000000..563e921
 +                val afState = result.get(CaptureResult.CONTROL_AF_STATE)
 +                    ?: CaptureResult.CONTROL_AF_STATE_INACTIVE
 +                lastAfState.set(afState)
-+                if (afState != CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN &&
-+                    afState != CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
-+                ) {
++                val settled = if (waitingForAfLock.get()) {
++                    result.frameNumber >= afLockMinFrame.get() && (
++                        afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
++                            afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
++                        )
++                } else {
++                    afState != CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN &&
++                        afState != CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
++                }
++                if (settled) {
++                    waitingForAfLock.set(false)
 +                    afSettled.getAndSet(null)?.complete(Unit)
 +                }
 +            }
@@ -757,6 +768,8 @@ index 0000000..563e921
 +            currentEvIndex = evIndex
 +            meteringRegion = null
 +            lastAfState.set(CaptureResult.CONTROL_AF_STATE_INACTIVE)
++            waitingForAfLock.set(false)
++            afLockMinFrame.set(0L)
 +            firstFrameDelivered.set(false)
 +            onFirstFrameCallback = onFirstFrame
 +
@@ -1030,13 +1043,72 @@ index 0000000..563e921
 +                currentFlashMode = request.flashMode
 +                currentEvIndex = request.evIndex
 +
++                var triggeredAfForCapture = false
 +                val curAf = lastAfState.get()
 +                if (curAf == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN ||
 +                    curAf == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
 +                ) {
++                    waitingForAfLock.set(false)
 +                    val settle = CompletableDeferred<Unit>()
 +                    afSettled.set(settle)
-+                    withTimeoutOrNull(AF_SETTLE_TIMEOUT_MS) { settle.await() }
++                    val recheck = lastAfState.get()
++                    if (recheck == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN ||
++                        recheck == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
++                    ) {
++                        withTimeoutOrNull(AF_SETTLE_TIMEOUT_MS) { settle.await() }
++                    }
++                    afSettled.compareAndSet(settle, null)
++                } else if (curAf != CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED &&
++                    curAf != CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
++                ) {
++                    triggeredAfForCapture = true
++                    val settle = CompletableDeferred<Unit>()
++                    afLockMinFrame.set(Long.MAX_VALUE)
++                    waitingForAfLock.set(true)
++                    afSettled.set(settle)
++                    val submitted = runCatching {
++                        val triggerReq = buildPreviewRequestBuilder(snap).apply {
++                            set(
++                                CaptureRequest.CONTROL_AF_TRIGGER,
++                                CaptureRequest.CONTROL_AF_TRIGGER_START,
++                            )
++                        }.build()
++                        snap.session.capture(
++                            triggerReq,
++                            object : CameraCaptureSession.CaptureCallback() {
++                                override fun onCaptureStarted(
++                                    session: CameraCaptureSession,
++                                    req: CaptureRequest,
++                                    timestamp: Long,
++                                    frameNumber: Long,
++                                ) {
++                                    afLockMinFrame.set(frameNumber)
++                                }
++
++                                override fun onCaptureCompleted(
++                                    session: CameraCaptureSession,
++                                    req: CaptureRequest,
++                                    result: TotalCaptureResult,
++                                ) {
++                                    repeatingCallback.onCaptureCompleted(session, req, result)
++                                }
++
++                                override fun onCaptureFailed(
++                                    session: CameraCaptureSession,
++                                    req: CaptureRequest,
++                                    failure: CaptureFailure,
++                                ) {
++                                    waitingForAfLock.set(false)
++                                    afSettled.getAndSet(null)?.complete(Unit)
++                                }
++                            },
++                            snap.handler,
++                        )
++                    }.isSuccess
++                    if (submitted) {
++                        withTimeoutOrNull(AF_SETTLE_TIMEOUT_MS) { settle.await() }
++                    }
++                    waitingForAfLock.set(false)
 +                    afSettled.compareAndSet(settle, null)
 +                }
 +
@@ -1139,12 +1211,10 @@ index 0000000..563e921
 +                    pendingJpeg.compareAndSet(jpegDeferred, null)
 +                    isCapturing = false
 +                    if (active === snap) {
-+                        runCatching {
-+                            snap.session.setRepeatingRequest(
-+                                buildPreviewRequest(snap),
-+                                repeatingCallback,
-+                                snap.handler,
-+                            )
++                        if (triggeredAfForCapture) {
++                            cancelAfAndResumeRepeating(snap)
++                        } else {
++                            submitRepeating(snap)
 +                        }
 +                    }
 +                }
@@ -1163,6 +1233,8 @@ index 0000000..563e921
 +            onFirstFrameCallback = null
 +            firstFrameDelivered.set(false)
 +            meteringRegion = null
++            waitingForAfLock.set(false)
++            afLockMinFrame.set(0L)
 +            pendingJpeg.getAndSet(null)?.cancel()
 +            afSettled.getAndSet(null)?.cancel()
 +            snap?.handler?.removeCallbacks(resetFocusRunnable)
@@ -1204,6 +1276,24 @@ index 0000000..563e921
 +            if (t != null) {
 +                t.quitSafely()
 +                runCatching { t.join(500L) }
++            }
++        }
++
++        private fun cancelAfAndResumeRepeating(snap: ActiveSession) {
++            if (active !== snap) return
++            runCatching {
++                val cancelReq = buildPreviewRequestBuilder(snap).apply {
++                    set(
++                        CaptureRequest.CONTROL_AF_TRIGGER,
++                        CaptureRequest.CONTROL_AF_TRIGGER_CANCEL,
++                    )
++                }.build()
++                snap.session.capture(cancelReq, repeatingCallback, snap.handler)
++                snap.session.setRepeatingRequest(
++                    buildPreviewRequest(snap),
++                    repeatingCallback,
++                    snap.handler,
++                )
 +            }
 +        }
 +

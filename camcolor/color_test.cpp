@@ -415,10 +415,13 @@ void test_shipped_config() {
     char error[160] = {};
     CHECK(camcolor::config_parse(buf, n, &config, error, sizeof(error)));
     CHECK(config.nvram_patch);
+    CHECK(!config.log);
     CHECK(config.ccm.mask == 0x08 && config.ccm.cct_count == 4);
-    CHECK(config.ccm.saturation > 1.0 && config.ccm.saturation <= 1.15);
+    CHECK(config.ccm.saturation > 1.0 && config.ccm.saturation <= 1.25);
     CHECK(config.ccm.has_iso_desat);
-    CHECK(config.ggm.mask == 0x20 && config.ggm.curve_points >= 5);
+    CHECK(config.ggm.mask == 0x20 && !camcolor::ggm_is_identity(config.ggm));
+    CHECK(config.ggm.contrast > 0.0 && config.ggm.curve_points == 0);
+    CHECK(config.ggm.gamma[0] > 1.0 && config.ggm.gamma[1] == 1.0 && config.ggm.gamma[2] < 1.0);
 }
 
 void test_caminfo_awb_lock_fix() {

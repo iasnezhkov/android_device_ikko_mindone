@@ -50,6 +50,11 @@ on:
         options:
           - "0"
           - "1"
+      kernel_release_tag:
+        description: Optional versioned kernel tag in GCS (e.g. k618-35); empty uses latest kernel/mindone-kernel-6.18.tar.zst
+        required: false
+        default: ""
+        type: string
       create_draft_release:
         description: Download verified release bundle, attest SLSA provenance, and create a Draft GitHub Release
         required: true
@@ -105,6 +110,7 @@ jobs:
       PROVISIONING_MODEL: ${{ inputs.provisioning_model }}
       SCRATCH_DISK: ${{ inputs.scratch_disk }}
       BUILD_KERNEL: ${{ inputs.build_kernel }}
+      KERNEL_RELEASE_TAG: ${{ inputs.kernel_release_tag }}
       MAX_MONTHLY_RUNS: ${{ inputs.max_monthly_runs }}
       PACKAGE_BASE_URL: ${{ inputs.package_base_url }}
       MIRROR_TO_R2: ${{ inputs.mirror_to_r2 }}
@@ -124,6 +130,9 @@ jobs:
         run: |
           set -euo pipefail
           echo "$RELEASE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          if [ -n "$KERNEL_RELEASE_TAG" ]; then
+            echo "$KERNEL_RELEASE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          fi
           echo "$MAX_MONTHLY_RUNS" | grep -Eq '^[1-9][0-9]{0,2}$'
           echo "$R2_KEEP_LATEST" | grep -Eq '^[1-9][0-9]{0,2}$'
           for v in GCP_PROJECT_ID GCP_ASSETS_BUCKET GCP_BUILDER_SA; do
@@ -182,6 +191,9 @@ jobs:
               ;;
           esac
           META="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},run_id=${GITHUB_RUN_ID},build_variant=${BUILD_VARIANT},device_sha=${GITHUB_SHA},build_kernel=${BUILD_KERNEL}"
+          if [ -n "$KERNEL_RELEASE_TAG" ]; then
+            META="${META},kernel_release_tag=${KERNEL_RELEASE_TAG}"
+          fi
           EFFECTIVE_BASE_URL="$PACKAGE_BASE_URL"
           if [ -z "$EFFECTIVE_BASE_URL" ] && [ "$MIRROR_TO_R2" = "true" ] && [ -n "$R2_PUBLIC_BASE_URL" ]; then
             EFFECTIVE_BASE_URL="${R2_PUBLIC_BASE_URL%/}/releases/${RELEASE_TAG}"

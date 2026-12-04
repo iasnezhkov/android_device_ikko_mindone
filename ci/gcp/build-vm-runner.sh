@@ -20,6 +20,12 @@ DEVICE_SHA="$(meta device_sha "")"
 KERNEL_MANIFEST_REPO="$(meta kernel_manifest_repo "https://github.com/iasnezhkov/android_kernel_ikko_mindone_manifest.git")"
 KERNEL_MANIFEST_BRANCH="$(meta kernel_manifest_branch "lineage-24.0")"
 KERNEL_PREBUILT_TARBALL="$(meta kernel_prebuilt_tarball "kernel/mindone-kernel-6.18.tar.zst")"
+KERNEL_RELEASE_TAG="$(meta kernel_release_tag "")"
+KERNEL_CHECKSUM_OBJ=""
+if [ -n "$KERNEL_RELEASE_TAG" ]; then
+  KERNEL_PREBUILT_TARBALL="kernel/releases/${KERNEL_RELEASE_TAG}/mindone-kernel-${KERNEL_RELEASE_TAG}.tar.zst"
+  KERNEL_CHECKSUM_OBJ="kernel/releases/${KERNEL_RELEASE_TAG}/SHA256SUMS"
+fi
 KEY_SECRET="$(meta key_secret "mindone-community-keys")"
 VENDOR_TARBALL="$(meta vendor_tarball "blobs/proprietary_vendor_ikko_mindone.tar.zst")"
 TOOLS_TARBALL="$(meta tools_tarball "scripts/mindone-release-tools.tar.zst")"
@@ -234,6 +240,21 @@ elif gcloud storage ls "gs://${ASSETS_BUCKET}/${KERNEL_PREBUILT_TARBALL}" >/dev/
   rm -rf "$KERNEL_STAGE" device/ikko/mindone/kernel
   mkdir -p "$KERNEL_STAGE" device/ikko/mindone/kernel
   gcloud storage cp "gs://${ASSETS_BUCKET}/${KERNEL_PREBUILT_TARBALL}" "$KERNEL_DL"
+  if [ -n "$KERNEL_CHECKSUM_OBJ" ]; then
+    gcloud storage cp "gs://${ASSETS_BUCKET}/${KERNEL_CHECKSUM_OBJ}" "$BUILD_ROOT/kernel.sha256"
+    (
+      cd "$BUILD_ROOT"
+      grep -F "  $(basename "$KERNEL_DL")" kernel.sha256 | sha256sum -c -
+    )
+    rm -f "$BUILD_ROOT/kernel.sha256"
+  elif gcloud storage ls "gs://${ASSETS_BUCKET}/${KERNEL_PREBUILT_TARBALL}.sha256" >/dev/null 2>&1; then
+    gcloud storage cp "gs://${ASSETS_BUCKET}/${KERNEL_PREBUILT_TARBALL}.sha256" "$BUILD_ROOT/kernel.sha256"
+    (
+      cd "$BUILD_ROOT"
+      sha256sum -c kernel.sha256
+    )
+    rm -f "$BUILD_ROOT/kernel.sha256"
+  fi
   case "$KERNEL_DL" in
     *.tar.zst|*.tzst) tar --zstd -xf "$KERNEL_DL" -C "$KERNEL_STAGE" ;;
     *.tar.gz|*.tgz) tar -xzf "$KERNEL_DL" -C "$KERNEL_STAGE" ;;
