@@ -192,8 +192,8 @@ jobs:
           fi
           MONTH_PREFIX="$(date -u +%Y%m)"
           echo "month_prefix=${MONTH_PREFIX}" >> "$GITHUB_OUTPUT"
-          COUNT_LEGACY="$(gcloud storage ls "gs://${GCP_ASSETS_BUCKET}/logs/*${MONTH_PREFIX}*.exitcode" 2>/dev/null | wc -l || echo 0)"
-          COUNT_SCOPED="$(gcloud storage ls "gs://${GCP_ASSETS_BUCKET}/logs/${MONTH_PREFIX}/*.exitcode" 2>/dev/null | wc -l || echo 0)"
+          COUNT_LEGACY="$( { gcloud storage ls "gs://${GCP_ASSETS_BUCKET}/logs/*${MONTH_PREFIX}*.exitcode" 2>/dev/null || true; } | wc -l | tr -d '[:space:]')"
+          COUNT_SCOPED="$( { gcloud storage ls "gs://${GCP_ASSETS_BUCKET}/logs/${MONTH_PREFIX}/*.exitcode" 2>/dev/null || true; } | wc -l | tr -d '[:space:]')"
           COUNT=$((COUNT_LEGACY + COUNT_SCOPED))
           echo "Monthly completed runs for ${MONTH_PREFIX}: ${COUNT} / ${MAX_MONTHLY_RUNS}"
           if [ "$COUNT" -ge "$MAX_MONTHLY_RUNS" ]; then
