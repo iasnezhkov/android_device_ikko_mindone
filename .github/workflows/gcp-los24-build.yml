@@ -6,9 +6,18 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Release tag (e.g. lineage-24.0-20261203)
+        description: Release tag (e.g. lineage-24.0-20261204-2, or kernel tag like k618-37 in kernel_only mode)
         required: true
         type: string
+      build_mode:
+        description: Build mode (rom_only uses GCS kernel; kernel_and_rom builds Kleaf 6.18 + ROM on one VM; kernel_only builds Kleaf 6.18 into GCS)
+        required: true
+        default: rom_only
+        type: choice
+        options:
+          - rom_only
+          - kernel_and_rom
+          - kernel_only
       build_variant:
         description: LineageOS build variant (userdebug matches official LineageOS; user locks adb root)
         required: true
@@ -26,7 +35,7 @@ on:
           - c2d-standard-32
           - c3-standard-22
       provisioning_model:
-        description: GCE provisioning model (SPOT ~$0.75-1.50/build vs STANDARD ~$2.50-4.00/build)
+        description: GCE provisioning model (SPOT ~$0.75-1.20/ROM or ~$0.07/kernel vs STANDARD ~$2.50/ROM)
         required: true
         default: SPOT
         type: choice
@@ -34,36 +43,43 @@ on:
           - SPOT
           - STANDARD
       scratch_disk:
-        description: Auto-deleted build scratch volume
+        description: Auto-deleted build scratch volume (local-ssd-750 NVMe RAID-0 recommended)
         required: true
-        default: pd-balanced-500
+        default: local-ssd-750
         type: choice
         options:
+          - local-ssd-750
           - pd-balanced-500
           - pd-ssd-400
-          - local-ssd-750
-      build_kernel:
-        description: Run Kleaf 6.18 x86_64 kernel build inside VM (1) or use prebuilt kernel tarball in GCS (0)
-        required: true
-        default: "0"
-        type: choice
-        options:
-          - "0"
-          - "1"
       kernel_release_tag:
-        description: Optional versioned kernel tag in GCS (e.g. k618-35); empty uses latest kernel/mindone-kernel-6.18.tar.zst
+        description: Kernel tag in GCS (input pin in rom_only, output tag in kernel_and_rom/kernel_only; empty uses latest or k618-<release_tag>)
         required: false
         default: ""
         type: string
+      kernel_source_gcs:
+        description: Optional GCS path to kernel source tarball for kernel_and_rom/kernel_only (e.g. kernel/sources/private/android17-6.18.tar.zst)
+        required: false
+        default: ""
+        type: string
+      kernel_ref:
+        description: Git ref to clone from public kernel repo when kernel_source_gcs is empty
+        required: false
+        default: android17-6.18
+        type: string
+      promote_kernel_latest:
+        description: Promote freshly built kernel tarball to kernel/mindone-kernel-6.18.tar.zst in GCS
+        required: true
+        default: true
+        type: boolean
       create_draft_release:
-        description: Download verified release bundle, attest SLSA provenance, and create a Draft GitHub Release
+        description: Download verified ROM release bundle, attest SLSA provenance, and create a Draft GitHub Release
         required: true
         default: true
         type: boolean
       max_monthly_runs:
         description: Hard monthly build-count safety cap
         required: true
-        default: "12"
+        default: "25"
         type: string
       package_base_url:
         description: Optional OTA package base URL override (empty uses R2_PUBLIC_BASE_URL/releases/<tag> when R2 mirroring is enabled, else GitHub Releases)
@@ -71,7 +87,7 @@ on:
         default: ""
         type: string
       mirror_to_r2:
-        description: Mirror verified release bundle to Cloudflare R2 and prune expired R2 prefixes
+        description: Mirror verified ROM release bundle to Cloudflare R2 and prune expired R2 prefixes
         required: true
         default: true
         type: boolean
@@ -105,12 +121,15 @@ jobs:
       GCP_BUILDER_SA: ${{ vars.GCP_BUILDER_SA }}
       VM_NAME: mindone-los-builder-${{ github.run_id }}
       RELEASE_TAG: ${{ inputs.release_tag }}
+      BUILD_MODE: ${{ inputs.build_mode }}
       BUILD_VARIANT: ${{ inputs.build_variant }}
       MACHINE_TYPE: ${{ inputs.machine_type }}
       PROVISIONING_MODEL: ${{ inputs.provisioning_model }}
       SCRATCH_DISK: ${{ inputs.scratch_disk }}
-      BUILD_KERNEL: ${{ inputs.build_kernel }}
       KERNEL_RELEASE_TAG: ${{ inputs.kernel_release_tag }}
+      KERNEL_SOURCE_GCS: ${{ inputs.kernel_source_gcs }}
+      KERNEL_REF: ${{ inputs.kernel_ref }}
+      PROMOTE_KERNEL_LATEST: ${{ inputs.promote_kernel_latest }}
       MAX_MONTHLY_RUNS: ${{ inputs.max_monthly_runs }}
       PACKAGE_BASE_URL: ${{ inputs.package_base_url }}
       MIRROR_TO_R2: ${{ inputs.mirror_to_r2 }}
@@ -133,6 +152,16 @@ jobs:
           if [ -n "$KERNEL_RELEASE_TAG" ]; then
             echo "$KERNEL_RELEASE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
           fi
+          if [ -n "$KERNEL_SOURCE_GCS" ]; then
+            echo "$KERNEL_SOURCE_GCS" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$'
+            if printf '%s' "$KERNEL_SOURCE_GCS" | grep -Fq '..'; then
+              echo "FATAL: invalid kernel_source_gcs path traversal" >&2
+              exit 1
+            fi
+          fi
+          if [ -n "$KERNEL_REF" ]; then
+            echo "$KERNEL_REF" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$'
+          fi
           echo "$MAX_MONTHLY_RUNS" | grep -Eq '^[1-9][0-9]{0,2}$'
           echo "$R2_KEEP_LATEST" | grep -Eq '^[1-9][0-9]{0,2}$'
           for v in GCP_PROJECT_ID GCP_ASSETS_BUCKET GCP_BUILDER_SA; do
@@ -153,6 +182,7 @@ jobs:
         uses: google-github-actions/setup-gcloud@v2
 
       - name: Pre-flight monthly cap and active VM guard
+        id: preflight
         run: |
           set -euo pipefail
           ACTIVE="$(gcloud compute instances list --project="$GCP_PROJECT_ID" --filter='name~^mindone-los-builder-' --format='value(name)')"
@@ -161,38 +191,66 @@ jobs:
             exit 1
           fi
           MONTH_PREFIX="$(date -u +%Y%m)"
-          COUNT="$(gcloud storage ls "gs://${GCP_ASSETS_BUCKET}/logs/*${MONTH_PREFIX}*.exitcode" 2>/dev/null | wc -l || echo 0)"
+          echo "month_prefix=${MONTH_PREFIX}" >> "$GITHUB_OUTPUT"
+          COUNT_LEGACY="$(gcloud storage ls "gs://${GCP_ASSETS_BUCKET}/logs/*${MONTH_PREFIX}*.exitcode" 2>/dev/null | wc -l || echo 0)"
+          COUNT_SCOPED="$(gcloud storage ls "gs://${GCP_ASSETS_BUCKET}/logs/${MONTH_PREFIX}/*.exitcode" 2>/dev/null | wc -l || echo 0)"
+          COUNT=$((COUNT_LEGACY + COUNT_SCOPED))
           echo "Monthly completed runs for ${MONTH_PREFIX}: ${COUNT} / ${MAX_MONTHLY_RUNS}"
           if [ "$COUNT" -ge "$MAX_MONTHLY_RUNS" ]; then
             echo "FATAL: monthly build cap reached (${COUNT} >= ${MAX_MONTHLY_RUNS})" >&2
             exit 1
           fi
 
-      - name: Launch ephemeral GCP builder VM (4h auto-delete)
+      - name: Launch ephemeral GCP builder VM (auto-delete)
+        env:
+          MONTH_PREFIX: ${{ steps.preflight.outputs.month_prefix }}
         run: |
           set -euo pipefail
           EXTRA_FLAGS=(
             "--provisioning-model=${PROVISIONING_MODEL}"
             "--instance-termination-action=DELETE"
           )
+          EFFECTIVE_MACHINE="$MACHINE_TYPE"
           case "$SCRATCH_DISK" in
             pd-balanced-500)
-              EXTRA_FLAGS+=(--create-disk=auto-delete=yes,device-name=build-scratch,size=500,type=pd-balanced)
+              if [ "$BUILD_MODE" = "kernel_only" ]; then
+                EXTRA_FLAGS+=(--create-disk=auto-delete=yes,device-name=build-scratch,size=150,type=pd-balanced)
+              else
+                EXTRA_FLAGS+=(--create-disk=auto-delete=yes,device-name=build-scratch,size=500,type=pd-balanced)
+              fi
               ;;
             pd-ssd-400)
-              EXTRA_FLAGS+=(--create-disk=auto-delete=yes,device-name=build-scratch,size=400,type=pd-ssd)
+              if [ "$BUILD_MODE" = "kernel_only" ]; then
+                EXTRA_FLAGS+=(--create-disk=auto-delete=yes,device-name=build-scratch,size=150,type=pd-ssd)
+              else
+                EXTRA_FLAGS+=(--create-disk=auto-delete=yes,device-name=build-scratch,size=400,type=pd-ssd)
+              fi
               ;;
             local-ssd-750)
-              EXTRA_FLAGS+=(--local-ssd=interface=NVME --local-ssd=interface=NVME)
+              if [ "$EFFECTIVE_MACHINE" = "c3-standard-22" ]; then
+                EFFECTIVE_MACHINE="c3-standard-22-lssd"
+              else
+                EXTRA_FLAGS+=(--local-ssd=interface=NVME --local-ssd=interface=NVME)
+              fi
               ;;
             *)
               echo "FATAL: unsupported scratch_disk $SCRATCH_DISK" >&2
               exit 1
               ;;
           esac
-          META="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},run_id=${GITHUB_RUN_ID},build_variant=${BUILD_VARIANT},device_sha=${GITHUB_SHA},build_kernel=${BUILD_KERNEL}"
-          if [ -n "$KERNEL_RELEASE_TAG" ]; then
-            META="${META},kernel_release_tag=${KERNEL_RELEASE_TAG}"
+          EFFECTIVE_KERNEL_TAG="$KERNEL_RELEASE_TAG"
+          if [ "$BUILD_MODE" = "kernel_only" ] && [ -z "$EFFECTIVE_KERNEL_TAG" ]; then
+            EFFECTIVE_KERNEL_TAG="$RELEASE_TAG"
+          fi
+          META="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},run_id=${GITHUB_RUN_ID},month_prefix=${MONTH_PREFIX},build_mode=${BUILD_MODE},build_variant=${BUILD_VARIANT},device_sha=${GITHUB_SHA},promote_kernel_latest=${PROMOTE_KERNEL_LATEST}"
+          if [ -n "$EFFECTIVE_KERNEL_TAG" ]; then
+            META="${META},kernel_release_tag=${EFFECTIVE_KERNEL_TAG}"
+          fi
+          if [ -n "$KERNEL_SOURCE_GCS" ]; then
+            META="${META},kernel_source_gcs=${KERNEL_SOURCE_GCS}"
+          fi
+          if [ -n "$KERNEL_REF" ]; then
+            META="${META},kernel_ref=${KERNEL_REF}"
           fi
           EFFECTIVE_BASE_URL="$PACKAGE_BASE_URL"
           if [ -z "$EFFECTIVE_BASE_URL" ] && [ "$MIRROR_TO_R2" = "true" ] && [ -n "$R2_PUBLIC_BASE_URL" ]; then
@@ -202,15 +260,19 @@ jobs:
             echo "$EFFECTIVE_BASE_URL" | grep -Eq '^https://[A-Za-z0-9._~:/?#@!$*+;=()-]+$'
             META="${META},package_base_url=${EFFECTIVE_BASE_URL}"
           fi
+          MAX_DUR="4h"
+          if [ "$BUILD_MODE" = "kernel_only" ]; then
+            MAX_DUR="1h"
+          fi
           gcloud compute instances create "$VM_NAME" \
             --project="$GCP_PROJECT_ID" \
             --zone="$GCP_ZONE" \
-            --machine-type="$MACHINE_TYPE" \
+            --machine-type="$EFFECTIVE_MACHINE" \
             --image-family=ubuntu-2404-lts-amd64 \
             --image-project=ubuntu-os-cloud \
             --boot-disk-size=30GB \
-            --boot-disk-type=pd-standard \
-            --max-run-duration=4h \
+            --boot-disk-type=pd-balanced \
+            --max-run-duration="$MAX_DUR" \
             --service-account="$GCP_BUILDER_SA" \
             --scopes=https://www.googleapis.com/auth/cloud-platform \
             --metadata="$META" \
@@ -218,10 +280,19 @@ jobs:
             "${EXTRA_FLAGS[@]}"
 
       - name: Wait for ephemeral build VM to complete and self-terminate
+        env:
+          MONTH_PREFIX: ${{ steps.preflight.outputs.month_prefix }}
         run: |
           set -euo pipefail
-          EXIT_OBJ="gs://${GCP_ASSETS_BUCKET}/logs/${RELEASE_TAG}-${GITHUB_RUN_ID}.exitcode"
-          for i in $(seq 1 245); do
+          LOG_STEM="${RELEASE_TAG}-${GITHUB_RUN_ID}"
+          EXIT_OBJ="gs://${GCP_ASSETS_BUCKET}/logs/${MONTH_PREFIX}/${LOG_STEM}.exitcode"
+          POLL_INTERVAL=60
+          MAX_POLLS=245
+          if [ "$BUILD_MODE" = "kernel_only" ]; then
+            POLL_INTERVAL=20
+            MAX_POLLS=185
+          fi
+          for i in $(seq 1 "$MAX_POLLS"); do
             if gcloud storage ls "$EXIT_OBJ" >/dev/null 2>&1; then
               echo "[poll $i] Builder wrote exitcode to GCS; proceeding to VM cleanup"
               break
@@ -231,15 +302,16 @@ jobs:
             if [ "$STATUS" = "TERMINATED" ] || [ "$STATUS" = "GONE" ]; then
               break
             fi
-            sleep 60
+            sleep "$POLL_INTERVAL"
           done
-          RC="$(gcloud storage cat "$EXIT_OBJ" 2>/dev/null || gcloud storage cat "gs://${GCP_ASSETS_BUCKET}/logs/${RELEASE_TAG}.exitcode" 2>/dev/null || echo 1)"
+          RC="$(gcloud storage cat "$EXIT_OBJ" 2>/dev/null || echo 1)"
           echo "Builder exit code: $RC"
           if [ "$RC" != "0" ]; then
             echo "=== Tail of builder log ==="
-            gcloud storage cat "gs://${GCP_ASSETS_BUCKET}/logs/${RELEASE_TAG}-rc${RC}.log" 2>/dev/null | tail -n 120 || true
+            gcloud storage cat "gs://${GCP_ASSETS_BUCKET}/logs/${LOG_STEM}-rc${RC}.log" 2>/dev/null | tail -n 120 || true
             exit 1
           fi
+          gcloud storage cat "gs://${GCP_ASSETS_BUCKET}/logs/${LOG_STEM}-rc0.log" 2>/dev/null | grep -E '^(\[timing\]|SUCCESS:|Cache hit|Hits:|Misses:)' | tail -n 30 || true
 
       - name: Guarantee VM deletion
         if: always()
@@ -251,7 +323,7 @@ jobs:
 
   publish-draft:
     needs: build-rom
-    if: inputs.create_draft_release == true
+    if: inputs.create_draft_release == true && inputs.build_mode != 'kernel_only'
     runs-on: ubuntu-24.04
     environment: community-release
     timeout-minutes: 45

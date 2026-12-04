@@ -14,13 +14,25 @@ PROJECT_ID="$(curl -fsS -H "Metadata-Flavor: Google" "http://metadata.google.int
 ASSETS_BUCKET="$(meta assets_bucket)"
 RELEASE_TAG="$(meta release_tag "lineage-24.0-$(date -u +%Y%m%d)-gcp")"
 RUN_ID="$(meta run_id "")"
+MONTH_PREFIX="$(meta month_prefix "$(date -u +%Y%m)")"
 BUILD_VARIANT="$(meta build_variant "userdebug")"
 DEVICE_BRANCH="$(meta device_branch "lineage-24.0")"
 DEVICE_SHA="$(meta device_sha "")"
-KERNEL_MANIFEST_REPO="$(meta kernel_manifest_repo "https://github.com/iasnezhkov/android_kernel_ikko_mindone_manifest.git")"
-KERNEL_MANIFEST_BRANCH="$(meta kernel_manifest_branch "lineage-24.0")"
-KERNEL_PREBUILT_TARBALL="$(meta kernel_prebuilt_tarball "kernel/mindone-kernel-6.18.tar.zst")"
+BUILD_KERNEL_LEGACY="$(meta build_kernel "0")"
+BUILD_MODE="$(meta build_mode "")"
+if [ -z "$BUILD_MODE" ]; then
+  if [ "$BUILD_KERNEL_LEGACY" = "1" ]; then
+    BUILD_MODE="kernel_and_rom"
+  else
+    BUILD_MODE="rom_only"
+  fi
+fi
+KERNEL_SOURCE_GCS="$(meta kernel_source_gcs "")"
+KERNEL_REPO_URL="$(meta kernel_repo_url "https://github.com/iasnezhkov/android_kernel_ikko_mindone.git")"
+KERNEL_REF="$(meta kernel_ref "android17-6.18")"
 KERNEL_RELEASE_TAG="$(meta kernel_release_tag "")"
+PROMOTE_KERNEL_LATEST="$(meta promote_kernel_latest "true")"
+KERNEL_PREBUILT_TARBALL="$(meta kernel_prebuilt_tarball "kernel/mindone-kernel-6.18.tar.zst")"
 KERNEL_CHECKSUM_OBJ=""
 if [ -n "$KERNEL_RELEASE_TAG" ]; then
   KERNEL_PREBUILT_TARBALL="kernel/releases/${KERNEL_RELEASE_TAG}/mindone-kernel-${KERNEL_RELEASE_TAG}.tar.zst"
@@ -29,18 +41,19 @@ fi
 KEY_SECRET="$(meta key_secret "mindone-community-keys")"
 VENDOR_TARBALL="$(meta vendor_tarball "blobs/proprietary_vendor_ikko_mindone.tar.zst")"
 TOOLS_TARBALL="$(meta tools_tarball "scripts/mindone-release-tools.tar.zst")"
-BUILD_KERNEL="$(meta build_kernel "0")"
 UPDATER_URI="$(meta updater_uri "https://mindone.nonbiri.dev/updater/lineageos.json")"
 PACKAGE_BASE_URL="$(meta package_base_url "https://github.com/iasnezhkov/android_device_ikko_mindone/releases/download/${RELEASE_TAG}")"
 USE_CCACHE="$(meta use_ccache "1")"
 
 BUILD_ROOT="/mnt/build"
 SHM_KEYS="/dev/shm/mindone-keys"
+BUILDER_HOME="/home/builder"
 
 if [ "${MINDONE_AS_BUILDER:-0}" != "1" ]; then
   export HOME="${HOME:-/root}"
   LOG_FILE="/tmp/mindone-build-${RELEASE_TAG}.log"
   exec > >(tee -a "$LOG_FILE") 2>&1
+  T_BOOT="$(date +%s)"
 
   cleanup() {
     local rc=$?
@@ -49,17 +62,23 @@ if [ "${MINDONE_AS_BUILDER:-0}" != "1" ]; then
       rm -rf "$SHM_KEYS"
     fi
     if [ -n "$ASSETS_BUCKET" ]; then
-      if [ "$USE_CCACHE" = "1" ] && [ ! -f "$BUILD_ROOT/.ccache_saved" ] && [ -d "$BUILD_ROOT/ccache" ]; then
-        local ccache_mb
+      if [ "$BUILD_MODE" != "kernel_only" ] && [ "$USE_CCACHE" = "1" ] && [ -f "$BUILD_ROOT/.mka_started" ] && [ ! -f "$BUILD_ROOT/.ccache_saved" ] && [ -d "$BUILD_ROOT/ccache" ]; then
+        local ccache_mb ccache_tmp
         ccache_mb="$(du -sm "$BUILD_ROOT/ccache" 2>/dev/null | awk '{print $1}' || echo 0)"
         if [ "${ccache_mb:-0}" -ge 50 ]; then
-          tar --zstd -cf - -C "$BUILD_ROOT/ccache" . | gcloud storage cp - "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" || true
+          ccache_tmp="gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst.tmp.${RUN_ID:-$$}"
+          if tar -I 'zstd -T0 -1' -cf - -C "$BUILD_ROOT/ccache" . | gcloud storage cp - "$ccache_tmp"; then
+            gcloud storage mv "$ccache_tmp" "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" || true
+          else
+            gcloud storage rm "$ccache_tmp" >/dev/null 2>&1 || true
+          fi
         fi
       fi
-      local exit_name="${RELEASE_TAG}.exitcode"
-      [ -n "$RUN_ID" ] && exit_name="${RELEASE_TAG}-${RUN_ID}.exitcode"
-      gcloud storage cp "$LOG_FILE" "gs://${ASSETS_BUCKET}/logs/${RELEASE_TAG}-rc${rc}.log" || true
-      printf '%s\n' "$rc" | gcloud storage cp - "gs://${ASSETS_BUCKET}/logs/${exit_name}" || true
+      sleep 1
+      local log_stem="${RELEASE_TAG}"
+      [ -n "$RUN_ID" ] && log_stem="${RELEASE_TAG}-${RUN_ID}"
+      gcloud storage cp "$LOG_FILE" "gs://${ASSETS_BUCKET}/logs/${log_stem}-rc${rc}.log" || true
+      printf '%s\n' "$rc" | gcloud storage cp - "gs://${ASSETS_BUCKET}/logs/${MONTH_PREFIX}/${log_stem}.exitcode" || true
     fi
     sudo systemctl poweroff --no-block || sudo poweroff -f || true
   }
@@ -67,11 +86,16 @@ if [ "${MINDONE_AS_BUILDER:-0}" != "1" ]; then
 
   export DEBIAN_FRONTEND=noninteractive
   sudo apt-get update -qq
-  sudo apt-get install -y -qq \
-    bc bison build-essential ccache curl flex fontconfig git git-lfs \
-    gnupg gperf libelf-dev liblz4-tool libncurses6 libncurses-dev \
-    libssl-dev libxml2 libxml2-utils lzop mdadm openssl python3 python3-pip \
-    rsync schedtool squashfs-tools unzip xsltproc zip zlib1g-dev zstd
+  if [ "$BUILD_MODE" = "kernel_only" ]; then
+    sudo apt-get install -y -qq --no-install-recommends \
+      ca-certificates curl device-tree-compiler git kmod mdadm python3 tar zstd
+  else
+    sudo apt-get install -y -qq --no-install-recommends \
+      bc bison build-essential ca-certificates ccache curl device-tree-compiler flex fontconfig git git-lfs \
+      gnupg gperf kmod libelf-dev liblz4-tool libncurses6 libncurses-dev \
+      libssl-dev libxml2 libxml2-utils lzop mdadm openssl python3 python3-pip \
+      rsync schedtool squashfs-tools tar unzip xsltproc zip zlib1g-dev zstd
+  fi
 
   sudo mkdir -p "$BUILD_ROOT"
   SCRATCH_DISK="/dev/disk/by-id/google-build-scratch"
@@ -79,52 +103,82 @@ if [ "${MINDONE_AS_BUILDER:-0}" != "1" ]; then
     sudo mkfs.ext4 -F -O ^has_journal "$SCRATCH_DISK"
     sudo mount -o discard,defaults,noatime "$SCRATCH_DISK" "$BUILD_ROOT"
   else
-    NVME_DEVS=($(ls /dev/nvme0n* 2>/dev/null | grep -E '^/dev/nvme0n[0-9]+$' | grep -v '^/dev/nvme0n1$' || true))
+    NVME_DEVS=()
+    for dev in /dev/disk/by-id/google-local-nvme-ssd-*; do
+      case "$dev" in
+        *-part*) continue ;;
+      esac
+      if [ -b "$dev" ]; then
+        NVME_DEVS+=("$(readlink -f "$dev")")
+      fi
+    done
+    if [ "${#NVME_DEVS[@]}" -eq 0 ]; then
+      ROOT_SRC="$(findmnt -no SOURCE / 2>/dev/null || true)"
+      ROOT_PK="$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null | head -n 1 || true)"
+      if [ -n "$ROOT_PK" ]; then
+        for dev in /dev/nvme*n*; do
+          case "$dev" in
+            *p*) continue ;;
+          esac
+          [ -b "$dev" ] || continue
+          [ "$(basename "$dev")" = "$ROOT_PK" ] && continue
+          [ -z "$(lsblk -nrpo MOUNTPOINT "$dev" 2>/dev/null | tr -d '[:space:]')" ] || continue
+          NVME_DEVS+=("$dev")
+        done
+      fi
+    fi
     if [ "${#NVME_DEVS[@]}" -ge 2 ]; then
-      sudo mdadm --create /dev/md0 --level=0 --raid-devices="${#NVME_DEVS[@]}" "${NVME_DEVS[@]}"
+      sudo mdadm --create /dev/md0 --run --force --level=0 --raid-devices="${#NVME_DEVS[@]}" "${NVME_DEVS[@]}" </dev/null
       sudo mkfs.ext4 -F -O ^has_journal /dev/md0
       sudo mount -o discard,defaults,noatime /dev/md0 "$BUILD_ROOT"
     elif [ "${#NVME_DEVS[@]}" -eq 1 ]; then
       sudo mkfs.ext4 -F -O ^has_journal "${NVME_DEVS[0]}"
       sudo mount -o discard,defaults,noatime "${NVME_DEVS[0]}" "$BUILD_ROOT"
     else
-      echo "FATAL: no scratch disk found at $SCRATCH_DISK or /dev/nvme0n[2+]" >&2
+      echo "FATAL: no scratch disk found at $SCRATCH_DISK or google-local-nvme-ssd-*" >&2
       exit 1
     fi
   fi
 
-  id -u builder >/dev/null 2>&1 || sudo useradd -m -d /home/builder -s /bin/bash builder
-  mkdir -p /home/builder "$BUILD_ROOT/tmp" "$BUILD_ROOT/bin" "$BUILD_ROOT/los" "$BUILD_ROOT/ccache" "$BUILD_ROOT/tools" "$BUILD_ROOT/out-release" "$SHM_KEYS"
+  id -u builder >/dev/null 2>&1 || sudo useradd -m -d "$BUILDER_HOME" -s /bin/bash builder
+  mkdir -p "$BUILDER_HOME" "$BUILD_ROOT/tmp" "$BUILD_ROOT/bin" "$BUILD_ROOT/los" "$BUILD_ROOT/ccache" "$BUILD_ROOT/tools" "$BUILD_ROOT/out-release" "$BUILD_ROOT/kernel-out" "$SHM_KEYS"
   cp -f "$0" "$BUILD_ROOT/run-as-builder.sh"
   chmod 755 "$BUILD_ROOT/run-as-builder.sh"
-  chown -R builder:builder /home/builder "$BUILD_ROOT" "$SHM_KEYS"
+  chown -R builder:builder "$BUILDER_HOME" "$BUILD_ROOT" "$SHM_KEYS"
   chmod 700 "$SHM_KEYS"
   df -h / "$BUILD_ROOT"
+  T_SETUP_DONE="$(date +%s)"
+  echo "[timing] root_setup=$((T_SETUP_DONE - T_BOOT))s mode=${BUILD_MODE}"
 
-  su -s /bin/bash builder -c "export HOME='/home/builder' USER='builder' MINDONE_AS_BUILDER=1; bash '$BUILD_ROOT/run-as-builder.sh'"
+  su -s /bin/bash builder -c "export HOME='${BUILDER_HOME}' USER='builder' MINDONE_AS_BUILDER=1 T_BOOT='${T_BOOT}'; bash '${BUILD_ROOT}/run-as-builder.sh'"
   exit $?
 fi
 
-export HOME="/home/builder"
+export HOME="$BUILDER_HOME"
 export USER="builder"
 export TMPDIR="$BUILD_ROOT/tmp"
 export PATH="$BUILD_ROOT/bin:$PATH"
 ulimit -n 65536 || true
 
-if [ "${#UPDATER_URI}" -gt 91 ]; then
-  echo "FATAL: UPDATER_URI exceeds Android PROP_VALUE_MAX (91 bytes): ${#UPDATER_URI} (${UPDATER_URI})" >&2
-  exit 1
-fi
+T_START="${T_BOOT:-$(date +%s)}"
+T_KERNEL_SEC=0
+T_SYNC_SEC=0
+T_MKA_SEC=0
+T_SIGN_OTA_SEC=0
+T_UPLOAD_SEC=0
+CCACHE_RESTORE_PID=""
+CCACHE_SAVE_PID=""
 
-gcloud storage ls "gs://${ASSETS_BUCKET}/${VENDOR_TARBALL}" >/dev/null
-gcloud storage cp "gs://${ASSETS_BUCKET}/${TOOLS_TARBALL}" "$BUILD_ROOT/tools.tar.zst"
-if [ "$BUILD_KERNEL" != "1" ]; then
-  gcloud storage ls "gs://${ASSETS_BUCKET}/${KERNEL_PREBUILT_TARBALL}" >/dev/null
-fi
-gcloud secrets versions access latest --secret="$KEY_SECRET" --project="$PROJECT_ID" --out-file="$SHM_KEYS/keys.tgz"
-tar -tzf "$SHM_KEYS/keys.tgz" | grep -q 'releasekey\.x509\.pem'
-shred -u "$SHM_KEYS/keys.tgz"
-echo "Pre-flight GCS and Secret Manager checks passed as builder (HOME=$HOME)"
+builder_cleanup() {
+  if [ -n "$CCACHE_RESTORE_PID" ] && kill -0 "$CCACHE_RESTORE_PID" 2>/dev/null; then
+    kill "$CCACHE_RESTORE_PID" 2>/dev/null || true
+    wait "$CCACHE_RESTORE_PID" 2>/dev/null || true
+  fi
+  if [ -n "$CCACHE_SAVE_PID" ] && kill -0 "$CCACHE_SAVE_PID" 2>/dev/null; then
+    wait "$CCACHE_SAVE_PID" 2>/dev/null || true
+  fi
+}
+trap builder_cleanup EXIT
 
 curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$BUILD_ROOT/bin/repo"
 chmod +x "$BUILD_ROOT/bin/repo"
@@ -132,41 +186,14 @@ chmod +x "$BUILD_ROOT/bin/repo"
 git config --global user.name "MindOne Community Builder"
 git config --global user.email "builder@nonbiri.dev"
 git config --global color.ui false
-git lfs install --skip-repo
-
-if [ "$USE_CCACHE" = "1" ]; then
-  export USE_CCACHE=1
-  export CCACHE_EXEC=/usr/bin/ccache
-  export CCACHE_DIR="$BUILD_ROOT/ccache"
-  export CCACHE_COMPRESS=1
-  if gcloud storage ls "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" >/dev/null 2>&1; then
-    gcloud storage cp "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" "$BUILD_ROOT/ccache.tar.zst"
-    tar --zstd -xf "$BUILD_ROOT/ccache.tar.zst" -C "$BUILD_ROOT/ccache"
-    rm -f "$BUILD_ROOT/ccache.tar.zst"
-  fi
-  ccache -M 40G
-fi
-
-cd "$BUILD_ROOT/los"
-repo init -u https://github.com/LineageOS/android.git -b lineage-24.0 --git-lfs --depth=1 </dev/null
-
-mkdir -p .repo/local_manifests
-cat >.repo/local_manifests/mindone.xml <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<manifest>
-  <remote name="mindone-gh" fetch="https://github.com/" />
-  <project name="iasnezhkov/android_device_ikko_mindone" path="device/ikko/mindone" remote="mindone-gh" revision="${DEVICE_BRANCH}" />
-  <project name="LineageOS/android_hardware_mediatek" path="hardware/mediatek" remote="github" revision="lineage-24.0" />
-  <project name="LineageOS/android_device_mediatek_sepolicy_vndr" path="device/mediatek/sepolicy_vndr" remote="github" revision="lineage-24.0" />
-</manifest>
-EOF
+git lfs install --skip-repo 2>/dev/null || true
 
 repo_sync_with_retry() {
   local jobs="$1"
   local attempt=1
   local max_attempts=5
   while true; do
-    if repo sync -c -j"$jobs" --force-sync --no-clone-bundle --no-tags </dev/null; then
+    if repo sync -c -j"$jobs" --force-sync --no-clone-bundle --no-tags --optimized-fetch </dev/null; then
       return 0
     fi
     if [ "$attempt" -ge "$max_attempts" ]; then
@@ -185,7 +212,523 @@ repo_sync_with_retry() {
   done
 }
 
-repo_sync_with_retry 8
+build_kernel_ddk() {
+  local t0 t1
+  t0="$(date +%s)"
+  local kleaf_root="$BUILD_ROOT/kleaf"
+  local gki_dir="$kleaf_root/gki-prebuilt"
+  local rel_dir="$BUILD_ROOT/kernel-out"
+  local out_tag="$KERNEL_RELEASE_TAG"
+  if [ -z "$out_tag" ]; then
+    out_tag="k618-${RELEASE_TAG}"
+  fi
+  local kit_name="mindone-kernel-${out_tag}"
+  local kit="$kleaf_root/$kit_name"
+  local gcs_src_commit=""
+
+  rm -rf "$kleaf_root" "$rel_dir"
+  mkdir -p "$kleaf_root/src" "$gki_dir" "$rel_dir"
+
+  if [ -n "$KERNEL_SOURCE_GCS" ]; then
+    local src_obj="gs://${ASSETS_BUCKET}/${KERNEL_SOURCE_GCS}"
+    local src_dl="$kleaf_root/kernel-source.tar.zst"
+    gcloud storage cp "$src_obj" "$src_dl"
+    gcloud storage cp "${src_obj}.sha256" "$kleaf_root/kernel-source.sha256"
+    local expected_sha actual_sha
+    expected_sha="$(awk '{print $1}' "$kleaf_root/kernel-source.sha256")"
+    printf '%s' "$expected_sha" | grep -Eq '^[0-9a-fA-F]{64}$' || {
+      echo "FATAL: invalid kernel source sha256 manifest" >&2
+      exit 1
+    }
+    actual_sha="$(sha256sum "$src_dl" | awk '{print $1}')"
+    if [ "${expected_sha,,}" != "${actual_sha,,}" ]; then
+      echo "FATAL: kernel source sha256 mismatch: $actual_sha != $expected_sha" >&2
+      exit 1
+    fi
+    rm -f "$kleaf_root/kernel-source.sha256"
+    local commit_obj="${src_obj%.tar.zst}.commit"
+    if gcloud storage ls "$commit_obj" >/dev/null 2>&1; then
+      gcs_src_commit="$(gcloud storage cat "$commit_obj" | tr -d '[:space:]')"
+    fi
+    case "$src_obj" in
+      *.tar.zst|*.tzst) tar -I 'zstd -d -T0' -xf "$src_dl" -C "$kleaf_root/src" ;;
+      *.tar.gz|*.tgz) tar -xzf "$src_dl" -C "$kleaf_root/src" ;;
+      *) tar -xf "$src_dl" -C "$kleaf_root/src" ;;
+    esac
+    rm -f "$src_dl"
+  else
+    git init -q "$kleaf_root/src"
+    git -C "$kleaf_root/src" fetch --depth=1 "$KERNEL_REPO_URL" "$KERNEL_REF"
+    git -C "$kleaf_root/src" checkout -q --detach FETCH_HEAD
+  fi
+
+  local gki_meta
+  gki_meta="$(python3 -B - "$kleaf_root/src/mindone/gki-base.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+pin = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+print(pin["ack_tag"])
+print(pin["ack_commit"])
+print(pin["gki_build_id"])
+print(pin["gki_target"])
+PY
+)"
+  local ack_tag ack_commit gki_build_id gki_target
+  ack_tag="$(printf '%s\n' "$gki_meta" | sed -n '1p')"
+  ack_commit="$(printf '%s\n' "$gki_meta" | sed -n '2p')"
+  gki_build_id="$(printf '%s\n' "$gki_meta" | sed -n '3p')"
+  gki_target="$(printf '%s\n' "$gki_meta" | sed -n '4p')"
+  local ack_short="${ack_commit:0:12}"
+  echo "Building Kleaf 6.18 kernel tag=${out_tag} ack=${ack_tag} gki=${gki_build_id} target=${gki_target}"
+
+  local gki_cache="gs://${ASSETS_BUCKET}/kernel-cache/gki-prebuilt-${gki_build_id}.tar.zst"
+  local gki_hit=0
+  if gcloud storage ls "$gki_cache" >/dev/null 2>&1; then
+    echo "Restoring GKI prebuilts from $gki_cache"
+    if gcloud storage cat "$gki_cache" | tar -I 'zstd -d -T0' -xf - -C "$gki_dir"; then
+      gki_hit=1
+    else
+      echo "WARN: GKI prebuilts cache restore failed; re-fetching" >&2
+      rm -rf "$gki_dir"
+      mkdir -p "$gki_dir"
+    fi
+  fi
+  if [ "$gki_hit" != "1" ]; then
+    python3 -B "$kleaf_root/src/mindone/modules/tools/scripts/fetch-gki-prebuilt.py" \
+      --gki-base "$kleaf_root/src/mindone/gki-base.json" \
+      --dest "$gki_dir"
+    local gki_tmp="${gki_cache}.tmp.${RUN_ID:-$$}"
+    if tar -I 'zstd -T0 -3' -cf - -C "$gki_dir" . | gcloud storage cp - "$gki_tmp"; then
+      gcloud storage mv "$gki_tmp" "$gki_cache" || true
+    else
+      gcloud storage rm "$gki_tmp" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  python3 -B - "$gki_dir/manifest.xml" "$ack_commit" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.argv[1]).getroot()
+rev = next(p.get("revision") for p in root.iter("project") if p.get("name") == "kernel/common")
+if rev != sys.argv[2]:
+    raise SystemExit(f"manifest kernel/common revision {rev} != gki-base.json ack_commit {sys.argv[2]}")
+print(f"Verified GKI manifest kernel/common == {rev}")
+PY
+
+  local ddk_cache="gs://${ASSETS_BUCKET}/kernel-cache/kleaf-ddk-${gki_build_id}-${ack_short}.tar.zst"
+  local ddk_hit=0
+  mkdir -p "$kleaf_root/ws"
+  cd "$kleaf_root/ws"
+  if gcloud storage ls "$ddk_cache" >/dev/null 2>&1; then
+    echo "Restoring Kleaf DDK workspace from $ddk_cache"
+    if gcloud storage cat "$ddk_cache" | tar -I 'zstd -d -T0' -xf - -C "$kleaf_root/ws"; then
+      ddk_hit=1
+    else
+      echo "WARN: Kleaf DDK cache restore failed; re-syncing" >&2
+      cd "$kleaf_root"
+      rm -rf "$kleaf_root/ws"
+      mkdir -p "$kleaf_root/ws"
+      cd "$kleaf_root/ws"
+    fi
+  fi
+  if [ "$ddk_hit" != "1" ]; then
+    repo init --standalone-manifest -u "file://$gki_dir/manifest.xml" --depth=1 --no-tags </dev/null
+    mkdir -p .repo/local_manifests
+    cat > .repo/local_manifests/prune-non-ddk.xml <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remove-project name="kernel/common" />
+  <remove-project name="kernel/common-modules/wonder" />
+  <remove-project name="kernel/common-modules/trusty" />
+  <remove-project name="platform/external/virtio-media" />
+  <remove-project name="kernel/common-modules/virtual-device" />
+  <remove-project name="kernel/devices/google/raviole" />
+  <remove-project name="platform/prebuilts/jdk/jdk11" />
+  <remove-project name="platform/external/ltp" />
+  <remove-project name="platform/bootable/libbootloader" />
+  <remove-project name="platform/external/arm-trusted-firmware" />
+  <remove-project name="platform/external/boringssl" />
+  <remove-project name="platform/external/compiler-rt" />
+  <remove-project name="platform/system/libufdt" />
+  <remove-project name="platform/external/open-dice" />
+  <remove-project name="platform/external/elfutils" />
+  <remove-project name="platform/external/googletest" />
+  <remove-project name="platform/external/mtools" />
+  <remove-project name="platform/prebuilts/fuchsia_sdk" />
+  <remove-project name="device/google/cuttlefish_vmm" />
+  <remove-project name="platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9" />
+  <remove-project name="platform/prebuilts/gcc/linux-x86/x86/x86_64-linux-android-4.9" />
+  <remove-project name="platform/external/u-boot" />
+</manifest>
+XML
+    repo_sync_with_retry 16
+    local ddk_tmp="${ddk_cache}.tmp.${RUN_ID:-$$}"
+    if tar --exclude='.repo' --exclude='.git' -I 'zstd -T0 -3' -cf - -C "$kleaf_root/ws" . | gcloud storage cp - "$ddk_tmp"; then
+      gcloud storage mv "$ddk_tmp" "$ddk_cache" || true
+    else
+      gcloud storage rm "$ddk_tmp" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  mv "$kleaf_root/src" "$kleaf_root/ws/common"
+  printf 'common --host_platform=@platforms//host\n' > "$kleaf_root/ws/user.bazelrc"
+
+  python3 -B - "$kleaf_root/ws/build/kernel" "$gki_dir" <<'PY'
+import sys
+from pathlib import Path
+
+bk = Path(sys.argv[1])
+gki_dir = sys.argv[2]
+
+vk = bk / "abi/verify_ksymtab.py"
+text = vk.read_text(encoding="utf-8")
+old = 'if export_type.startswith("EXPORT_SYMBOL") and object in args.objects:'
+new = 'if export_type.startswith("EXPORT_SYMBOL") and (object in args.objects or os.path.basename(object) in args.objects):'
+if new not in text:
+    if old not in text:
+        raise SystemExit("verify_ksymtab.py pattern not found")
+    vk.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+zlib_build = bk / "kleaf/bzlmod/fake_modules/zlib/BUILD.bazel"
+zlib_build.write_text(
+    'alias(\n'
+    '    name = "zlib",\n'
+    '    actual = "@@+_repo_rules+zlib//:zlib",\n'
+    '    visibility = ["//visibility:public"],\n'
+    ')\n',
+    encoding="utf-8",
+)
+
+mod_bazel = bk / "kleaf/bzlmod/bazel.MODULE.bazel"
+mtext = mod_bazel.read_text(encoding="utf-8")
+anchor = 'register_toolchains(\n    "@kleaf_clang_toolchain//:all",'
+expected_path = f'local_artifact_path = "{gki_dir}"'
+if "declare_kernel_prebuilts" in mtext:
+    if expected_path not in mtext:
+        raise SystemExit("bazel.MODULE.bazel has mismatched local_artifact_path")
+else:
+    if anchor not in mtext:
+        raise SystemExit("bazel.MODULE.bazel anchor not found")
+    snippet = (
+        'kernel_prebuilt_ext = use_extension(\n'
+        '    "//build/kernel/kleaf:kernel_prebuilt_ext.bzl",\n'
+        '    "kernel_prebuilt_ext",\n'
+        ')\n'
+        'kernel_prebuilt_ext.declare_kernel_prebuilts(\n'
+        '    name = "gki_prebuilts",\n'
+        f'    {expected_path},\n'
+        '    target = "kernel_aarch64",\n'
+        ')\n'
+        'use_repo(kernel_prebuilt_ext, "gki_prebuilts")\n\n'
+    )
+    mod_bazel.write_text(mtext.replace(anchor, snippet + anchor, 1), encoding="utf-8")
+print("Configured Kleaf build/kernel for prebuilt GKI")
+PY
+
+  tools/bazel --output_user_root="$kleaf_root/bazel-cache" build \
+    --config=stamp \
+    //common:gki_aarch64_protected_module_names \
+    //common/mindone:mindone \
+    //common/mindone:mindone_modules_install \
+    //common/mindone:mindone_dtbo
+
+  mkdir -p "$kit/dtb" "$kit/modules" "$kit/system_dlkm/flatten/lib/modules"
+  local staging dups
+  staging="$(find -L bazel-bin/common/mindone/mindone_modules_install/staging/lib/modules -mindepth 1 -maxdepth 1 -type d)"
+  [ "$(printf '%s\n' "$staging" | wc -l)" = "1" ]
+  dups="$(find -L "$staging" -name '*.ko' -type f -printf '%f\n' | LC_ALL=C sort | LC_ALL=C uniq -d)"
+  [ -z "$dups" ] || { echo "FATAL: duplicate .ko names: $dups" >&2; exit 1; }
+  find -L "$staging" -name '*.ko' -type f -exec cp -Lf {} "$kit/modules/" \;
+
+  gkiko() {
+    local name="$1" cand found
+    for cand in "$name" "$(echo "$name" | tr _ -)" "$(echo "$name" | tr - _)"; do
+      found="$(find -L "$gki_dir/system_dlkm" -name "$cand" -type f -not -path '*/unstripped/*' | head -n 1)"
+      [ -n "$found" ] && { echo "$found"; return 0; }
+    done
+    return 1
+  }
+
+  cp -f common/mindone/vendor_dlkm.modules.load "$kit/modules.load"
+  cp -f common/mindone/vendor_boot.modules.load "$kit/modules.load.ramdisk"
+  cp -f common/mindone/vendor_boot.modules.load.recovery "$kit/modules.load.recovery"
+  cp -f common/mindone/vendor_dlkm.modules.load "$kit/vendor_dlkm.modules.load"
+  cp -f common/mindone/system_dlkm.modules.load "$kit/modules.load.system"
+  cp -f common/mindone/system_dlkm.modules.load "$kit/system_dlkm.modules.load"
+  cp -f "$gki_dir/system_dlkm.modules.blocklist" "$kit/system_dlkm.modules.blocklist"
+  : > "$kit/modules.load.exclude"
+
+  local lf mod found pm base cand gf gb
+  for lf in "$kit/modules.load" "$kit/modules.load.ramdisk" "$kit/modules.load.recovery"; do
+    while IFS= read -r mod; do
+      [ -n "$mod" ] || continue
+      [ -f "$kit/modules/$mod" ] && continue
+      found="$(gkiko "$mod")" && cp -Lf "$found" "$kit/modules/$mod"
+    done < "$lf"
+  done
+
+  local prot="bazel-bin/common/gki/aarch64/protected_module_names"
+  [ -s "$prot" ]
+  while IFS= read -r pm; do
+    [ -n "$pm" ] || continue
+    base="$(basename "$pm" .ko).ko"
+    for cand in $(printf '%s\n' "$base" "$(echo "$base" | tr _ -)" "$(echo "$base" | tr - _)" | sort -u); do
+      [ -f "$kit/modules/$cand" ] || continue
+      found="$(gkiko "$base")"
+      cp -Lf "$found" "$kit/modules/$cand"
+      modinfo -F sig_id "$kit/modules/$cand" | grep -q .
+    done
+  done < "$prot"
+
+  for gf in "$gki_dir/system_dlkm/flatten/lib/modules"/*.ko; do
+    [ -f "$gf" ] || continue
+    cp -Lf "$gf" "$kit/system_dlkm/flatten/lib/modules/"
+    gb="$(basename "$gf")"
+    for cand in $(printf '%s\n' "$gb" "$(echo "$gb" | tr _ -)" "$(echo "$gb" | tr - _)" | sort -u); do
+      [ -f "$kit/modules/$cand" ] || continue
+      cmp -s "$gf" "$kit/modules/$cand" || cp -Lf "$gf" "$kit/modules/$cand"
+    done
+  done
+
+  local a
+  for a in Image Image.gz System.map vmlinux.symvers modules.builtin modules.builtin.modinfo gki-info.txt; do
+    cp -Lf "$gki_dir/$a" "$kit/$a"
+  done
+  cp -Lf bazel-bin/common/mindone/mindone/mindone.dtb "$kit/dtb/mindone.dtb"
+  cp -Lf bazel-bin/common/mindone/mindone_dtbo/dtbo.img "$kit/dtbo.img"
+  cp -Lf bazel-bin/common/mindone/mindone/Module.symvers "$kit/Module.symvers"
+  cp -Lf bazel-bin/common/mindone/mindone_config/out_dir/.config "$kit/kernel.config"
+
+  python3 -B common/mindone/tests/thermal-dt-check.py \
+    bazel-bin/common/mindone/mindone/mindone.dtb \
+    bazel-bin/common/mindone/mindone/mindone-overlay.dtbo
+
+  local src_commit krel
+  src_commit="$(git -C common rev-parse HEAD 2>/dev/null || true)"
+  if [ -z "$src_commit" ] && [ -n "$gcs_src_commit" ]; then
+    src_commit="$gcs_src_commit"
+  fi
+  [ -n "$src_commit" ] || src_commit="unknown"
+  krel="$(sed -n 's/^kernel_release=//p' "$kit/gki-info.txt")"
+  grep -aFq "Linux version $krel" "$kit/Image"
+
+  local depmod_stage="$kleaf_root/depmod-stage"
+  local depmod_log="$kleaf_root/depmod.log"
+  rm -rf "$depmod_stage"
+  mkdir -p "$depmod_stage/lib/modules/$krel"
+  cp -f "$kit/modules"/*.ko "$depmod_stage/lib/modules/$krel/"
+  cp -f "$kit/modules.builtin" "$kit/modules.builtin.modinfo" "$depmod_stage/lib/modules/$krel/"
+  : > "$depmod_stage/lib/modules/$krel/modules.order"
+  local depmod_bin="prebuilts/kernel-build-tools/linux-x86/bin/depmod"
+  if [ ! -x "$depmod_bin" ]; then
+    depmod_bin="$(PATH="$PATH:/usr/sbin:/sbin" command -v depmod)"
+  fi
+  if ! "$depmod_bin" -b "$depmod_stage" -e -E "$kit/vmlinux.symvers" -F "$kit/System.map" "$krel" >"$depmod_log" 2>&1; then
+    cat "$depmod_log" >&2
+    exit 1
+  fi
+  if grep -vE 'rust_binder\.ko disagrees about version of symbol _R[A-Za-z0-9_]+' "$depmod_log" \
+    | grep -iE 'unknown[[:space:]]+symbol|unresolved[[:space:]]+symbol|needs[[:space:]]+unknown|disagrees|disagreement|version[[:space:]]+(mismatch|conflict)'; then
+    cat "$depmod_log" >&2
+    exit 1
+  fi
+  rm -rf "$depmod_stage"
+
+  python3 -B - "$kit" "$krel" "$out_tag" "$src_commit" "$ack_tag" "$ack_commit" "$gki_build_id" <<'PY'
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+kit = Path(sys.argv[1])
+krel = sys.argv[2]
+tag, src_commit, ack_tag, ack_commit, gki_build_id = sys.argv[3:8]
+
+m_kmi = re.match(r"^(\d+\.\d+\.\d+-android\d+-\d+)-.*(-4k)$", krel)
+if not m_kmi:
+    raise SystemExit(f"unexpected GKI kernel_release format: {krel!r}")
+kmi_prefix, page_suffix = m_kmi.group(1), m_kmi.group(2)
+vendor_vm_re = re.compile(
+    rf"^{re.escape(kmi_prefix)}(-g[0-9a-f]{{7,40}})?(-ab\d+)?{re.escape(page_suffix)} "
+    r"SMP preempt mod_unload modversions aarch64$"
+)
+
+mod_dir = kit / "modules"
+kos = sorted(mod_dir.glob("*.ko"))
+assert kos, "no .ko files staged"
+ko_names = {p.name for p in kos}
+ko_norm = {p.name.replace("-", "_"): p.name for p in kos}
+for ko in kos:
+    vm = subprocess.check_output(["modinfo", "-F", "vermagic", str(ko)], text=True).strip()
+    if not vendor_vm_re.match(vm):
+        raise SystemExit(f"vermagic mismatch in {ko.name}: {vm!r}")
+
+sys_dir = kit / "system_dlkm/flatten/lib/modules"
+sys_kos = sorted(sys_dir.glob("*.ko"))
+assert sys_kos, "no system_dlkm .ko files staged"
+sys_names = {p.name for p in sys_kos}
+sys_norm = {p.name.replace("-", "_"): p.name for p in sys_kos}
+for ko in sys_kos:
+    vm = subprocess.check_output(["modinfo", "-F", "vermagic", str(ko)], text=True).strip()
+    if not vm or vm.split()[0] != krel:
+        raise SystemExit(f"system_dlkm vermagic mismatch in {ko.name}: {vm!r} != {krel!r}")
+    sig = subprocess.check_output(["modinfo", "-F", "sig_id", str(ko)], text=True).strip()
+    if not sig:
+        raise SystemExit(f"system_dlkm module missing GKI signature: {ko.name}")
+
+list_counts = {}
+for list_file in ("modules.load", "modules.load.ramdisk", "modules.load.recovery", "vendor_dlkm.modules.load"):
+    entries = [l.strip() for l in (kit / list_file).read_text().splitlines() if l.strip() and not l.strip().startswith("#")]
+    missing = [e for e in entries if e not in ko_names and e.replace("-", "_") not in ko_norm]
+    if missing:
+        raise SystemExit(f"{list_file} missing staged modules: {missing[:10]}")
+    list_counts[list_file] = len(entries)
+sys_entries = [l.strip() for l in (kit / "modules.load.system").read_text().splitlines() if l.strip() and not l.strip().startswith("#")]
+sys_missing = [e for e in sys_entries if e not in sys_names and e.replace("-", "_") not in sys_norm]
+if sys_missing:
+    raise SystemExit(f"modules.load.system missing staged modules: {sys_missing[:10]}")
+list_counts["modules.load.system"] = len(sys_entries)
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1048576):
+            h.update(chunk)
+    return h.hexdigest()
+
+manifest = {
+    "schema": "mindone-kernel-release-v1",
+    "tag": tag,
+    "source_commit": src_commit,
+    "ack_tag": ack_tag,
+    "ack_commit": ack_commit,
+    "gki_build_id": gki_build_id,
+    "kernel_release": krel,
+    "staged_vendor_ko_count": len(kos),
+    "staged_system_dlkm_ko_count": len(sys_kos),
+    "load_list_counts": list_counts,
+    "sha256": {
+        "Image.gz": sha256_of(kit / "Image.gz"),
+        "Image": sha256_of(kit / "Image"),
+        "mindone.dtb": sha256_of(kit / "dtb/mindone.dtb"),
+        "dtbo.img": sha256_of(kit / "dtbo.img"),
+    },
+}
+(kit / "build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+print(json.dumps(manifest, indent=2))
+PY
+
+  tar -I 'zstd -T0 -3' -C "$kit" -cf "$rel_dir/${kit_name}.tar.zst" .
+  cp -f "$kit/Image.gz" "$rel_dir/Image.gz"
+  cp -f "$kit/dtb/mindone.dtb" "$rel_dir/mindone.dtb"
+  cp -f "$kit/dtbo.img" "$rel_dir/dtbo.img"
+  cp -f "$kit/build-manifest.json" "$rel_dir/build-manifest.json"
+  (
+    cd "$rel_dir"
+    sha256sum "${kit_name}.tar.zst" Image.gz mindone.dtb dtbo.img build-manifest.json > SHA256SUMS
+    sha256sum -c SHA256SUMS
+  )
+
+  local zst_sha dest
+  zst_sha="$(sha256sum "$rel_dir/${kit_name}.tar.zst" | awk '{print $1}')"
+  dest="gs://${ASSETS_BUCKET}/kernel/releases/${out_tag}"
+  gcloud storage cp "$rel_dir/${kit_name}.tar.zst" "${dest}/${kit_name}.tar.zst"
+  gcloud storage cp "$rel_dir/build-manifest.json" "${dest}/build-manifest.json"
+  gcloud storage cp "$rel_dir/SHA256SUMS" "${dest}/SHA256SUMS"
+  if [ "$PROMOTE_KERNEL_LATEST" = "true" ]; then
+    printf '%s  mindone-kernel-6.18.tar.zst\n' "$zst_sha" > "$rel_dir/mindone-kernel-6.18.tar.zst.sha256"
+    gcloud storage cp "$rel_dir/${kit_name}.tar.zst" "gs://${ASSETS_BUCKET}/kernel/mindone-kernel-6.18.tar.zst"
+    gcloud storage cp "$rel_dir/mindone-kernel-6.18.tar.zst.sha256" "gs://${ASSETS_BUCKET}/kernel/mindone-kernel-6.18.tar.zst.sha256"
+    gcloud storage cp "$rel_dir/build-manifest.json" "gs://${ASSETS_BUCKET}/kernel/latest-manifest.json"
+  fi
+
+  BUILT_KERNEL_TARBALL="$rel_dir/${kit_name}.tar.zst"
+  RESOLVED_KERNEL_SHA="$src_commit"
+  tools/bazel --output_user_root="$kleaf_root/bazel-cache" shutdown || true
+  cd "$BUILD_ROOT"
+  chmod -R u+w "$kleaf_root" 2>/dev/null || true
+  rm -rf "$kleaf_root"
+  t1="$(date +%s)"
+  T_KERNEL_SEC=$((t1 - t0))
+  echo "SUCCESS: kernel ${out_tag} verified and uploaded to ${dest}/ (${T_KERNEL_SEC}s)"
+}
+
+BUILT_KERNEL_TARBALL=""
+RESOLVED_KERNEL_SHA=""
+
+if [ "$BUILD_MODE" = "kernel_only" ] || [ "$BUILD_MODE" = "kernel_and_rom" ]; then
+  build_kernel_ddk
+  if [ "$BUILD_MODE" = "kernel_only" ]; then
+    T_END="$(date +%s)"
+    echo "[timing] mode=${BUILD_MODE} kernel=${T_KERNEL_SEC}s total=$((T_END - T_START))s"
+    exit 0
+  fi
+fi
+
+if [ "${#UPDATER_URI}" -gt 91 ]; then
+  echo "FATAL: UPDATER_URI exceeds Android PROP_VALUE_MAX (91 bytes): ${#UPDATER_URI} (${UPDATER_URI})" >&2
+  exit 1
+fi
+
+gcloud storage ls "gs://${ASSETS_BUCKET}/${VENDOR_TARBALL}" >/dev/null
+gcloud storage cp "gs://${ASSETS_BUCKET}/${TOOLS_TARBALL}" "$BUILD_ROOT/tools.tar.zst"
+if [ -z "$BUILT_KERNEL_TARBALL" ]; then
+  gcloud storage ls "gs://${ASSETS_BUCKET}/${KERNEL_PREBUILT_TARBALL}" >/dev/null
+fi
+gcloud secrets versions access latest --secret="$KEY_SECRET" --project="$PROJECT_ID" --out-file="$SHM_KEYS/keys.tgz"
+tar -tzf "$SHM_KEYS/keys.tgz" | grep -q 'releasekey\.x509\.pem'
+shred -u "$SHM_KEYS/keys.tgz"
+echo "Pre-flight GCS and Secret Manager checks passed as builder (HOME=$HOME)"
+
+if [ "$USE_CCACHE" = "1" ]; then
+  export USE_CCACHE=1
+  export CCACHE_EXEC=/usr/bin/ccache
+  export CCACHE_DIR="$BUILD_ROOT/ccache"
+  export CCACHE_COMPRESS=1
+  if gcloud storage ls "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" >/dev/null 2>&1; then
+    (
+      set -euo pipefail
+      gcloud storage cat "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" \
+        | tar -I 'zstd -d -T0' -xf - -C "$BUILD_ROOT/ccache"
+    ) &
+    CCACHE_RESTORE_PID=$!
+  fi
+fi
+
+T_SYNC_START="$(date +%s)"
+cd "$BUILD_ROOT/los"
+repo init -u https://github.com/LineageOS/android.git -b lineage-24.0 --git-lfs --depth=1 </dev/null
+
+mkdir -p .repo/local_manifests
+cat >.repo/local_manifests/mindone.xml <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remote name="mindone-gh" fetch="https://github.com/" />
+  <project name="iasnezhkov/android_device_ikko_mindone" path="device/ikko/mindone" remote="mindone-gh" revision="${DEVICE_BRANCH}" />
+  <project name="LineageOS/android_hardware_mediatek" path="hardware/mediatek" remote="github" revision="lineage-24.0" />
+  <project name="LineageOS/android_device_mediatek_sepolicy_vndr" path="device/mediatek/sepolicy_vndr" remote="github" revision="lineage-24.0" />
+</manifest>
+EOF
+
+repo_sync_with_retry 16
+T_SYNC_END="$(date +%s)"
+T_SYNC_SEC=$((T_SYNC_END - T_SYNC_START))
+
+if [ -n "$CCACHE_RESTORE_PID" ]; then
+  if ! wait "$CCACHE_RESTORE_PID"; then
+    echo "WARN: background ccache restore failed; clearing ccache directory" >&2
+    rm -rf "$BUILD_ROOT/ccache"/*
+  fi
+  CCACHE_RESTORE_PID=""
+fi
+if [ "$USE_CCACHE" = "1" ]; then
+  ccache -M 40G
+fi
 
 if [ -n "$DEVICE_SHA" ] && [ "$(git -C device/ikko/mindone rev-parse HEAD)" != "$DEVICE_SHA" ]; then
   git -C device/ikko/mindone fetch --depth=1 mindone-gh "$DEVICE_SHA"
@@ -195,9 +738,7 @@ RESOLVED_DEVICE_SHA="$(git -C device/ikko/mindone rev-parse HEAD)"
 echo "Device tree commit: ${RESOLVED_DEVICE_SHA}"
 
 mkdir -p vendor/ikko/mindone
-gcloud storage cp "gs://${ASSETS_BUCKET}/${VENDOR_TARBALL}" "$BUILD_ROOT/vendor.tar.zst"
-tar --zstd -xf "$BUILD_ROOT/vendor.tar.zst" -C vendor/ikko/mindone
-rm -f "$BUILD_ROOT/vendor.tar.zst"
+gcloud storage cat "gs://${ASSETS_BUCKET}/${VENDOR_TARBALL}" | tar -I 'zstd -d -T0' -xf - -C vendor/ikko/mindone
 if [ -f vendor/ikko/mindone/proprietary-firmware.txt ] || [ -d vendor/ikko/mindone/radio ]; then
   echo "FATAL: vendor tarball contains forbidden firmware definitions or radio images" >&2
   exit 1
@@ -208,7 +749,7 @@ if grep -qE 'add-radio-file|\b(dpm|gz|lk|mcupm|md1img|pi_img|scp|spmfw|sspm|tee)
   exit 1
 fi
 
-tar --zstd -xf "$BUILD_ROOT/tools.tar.zst" -C "$BUILD_ROOT/tools"
+tar -I 'zstd -d -T0' -xf "$BUILD_ROOT/tools.tar.zst" -C "$BUILD_ROOT/tools"
 rm -f "$BUILD_ROOT/tools.tar.zst"
 if [ -d "$BUILD_ROOT/tools/lineage-extra" ]; then
   mkdir -p vendor/extra
@@ -220,25 +761,13 @@ if [ -x device/ikko/mindone/apply-patches.sh ]; then
   bash device/ikko/mindone/apply-patches.sh check --root "$BUILD_ROOT/los"
 fi
 
-RESOLVED_KERNEL_SHA=""
-if [ "$BUILD_KERNEL" = "1" ]; then
-  mkdir -p "$BUILD_ROOT/kleaf"
-  cd "$BUILD_ROOT/kleaf"
-  repo init -u "$KERNEL_MANIFEST_REPO" -b "$KERNEL_MANIFEST_BRANCH" --depth=1 </dev/null
-  repo_sync_with_retry 8
-  bash ./build_mindone.sh
-  if [ -d "$BUILD_ROOT/kleaf/common/.git" ]; then
-    RESOLVED_KERNEL_SHA="$(git -C "$BUILD_ROOT/kleaf/common" rev-parse HEAD)"
-  fi
-  mkdir -p "$BUILD_ROOT/los/device/ikko/mindone-kernels/6.18"
-  cp -Lf "$BUILD_ROOT/kleaf/out/mindone/dist/"* "$BUILD_ROOT/los/device/ikko/mindone-kernels/6.18/"
-  cp -f "$BUILD_ROOT/tools/kernel-load-lists/"*.modules.load* "$BUILD_ROOT/los/device/ikko/mindone-kernels/6.18/"
-  cd "$BUILD_ROOT/los"
-elif gcloud storage ls "gs://${ASSETS_BUCKET}/${KERNEL_PREBUILT_TARBALL}" >/dev/null 2>&1; then
+KERNEL_STAGE="$BUILD_ROOT/kernel-stage"
+rm -rf "$KERNEL_STAGE" device/ikko/mindone/kernel
+mkdir -p "$KERNEL_STAGE" device/ikko/mindone/kernel
+if [ -n "$BUILT_KERNEL_TARBALL" ] && [ -f "$BUILT_KERNEL_TARBALL" ]; then
+  tar -I 'zstd -d -T0' -xf "$BUILT_KERNEL_TARBALL" -C "$KERNEL_STAGE"
+else
   KERNEL_DL="$BUILD_ROOT/$(basename "$KERNEL_PREBUILT_TARBALL")"
-  KERNEL_STAGE="$BUILD_ROOT/kernel-stage"
-  rm -rf "$KERNEL_STAGE" device/ikko/mindone/kernel
-  mkdir -p "$KERNEL_STAGE" device/ikko/mindone/kernel
   gcloud storage cp "gs://${ASSETS_BUCKET}/${KERNEL_PREBUILT_TARBALL}" "$KERNEL_DL"
   if [ -n "$KERNEL_CHECKSUM_OBJ" ]; then
     gcloud storage cp "gs://${ASSETS_BUCKET}/${KERNEL_CHECKSUM_OBJ}" "$BUILD_ROOT/kernel.sha256"
@@ -256,38 +785,35 @@ elif gcloud storage ls "gs://${ASSETS_BUCKET}/${KERNEL_PREBUILT_TARBALL}" >/dev/
     rm -f "$BUILD_ROOT/kernel.sha256"
   fi
   case "$KERNEL_DL" in
-    *.tar.zst|*.tzst) tar --zstd -xf "$KERNEL_DL" -C "$KERNEL_STAGE" ;;
+    *.tar.zst|*.tzst) tar -I 'zstd -d -T0' -xf "$KERNEL_DL" -C "$KERNEL_STAGE" ;;
     *.tar.gz|*.tgz) tar -xzf "$KERNEL_DL" -C "$KERNEL_STAGE" ;;
     *) tar -xf "$KERNEL_DL" -C "$KERNEL_STAGE" ;;
   esac
   rm -f "$KERNEL_DL"
-  if [ -f "$KERNEL_STAGE/Image.gz" ]; then
-    cp -a "$KERNEL_STAGE/." device/ikko/mindone/kernel/
-  else
-    SUB_KIT="$(find "$KERNEL_STAGE" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-    [ -n "$SUB_KIT" ] && [ -f "$SUB_KIT/Image.gz" ] || { echo "FATAL: Image.gz not found in kernel archive" >&2; exit 1; }
-    cp -a "$SUB_KIT/." device/ikko/mindone/kernel/
-  fi
-  rm -rf "$KERNEL_STAGE"
-  if [ ! -f device/ikko/mindone/kernel/modules.load.system ] && [ -f device/ikko/mindone/kernel/system_dlkm.modules.load ]; then
-    cp -f device/ikko/mindone/kernel/system_dlkm.modules.load device/ikko/mindone/kernel/modules.load.system
-  fi
-  if [ -f device/ikko/mindone/kernel/vendor_dlkm.modules.load ]; then
-    cp -f device/ikko/mindone/kernel/vendor_dlkm.modules.load device/ikko/mindone/kernel/modules.load
-  fi
-  if [ -f device/ikko/mindone/kernel/build-manifest.json ]; then
-    RESOLVED_KERNEL_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("source_commit",""))' device/ikko/mindone/kernel/build-manifest.json 2>/dev/null || true)"
-  fi
-  for req in Image.gz dtb/mindone.dtb dtbo.img modules.load modules.load.ramdisk modules.load.recovery modules.load.system; do
-    if [ ! -f "device/ikko/mindone/kernel/${req}" ]; then
-      echo "FATAL: missing prebuilt kernel input device/ikko/mindone/kernel/${req}" >&2
-      exit 1
-    fi
-  done
-else
-  echo "FATAL: BUILD_KERNEL=0 and gs://${ASSETS_BUCKET}/${KERNEL_PREBUILT_TARBALL} not found" >&2
-  exit 1
 fi
+if [ -f "$KERNEL_STAGE/Image.gz" ]; then
+  cp -a "$KERNEL_STAGE/." device/ikko/mindone/kernel/
+else
+  SUB_KIT="$(find "$KERNEL_STAGE" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  [ -n "$SUB_KIT" ] && [ -f "$SUB_KIT/Image.gz" ] || { echo "FATAL: Image.gz not found in kernel archive" >&2; exit 1; }
+  cp -a "$SUB_KIT/." device/ikko/mindone/kernel/
+fi
+rm -rf "$KERNEL_STAGE"
+if [ ! -f device/ikko/mindone/kernel/modules.load.system ] && [ -f device/ikko/mindone/kernel/system_dlkm.modules.load ]; then
+  cp -f device/ikko/mindone/kernel/system_dlkm.modules.load device/ikko/mindone/kernel/modules.load.system
+fi
+if [ -f device/ikko/mindone/kernel/vendor_dlkm.modules.load ]; then
+  cp -f device/ikko/mindone/kernel/vendor_dlkm.modules.load device/ikko/mindone/kernel/modules.load
+fi
+if [ -z "$RESOLVED_KERNEL_SHA" ] && [ -f device/ikko/mindone/kernel/build-manifest.json ]; then
+  RESOLVED_KERNEL_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("source_commit",""))' device/ikko/mindone/kernel/build-manifest.json 2>/dev/null || true)"
+fi
+for req in Image.gz dtb/mindone.dtb dtbo.img modules.load modules.load.ramdisk modules.load.recovery modules.load.system; do
+  if [ ! -f "device/ikko/mindone/kernel/${req}" ]; then
+    echo "FATAL: missing prebuilt kernel input device/ikko/mindone/kernel/${req}" >&2
+    exit 1
+  fi
+done
 
 export BUILD_USERNAME="lineage"
 export BUILD_HOSTNAME="nonbiri"
@@ -304,14 +830,30 @@ export LINEAGE_BUILD="mindone"
 lunch "lineage_mindone-${aosp_target_release}-${BUILD_VARIANT}"
 set -u
 
+touch "$BUILD_ROOT/.mka_started"
+T_MKA_START="$(date +%s)"
 mka -j"$(nproc)" target-files-package otatools signapk
+T_MKA_END="$(date +%s)"
+T_MKA_SEC=$((T_MKA_END - T_MKA_START))
 
 if [ "$USE_CCACHE" = "1" ]; then
-  if tar --zstd -cf - -C "$BUILD_ROOT/ccache" . | gcloud storage cp - "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst"; then
-    touch "$BUILD_ROOT/.ccache_saved"
-  fi
+  ccache -s || true
+  (
+    set -euo pipefail
+    ccache_tmp="gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst.tmp.${RUN_ID:-$$}"
+    if tar -I 'zstd -T0 -1' -cf - -C "$BUILD_ROOT/ccache" . | gcloud storage cp - "$ccache_tmp"; then
+      if gcloud storage mv "$ccache_tmp" "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst"; then
+        touch "$BUILD_ROOT/.ccache_saved"
+      fi
+    else
+      gcloud storage rm "$ccache_tmp" >/dev/null 2>&1 || true
+      exit 1
+    fi
+  ) &
+  CCACHE_SAVE_PID=$!
 fi
 
+T_SIGN_START="$(date +%s)"
 export PATH="$PWD/prebuilts/jdk/jdk21/linux-x86/bin:$PWD/out/host/linux-x86/bin:$PATH"
 
 gcloud secrets versions access latest --secret="$KEY_SECRET" --project="$PROJECT_ID" --out-file="$SHM_KEYS/keys.tgz"
@@ -394,6 +936,17 @@ else
 fi
 
 (cd "$BUNDLE_DIR" && sha256sum -c SHA256SUMS)
-gcloud storage cp -r "$BUNDLE_DIR/"* "gs://${ASSETS_BUCKET}/releases/${RELEASE_TAG}/"
+T_SIGN_END="$(date +%s)"
+T_SIGN_OTA_SEC=$((T_SIGN_END - T_SIGN_START))
 
+T_UP_START="$(date +%s)"
+gcloud storage cp -r "$BUNDLE_DIR/"* "gs://${ASSETS_BUCKET}/releases/${RELEASE_TAG}/"
+if [ -n "$CCACHE_SAVE_PID" ]; then
+  wait "$CCACHE_SAVE_PID" || echo "WARN: background ccache upload failed" >&2
+  CCACHE_SAVE_PID=""
+fi
+T_UP_END="$(date +%s)"
+T_UPLOAD_SEC=$((T_UP_END - T_UP_START))
+
+echo "[timing] mode=${BUILD_MODE} kernel=${T_KERNEL_SEC}s sync=${T_SYNC_SEC}s mka=${T_MKA_SEC}s sign_ota=${T_SIGN_OTA_SEC}s upload=${T_UPLOAD_SEC}s total=$((T_UP_END - T_START))s"
 echo "SUCCESS: release uploaded to gs://${ASSETS_BUCKET}/releases/${RELEASE_TAG}/"
