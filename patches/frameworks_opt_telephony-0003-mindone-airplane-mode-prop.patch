@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Sat, 5 Dec 2026 01:07:21 +0900
+Subject: [PATCH] telephony: mirror AIRPLANE_MODE_ON to
+ persist.radio.airplane_mode_on before setRadioPower
+
+Mirror Settings.Global.AIRPLANE_MODE_ON into TelephonyProperties.airplane_mode_on
+(persist.radio.airplane_mode_on, telephony_status_prop) right before dispatching
+RIL_REQUEST_RADIO_POWER so vendor rild can distinguish airplane-mode radio-off
+(triggering deep-flight modem poweroff AT+EPOF) from no-subscription radio-off
+without adding vendor-specific telephony AIDL calls or sepolicy rules.
+---
+ src/java/com/android/internal/telephony/RIL.java | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/java/com/android/internal/telephony/RIL.java b/src/java/com/android/internal/telephony/RIL.java
+index afb9905..400f427 100644
+--- a/src/java/com/android/internal/telephony/RIL.java
++++ b/src/java/com/android/internal/telephony/RIL.java
+@@ -1985,6 +1985,19 @@ public class RIL extends BaseCommands implements CommandsInterface {
+             return;
+         }
+ 
++        if (mContext != null && mContext.getContentResolver() != null) {
++            boolean airplaneModeOn = Settings.Global.getInt(
++                    mContext.getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, 0) != 0;
++            if (!Boolean.valueOf(airplaneModeOn).equals(
++                    TelephonyProperties.airplane_mode_on().orElse(null))) {
++                try {
++                    TelephonyProperties.airplane_mode_on(airplaneModeOn);
++                } catch (RuntimeException e) {
++                    riljLoge("Failed to update persist.radio.airplane_mode_on: " + e);
++                }
++            }
++        }
++
+         RILRequest rr = obtainRequest(RIL_REQUEST_RADIO_POWER, result, mRILDefaultWorkSource);
+ 
+         if (RILJ_LOGD) {

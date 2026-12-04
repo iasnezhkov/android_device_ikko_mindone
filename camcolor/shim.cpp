@@ -299,6 +299,19 @@ void load_file_locked(const char* path) {
                         parsed.nvram_patch ? 1 : 0, parsed.log ? 1 : 0);
 }
 
+bool override_config_allowed_locked() {
+    static bool checked = false;
+    static bool allowed = false;
+    if (!checked) {
+        const prop_info* info = __system_property_find("ro.debuggable");
+        if (info != nullptr) {
+            __system_property_read_callback(info, read_flag, &allowed);
+        }
+        checked = true;
+    }
+    return allowed;
+}
+
 void reload_locked() {
     if (!g_config.initialized) {
         camcolor::config_default(&g_config.config);
@@ -314,7 +327,7 @@ void reload_locked() {
     const char* path = nullptr;
     int source = 0;
     int error = 0;
-    if (stat(kOverrideConfigPath, &st) == 0) {
+    if (override_config_allowed_locked() && stat(kOverrideConfigPath, &st) == 0) {
         path = kOverrideConfigPath;
         source = 1;
     } else if (stat(kDefaultConfigPath, &st) == 0) {

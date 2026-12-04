@@ -422,6 +422,13 @@ void test_shipped_config() {
     CHECK(config.ggm.mask == 0x20 && !camcolor::ggm_is_identity(config.ggm));
     CHECK(config.ggm.contrast > 0.0 && config.ggm.curve_points == 0);
     CHECK(config.ggm.gamma[0] > 1.0 && config.ggm.gamma[1] == 1.0 && config.ggm.gamma[2] < 1.0);
+    for (size_t i = 0; i < config.ccm.cct_count; ++i) {
+        for (int row = 0; row < 3; ++row) {
+            const double* m = config.ccm.cct_matrix[i];
+            const double sum = m[row * 3] + m[row * 3 + 1] + m[row * 3 + 2];
+            CHECK(fabs(sum - 1.0) < 1e-6);
+        }
+    }
 }
 
 void test_caminfo_awb_lock_fix() {

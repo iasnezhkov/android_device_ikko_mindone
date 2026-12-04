@@ -8,12 +8,14 @@
 #include "GnssMeasurement.h"
 
 #include "CallbackSlot.h"
+#include "MeasurementInterval.h"
 
 #include <aidl/android/hardware/gnss/IGnss.h>
 #include <android/hardware/gnss/2.1/IGnssMeasurementCallback.h>
 #include <log/log.h>
 
 #include <condition_variable>
+#include <ctime>
 #include <limits>
 #include <utility>
 
@@ -104,8 +106,12 @@ static A::GnssData convert(const C21::GnssData& data) {
 
 class MeasurementCallback final : public C21 {
   public:
-    explicit MeasurementCallback(std::shared_ptr<A::IGnssMeasurementCallback> callback)
-        : mCallback(std::move(callback)) {}
+    MeasurementCallback(std::shared_ptr<A::IGnssMeasurementCallback> callback,
+                        int32_t intervalMs,
+                        std::shared_ptr<GnssMeasurement::LocationState> locationState)
+        : mCallback(std::move(callback)),
+          mThrottle(intervalMs),
+          mLocationState(std::move(locationState)) {}
     static bool isDispatching() { return sDepth != 0; }
     void invalidate() {
         std::unique_lock lock(mMutex);
@@ -114,10 +120,29 @@ class MeasurementCallback final : public C21 {
     }
     Return<void> gnssMeasurementCb_2_1(const C21::GnssData& data) override {
         ::android::sp<MeasurementCallback> keepAlive(this);
+        int64_t timestampNs = 0;
+        if ((data.elapsedRealtime.flags & A::ElapsedRealtime::HAS_TIMESTAMP_NS) != 0 &&
+            data.elapsedRealtime.timestampNs <=
+                    static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            timestampNs = static_cast<int64_t>(data.elapsedRealtime.timestampNs);
+        } else {
+            struct timespec ts {};
+            clock_gettime(CLOCK_BOOTTIME, &ts);
+            timestampNs = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+        }
+        bool locActive = false;
+        int32_t locIntervalMs = kMinMeasurementIntervalMs;
+        {
+            std::lock_guard stateLock(mLocationState->mutex);
+            locActive = mLocationState->active;
+            locIntervalMs = mLocationState->intervalMs;
+        }
         std::shared_ptr<A::IGnssMeasurementCallback> callback;
         {
             std::lock_guard lock(mMutex);
             if (!mCallback)
+                return Void();
+            if (!mThrottle.shouldDispatch(timestampNs, locActive, locIntervalMs))
                 return Void();
             callback = mCallback;
             ++mInFlight;
@@ -151,6 +176,8 @@ class MeasurementCallback final : public C21 {
     std::condition_variable mDrained;
     size_t mInFlight = 0;
     std::shared_ptr<A::IGnssMeasurementCallback> mCallback;
+    MeasurementThrottle mThrottle;
+    std::shared_ptr<GnssMeasurement::LocationState> mLocationState;
 };
 
 thread_local size_t MeasurementCallback::sDepth = 0;
@@ -200,6 +227,12 @@ ndk::ScopedAStatus GnssMeasurement::closeSession(bool wait, const void* cookie) 
 ndk::ScopedAStatus GnssMeasurement::shutdown() { return closeSession(true); }
 ndk::ScopedAStatus GnssMeasurement::close() { return closeSession(false); }
 
+void GnssMeasurement::setLocationState(bool active, int32_t intervalMs) {
+    std::lock_guard lock(mLocationState->mutex);
+    mLocationState->active = active;
+    mLocationState->intervalMs = clampIntervalMs(intervalMs);
+}
+
 ndk::ScopedAStatus GnssMeasurement::setCallback(
         const std::shared_ptr<A::IGnssMeasurementCallback>& callback, bool fullTracking,
         bool correlationVectors) {
@@ -214,8 +247,8 @@ ndk::ScopedAStatus GnssMeasurement::setCallbackWithOptions(
         const std::shared_ptr<A::IGnssMeasurementCallback>& callback, const Options& options) {
     if (!callback || options.intervalMs < 0)
         return error("Invalid measurement options", A::IGnss::ERROR_INVALID_ARGUMENT);
-    if (options.enableCorrVecOutputs || options.intervalMs != 1000) {
-        return error("Bridge supports only 1000 ms intervals without correlation vectors");
+    if (options.enableCorrVecOutputs) {
+        return error("Bridge does not support correlation vectors");
     }
     if (!mBackend)
         return error("HIDL measurement extension unavailable");
@@ -234,7 +267,7 @@ ndk::ScopedAStatus GnssMeasurement::setCallbackWithOptions(
         return error("Cannot monitor measurement callback death");
     }
     mCookie = cookie;
-    mBridge = new MeasurementCallback(callback);
+    mBridge = new MeasurementCallback(callback, options.intervalMs, mLocationState);
     auto result = mBackend->setCallback_2_1(mBridge, options.enableFullTracking);
     using S = H::V1_0::IGnssMeasurement::GnssMeasurementStatus;
     if (result.isOk() && static_cast<S>(result) == S::SUCCESS)

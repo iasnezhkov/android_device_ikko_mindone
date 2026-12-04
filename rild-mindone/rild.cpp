@@ -7,6 +7,7 @@
 
 #include <dlfcn.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
@@ -14,12 +15,23 @@
 #include <cutils/properties.h>
 #include <log/log.h>
 
+#include <atomic>
 #include <vector>
 
+#include "ModemPowerShim.h"
+
 extern "C" {
-struct RIL_RadioFunctions;
 using RIL_Token = void*;
 using RIL_TimedCallback = void (*)(void*);
+using RIL_RequestFunc = void (*)(int request, void* data, size_t datalen, RIL_Token t, int slot_id);
+using RIL_StateRequestFunc = int (*)(int slot_id);
+
+struct RIL_RadioFunctions {
+    int version;
+    RIL_RequestFunc onRequest;
+    RIL_StateRequestFunc onStateRequest;
+    void* reserved[4];
+};
 
 void RIL_onRequestComplete(RIL_Token token, int error, void* response, size_t length);
 void RIL_onUnsolicitedResponse(int response, const void* data, size_t length, int socket_id);
@@ -49,6 +61,89 @@ static_assert(offsetof(RIL_Env, OnRequestComplete) == 0);
 static_assert(offsetof(RIL_Env, OnUnsolicitedResponse) == 8);
 static_assert(offsetof(RIL_Env, RequestTimedCallback) == 16);
 static_assert(offsetof(RIL_Env, OnRequestAck) == 24);
+
+static_assert(sizeof(RIL_RadioFunctions) == 56);
+static_assert(offsetof(RIL_RadioFunctions, version) == 0);
+static_assert(offsetof(RIL_RadioFunctions, onRequest) == 8);
+static_assert(offsetof(RIL_RadioFunctions, onStateRequest) == 16);
+
+namespace {
+
+constexpr time_t kTransitionTimeoutSec = 15;
+
+RIL_Env g_orig_env = {};
+std::atomic<RIL_RequestFunc> g_orig_on_request{nullptr};
+std::atomic<RIL_StateRequestFunc> g_orig_on_state_request{nullptr};
+std::atomic<mindone::ModemPowerShim*> g_modem_power_shim{nullptr};
+
+bool IsAirplaneModeOn() {
+    return property_get_bool("persist.radio.airplane_mode_on", 0) != 0;
+}
+
+bool IsModemPoweredOffAtInit() {
+    return property_get_int32("vendor.ril.ipo.radiooff", 0) == 1;
+}
+
+int MainProtocolSlot() {
+    int sim_switch = property_get_int32("persist.vendor.radio.simswitch", 1);
+    return sim_switch > 0 ? sim_switch - 1 : 0;
+}
+
+void OnTransitionTimeoutCallback(void* param) {
+    auto* generation = static_cast<uint64_t*>(param);
+    const uint64_t gen = *generation;
+    delete generation;
+    auto* shim = g_modem_power_shim.load(std::memory_order_acquire);
+    if (shim != nullptr) {
+        shim->onTransitionTimeout(gen);
+    }
+}
+
+void ScheduleTransitionTimeout(uint64_t generation) {
+    static const struct timeval kTimeout = {kTransitionTimeoutSec, 0};
+    auto* param = new uint64_t(generation);
+    g_orig_env.RequestTimedCallback(&OnTransitionTimeoutCallback, param, &kTimeout);
+}
+
+void ShimOnRequest(int request, void* data, size_t datalen, RIL_Token token, int slot_id) {
+    auto* shim = g_modem_power_shim.load(std::memory_order_acquire);
+    if (shim != nullptr) {
+        shim->onRequest(request, data, datalen, token, slot_id);
+        return;
+    }
+    auto orig = g_orig_on_request.load(std::memory_order_acquire);
+    if (orig != nullptr) {
+        orig(request, data, datalen, token, slot_id);
+    }
+}
+
+int ShimOnStateRequest(int slot_id) {
+    auto* shim = g_modem_power_shim.load(std::memory_order_acquire);
+    if (shim != nullptr && shim->shouldReportRadioOff()) {
+        return mindone::kRadioStateOff;
+    }
+    auto orig = g_orig_on_state_request.load(std::memory_order_acquire);
+    return orig != nullptr ? orig(slot_id) : mindone::kRadioStateOff;
+}
+
+void ShimOnRequestComplete(RIL_Token token, int error, void* response, size_t length) {
+    auto* shim = g_modem_power_shim.load(std::memory_order_acquire);
+    if (shim != nullptr) {
+        shim->onRequestComplete(token, error, response, length);
+        return;
+    }
+    g_orig_env.OnRequestComplete(token, error, response, length);
+}
+
+void ShimOnRequestAck(RIL_Token token) {
+    auto* shim = g_modem_power_shim.load(std::memory_order_acquire);
+    if (shim != nullptr && shim->isSyntheticToken(token)) {
+        return;
+    }
+    g_orig_env.OnRequestAck(token);
+}
+
+}
 
 template <typename T>
 static T LoadSymbol(void* library, const char* name) {
@@ -114,18 +209,39 @@ int main(int argc, char** argv) {
             fusion, "RIL_initReadAndWriteLockOwnerListMutex");
     auto register_radio = LoadSymbol<decltype(&RIL_register)>(fusion, "RIL_register");
     auto thread_pool = LoadSymbol<decltype(&rilc_thread_pool)>(fusion, "rilc_thread_pool");
-    static const RIL_Env env = {
+    g_orig_env = {
             LoadSymbol<decltype(&RIL_onRequestComplete)>(fusion, "RIL_onRequestComplete"),
             LoadSymbol<decltype(&RIL_onUnsolicitedResponse)>(fusion, "RIL_onUnsolicitedResponse"),
             LoadSymbol<decltype(&RIL_requestTimedCallback)>(fusion, "RIL_requestTimedCallback"),
             LoadSymbol<decltype(&RIL_onRequestAck)>(fusion, "RIL_onRequestAck"),
     };
     if (start_event_loop == nullptr || initialize_locks == nullptr || register_radio == nullptr ||
-        thread_pool == nullptr || env.OnRequestComplete == nullptr ||
-        env.OnUnsolicitedResponse == nullptr || env.RequestTimedCallback == nullptr ||
-        env.OnRequestAck == nullptr) {
+        thread_pool == nullptr || g_orig_env.OnRequestComplete == nullptr ||
+        g_orig_env.OnUnsolicitedResponse == nullptr || g_orig_env.RequestTimedCallback == nullptr ||
+        g_orig_env.OnRequestAck == nullptr) {
         return EXIT_FAILURE;
     }
+
+    static const RIL_Env wrapped_env = {
+            &ShimOnRequestComplete,
+            g_orig_env.OnUnsolicitedResponse,
+            g_orig_env.RequestTimedCallback,
+            &ShimOnRequestAck,
+    };
+
+    auto* shim = new mindone::ModemPowerShim(
+            [](int request, void* data, size_t datalen, RIL_Token token, int slot_id) {
+                auto orig = g_orig_on_request.load(std::memory_order_acquire);
+                if (orig != nullptr) {
+                    orig(request, data, datalen, token, slot_id);
+                }
+            },
+            [](RIL_Token token, int error, void* response, size_t length) {
+                g_orig_env.OnRequestComplete(token, error, response, length);
+            },
+            &IsAirplaneModeOn, &MainProtocolSlot, &ScheduleTransitionTimeout,
+            IsModemPoweredOffAtInit());
+    g_modem_power_shim.store(shim, std::memory_order_release);
 
     void* implementation = dlopen(library_path, RTLD_NOW);
     if (implementation == nullptr) {
@@ -146,12 +262,22 @@ int main(int argc, char** argv) {
         initialize_sap = nullptr;
     }
     initialize_locks();
-    const RIL_RadioFunctions* functions = initialize(&env, ril_argc, ril_arguments.data());
-    if (functions == nullptr) {
+    const RIL_RadioFunctions* functions = initialize(&wrapped_env, ril_argc, ril_arguments.data());
+    if (functions == nullptr || functions->onRequest == nullptr) {
         ALOGE("RIL_Init returned null");
         return EXIT_FAILURE;
     }
-    register_radio(functions);
+    g_orig_on_request.store(functions->onRequest, std::memory_order_release);
+    g_orig_on_state_request.store(functions->onStateRequest, std::memory_order_release);
+
+    static RIL_RadioFunctions wrapped_functions = {};
+    wrapped_functions = *functions;
+    wrapped_functions.onRequest = &ShimOnRequest;
+    if (functions->onStateRequest != nullptr) {
+        wrapped_functions.onStateRequest = &ShimOnStateRequest;
+    }
+    register_radio(&wrapped_functions);
+
     if (initialize_sap != nullptr) {
         auto register_socket =
                 LoadSymbol<decltype(&RIL_register_socket)>(fusion, "RIL_register_socket");

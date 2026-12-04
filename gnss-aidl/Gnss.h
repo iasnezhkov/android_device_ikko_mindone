@@ -131,6 +131,7 @@ class Gnss final : public A::BnGnss {
     ndk::ScopedAIBinder_DeathRecipient mDeath;
     std::weak_ptr<Gnss>* mCookie = nullptr;
     bool mStreams[3] = {};
+    int32_t mPositionIntervalMs = 1000;
 };
 
 }

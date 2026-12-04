@@ -205,6 +205,8 @@ jobs:
           "$RUNNER_TEMP/mtkpower_test"
           clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Isecure-element secure-element/tests/secure_element_test.cpp -o "$RUNNER_TEMP/secure_element_test"
           "$RUNNER_TEMP/secure_element_test"
+          clang++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror "${SAN[@]}" -Irild-mindone rild-mindone/tests/modem_power_shim_test.cpp -o "$RUNNER_TEMP/modem_power_shim_test" -pthread
+          "$RUNNER_TEMP/modem_power_shim_test"
           python3 -B wfca/tests/wfca_check.py
 
       - name: Audio, fingerprint, sensors, and VoLTE host checks

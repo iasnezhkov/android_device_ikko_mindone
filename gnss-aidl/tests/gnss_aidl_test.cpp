@@ -2,15 +2,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "CallbackSlot.h"
+#include "MeasurementInterval.h"
 
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <thread>
 
+static void check(bool condition) {
+    if (!condition)
+        std::abort();
+}
+
 using mindone::gnss::CallbackSlot;
+using mindone::gnss::MeasurementThrottle;
 using mindone::gnss::callbacksInFlight;
+using mindone::gnss::clampIntervalMs;
+using mindone::gnss::effectiveIntervalMs;
 using mindone::gnss::extensionError;
 using mindone::gnss::extensionStatus;
 
@@ -63,6 +74,65 @@ int main() {
     assert(invalidated.load(std::memory_order_acquire));
     assert(callbacksInFlight.load() == 0);
     assert(slot->get() == nullptr);
+
+    check(clampIntervalMs(0) == 1000);
+    check(clampIntervalMs(500) == 1000);
+    check(clampIntervalMs(1000) == 1000);
+    check(clampIntervalMs(2000) == 2000);
+    check(effectiveIntervalMs(4000, false, 1000) == 4000);
+    check(effectiveIntervalMs(4000, true, 1000) == 1000);
+    check(effectiveIntervalMs(4000, true, 2000) == 2000);
+    check(effectiveIntervalMs(2000, true, 5000) == 2000);
+    check(effectiveIntervalMs(2000, true, 0) == 1000);
+
+    {
+        MeasurementThrottle t2000(2000);
+        constexpr int64_t kSec = 1000000000LL;
+        bool ok = t2000.shouldDispatch(0, false, 1000);
+        check(ok);
+        ok = t2000.shouldDispatch(1 * kSec, false, 1000);
+        check(!ok);
+        ok = t2000.shouldDispatch(1995000000LL, false, 1000);
+        check(ok);
+        ok = t2000.shouldDispatch(2995000000LL, false, 1000);
+        check(!ok);
+        ok = t2000.shouldDispatch(3994000000LL, false, 1000);
+        check(ok);
+        ok = t2000.shouldDispatch(4994000000LL, true, 1000);
+        check(ok);
+        ok = t2000.shouldDispatch(5994000000LL, true, 1000);
+        check(ok);
+        ok = t2000.shouldDispatch(6994000000LL, false, 1000);
+        check(!ok);
+        ok = t2000.shouldDispatch(7994000000LL, false, 1000);
+        check(ok);
+        ok = t2000.shouldDispatch(1000000000LL, false, 1000);
+        check(ok);
+    }
+
+    {
+        MeasurementThrottle t4000(4000);
+        bool ok = t4000.shouldDispatch(1000000000LL, false, 1000);
+        check(ok);
+        ok = t4000.shouldDispatch(1998000000LL, false, 1000);
+        check(!ok);
+        ok = t4000.shouldDispatch(2995000000LL, false, 1000);
+        check(!ok);
+        ok = t4000.shouldDispatch(3997000000LL, false, 1000);
+        check(!ok);
+        ok = t4000.shouldDispatch(4992000000LL, false, 1000);
+        check(ok);
+    }
+
+    {
+        MeasurementThrottle t1000(500);
+        bool ok = t1000.shouldDispatch(0, false, 1000);
+        check(ok);
+        ok = t1000.shouldDispatch(100000000LL, false, 1000);
+        check(ok);
+        ok = t1000.shouldDispatch(std::numeric_limits<int64_t>::max(), false, 1000);
+        check(ok);
+    }
 
     return 0;
 }

@@ -277,6 +277,11 @@ blob_fixups: blob_fixups_user_type = {
         'vendor/etc/init/mtklog.rc'
     ): blob_fixup()
         .regex_replace(r'on property:sys\.boot_completed=1 && property:ro\.build\.type=(?:eng|userdebug)\n    write /proc/dynamic_debug/control [^\n]*\n', ''),
+    (
+        'vendor/etc/init/init.cccifsd.rc',
+        'vendor/etc/init/init.cccimdinit.rc',
+    ): blob_fixup()
+        .regex_replace(r'[ \t]*mkdir /data/vendor_de/md[^\n]*\n[ \t]*restorecon /data/vendor_de/md[^\n]*\n', ''),
 }
 
 def installed_paths(file):

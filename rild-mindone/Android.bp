@@ -16,3 +16,10 @@ cc_binary {
     ],
     cflags: ["-Wall", "-Wextra", "-Werror"],
 }
+
+cc_test_host {
+    name: "rild-mindone-shim-test",
+    srcs: ["tests/modem_power_shim_test.cpp"],
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+    gtest: false,
+}

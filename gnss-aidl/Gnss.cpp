@@ -130,6 +130,9 @@ ndk::ScopedAStatus Gnss::resetLocked() {
     if (!cleanup.isOk())
         result = ndk::ScopedAStatus::fromServiceSpecificError(ERROR_GENERIC);
     std::fill(std::begin(mStreams), std::end(mStreams), false);
+    mPositionIntervalMs = 1000;
+    if (mMeasurement)
+        mMeasurement->setLocationState(false, mPositionIntervalMs);
     AIBinder_unlinkToDeath(mClient.get(), mDeath.get(), mCookie);
     mCookie = nullptr;
     mClient = ndk::SpAIBinder();
@@ -173,6 +176,8 @@ ndk::ScopedAStatus Gnss::stream(int index, bool enabled) {
             }
         }
         mStreams[index] = enabled;
+        if (index == 0 && mMeasurement)
+            mMeasurement->setLocationState(enabled, mPositionIntervalMs);
         return ndk::ScopedAStatus::ok();
     });
 }
@@ -242,11 +247,17 @@ ndk::ScopedAStatus Gnss::setPositionMode(const PositionModeOptions& options) {
         return ndk::ScopedAStatus::fromServiceSpecificError(ERROR_INVALID_ARGUMENT);
     }
     return run([&] {
-        return status(mBackend->setPositionMode_1_1(
+        auto result = status(mBackend->setPositionMode_1_1(
                 static_cast<H::V1_0::IGnss::GnssPositionMode>(options.mode),
                 static_cast<H::V1_0::IGnss::GnssPositionRecurrence>(options.recurrence),
                 options.minIntervalMs, options.preferredAccuracyMeters, options.preferredTimeMs,
                 options.lowPowerMode));
+        if (result.isOk()) {
+            mPositionIntervalMs = options.minIntervalMs;
+            if (mMeasurement)
+                mMeasurement->setLocationState(mStreams[0], mPositionIntervalMs);
+        }
+        return result;
     });
 }
 

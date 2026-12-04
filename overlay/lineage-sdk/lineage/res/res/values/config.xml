@@ -12,4 +12,5 @@
         <item>org.lineageos.lineageparts.gestures.KeyHandler</item>
         <item>org.mindone.keyhandler.CameraFlipKeyHandler</item>
     </string-array>
+    <integer name="config_deviceHardwareKeys">72</integer>
 </resources>

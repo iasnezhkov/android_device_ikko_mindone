@@ -1,0 +1,175 @@
+From 8a3247fde15c931ae7ee96c09fb1f2bf23c90331 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Sat, 5 Dec 2026 00:21:43 +0900
+Subject: [PATCH] mindone: compact camera UI for 1080x1240 square display
+
+Adjust Aperture layouts and window insets for MindOne's 4.02-inch 1080x1240
+display (454.7x522.1 dp at 380 dpi):
+- Apply status bar / cutout top inset to islandView so the 50MP HD badge never
+  collides with the system clock or camera privacy indicator.
+- Anchor zoomLevel and exposureLevel above secondaryBottomBarLayout so they are
+  not hidden behind the full-screen viewfinder bottom bars.
+- Narrow SecondaryTopBarButton from 96dp to 84dp and trim edge spaces to 8dp so
+  all five Photo quick-settings buttons (4:3, 50MP, TIMER, GRID, SETTINGS) fit
+  within 1080px without clipping SETTINGS mid-word.
+- Compact secondaryBottomBarLayout, primaryBarLayout, shutter/side buttons, and
+  cameraModeSelectorLayout vertical padding to reclaim ~126px of viewfinder
+  height while keeping interactive targets >= 48dp.
+---
+ .../org/lineageos/aperture/CameraActivity.kt  |  9 ++++++
+ app/src/main/res/layout/activity_camera.xml   | 29 ++++++++++---------
+ .../layout/camera_mode_selector_layout.xml    |  3 +-
+ app/src/main/res/values/themes.xml            |  2 +-
+ 4 files changed, 27 insertions(+), 16 deletions(-)
+
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+index 150ec79..ea8ac61 100644
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -464,6 +464,15 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         // Setup window insets
+         ViewCompat.setOnApplyWindowInsetsListener(mainLayout) { _, windowInsets ->
+             val insets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
++            val topInset = windowInsets
++                .getInsetsIgnoringVisibility(WindowInsetsCompat.Type.statusBars())
++                .top
++                .coerceAtLeast(windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout()).top)
++
++            islandView.updateLayoutParams<ViewGroup.MarginLayoutParams> {
++                topMargin = topInset + 8.px
++                marginStart = insets.left + 12.px
++            }
+ 
+             cameraModeSelectorLayout.updateLayoutParams<ViewGroup.MarginLayoutParams> {
+                 bottomMargin = insets.bottom
+diff --git a/app/src/main/res/layout/activity_camera.xml b/app/src/main/res/layout/activity_camera.xml
+index 1cf31ef..31ab719 100644
+--- a/app/src/main/res/layout/activity_camera.xml
++++ b/app/src/main/res/layout/activity_camera.xml
+@@ -116,8 +116,9 @@
+         android:id="@+id/zoomLevel"
+         android:layout_width="250dp"
+         android:layout_height="32dp"
++        android:layout_marginBottom="8dp"
+         android:visibility="gone"
+-        app:layout_constraintBottom_toBottomOf="@+id/viewFinder"
++        app:layout_constraintBottom_toTopOf="@+id/secondaryBottomBarLayout"
+         app:layout_constraintEnd_toEndOf="parent"
+         app:layout_constraintStart_toStartOf="parent"
+         app:thumbColor="@android:color/white"
+@@ -128,10 +129,10 @@
+     <org.lineageos.aperture.ui.views.VerticalSlider
+         android:id="@+id/exposureLevel"
+         android:layout_width="32dp"
+-        android:layout_height="250dp"
++        android:layout_height="196dp"
+         android:layout_marginEnd="8dp"
+         android:visibility="gone"
+-        app:layout_constraintBottom_toBottomOf="@+id/viewFinder"
++        app:layout_constraintBottom_toTopOf="@+id/secondaryBottomBarLayout"
+         app:layout_constraintEnd_toEndOf="parent"
+         app:layout_constraintTop_toTopOf="@+id/viewFinder"
+         app:thumbColor="@android:color/white"
+@@ -159,11 +160,11 @@
+             android:layout_width="wrap_content"
+             android:layout_height="wrap_content"
+             android:gravity="top|center"
+-            android:paddingVertical="8dp">
++            android:paddingVertical="4dp">
+ 
+             <!-- Cannot mess with fixed padding from here because of insets -->
+             <Space
+-                android:layout_width="16dp"
++                android:layout_width="8dp"
+                 android:layout_height="match_parent" />
+ 
+             <!-- Photo mode specific settings -->
+@@ -232,7 +233,7 @@
+ 
+             <!-- Cannot mess with fixed padding from here because of insets -->
+             <Space
+-                android:layout_width="16dp"
++                android:layout_width="8dp"
+                 android:layout_height="match_parent" />
+ 
+         </LinearLayout>
+@@ -243,7 +244,7 @@
+         android:id="@+id/secondaryBottomBarLayout"
+         android:background="#33000000"
+         android:layout_width="0dp"
+-        android:layout_height="56dp"
++        android:layout_height="48dp"
+         app:layout_constraintBottom_toTopOf="@+id/primaryBarLayout"
+         app:layout_constraintEnd_toEndOf="parent"
+         app:layout_constraintStart_toStartOf="parent">
+@@ -304,15 +305,15 @@
+         android:background="#33000000"
+         android:layout_width="0dp"
+         android:layout_height="wrap_content"
+-        android:paddingTop="16dp"
++        android:paddingTop="6dp"
+         app:layout_constraintBottom_toTopOf="@+id/cameraModeSelectorLayout"
+         app:layout_constraintEnd_toEndOf="parent"
+         app:layout_constraintStart_toStartOf="parent">
+ 
+         <ImageButton
+             android:id="@+id/shutterButton"
+-            android:layout_width="75dp"
+-            android:layout_height="75dp"
++            android:layout_width="64dp"
++            android:layout_height="64dp"
+             android:background="@null"
+             android:contentDescription="@string/shutter_button_description"
+             android:soundEffectsEnabled="false"
+@@ -324,8 +325,8 @@
+ 
+         <androidx.cardview.widget.CardView
+             android:id="@+id/galleryButtonCardView"
+-            android:layout_width="60dp"
+-            android:layout_height="60dp"
++            android:layout_width="52dp"
++            android:layout_height="52dp"
+             android:layout_gravity="center"
+             android:layout_marginStart="32dp"
+             android:backgroundTint="?colorSecondaryContainer"
+@@ -362,8 +363,8 @@
+ 
+         <ImageButton
+             android:id="@+id/flipCameraButton"
+-            android:layout_width="60dp"
+-            android:layout_height="60dp"
++            android:layout_width="52dp"
++            android:layout_height="52dp"
+             android:layout_marginEnd="32dp"
+             android:background="@null"
+             android:contentDescription="@string/flip_camera_button_description"
+diff --git a/app/src/main/res/layout/camera_mode_selector_layout.xml b/app/src/main/res/layout/camera_mode_selector_layout.xml
+index 03f1e30..cbbaa93 100644
+--- a/app/src/main/res/layout/camera_mode_selector_layout.xml
++++ b/app/src/main/res/layout/camera_mode_selector_layout.xml
+@@ -8,7 +8,8 @@
+     xmlns:tools="http://schemas.android.com/tools"
+     android:layout_width="match_parent"
+     android:layout_height="match_parent"
+-    android:padding="16dp">
++    android:paddingHorizontal="16dp"
++    android:paddingVertical="4dp">
+ 
+     <com.google.android.material.button.MaterialButton
+         android:id="@+id/cameraModeHighlightButton"
+diff --git a/app/src/main/res/values/themes.xml b/app/src/main/res/values/themes.xml
+index 7d061a2..8a96f00 100644
+--- a/app/src/main/res/values/themes.xml
++++ b/app/src/main/res/values/themes.xml
+@@ -33,7 +33,7 @@
+ 
+     <!-- Secondary top bar icons theme -->
+     <style name="Theme.Aperture.Camera.SecondaryTopBarButton" parent="Theme.Aperture.Camera.SecondaryBarButton">
+-        <item name="android:layout_width">96dp</item>
++        <item name="android:layout_width">84dp</item>
+         <item name="android:layout_height">wrap_content</item>
+         <item name="android:hyphenationFrequency">normal</item>
+         <item name="android:maxLines">3</item>
+-- 
+2.54.0 (Apple Git-157)
+
