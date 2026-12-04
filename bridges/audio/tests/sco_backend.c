@@ -51,6 +51,9 @@ static audio_patch_handle_t g_next_patch_handle;
 static audio_patch_handle_t g_last_released_handle;
 static int g_patch_create_error;
 static bool g_released_before_create;
+static float g_voice_volume;
+static unsigned int g_voice_volume_calls;
+static int g_voice_volume_error;
 
 static int voice_route_change_sco(struct mindone_audio_device *adev, enum output_device out) {
     if (!adev->in_call || out != OUT_DEVICE_BT_SCO) return -EINVAL;
@@ -96,6 +99,9 @@ void sco_test_reset(void) {
     g_last_released_handle = AUDIO_PATCH_HANDLE_NONE;
     g_patch_create_error = 0;
     g_released_before_create = false;
+    g_voice_volume = 1.0f;
+    g_voice_volume_calls = 0;
+    g_voice_volume_error = 0;
 }
 
 void sco_test_set_in_call(bool in_call, bool bt_sco_voice) {
@@ -122,6 +128,9 @@ unsigned int sco_test_patch_create_count(void) { return g_patch_creates; }
 unsigned int sco_test_patch_release_count(void) { return g_patch_releases; }
 audio_patch_handle_t sco_test_last_released_handle(void) { return g_last_released_handle; }
 bool sco_test_released_before_create(void) { return g_released_before_create; }
+float sco_test_voice_volume(void) { return g_voice_volume; }
+unsigned int sco_test_voice_volume_calls(void) { return g_voice_volume_calls; }
+void sco_test_set_voice_volume_error(int err) { g_voice_volume_error = err; }
 
 int mindone_audio_device_open(struct mindone_audio_device **device) {
     if (!device) return -EINVAL;
@@ -145,7 +154,9 @@ int mindone_audio_set_mode(struct mindone_audio_device *device, audio_mode_t mod
 
 int mindone_audio_set_voice_volume(struct mindone_audio_device *device, float volume) {
     (void)device;
-    (void)volume;
+    ++g_voice_volume_calls;
+    if (g_voice_volume_error) return g_voice_volume_error;
+    g_voice_volume = volume;
     return 0;
 }
 

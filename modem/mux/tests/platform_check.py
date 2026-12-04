@@ -16,7 +16,7 @@ INPUTS = ("lib.rs", "session.rs", "transport.rs", "chat.rs", "mcc.rs", "runtime.
           "platform.rs", "posix.c", "Android.bp", "mindone_mux.c", "tests/platform.rs",
           "tests/platform_support.c", "tests/platform_check.py", "tests/namespace_check.py",
           "tests/namespace_controls.c", "tests/namespace_bridge.c", "tests/namespace.rs",
-          "../../volte_md_status/tests/android_check.py", "../../rootdir/etc/init.mt8781.rc")
+          "tests/process_cleanup.py", "../../rootdir/etc/init.mt8781.rc")
 
 
 def digest(path):
@@ -33,7 +33,7 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     before = {name: digest(root / name) for name in INPUTS}
-    stop_process = runpy.run_path(str(root / "../../volte_md_status/tests/android_check.py"))["stop_process"]
+    stop_process = runpy.run_path(str(root / "tests/process_cleanup.py"))["stop_process"]
     groups = []
     results = []
 

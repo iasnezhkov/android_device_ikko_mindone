@@ -14,7 +14,7 @@ import tempfile
 
 INPUTS = ("lib.rs", "session.rs", "transport.rs", "mcc.rs", "chat.rs", "runtime.rs",
           "Android.bp", "mindone_mux.c", "tests/runtime.rs", "tests/runtime_support.rs", "tests/runtime_check.py",
-          "../../volte_md_status/tests/android_check.py")
+          "tests/process_cleanup.py")
 
 
 def digest(path):
@@ -55,7 +55,7 @@ def main():
         "peer_close_flush_ms": rust_constant(runtime_source, "CLOSE_FLUSH_MS"),
     }
     if source_bounds != rust_bounds: raise ValueError("Runtime bounds differ from the exact production C source")
-    stop_process = runpy.run_path(str(source_root / "../../volte_md_status/tests/android_check.py"))["stop_process"]
+    stop_process = runpy.run_path(str(source_root / "tests/process_cleanup.py"))["stop_process"]
     groups = []
 
     def execute(command, seconds=60, text=False, check=False):

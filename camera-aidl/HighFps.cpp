@@ -86,7 +86,7 @@ bool requestHighFps(std::vector<uint8_t>* sessionParams) {
                                                get_camera_metadata_data_count(source) + 8),
                       free_camera_metadata);
     if (!metadata || append_camera_metadata(metadata.get(), source) != 0 ||
-        add_camera_metadata_entry(metadata.get(), kHfpsModeTag, &kHfpsMode60, 1) != 0) {
+        !store(metadata.get(), kHfpsModeTag, &kHfpsMode60, 1)) {
         ALOGE("Cannot add hfpsMode to the session parameters, the session stays at 30 fps");
         return false;
     }

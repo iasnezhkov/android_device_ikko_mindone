@@ -9,8 +9,6 @@ hal_client_domain(vsim_adaptor, hal_telephony)
 
 allow vsim_adaptor self:unix_stream_socket create_stream_socket_perms;
 allow radio vsim_adaptor:unix_stream_socket connectto;
-allow priv_app vsim_adaptor:unix_stream_socket connectto;
-allow untrusted_app_all vsim_adaptor:unix_stream_socket connectto;
 
 get_prop(vsim_adaptor, system_mindone_vsim_prop)
 

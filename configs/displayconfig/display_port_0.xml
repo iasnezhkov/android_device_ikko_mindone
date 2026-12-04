@@ -4,6 +4,10 @@
     SPDX-License-Identifier: Apache-2.0
 -->
 <displayConfiguration>
+    <refreshRate>
+        <defaultRefreshRate>96</defaultRefreshRate>
+        <defaultPeakRefreshRate>96</defaultPeakRefreshRate>
+    </refreshRate>
     <thermalThrottling>
         <refreshRateThrottlingMap>
             <refreshRateThrottlingPoint>

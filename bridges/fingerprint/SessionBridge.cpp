@@ -323,11 +323,24 @@ ndk::ScopedAStatus SessionBridge::resetLockout(const HardwareAuthToken& hat) {
                                   ::android::base::boot_clock::now().time_since_epoch())
                                   .count();
     const int64_t timestampMs = hat.timestamp.milliSeconds;
+    const uint32_t authType = static_cast<uint32_t>(hat.authenticatorType);
+    const bool passwordAuth =
+            (authType & static_cast<uint32_t>(
+                                ::aidl::android::hardware::keymaster::HardwareAuthenticatorType::PASSWORD)) != 0;
+    bool nonZeroMac = false;
+    for (uint8_t byte : hat.mac) {
+        if (byte != 0) {
+            nonZeroMac = true;
+            break;
+        }
+    }
     if (timestampMs < 0 || timestampMs > nowMs ||
-        nowMs - timestampMs > kMaxResetLockoutHatAgeMs) {
-        LOG(ERROR) << "resetLockout: HAT timestamp not recent (timestamp " << timestampMs
-                   << " ms, limit " << kMaxResetLockoutHatAgeMs
-                   << " ms) - rejecting (partial check only, HMAC not verifiable over HIDL 2.1)";
+        nowMs - timestampMs > kMaxResetLockoutHatAgeMs ||
+        hat.userId == 0 || !passwordAuth || hat.mac.size() != 32 || !nonZeroMac) {
+        LOG(ERROR) << "resetLockout: rejecting invalid HAT (timestamp=" << timestampMs
+                   << " ms, limit=" << kMaxResetLockoutHatAgeMs
+                   << " ms, userId=" << hat.userId << ", authType=" << authType
+                   << ", macLen=" << hat.mac.size() << ")";
         cb_->onError(fp::Error::UNABLE_TO_PROCESS, 0);
         return ndk::ScopedAStatus::ok();
     }

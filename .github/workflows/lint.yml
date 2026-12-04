@@ -195,6 +195,8 @@ jobs:
           SAN=(-fsanitize=address,undefined -fno-sanitize-recover=all)
           clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Icamera-aidl camera-aidl/SensorOwner.cpp camera-aidl/tests/camera_aidl_test.cpp -o "$RUNNER_TEMP/camera_aidl_test" -pthread
           "$RUNNER_TEMP/camera_aidl_test"
+          clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Icamera-pq camera-pq/tests/camera_pq_test.cpp -o "$RUNNER_TEMP/camera_pq_test"
+          "$RUNNER_TEMP/camera_pq_test"
           clang++ -std=c++20 -Wall -Wextra -Werror -Wno-unused-parameter -Wthread-safety "${SAN[@]}" -Icodec2/tests/host_inc -Icodec2/compat/include -Icodec2/common/include -Icodec2/v4l2/include codec2/common/VideoPixelFormat.cpp codec2/v4l2/MdpReplay.cpp codec2/tests/codec2_test.cpp -o "$RUNNER_TEMP/codec2_test" -pthread
           "$RUNNER_TEMP/codec2_test"
           clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Ignss-aidl/tests/host_inc -Ignss-aidl gnss-aidl/tests/gnss_aidl_test.cpp -o "$RUNNER_TEMP/gnss_aidl_test" -pthread
@@ -221,10 +223,9 @@ jobs:
           python3 -B sensors-hf/tests/batch_check.py
           python3 -B sensors-hf/tests/state_check.py
           python3 -B volte_md_status/tests/check.py
-          python3 -B volte_md_status/tests/android_check_test.py
           python3 -B ci/r2-release-check.py
 
-      - name: Modem mux and radio host checks
+      - name: Modem mux host checks
         run: |
           set -euo pipefail
           python3 -B modem/mux/tests/check.py
@@ -232,6 +233,3 @@ jobs:
             python3 -B "modem/mux/tests/${t}_check.py"
           done
           python3 -B modem/mux/tests/service_check.py --output "$RUNNER_TEMP/mux-service"
-          for c in at core ffi modem network runtime state; do
-            python3 -B "modem/radio/${c}/tests/check.py"
-          done

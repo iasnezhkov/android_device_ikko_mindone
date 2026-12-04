@@ -10,8 +10,10 @@
 #include "CameraPolicy.h"
 #include "HighFps.h"
 #include "MetadataEdit.h"
+#include "ZslPolicy.h"
 #include <aidl/android/hardware/camera/device/BnCameraDeviceSession.h>
 #include <aidlcommonsupport/NativeHandle.h>
+#include <android-base/properties.h>
 #include <android/hardware/camera/device/3.7/ICameraDeviceSession.h>
 #include <log/log.h>
 #include <algorithm>
@@ -27,6 +29,40 @@ static void stripLegacyUnsupportedRequestTags(std::vector<uint8_t>* bytes) {
     if (bytes->empty() || peek<uint8_t>(*bytes, kControlAutoframing).empty()) return;
     editMetadata(bytes, 0, 0, [&](camera_metadata_t* edit) {
         return store(edit, kControlAutoframing, nullptr, 0);
+    });
+}
+static bool zslSwitchEnabled() {
+    return ::android::base::GetBoolProperty("persist.vendor.camera.zsl", false);
+}
+static bool requestMtkZslMode(std::vector<uint8_t>* sessionParams) {
+    if (!sessionParams->empty() && !peek<uint8_t>(*sessionParams, kMtkZslModeTag).empty()) {
+        return false;
+    }
+    const uint8_t mode = 1;
+    return editMetadata(sessionParams, 1, 8, [&](camera_metadata_t* edit) {
+        return store(edit, kMtkZslModeTag, &mode, 1);
+    });
+}
+static void applyZslToStillRequest(std::vector<uint8_t>* bytes) {
+    if (bytes->empty()) return;
+    if (!peek<uint8_t>(*bytes, ANDROID_CONTROL_ENABLE_ZSL).empty()) return;
+    const auto intent = peek<uint8_t>(*bytes, ANDROID_CONTROL_CAPTURE_INTENT);
+    if (intent.empty()) return;
+    const auto controlMode = peek<uint8_t>(*bytes, ANDROID_CONTROL_MODE);
+    const auto flash = peek<uint8_t>(*bytes, ANDROID_FLASH_MODE);
+    const auto ae = peek<uint8_t>(*bytes, ANDROID_CONTROL_AE_MODE);
+    const auto aePrecapture = peek<uint8_t>(*bytes, ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER);
+    const auto afTrigger = peek<uint8_t>(*bytes, ANDROID_CONTROL_AF_TRIGGER);
+    const uint8_t mode = controlMode.empty() ? ANDROID_CONTROL_MODE_AUTO : controlMode[0];
+    const uint8_t flashMode = flash.empty() ? ANDROID_FLASH_MODE_OFF : flash[0];
+    const uint8_t aeMode = ae.empty() ? ANDROID_CONTROL_AE_MODE_ON : ae[0];
+    const uint8_t aeTrig = aePrecapture.empty() ? ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE
+                                                : aePrecapture[0];
+    const uint8_t afTrig = afTrigger.empty() ? ANDROID_CONTROL_AF_TRIGGER_IDLE : afTrigger[0];
+    if (!zslEligibleStillRequest(intent[0], mode, aeMode, flashMode, aeTrig, afTrig)) return;
+    const uint8_t enable = ANDROID_CONTROL_ENABLE_ZSL_TRUE;
+    editMetadata(bytes, 1, 8, [&](camera_metadata_t* edit) {
+        return store(edit, ANDROID_CONTROL_ENABLE_ZSL, &enable, 1);
     });
 }
 static ScopedAStatus status(hc::Status value) {
@@ -107,11 +143,35 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
         if (!mBackendOpen) return status(hc::Status::INTERNAL_ERROR);
         const auto start = SensorOwner::Clock::now();
         mHighFpsStreams = highFpsEnabled() && highFpsStreams(source);
+        const bool wantHighFps = mHighFpsStreams && highFpsRequested(source.sessionParams.metadata);
+        std::vector<ZslStreamSummary> zslStreams;
+        zslStreams.reserve(source.streams.size());
+        for (const auto& stream : source.streams) {
+            zslStreams.push_back(ZslStreamSummary{
+                    .isOutput = stream.streamType == ad::StreamType::OUTPUT,
+                    .format = static_cast<int32_t>(stream.format),
+                    .width = stream.width,
+                    .height = stream.height,
+                    .usage = static_cast<int64_t>(stream.usage),
+            });
+        }
+        const bool zslCandidate = zslSwitchEnabled() &&
+                                  zslEligibleSession(
+                                          source.operationMode ==
+                                                  ad::StreamConfigurationMode::NORMAL_MODE,
+                                          zslStreams, wantHighFps);
+        mZslSession = false;
         ad::StreamConfiguration adjusted;
         const ad::StreamConfiguration* target = &source;
-        if (mHighFpsStreams && highFpsRequested(source.sessionParams.metadata)) {
+        if (wantHighFps) {
             adjusted = source;
             if (requestHighFps(&adjusted.sessionParams.metadata)) target = &adjusted;
+        } else if (zslCandidate) {
+            adjusted = source;
+            if (requestMtkZslMode(&adjusted.sessionParams.metadata)) {
+                target = &adjusted;
+                mZslSession = true;
+            }
         }
         bool internal = false;
         auto configured = configureBackend(*target, source.streamConfigCounter, streams, &internal);
@@ -390,6 +450,7 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
             }
             for (size_t i = 0; i < full.size(); ++i) {
                 stripLegacyUnsupportedRequestTags(&settings[i]);
+                if (mZslSession) applyZslToStillRequest(&settings[i]);
                 full[i].v3_4.v3_2.settings = settings[i];
             }
         } else {
@@ -398,7 +459,10 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
                 if (source.size() == 0) continue;
                 std::vector<uint8_t> bytes(source.begin(), source.end());
                 stripLegacyUnsupportedRequestTags(&bytes);
-                if (bytes.size() != source.size()) full[i].v3_4.v3_2.settings = bytes;
+                if (mZslSession) applyZslToStillRequest(&bytes);
+                if (mZslSession || bytes.size() != source.size()) {
+                    full[i].v3_4.v3_2.settings = bytes;
+                }
             }
         }
         ::android::hardware::hidl_vec<hd::V3_2::BufferCache> removals;
@@ -452,6 +516,7 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
     bool mBackendOpen = true;
     bool mClosed = false;
     bool mHighFpsStreams = false;
+    bool mZslSession = false;
     std::set<int32_t> mConfiguredStreams;
     std::map<int32_t, std::pair<int32_t, int32_t>> mInputSizes;
     ::android::sp<hd::V3_3::ICameraDeviceSession> m33;

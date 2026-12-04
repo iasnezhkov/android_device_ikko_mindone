@@ -32,6 +32,9 @@ unsigned int sco_test_patch_create_count(void);
 unsigned int sco_test_patch_release_count(void);
 audio_patch_handle_t sco_test_last_released_handle(void);
 bool sco_test_released_before_create(void);
+float sco_test_voice_volume(void);
+unsigned int sco_test_voice_volume_calls(void);
+void sco_test_set_voice_volume_error(int err);
 }
 
 namespace aidl::android::hardware::audio::core::mindone {
@@ -230,6 +233,18 @@ int main() {
         assert(hfpApplied.isEnabled.has_value() && !hfpApplied.isEnabled->value);
         assert(hfpApplied.sampleRate.has_value() && hfpApplied.sampleRate->value == 8000);
         assert(hfpApplied.volume.has_value() && hfpApplied.volume->value == HfpConfig::VOLUME_MAX);
+        assert(sco_test_voice_volume_calls() == 0);
+
+        HfpConfig hfpDisabledReq;
+        hfpDisabledReq.isEnabled = Boolean{false};
+        hfpDisabledReq.sampleRate = Int{8000};
+        hfpDisabledReq.volume = Float{0.25f};
+        assert(bt1->setHfpConfig(hfpDisabledReq, &hfpApplied).isOk());
+        assert(hfpApplied.isEnabled.has_value() && !hfpApplied.isEnabled->value);
+        assert(hfpApplied.sampleRate->value == 8000);
+        assert(hfpApplied.volume->value == 0.25f);
+        assert(sco_test_bt_wb());
+        assert(sco_test_voice_volume_calls() == 0);
 
         HfpConfig hfpReq;
         hfpReq.isEnabled = Boolean{true};
@@ -239,6 +254,47 @@ int main() {
         assert(hfpApplied.isEnabled.has_value() && hfpApplied.isEnabled->value);
         assert(hfpApplied.sampleRate.has_value() && hfpApplied.sampleRate->value == 16000);
         assert(hfpApplied.volume.has_value() && hfpApplied.volume->value == 0.5f);
+        assert(sco_test_bt_wb());
+        assert(sco_test_voice_volume_calls() == 1);
+        assert(sco_test_voice_volume() == 0.5f);
+
+        HfpConfig hfpDisable;
+        hfpDisable.isEnabled = Boolean{false};
+        hfpDisable.volume = Float{0.75f};
+        assert(bt1->setHfpConfig(hfpDisable, &hfpApplied).isOk());
+        assert(!hfpApplied.isEnabled->value);
+        assert(hfpApplied.volume->value == 0.75f);
+        assert(sco_test_voice_volume_calls() == 1);
+        assert(sco_test_voice_volume() == 0.5f);
+
+        HfpConfig hfpReenable;
+        hfpReenable.isEnabled = Boolean{true};
+        assert(bt1->setHfpConfig(hfpReenable, &hfpApplied).isOk());
+        assert(hfpApplied.isEnabled->value);
+        assert(sco_test_voice_volume_calls() == 2);
+        assert(sco_test_voice_volume() == 0.75f);
+
+        HfpConfig hfpNb;
+        hfpNb.sampleRate = Int{8000};
+        assert(bt1->setHfpConfig(hfpNb, &hfpApplied).isOk());
+        assert(!sco_test_bt_wb());
+        assert(hfpApplied.sampleRate->value == 8000);
+
+        HfpConfig hfpSwb;
+        hfpSwb.sampleRate = Int{32000};
+        auto swbHfpStatus = bt1->setHfpConfig(hfpSwb, &hfpApplied);
+        assert(!swbHfpStatus.isOk() &&
+               swbHfpStatus.getExceptionCode() == EX_UNSUPPORTED_OPERATION);
+
+        sco_test_set_voice_volume_error(-EIO);
+        HfpConfig hfpRollback;
+        hfpRollback.sampleRate = Int{16000};
+        hfpRollback.volume = Float{0.8f};
+        auto rbStatus = bt1->setHfpConfig(hfpRollback, &hfpApplied);
+        assert(!rbStatus.isOk() && rbStatus.getExceptionCode() == EX_ILLEGAL_STATE);
+        assert(!sco_test_bt_wb());
+        assert(sco_test_voice_volume() == 0.75f);
+        sco_test_set_voice_volume_error(0);
 
         for (int32_t badRate : {0, -1, -8000}) {
             HfpConfig bad;

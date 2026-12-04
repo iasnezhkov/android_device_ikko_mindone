@@ -9,11 +9,8 @@ cc_binary {
     init_rc: ["android.hardware.audio.service.mindone.rc"],
     vintf_fragments: [
         "android.hardware.audio.service.mindone.xml",
-        "android.hardware.soundtrigger3.mindone.xml",
     ],
     defaults: [
-        "latest_android_hardware_soundtrigger3_ndk_shared",
-        "latest_android_media_soundtrigger_types_ndk_shared",
         "aidlaudioservice_defaults",
         "latest_android_hardware_audio_core_sounddose_ndk_shared",
         "latest_android_hardware_audio_core_ndk_shared",
@@ -44,7 +41,6 @@ cc_binary {
         "EffectFactoryMindone.cpp",
         "ModuleMindone.cpp",
         "StreamMindone.cpp",
-        "SoundTriggerMindone.cpp",
         "TelephonyMindone.cpp",
         "service.cpp",
     ],

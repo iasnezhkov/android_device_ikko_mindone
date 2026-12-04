@@ -18,7 +18,6 @@
 
 #include "Backend.h"
 #include "ModuleMindone.h"
-#include "SoundTriggerMindone.h"
 #include "core-impl/AudioPolicyConfigXmlConverter.h"
 #include "core-impl/ChildInterface.h"
 #include "core-impl/Config.h"
@@ -111,18 +110,6 @@ int main() {
     }
 
     auto moduleInstances = registerModules(backend, audioPolicyConverter);
-    auto soundTrigger = ndk::SharedRefBase::make<
-            aidl::android::hardware::soundtrigger3::mindone::SoundTriggerMindone>();
-    if (!soundTrigger->initialize()) {
-        LOG(ERROR) << "Legacy soundtrigger backend unavailable, ISoundTriggerHw reports no device";
-    }
-    const std::string soundTriggerName =
-            std::string(aidl::android::hardware::soundtrigger3::ISoundTriggerHw::descriptor) +
-            "/default";
-    if (AServiceManager_addService(soundTrigger->asBinder().get(), soundTriggerName.c_str()) !=
-        STATUS_OK) {
-        LOG(ERROR) << "Failed to register service " << soundTriggerName;
-    }
 
     ABinderProcess_joinThreadPool();
     return EXIT_FAILURE;

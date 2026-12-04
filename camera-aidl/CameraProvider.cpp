@@ -207,11 +207,19 @@ static std::shared_ptr<FlipWatcher> createFlip(
     return FlipWatcher::create(kHallPosition, kInputDir, std::move(hooks));
 }
 
+static SensorOwner::Timing loadSensorTiming() {
+    auto timing = SensorOwner::kTiming;
+    const int64_t ms = ::android::base::GetIntProperty<int64_t>(
+            "persist.vendor.camera.flip_settle_ms", 15, 0, 500);
+    timing.settle = std::chrono::milliseconds(ms);
+    return timing;
+}
+
 CameraProvider::CameraProvider(const ::android::sp<hp::V2_6::ICameraProvider>& backend,
                                const MaximumResolution& maximumResolution, bool ois)
     : mBackend(backend),
       mNames(std::make_shared<DeviceNames>()),
-      mSensor(std::make_shared<SensorOwner>()),
+      mSensor(std::make_shared<SensorOwner>(loadSensorTiming())),
       mLinks(std::make_shared<FlipLinks>()),
       mQueue(CallbackQueue::create()),
       mFlip(createFlip(mBackend, mNames, mSensor, mLinks, mQueue)),

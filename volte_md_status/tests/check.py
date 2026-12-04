@@ -16,8 +16,7 @@ def run(command, **kwargs):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Compare the production C and Rust modem status sessions using deterministic binary replay")
-    parser.add_argument("--rustc", default=os.environ.get("RUSTC", "rustc"))
+    parser = argparse.ArgumentParser(description="Verify the production C volte_md_status binary using deterministic binary replay under ASan+UBSan")
     parser.add_argument("--cc", default=os.environ.get("CC", "clang"))
     args = parser.parse_args()
     tests = Path(__file__).resolve().parent
@@ -28,6 +27,7 @@ def main():
     rng = random.Random(886)
     stream = bytearray()
     publications = 0
+    expected_kinds = []
 
     def record(data):
         stream.extend(struct.pack("<i", len(data)))
@@ -41,6 +41,7 @@ def main():
         struct.pack_into("<i", payload, 20, kind)
         record(payload)
         publications += 1
+        expected_kinds.append(kind)
     record(b"")
     for length in range(56):
         error(errno.EINTR)
@@ -53,27 +54,25 @@ def main():
             error(rng.choice([errno.EIO, errno.EAGAIN, errno.ENODEV]))
         else:
             length = 56 if kind >= 4 else rng.randrange(56)
-            record(rng.randbytes(length))
-            publications += length == 56
+            data = rng.randbytes(length)
+            record(data)
+            if length == 56:
+                publications += 1
+                expected_kinds.append(struct.unpack_from("<i", data, 20)[0])
     record(b"")
-    with tempfile.TemporaryDirectory(prefix="volte-rust-check-") as directory:
+    with tempfile.TemporaryDirectory(prefix="volte-c-check-") as directory:
         output = Path(directory)
         (output / "replay.c").write_text(fixture)
         run([args.cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", str(output / "replay.c"), "-o", str(output / "c-replay")])
-        run([args.rustc, "--edition=2021", "-Dwarnings", "--test", str(tests / "session.rs"), "-o", str(output / "session")])
-        run([str(output / "session")])
-        run([args.rustc, "--edition=2021", "-Dwarnings", str(tests / "replay.rs"), "-o", str(output / "rust-replay")])
         c = run([str(output / "c-replay")], input=stream, capture_output=True)
-        rust = run([str(output / "rust-replay")], input=stream, capture_output=True)
-        if c.stdout != rust.stdout:
-            c_lines = c.stdout.splitlines()
-            rust_lines = rust.stdout.splitlines()
-            mismatch = next((i for i, pair in enumerate(zip(c_lines, rust_lines)) if pair[0] != pair[1]), min(len(c_lines), len(rust_lines)))
-            raise AssertionError(f"C/Rust replay mismatch at operation {mismatch}: {c_lines[mismatch:mismatch+3]} != {rust_lines[mismatch:mismatch+3]}")
-        actual = sum(line.startswith(b"publish ") for line in rust.stdout.splitlines())
-        if actual != publications:
-            raise AssertionError(f"Expected {publications} complete-event publications, got {actual}")
-        print(f"PASS: C/Rust identical for {len(rust.stdout.splitlines())} operations, {actual} complete events, all 56 short-read sizes, seed 886")
+        lines = c.stdout.splitlines()
+        pub_lines = [line for line in lines if line.startswith(b"publish ")]
+        if len(pub_lines) != publications:
+            raise AssertionError(f"Expected {publications} complete-event publications, got {len(pub_lines)}")
+        actual_kinds = [int(line.split()[1]) for line in pub_lines]
+        if actual_kinds != expected_kinds:
+            raise AssertionError("Published event kinds diverged from deterministic replay sequence")
+        print(f"PASS: C replay verified for {len(lines)} operations, {len(pub_lines)} complete events, all 56 short-read sizes, seed 886")
 
 
 if __name__ == "__main__":

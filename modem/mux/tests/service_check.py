@@ -17,7 +17,7 @@ INPUTS = ("lib.rs", "session.rs", "transport.rs", "chat.rs", "mcc.rs", "runtime.
           "tests/service.rs", "tests/service_pty.rs", "tests/service_effects.c.in", "tests/service_check.py",
           "tests/property_backend.c", "tests/property_probe.c", "tests/property_replay.rs", "tests/check.py",
           "tests/runtime_support.rs", "tests/platform.rs", "tests/platform_support.c",
-          "../../volte_md_status/tests/android_check.py")
+          "tests/process_cleanup.py")
 
 
 def digest(path):
@@ -57,7 +57,7 @@ def main():
     if not startup:
         raise ValueError("The C process startup publications changed")
     fixture = fixture.replace("@STARTUP@", startup.group())
-    stop_process = runpy.run_path(str(root / "../../volte_md_status/tests/android_check.py"))["stop_process"]
+    stop_process = runpy.run_path(str(root / "tests/process_cleanup.py"))["stop_process"]
     commands, groups = [], []
 
     def execute(command, env=None, seconds=60, check=True):

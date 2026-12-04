@@ -116,7 +116,6 @@ vendor/etc/audio_em.xml
 vendor/etc/audio_policy_volumes.xml
 vendor/etc/aurisys_config.xml
 vendor/etc/aurisys_config_rv.xml
-vendor/lib64/hw/sound_trigger.primary.default.so
 vendor/lib64/libMtkSpeechEnh.so
 vendor/lib64/lib_iir.so
 vendor/lib64/lib_speech_enh.so
@@ -146,11 +145,6 @@ vendor/lib64/libmtkspparser.so
 vendor/lib64/librt_extamp_intf.so|139c56c562576d5e8ecdd95c83fa046b86105a26|79b29af6a1f5d3ab4b58d4e4ffccb9c97e4fe56f
 vendor/lib64/libspeech_enh_lib.so
 vendor/lib64/libspeechparser_vendor.so
-vendor/lib64/libvow_ap_test_aa.so
-vendor/lib64/libvow_ap_test_dd.so
-vendor/lib64/libvow_ap_test_ha.so
-vendor/lib64/libvow_ap_test_hh.so
-vendor/lib64/libvow_ap_test_nn.so
 vendor/lib64/vendor.mediatek.hardware.atci@1.0.so
 vendor/lib64/libbluetooth_mtk.so
 vendor/lib64/libbt-vendor.so
@@ -583,7 +577,6 @@ vendor/etc/init/init.volte_ua.rc
 vendor/etc/init/init.wfca.rc
 vendor/etc/init/init.wod.rc
 vendor/etc/init/init.xcap.rc
-vendor/etc/init/mtklog.rc
 vendor/etc/init/mtkrild.rc
 vendor/etc/init/muxreport.rc
 vendor/etc/init/networksetting.rc
@@ -661,13 +654,13 @@ vendor/lib64/libwpfa.so
 vendor/lib64/vendor.mediatek.hardware.clientapi@1.0.so
 vendor/lib64/vendor.mediatek.hardware.mdmonitor@1.0.so
 system_ext/framework/mediatek-ims-base.jar:system/framework/mediatek-ims-base.jar
-system_ext/framework/mediatek-ims-common.jar
-system_ext/framework/mediatek-ims-extension-plugin.jar
+system_ext/framework/mediatek-ims-common.jar|b2a21dc4963316f4c7a98a556d5f7bc62c6de868|93e0db1928a72f0d39fff332efd67f295a0398f5
+system_ext/framework/mediatek-ims-extension-plugin.jar|faac633fafba868f5579cef233188799fa2f1403|48296dc8ba12e1bbc82e58236d2d356faeadd8ae
 system_ext/lib64/libcomutils.so
 system_ext/lib64/libimsma.so
 system_ext/lib64/libimsma_adapt.so
 system_ext/lib64/libimsma_rtp.so
-system_ext/lib64/libimsma_socketwrapper.so;DISABLE_CHECKELF
+system_ext/lib64/libimsma_socketwrapper.so
 system_ext/lib64/libmtk_vt_service.so
 system_ext/lib64/libmtk_vt_wrapper.so
 system_ext/lib64/libsignal.so
@@ -678,7 +671,7 @@ system_ext/lib64/libvcodec_capenc.so
 system_ext/lib64/libvt_avsync.so
 system_ext/lib64/vendor.mediatek.hardware.videotelephony-V1-ndk.so
 system_ext/lib64/vendor.mediatek.hardware.videotelephony@1.0.so
-system_ext/priv-app/ImsService/ImsService.apk
+system_ext/priv-app/ImsService/ImsService.apk|ceb9559a16f74c67bfbdad0957a1df2dcbb80792
 vendor/app/t6/data/E62563B4905C52822EADA8E32E5180D6/6B6579626F785F6372797074
 vendor/app/t6/02662e8e-e126-11e5-b86d9a79f06e9478.ta
 vendor/app/t6/511ead0a-0000-0000-0000000000000000.ta

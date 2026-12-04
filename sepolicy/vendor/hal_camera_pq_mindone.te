@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+type hal_camera_pq_mindone, domain;
+type hal_camera_pq_mindone_exec, exec_type, vendor_file_type, file_type;
+
+init_daemon_domain(hal_camera_pq_mindone)
+hal_server_domain(hal_camera_pq_mindone, hal_mtk_pq)
+hal_client_domain(mtk_hal_camera, hal_mtk_pq)
+
+allow hal_camera_pq_mindone vendor_file:file { read open getattr map execute };
+get_prop(hal_camera_pq_mindone, vendor_mtk_pq_ro_prop)

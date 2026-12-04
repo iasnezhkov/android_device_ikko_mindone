@@ -36,7 +36,7 @@ AB_OTA_POSTINSTALL_CONFIG += \
 AB_OTA_POSTINSTALL_CONFIG += \
     RUN_POSTINSTALL_vendor=true \
     POSTINSTALL_PATH_vendor=bin/checkpoint_gc \
-    FILESYSTEM_TYPE_vendor=ext4 \
+    FILESYSTEM_TYPE_vendor=erofs \
     POSTINSTALL_OPTIONAL_vendor=true
 
 PRODUCT_PACKAGES += \
@@ -65,14 +65,6 @@ PRODUCT_PACKAGES += \
     libalsautils \
     libnbaio_mono \
     libtinycompress
-
-
-MINDONE_OWN_CODEC2 ?= true
-
-ifneq ($(MINDONE_OWN_CODEC2),true)
-PRODUCT_COPY_FILES += \
-    $(LOCAL_PATH)/configs/seccomp/android.hardware.media.c2@1.2-extended-seccomp-policy:$(TARGET_COPY_OUT_VENDOR)/etc/seccomp_policy/android.hardware.media.c2@1.2-extended-seccomp-policy
-endif
 
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/configs/audio/audio_effects_config.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_effects_config.xml \
@@ -107,6 +99,7 @@ PRODUCT_PACKAGES += \
 
 PRODUCT_PACKAGES += \
     android.hardware.camera.provider-service.mindone \
+    vendor.mindone.camera.pq-service \
     libcameracustom.camera.isp
 
 PRODUCT_COPY_FILES += \
@@ -153,7 +146,6 @@ PRODUCT_PACKAGES += \
     mediaextractor.policy \
     mediaswcodec.policy
 
-ifeq ($(MINDONE_OWN_CODEC2),true)
 PRODUCT_PACKAGES += \
     android.hardware.media.c2-service.mindone \
     android.hardware.media.c2-v4l2-extended-seccomp_policy
@@ -174,7 +166,6 @@ PRODUCT_VENDOR_PROPERTIES += \
 
 PRODUCT_VENDOR_PROPERTIES += \
     media.c2.hal.selection=aidl
-endif
 
 PRODUCT_PACKAGES += \
     android.hardware.memtrack-service.mediatek
@@ -307,8 +298,9 @@ PRODUCT_COPY_FILES += \
     device/ikko/mindone/keylayout/mtk-kpd.kl:$(TARGET_COPY_OUT_VENDOR)/usr/keylayout/mtk-kpd.kl \
     device/ikko/mindone/keylayout/mtk-pmic-keys.kl:$(TARGET_COPY_OUT_VENDOR)/usr/keylayout/mtk-pmic-keys.kl
 
-BOARD_SHIPPING_API_LEVEL := 31
-PRODUCT_SHIPPING_API_LEVEL := 31
+BOARD_SHIPPING_API_LEVEL := 33
+PRODUCT_SHIPPING_API_LEVEL := 35
+PRODUCT_MAX_PAGE_SIZE_SUPPORTED := 16384
 PRODUCT_OTA_ENFORCE_VINTF_KERNEL_REQUIREMENTS := true
 
 PRODUCT_SYSTEM_PROPERTIES += ro.telephony.sim.count=1

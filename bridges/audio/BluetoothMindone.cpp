@@ -69,8 +69,22 @@ ndk::ScopedAStatus BluetoothMindone::setHfpConfig(const HfpConfig& config, HfpCo
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
     std::lock_guard lock(mMutex);
-    if (config.sampleRate.has_value() && config.sampleRate.value().value <= 0) {
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    std::optional<mindone_audio_sco_band> targetBand;
+    std::optional<ScoConfig::Mode> targetMode;
+    if (config.sampleRate.has_value()) {
+        const int32_t rate = config.sampleRate.value().value;
+        if (rate <= 0) {
+            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        }
+        if (rate == 8000) {
+            targetBand = MINDONE_AUDIO_SCO_NB;
+            targetMode = ScoConfig::Mode::SCO;
+        } else if (rate == 16000) {
+            targetBand = MINDONE_AUDIO_SCO_WB;
+            targetMode = ScoConfig::Mode::SCO_WB;
+        } else {
+            return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+        }
     }
     if (config.volume.has_value()) {
         const float volume = config.volume.value().value;
@@ -79,14 +93,52 @@ ndk::ScopedAStatus BluetoothMindone::setHfpConfig(const HfpConfig& config, HfpCo
             return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
         }
     }
-    if (config.isEnabled.has_value()) {
-        mHfpConfig.isEnabled = config.isEnabled;
+    const bool wasEnabled =
+            mHfpConfig.isEnabled.has_value() && mHfpConfig.isEnabled.value().value;
+    const bool nextEnabled =
+            config.isEnabled.has_value() ? config.isEnabled.value().value : wasEnabled;
+    std::optional<mindone_audio_sco_band> applyBand;
+    if (nextEnabled) {
+        applyBand = targetBand;
+        if (!applyBand.has_value() && !wasEnabled && mHfpConfig.sampleRate.has_value()) {
+            applyBand = mHfpConfig.sampleRate.value().value == 16000 ? MINDONE_AUDIO_SCO_WB
+                                                                     : MINDONE_AUDIO_SCO_NB;
+        }
+        std::optional<float> applyVolume;
+        if (config.volume.has_value()) {
+            applyVolume = config.volume.value().value;
+        } else if (!wasEnabled && mHfpConfig.volume.has_value()) {
+            applyVolume = mHfpConfig.volume.value().value;
+        }
+        if (applyBand.has_value()) {
+            if (mBackend == nullptr || mBackend->setSco(*applyBand) != 0) {
+                return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+            }
+        }
+        if (applyVolume.has_value()) {
+            if (mBackend == nullptr || mBackend->setVoiceVolume(*applyVolume) != 0) {
+                if (applyBand.has_value()) {
+                    const mindone_audio_sco_band prevBand =
+                            mScoConfig.mode == ScoConfig::Mode::SCO_WB ? MINDONE_AUDIO_SCO_WB
+                                                                       : MINDONE_AUDIO_SCO_NB;
+                    (void)mBackend->setSco(prevBand);
+                }
+                return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+            }
+        }
     }
-    if (config.sampleRate.has_value()) {
+    if (applyBand.has_value()) {
+        mScoConfig.mode = *applyBand == MINDONE_AUDIO_SCO_WB ? ScoConfig::Mode::SCO_WB
+                                                             : ScoConfig::Mode::SCO;
+    }
+    if (targetMode.has_value()) {
         mHfpConfig.sampleRate = config.sampleRate;
     }
     if (config.volume.has_value()) {
         mHfpConfig.volume = config.volume;
+    }
+    if (config.isEnabled.has_value()) {
+        mHfpConfig.isEnabled = config.isEnabled;
     }
     *result = mHfpConfig;
     return ndk::ScopedAStatus::ok();

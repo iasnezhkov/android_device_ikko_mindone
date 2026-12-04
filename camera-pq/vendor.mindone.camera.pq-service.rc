@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+service vendor.mindone.camera.pq /vendor/bin/hw/vendor.mindone.camera.pq-service
+    class hal
+    user media
+    group camera
+    shutdown critical

@@ -3,6 +3,7 @@
 
 #include "CameraPolicy.h"
 #include "SensorOwner.h"
+#include "ZslPolicy.h"
 
 #include <array>
 #include <cassert>
@@ -155,6 +156,38 @@ int main() {
         assert(n2[0] > 0.2 && n2[1] > 0.9 && n2[2] > 0.15);
         assert(n2[1] / n2[0] > 1.3 && n2[1] / n2[0] < 2.2);
         assert(n2[1] / n2[2] > 2.8 && n2[1] / n2[2] < 4.5);
+
+        assert(SensorOwner::kTiming.settle == std::chrono::milliseconds(15));
+
+        using mindone::camera::ZslStreamSummary;
+        using mindone::camera::zslEligibleSession;
+        using mindone::camera::zslEligibleStillRequest;
+        const std::vector<ZslStreamSummary> photoStreams = {
+                {true, 34, 1440, 1080, 0},
+                {true, 33, 4096, 3072, 0},
+        };
+        assert(zslEligibleSession(true, photoStreams, false));
+        assert(!zslEligibleSession(false, photoStreams, false));
+        assert(!zslEligibleSession(true, photoStreams, true));
+        const std::vector<ZslStreamSummary> videoStreams = {
+                {true, 34, 1920, 1080, mindone::camera::kUsageVideoEncoder},
+                {true, 33, 4096, 3072, 0},
+        };
+        assert(!zslEligibleSession(true, videoStreams, false));
+        const std::vector<ZslStreamSummary> maxResStreams = {
+                {true, 34, 1440, 1080, 0},
+                {true, 33, 8192, 6144, 0},
+        };
+        assert(!zslEligibleSession(true, maxResStreams, false));
+        assert(zslEligibleStillRequest(2, 1, 1, 0, 0, 0));
+        assert(!zslEligibleStillRequest(1, 1, 1, 0, 0, 0));
+        assert(!zslEligibleStillRequest(2, 0, 1, 0, 0, 0));
+        assert(!zslEligibleStillRequest(2, 1, 0, 0, 0, 0));
+        assert(!zslEligibleStillRequest(2, 1, 2, 0, 0, 0));
+        assert(!zslEligibleStillRequest(2, 1, 3, 0, 0, 0));
+        assert(!zslEligibleStillRequest(2, 1, 1, 1, 0, 0));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 1, 0));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 1));
     }
 
     return 0;

@@ -15,7 +15,7 @@ import tempfile
 INPUTS = ("lib.rs", "session.rs", "transport.rs", "chat.rs", "mcc.rs", "runtime.rs",
           "platform.rs", "posix.c", "tests/namespace.rs", "tests/namespace_bridge.c",
           "tests/namespace_controls.c", "tests/namespace_check.py",
-          "../../volte_md_status/tests/android_check.py", "../../rootdir/etc/init.mt8781.rc")
+          "tests/process_cleanup.py", "../../rootdir/etc/init.mt8781.rc")
 
 
 def digest(path):
@@ -36,7 +36,7 @@ def main(argv=None):
     init = (root / "../../rootdir/etc/init.mt8781.rc").read_text()
     if len(re.findall(r"^\s*mkdir /dev/radio 0770 radio radio\s*$", init, re.M)) != 1:
         raise ValueError("Expected the exact current radio directory init contract")
-    stop_process = runpy.run_path(str(root / "../../volte_md_status/tests/android_check.py"))["stop_process"]
+    stop_process = runpy.run_path(str(root / "tests/process_cleanup.py"))["stop_process"]
     groups = []
     results = []
 

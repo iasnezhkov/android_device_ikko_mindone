@@ -2023,7 +2023,7 @@ static int out_aidl_state(struct mindone_stream_out *out, enum mindone_audio_com
             out_aidl_position(out, &out->aidl_presented, &out->aidl_timestamp);
         rc = do_out_standby(out);
         if (!rc) {
-            out->aidl_discarded = out->written_frames - out->aidl_presented;
+            out->aidl_discarded = 0;
             out->aidl_paused = false;
             out->aidl_hw_paused = false;
         }
@@ -2037,7 +2037,7 @@ static int out_aidl_state(struct mindone_stream_out *out, enum mindone_audio_com
         }
         bool opening = out->standby;
         if (!rc && opening) {
-            out->aidl_discarded = out->written_frames - out->aidl_presented;
+            out->aidl_discarded = 0;
             out->aidl_paused = false;
             out->aidl_hw_paused = false;
             rc = start_output_stream(out);

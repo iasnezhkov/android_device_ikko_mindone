@@ -108,25 +108,13 @@ proprietary `libwifi-hal.so` blob and wrapper.
 
 ## Modem — `modem/`
 
-An open implementation of the CCCI userspace stack: the file service the modem needs during
-boot, the boot/state daemon, the RPC daemon, a line-discipline mux and a minimal RIL.
-
 The ROM selects the donor MediaTek AIDL radio stack. The shipped multiplexer
-is now the Rust daemon in `modem/mux/`, installed as `gsm0710muxd`; the C implementation
-remains available separately. Startup parses V.250 lines, accepts the modem's unframed
-`AT+CMUX` answer only at a token boundary and bounds its write retries.
-
-The open radio HAL lives beside the selected donor stack in `modem/radio/`: safe Rust crates
-for the AT engine (`at`), the typed registration/signal/SIM model and indication-filter policy
-(`state`), phase-1 `IRadioNetwork` and `IRadioModem`/SIM/config handlers (`network`, `modem`),
-their integration with one transport and one state writer (`core`), and a reactor that owns
-the core and the mux PTYs (`runtime`). Indications follow model changes; with the screen off
-the policy turns registration and signal reporting down so the modem stops waking the CPU for
-state nobody shows. The crates are host-tested against recorded modem transcripts.
-`modem/ril/` supplies the earlier HIDL implementation's AT-command map as a reference.
+is the Rust daemon in `modem/mux/`, installed as `gsm0710muxd`. Startup parses
+V.250 lines, accepts the modem's unframed `AT+CMUX` answer only at a token
+boundary, and bounds its write retries.
 
 Two small pieces sit next to this stack and are not part of the RIL. `volte_md_status/` *is*
-shipped: a small binary that reads modem state-change events off the CCCI status device and
+shipped: a small C binary that reads modem state-change events off the CCCI status device and
 mirrors them into a vendor property for other components to read. `wfca/` is the Wi-Fi-calling
 (IMS) agent talking to the same CCCI channel; it is shipped as a 64-bit binary together with the
 64-bit MediaTek IMS stack.

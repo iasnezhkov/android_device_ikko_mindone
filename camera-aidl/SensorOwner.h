@@ -26,7 +26,7 @@ class SensorOwner : public std::enable_shared_from_this<SensorOwner> {
         Clock::duration lastDelay;
     };
 
-    static constexpr Timing kTiming{std::chrono::milliseconds(200), std::chrono::seconds(3),
+    static constexpr Timing kTiming{std::chrono::milliseconds(15), std::chrono::seconds(3),
                                     std::chrono::milliseconds(600), std::chrono::milliseconds(40),
                                     std::chrono::milliseconds(160)};
 

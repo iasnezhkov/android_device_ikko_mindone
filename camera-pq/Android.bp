@@ -1,0 +1,26 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+cc_binary {
+    name: "vendor.mindone.camera.pq-service",
+    defaults: ["hidl_defaults"],
+    vendor: true,
+    compile_multilib: "64",
+    relative_install_path: "hw",
+    init_rc: ["vendor.mindone.camera.pq-service.rc"],
+    vintf_fragments: ["vendor.mindone.camera.pq.xml"],
+    srcs: ["CameraPqService.cpp"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    shared_libs: [
+        "libbase",
+        "libcutils",
+        "libdl",
+        "libhidlbase",
+        "liblog",
+        "libutils",
+    ],
+}

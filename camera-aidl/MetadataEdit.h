@@ -30,7 +30,22 @@ inline bool store(camera_metadata_t* metadata, uint32_t tag, const void* data, s
         if (count == 0) return delete_camera_metadata_entry(metadata, entry.index) == 0;
         return update_camera_metadata_entry(metadata, entry.index, data, count, nullptr) == 0;
     }
-    return count == 0 || add_camera_metadata_entry(metadata, tag, data, count) == 0;
+    if (count == 0) return true;
+    constexpr uint32_t kVendorTagStart = 0x80000000U;
+    metadata_vendor_id_t savedVendor = CAMERA_METADATA_INVALID_VENDOR_ID;
+    bool clearedVendor = false;
+    if (tag >= kVendorTagStart) {
+        savedVendor = get_camera_metadata_vendor_id(metadata);
+        if (savedVendor != CAMERA_METADATA_INVALID_VENDOR_ID) {
+            set_camera_metadata_vendor_id(metadata, CAMERA_METADATA_INVALID_VENDOR_ID);
+            clearedVendor = true;
+        }
+    }
+    const bool ok = add_camera_metadata_entry(metadata, tag, data, count) == 0;
+    if (clearedVendor) {
+        set_camera_metadata_vendor_id(metadata, savedVendor);
+    }
+    return ok;
 }
 
 inline std::vector<uint64_t> aligned(const std::vector<uint8_t>& bytes) {
@@ -51,15 +66,20 @@ std::vector<T> peek(const std::vector<uint8_t>& bytes, uint32_t tag) {
 
 template <class Edit>
 bool editMetadata(std::vector<uint8_t>* bytes, size_t extraEntries, size_t extraData, Edit edit) {
-    if (bytes->empty()) return false;
-    auto copy = aligned(*bytes);
-    const auto* source = reinterpret_cast<const camera_metadata_t*>(copy.data());
-    size_t size = bytes->size();
-    if (validate_camera_metadata_structure(source, &size) != 0) return false;
-    Metadata metadata(allocate_camera_metadata(get_camera_metadata_entry_count(source) + extraEntries,
-                                               get_camera_metadata_data_count(source) + extraData),
-                      free_camera_metadata);
-    if (!metadata || append_camera_metadata(metadata.get(), source) != 0) return false;
+    Metadata metadata(nullptr, free_camera_metadata);
+    if (bytes->empty()) {
+        if (extraEntries == 0) return false;
+        metadata.reset(allocate_camera_metadata(extraEntries, extraData));
+        if (!metadata) return false;
+    } else {
+        auto copy = aligned(*bytes);
+        const auto* source = reinterpret_cast<const camera_metadata_t*>(copy.data());
+        size_t size = bytes->size();
+        if (validate_camera_metadata_structure(source, &size) != 0) return false;
+        metadata.reset(allocate_camera_metadata(get_camera_metadata_entry_count(source) + extraEntries,
+                                                get_camera_metadata_data_count(source) + extraData));
+        if (!metadata || append_camera_metadata(metadata.get(), source) != 0) return false;
+    }
     if (!edit(metadata.get())) return false;
     Metadata compact(clone_camera_metadata(metadata.get()), free_camera_metadata);
     if (!compact) return false;

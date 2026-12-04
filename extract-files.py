@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import tempfile
+import zipfile
 from hashlib import sha1, sha256
 from pathlib import Path
 
@@ -16,8 +17,10 @@ from audio_param_tuning import (
     tune_speech_audio_param,
     tune_speech_vol_audio_param,
 )
+from camera_4cell_threshold_fixup import raise_4cell_iso_threshold
 from camera_lenslist_fixup import name_imx766_in_sub_lens_list
 from camera_metastore_fixup import fix_imx766_stream_table
+from camera_video_aspect_fixup import fix_4cell_video_aspect_selection
 from halsensor_poweron_fixup import drop_poweron_sleep
 
 from extract_utils.fixups_blob import (
@@ -67,9 +70,47 @@ def fixup_camera_lenslist(ctx, file, file_path, *args, **kwargs):
     name_imx766_in_sub_lens_list(file_path)
 
 
+def fixup_camera_4cell_threshold(ctx, file, file_path, *args, **kwargs):
+    raise_4cell_iso_threshold(file_path)
+
+
+def fixup_camera_video_aspect(ctx, file, file_path, *args, **kwargs):
+    fix_4cell_video_aspect_selection(file_path)
+
+
 def fixup_speech_vol_audio_param(ctx, file, file_path, *args, **kwargs):
     """Back off the handset uplink gain in the device's own volume tables."""
     tune_speech_vol_audio_param(file_path)
+
+
+def _ims_apk_already_patched(file_path):
+    markers = (
+        b'Lcom/mediatek/ims/ImsReceiverCompat;',
+        b'Lcom/android/internal/telephony/metrics/TelephonyMetrics;',
+        b'containsPackage',
+        b'802.11n',
+    )
+    with zipfile.ZipFile(file_path, 'r') as archive:
+        dex_bytes = b''.join(
+            archive.read(name)
+            for name in archive.namelist()
+            if name.startswith('classes') and name.endswith('.dex')
+        )
+    return all(marker in dex_bytes for marker in markers)
+
+
+def fixup_ims_service_apk(ctx, file, file_path, *args, **kwargs):
+    if _ims_apk_already_patched(file_path):
+        return
+    (
+        blob_fixup()
+        .apktool_unpack('ims-patches')
+        .patch_dir('ims-patches')
+        .patch_dir('ims-a17-patches/ImsService')
+        .apktool_pack()
+        .stripzip()
+        .run(ctx, file, file_path)
+    )
 
 
 def fixup_volte_imcb_verno(ctx, file, file_path, *args, **kwargs):
@@ -91,11 +132,7 @@ def fixup_volte_imcb_verno(ctx, file, file_path, *args, **kwargs):
 
 blob_fixups: blob_fixups_user_type = {
     'system_ext/priv-app/ImsService/ImsService.apk': blob_fixup()
-        .apktool_unpack('ims-patches')
-        .patch_dir('ims-patches')
-        .patch_dir('ims-a17-patches/ImsService')
-        .apktool_pack()
-        .stripzip(),
+        .call(fixup_ims_service_apk, need_tmp_dir=False),
     'system_ext/framework/mediatek-ims-common.jar': blob_fixup()
         .apktool_patch('ims-a17-patches/mediatek-ims-common'),
     'system_ext/framework/mediatek-ims-extension-plugin.jar': blob_fixup()
@@ -112,6 +149,10 @@ blob_fixups: blob_fixups_user_type = {
         'vendor/lib64/libmtkcam_metastore.so',
     ): blob_fixup()
         .call(fixup_camera_metastore, need_tmp_dir=False),
+    (
+        'vendor/lib64/libmtkcam_pipelinepolicy.so',
+    ): blob_fixup()
+        .call(fixup_camera_video_aspect, need_tmp_dir=False),
     (
         'vendor/lib64/libcam.halsensor.so',
     ): blob_fixup()
@@ -144,7 +185,6 @@ blob_fixups: blob_fixups_user_type = {
         'vendor/lib64/libfeature.stereo.provider.so',
         'vendor/lib64/libfeature.vsdof.hal.so',
         'vendor/lib64/libimageio_plat_drv.so',
-        'vendor/lib64/libmtkcam_3rdparty.mtk.so',
         'vendor/lib64/libmtkcam_3rdparty.so',
         'vendor/lib64/libmtkcam_fdvt.so',
         'vendor/lib64/libmtkcam_hwnode.so',
@@ -158,6 +198,12 @@ blob_fixups: blob_fixups_user_type = {
     ): blob_fixup()
         .replace_needed('libdpframework.so', 'libdpfw_cam.so')
         .replace_needed('libgralloc_extra.so', 'libgrextra_cam.so'),
+    (
+        'vendor/lib64/libmtkcam_3rdparty.mtk.so',
+    ): blob_fixup()
+        .replace_needed('libdpframework.so', 'libdpfw_cam.so')
+        .replace_needed('libgralloc_extra.so', 'libgrextra_cam.so')
+        .call(fixup_camera_4cell_threshold, need_tmp_dir=False),
     'vendor/lib64/libdpfw_cam.so': blob_fixup()
         .binary_regex_replace(b'ro\\.vendor\\.mtk_pq_support', b'vendor.dp.cam_pq_support')
         .replace_needed('libaiselector.so', 'libaisel_cam.so')
@@ -273,10 +319,6 @@ blob_fixups: blob_fixups_user_type = {
         'vendor/etc/init/init.volte_md_status.rc'
     ): blob_fixup()
         .binary_regex_replace(b'system/vendor', b'vendor'),
-    (
-        'vendor/etc/init/mtklog.rc'
-    ): blob_fixup()
-        .regex_replace(r'on property:sys\.boot_completed=1 && property:ro\.build\.type=(?:eng|userdebug)\n    write /proc/dynamic_debug/control [^\n]*\n', ''),
     (
         'vendor/etc/init/init.cccifsd.rc',
         'vendor/etc/init/init.cccimdinit.rc',
