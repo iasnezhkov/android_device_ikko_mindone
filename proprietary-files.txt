@@ -454,6 +454,7 @@ vendor/lib64/hw/gps.default.so
 vendor/lib64/mt6789/libmnl.so:vendor/lib64/libmnl_mtk.so
 vendor/lib64/lbs_hidl_service-impl.so
 vendor/lib64/libviagpsrpc.so
+vendor/lib64/vendor.mediatek.hardware.lbs@1.0.so
 vendor/bin/hw/mt6789/android.hardware.graphics.allocator@4.0-service-mediatek.mt6789:vendor/bin/hw/android.hardware.graphics.allocator@4.0-service-mediatek
 vendor/etc/init/android.hardware.graphics.allocator@4.0-service-mediatek.rc
 vendor/etc/vintf/manifest/manifest_hwcomposer.xml
@@ -550,6 +551,7 @@ vendor/lib64/libfile_op.so
 vendor/lib64/libhwm.so
 vendor/lib64/libnvram.so
 vendor/lib64/libnvram_sec.so
+vendor/lib64/vendor.mediatek.hardware.netdagent@1.0.so
 vendor/bin/hw/mtkfusionrild
 vendor/bin/bip_ap
 vendor/bin/ccci_mdinit
@@ -653,6 +655,8 @@ vendor/lib64/libwo.so
 vendor/lib64/libwpfa.so
 vendor/lib64/vendor.mediatek.hardware.clientapi@1.0.so
 vendor/lib64/vendor.mediatek.hardware.mdmonitor@1.0.so
+vendor/lib64/vendor.mediatek.hardware.mtkradioex@2.0.so
+vendor/lib64/vendor.mediatek.hardware.mtkradioex@3.0.so
 system_ext/framework/mediatek-ims-base.jar:system/framework/mediatek-ims-base.jar
 system_ext/framework/mediatek-ims-common.jar|b2a21dc4963316f4c7a98a556d5f7bc62c6de868|93e0db1928a72f0d39fff332efd67f295a0398f5
 system_ext/framework/mediatek-ims-extension-plugin.jar|faac633fafba868f5579cef233188799fa2f1403|48296dc8ba12e1bbc82e58236d2d356faeadd8ae

@@ -108,7 +108,7 @@ class MeasurementCallback final : public C21 {
   public:
     MeasurementCallback(std::shared_ptr<A::IGnssMeasurementCallback> callback,
                         int32_t intervalMs,
-                        std::shared_ptr<GnssMeasurement::LocationState> locationState)
+                        std::shared_ptr<::mindone::gnss::GnssMeasurement::LocationState> locationState)
         : mCallback(std::move(callback)),
           mThrottle(intervalMs),
           mLocationState(std::move(locationState)) {}
@@ -177,7 +177,7 @@ class MeasurementCallback final : public C21 {
     size_t mInFlight = 0;
     std::shared_ptr<A::IGnssMeasurementCallback> mCallback;
     MeasurementThrottle mThrottle;
-    std::shared_ptr<GnssMeasurement::LocationState> mLocationState;
+    std::shared_ptr<::mindone::gnss::GnssMeasurement::LocationState> mLocationState;
 };
 
 thread_local size_t MeasurementCallback::sDepth = 0;
