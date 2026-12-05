@@ -10,6 +10,7 @@ import android.hardware.camera2.CameraManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.os.UserHandle;
 import android.provider.Settings;
 import android.util.Log;
@@ -21,9 +22,8 @@ import com.android.internal.os.DeviceKeyHandler;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class CameraFlipKeyHandler implements DeviceKeyHandler {
     private static final String TAG = "MindOneCameraFlip";
@@ -37,18 +37,25 @@ public class CameraFlipKeyHandler implements DeviceKeyHandler {
             "lineageos.intent.action.SCREEN_CAMERA_GESTURE";
 
     private static final long CAMERA_LAUNCH_WAKELOCK_MS = 3000L;
+    private static final long CAMERA_LAUNCH_PENDING_TIMEOUT_MS = 1800L;
+    private static final long CAMERA_RELEASE_HYSTERESIS_MS = 500L;
 
     private final Context mContext;
     private final CameraManager mCameraManager;
+    private final PowerManager mPowerManager;
     private final PowerManager.WakeLock mCameraWakeLock;
-    private final Set<String> mCameraInUse = Collections.synchronizedSet(new HashSet<>());
+    private final Set<String> mCameraInUse = ConcurrentHashMap.newKeySet();
     private volatile boolean mCameraLaunchConsumed;
+    private volatile long mLaunchPendingUntilMs;
+    private volatile long mLastCameraReleasedMs;
 
     private final CameraManager.AvailabilityCallback mCameraAvailabilityCallback =
             new CameraManager.AvailabilityCallback() {
                 @Override
                 public void onCameraAvailable(String cameraId) {
-                    mCameraInUse.remove(cameraId);
+                    if (mCameraInUse.remove(cameraId) && mCameraInUse.isEmpty()) {
+                        mLastCameraReleasedMs = SystemClock.elapsedRealtime();
+                    }
                 }
 
                 @Override
@@ -62,14 +69,15 @@ public class CameraFlipKeyHandler implements DeviceKeyHandler {
                         return;
                     }
                     mCameraInUse.add(cameraId);
+                    mLaunchPendingUntilMs = 0L;
                 }
             };
 
     public CameraFlipKeyHandler(Context context) {
         mContext = context;
-        PowerManager powerManager = context.getSystemService(PowerManager.class);
-        if (powerManager != null) {
-            mCameraWakeLock = powerManager.newWakeLock(
+        mPowerManager = context.getSystemService(PowerManager.class);
+        if (mPowerManager != null) {
+            mCameraWakeLock = mPowerManager.newWakeLock(
                     PowerManager.PARTIAL_WAKE_LOCK, "MindOneKeyHandler:CameraLaunch");
             mCameraWakeLock.setReferenceCounted(false);
         } else {
@@ -115,16 +123,30 @@ public class CameraFlipKeyHandler implements DeviceKeyHandler {
         return null;
     }
 
+    private boolean isCameraActiveOrRebinding(long nowMs) {
+        if (!mCameraInUse.isEmpty()) {
+            return true;
+        }
+        final long releasedMs = mLastCameraReleasedMs;
+        return releasedMs != 0L && nowMs - releasedMs < CAMERA_RELEASE_HYSTERESIS_MS;
+    }
+
     private KeyEvent handleCameraKey(KeyEvent event) {
         final int action = event.getAction();
         if (action == KeyEvent.ACTION_DOWN) {
             if (event.getRepeatCount() == 0) {
-                if (!mCameraInUse.isEmpty()) {
+                final long nowMs = SystemClock.elapsedRealtime();
+                if (isCameraActiveOrRebinding(nowMs)) {
                     mCameraLaunchConsumed = false;
                     return event;
                 }
                 mCameraLaunchConsumed = true;
-                launchCamera();
+                if (nowMs >= mLaunchPendingUntilMs) {
+                    mLaunchPendingUntilMs = nowMs + CAMERA_LAUNCH_PENDING_TIMEOUT_MS;
+                    launchCamera();
+                } else {
+                    Log.d(TAG, "camera button launch suppressed while pending");
+                }
                 return null;
             }
             return mCameraLaunchConsumed ? null : event;
@@ -142,6 +164,12 @@ public class CameraFlipKeyHandler implements DeviceKeyHandler {
     private void launchCamera() {
         if (mCameraWakeLock != null) {
             mCameraWakeLock.acquire(CAMERA_LAUNCH_WAKELOCK_MS);
+        }
+        if (mPowerManager != null) {
+            mPowerManager.wakeUp(
+                    SystemClock.uptimeMillis(),
+                    PowerManager.WAKE_REASON_CAMERA_LAUNCH,
+                    "org.mindone.keyhandler:CAMERA_LAUNCH");
         }
         Intent intent = new Intent(ACTION_SCREEN_CAMERA_GESTURE);
         mContext.sendBroadcastAsUser(

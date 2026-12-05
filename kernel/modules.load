@@ -93,13 +93,15 @@ zram.ko
 mdp_drv_mt6789.ko
 mtk_ssc.ko
 ccmni.ko
+mediatek-cpufreq-hw.ko
+mtk_cpu_capacity.ko
 mtk_battery_oc_throttling.ko
 mtk_low_battery_throttling.ko
 mtk_dynamic_loading_throttling.ko
 mtk_bp_thl.ko
 mtk_cpu_power_throttling.ko
-mtk_pbm.ko
 mtk_mdpm.ko
+mtk_pbm.ko
 reboot-mode.ko
 syscon-reboot-mode.ko
 lvts_thermal.ko
@@ -156,8 +158,6 @@ gps_drv_stp.ko
 backlight_cooling.ko
 hf_manager.ko
 mtk_qos.ko
-mediatek-cpufreq-hw.ko
-mtk_cpu_capacity.ko
 sensorhub.ko
 ccci_util_lib.ko
 ccci_md_all.ko

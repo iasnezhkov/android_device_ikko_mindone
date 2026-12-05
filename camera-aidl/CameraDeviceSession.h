@@ -15,5 +15,5 @@ using Reopen = std::function<::android::sp<hd::V3_2::ICameraDeviceSession>()>;
 std::shared_ptr<ad::ICameraDeviceSession> createCameraDeviceSession(
         const ::android::sp<hd::V3_2::ICameraDeviceSession>& backend,
         const ::android::sp<hd::V3_5::ICameraDeviceCallback>& callback,
-        std::unique_ptr<SensorOwner::Hold> hold, Reopen reopen);
+        std::unique_ptr<SensorOwner::Hold> hold, Reopen reopen, uint32_t zslModeTag);
 }

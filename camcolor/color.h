@@ -65,6 +65,7 @@ struct ColorParams {
 struct Config {
     bool log;
     bool nvram_patch;
+    int ae_street;
     CcmParams ccm;
     GgmParams ggm;
     HsbcParams hsbc;
@@ -81,11 +82,26 @@ struct NvramPatchStats {
 };
 
 struct AePlinePatchStats {
+    int32_t eid[4];
+    uint32_t eids_patched;
+    uint32_t eids_missing;
+    uint32_t eids_dup;
+    uint32_t video_conflicts;
+    uint32_t shared_scene_refs;
+    uint32_t rows_changed[2];
+    uint32_t rows_tier[2][3];
+    uint32_t mono_violations;
+    uint32_t longer_shutter;
+    uint32_t bad_rows;
+    double max_rel_err;
     bool custom1_pline;
+    bool aborted;
 };
 
 struct Awb3aPatchStats {
     size_t tables_patched;
+    size_t tables_already_patched;
+    bool aborted;
 };
 
 struct CamInfoSlot {
@@ -118,6 +134,6 @@ bool caminfo_should_clear_awb_lock(CamInfoTracker* tracker, const void* self, in
                                    int32_t awb_lock);
 void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats);
 void nvram_patch_3a(uint8_t* buf, size_t size, Awb3aPatchStats* stats);
-void nvram_patch_ae_pline(uint8_t* buf, size_t size, AePlinePatchStats* stats);
+void nvram_patch_ae_pline(uint8_t* buf, size_t size, int street, AePlinePatchStats* stats);
 
 }

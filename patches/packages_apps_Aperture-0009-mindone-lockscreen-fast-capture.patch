@@ -1,0 +1,577 @@
+From c0581243c9068729b79bf5c8222a30ffdc8739ac Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Sat, 5 Dec 2026 19:08:27 +0900
+Subject: [PATCH] mindone: fix lockscreen launch, cold 50MP self-EVICT, shutter
+ latency, and EXIF orientation
+
+- Add android:screenOrientation="portrait", android:showWhenLocked="true", and
+  android:turnScreenOn="true" to SecureCameraActivity, disable recents
+  snapshots, re-apply lockscreen flags in onNewIntent, clear non-session
+  gallery state with a generation guard on lockscreen/onStop, and clear
+  showWhenLocked on non-secure CameraActivity once unlocked (#2908).
+- Initialize photoMaxResolutionPreference synchronously from SharedPreferences
+  and evaluate max-resolution support inline to avoid opening and evicting
+  CameraX on cold 50MP launch; gate CameraX->50MP switch on CameraX
+  CameraState.Type.CLOSED instead of a fixed delay (#2894).
+- Lower 50MP AF_SETTLE_TIMEOUT_MS from 900ms to 550ms (preserving MTK
+  pipeline depth while already skipping AF trigger when focused), set
+  CONTROL_ENABLE_ZSL=false on 50MP still requests, and fire dedicated
+  HardwareKey.CAMERA photo shutter on ACTION_DOWN with isEnabled guard (#2894).
+- Normalize MTK HAL EXIF Orientation 0 (UNDEFINED) to 1 (NORMAL) pre-publish
+  in-place for 50MP JPEGs and map mirrored 0 -> 2 (#2894).
+---
+ app/src/main/AndroidManifest.xml              |   3 +
+ .../org/lineageos/aperture/CameraActivity.kt  | 193 +++++++++++++++---
+ .../aperture/MindOneMaxResCapturer.kt         |  62 +++++-
+ .../aperture/viewmodels/CameraViewModel.kt    |  29 ++-
+ 4 files changed, 242 insertions(+), 45 deletions(-)
+
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index aed4ebd..660e218 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -138,8 +138,11 @@
+             android:excludeFromRecents="true"
+             android:exported="true"
+             android:launchMode="singleTask"
++            android:screenOrientation="portrait"
++            android:showWhenLocked="true"
+             android:taskAffinity=".SecureCameraActivity"
+             android:theme="@style/Theme.Aperture.Camera"
++            android:turnScreenOn="true"
+             android:windowSoftInputMode="stateAlwaysHidden|adjustPan">
+             <intent-filter>
+                 <action android:name="android.media.action.STILL_IMAGE_CAMERA_SECURE" />
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+index ea8ac61..0384702 100644
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -73,8 +73,10 @@ import androidx.core.view.isInvisible
+ import androidx.core.view.isVisible
+ import androidx.core.view.updateLayoutParams
+ import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.asFlow
+ import androidx.lifecycle.lifecycleScope
+ import androidx.lifecycle.repeatOnLifecycle
++import coil3.dispose
+ import coil3.load
+ import coil3.request.crossfade
+ import coil3.request.error
+@@ -86,11 +88,11 @@ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CompletableDeferred
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+-import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.collect
+ import kotlinx.coroutines.flow.collectLatest
+ import kotlinx.coroutines.flow.combine
+ import kotlinx.coroutines.flow.distinctUntilChanged
++import kotlinx.coroutines.flow.first
+ import kotlinx.coroutines.guava.await
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
+@@ -220,6 +222,13 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+     private var maxResSurfaceReady = CompletableDeferred<SurfaceTexture>()
+     private var maxResTapX = Float.NaN
+     private var maxResTapY = Float.NaN
++    private var isCameraXBound = false
++    private var cameraXSeenActive = false
++    private var hardwareShutterConsumedOnDown = false
++    private var galleryGen = 0
++    private val secureSessionUris = mutableSetOf<Uri>()
++    private val isSecureSession: Boolean
++        get() = this is SecureCameraActivity || keyguardManager.isKeyguardLocked
+ 
+     // System services
+     private val keyguardManager by lazy { getSystemService(KeyguardManager::class.java) }
+@@ -415,13 +424,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         WindowCompat.getInsetsController(window, window.decorView)
+             .isAppearanceLightNavigationBars = false
+ 
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1
+-            && keyguardManager.isKeyguardLocked
+-        ) {
+-            setShowWhenLocked(true)
+-
+-            @Suppress("SourceLockedOrientationActivity")
+-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
++        if (this is SecureCameraActivity && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++            setRecentsScreenshotEnabled(false)
++        }
++        applyLockscreenWindowFlags()
++        if (isSecureSession) {
++            enterSecureGalleryState()
+         }
+ 
+         // Register shortcuts
+@@ -767,6 +775,106 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         }
+     }
+ 
++    private fun isSingleCaptureAction(action: String?): Boolean =
++        action == MediaStore.ACTION_IMAGE_CAPTURE ||
++            action == MediaStore.ACTION_IMAGE_CAPTURE_SECURE ||
++            action == MediaStore.ACTION_VIDEO_CAPTURE
++
++    private fun applyLockscreenWindowFlags() {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && isSecureSession) {
++            setShowWhenLocked(true)
++            setTurnScreenOn(true)
++            if (this !is SecureCameraActivity) {
++                @Suppress("SourceLockedOrientationActivity")
++                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
++            }
++        }
++    }
++
++    private fun enterSecureGalleryState() {
++        galleryGen++
++        galleryButtonUri = null
++        secureSessionUris.clear()
++        galleryButtonPreviewImageView.dispose()
++        galleryButtonPreviewImageView.setImageDrawable(null)
++        galleryButtonPreviewImageView.isVisible = false
++        galleryButtonIconImageView.isVisible = true
++        galleryButtonIconImageView.setImageResource(R.drawable.ic_lock)
++    }
++
++    private suspend fun unbindCameraXAndWait(cameraId: String) {
++        val info = viewModel.cameraController.cameraInfo
++        val seenActive = cameraXSeenActive
++        viewModel.cameraController.unbind()
++        isCameraXBound = false
++        cameraXSeenActive = false
++        if (info != null) {
++            val closed = withTimeoutOrNull(1500L) {
++                var active = seenActive
++                info.cameraState.asFlow().first { state ->
++                    if (state.type != CameraXCameraState.Type.CLOSED) {
++                        active = true
++                    }
++                    active && state.type == CameraXCameraState.Type.CLOSED
++                }
++            }
++            if (closed == null) {
++                Log.w(LOG_TAG, "Timed out waiting for CameraX CLOSED state")
++            }
++        } else {
++            MindOneMaxResCapturer.awaitCameraAvailable(this@CameraActivity, cameraId)
++        }
++    }
++
++    override fun onNewIntent(intent: Intent) {
++        super.onNewIntent(intent)
++        val switchingCaptureKind =
++            isSingleCaptureAction(intent.action) != viewModel.inSingleCaptureMode.value
++        setIntent(intent)
++        if (switchingCaptureKind) {
++            recreate()
++            return
++        }
++        if (isSecureSession) {
++            applyLockscreenWindowFlags()
++            enterSecureGalleryState()
++        }
++        if (viewModel.cameraState.value == CameraState.IDLE) {
++            intent.action?.let { action ->
++                intentActions[action]?.invoke()
++            }
++        }
++    }
++
++    override fun onResume() {
++        super.onResume()
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1
++            && this !is SecureCameraActivity
++            && !keyguardManager.isKeyguardLocked
++        ) {
++            setShowWhenLocked(false)
++        }
++    }
++
++    override fun onPause() {
++        hardwareShutterConsumedOnDown = false
++        super.onPause()
++    }
++
++    override fun onStop() {
++        super.onStop()
++        if (this is SecureCameraActivity && !isChangingConfigurations) {
++            enterSecureGalleryState()
++        }
++    }
++
++    override fun onWindowFocusChanged(hasFocus: Boolean) {
++        super.onWindowFocusChanged(hasFocus)
++        if (!hasFocus) {
++            hardwareShutterConsumedOnDown = false
++        }
++    }
++
+     override fun onDestroy() {
+         // mindone
+         unregisterReceiver(cameraFlipReceiver)
+@@ -882,9 +990,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+             try {
+                 combine(
+                     viewModel.cameraConfiguration,
+-                    viewModel.photoMaxResolution,
+-                ) { cameraConfiguration, useMaxRes ->
+-                    cameraConfiguration to useMaxRes
++                    viewModel.photoMaxResolutionPreference,
++                ) { cameraConfiguration, prefEnabled ->
++                    cameraConfiguration to (prefEnabled &&
++                        viewModel.isMaxResolutionSupported(cameraConfiguration))
+                 }.distinctUntilChanged { old, new ->
+                     val oldPhoto = old.first as? CameraConfiguration.Photo
+                     val newPhoto = new.first as? CameraConfiguration.Photo
+@@ -916,6 +1025,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                 }
+             } finally {
+                 maxResSession.close()
++                if (isCameraXBound) {
++                    viewModel.cameraController.unbind()
++                    isCameraXBound = false
++                    cameraXSeenActive = false
++                }
+                 gridView.customSurfaceView = null
+             }
+         }
+@@ -982,6 +1096,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+ 
+         launch {
+             viewModel.cameraXCameraState.collect { cameraXCameraState ->
++                if (isCameraXBound && cameraXCameraState.type != CameraXCameraState.Type.CLOSED) {
++                    cameraXSeenActive = true
++                }
+                 cameraXCameraState.error?.let {
+                     // Log the error
+                     Log.e(
+@@ -1746,9 +1863,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+ 
+         if (maxResSession.isActive) {
+             maxResSession.close()
+-        } else {
+-            viewModel.cameraController.unbind()
+-            delay(150L)
++        } else if (isCameraXBound) {
++            unbindCameraXAndWait(photoConfig.camera.cameraId)
+         }
+ 
+         maxResViewFinder.isVisible = true
+@@ -1844,8 +1960,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                 previewBlurView.freeze()
+             }
+             previewBlurView.isVisible = true
+-            viewModel.cameraController.unbind()
+-            delay(100L)
++            if (isCameraXBound) {
++                unbindCameraXAndWait(request.cameraId)
++            }
+             try {
+                 val result = MindOneMaxResCapturer.capture(
+                     context = this@CameraActivity,
+@@ -1893,6 +2010,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+ 
+         // Unbind previous use cases
+         viewModel.cameraController.unbind()
++        isCameraXBound = false
++        cameraXSeenActive = false
+ 
+         // Hide grid until preview is ready
+         gridView.alpha = 0f
+@@ -2040,6 +2159,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+ 
+         // Bind camera controller to lifecycle
+         viewModel.cameraController.bindToLifecycle(this)
++        isCameraXBound = true
+ 
+         // Wait for camera to be ready
+         lifecycleScope.launch {
+@@ -2091,19 +2211,27 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+ 
+     private fun updateGalleryButton(uri: Uri?, fromCapture: Boolean) {
+         runOnUiThread {
+-            val keyguardLocked = keyguardManager.isKeyguardLocked
++            val secure = isSecureSession
+ 
+             galleryButtonIconImageView.setImageResource(
+-                when (keyguardLocked) {
++                when (secure) {
+                     true -> R.drawable.ic_lock
+                     false -> R.drawable.ic_image
+                 }
+             )
+ 
+-            if (keyguardLocked && !fromCapture) {
++            if (secure && !fromCapture) {
++                if (galleryButtonUri == null || galleryButtonUri !in secureSessionUris) {
++                    enterSecureGalleryState()
++                }
+                 return@runOnUiThread
+             }
+ 
++            if (secure && fromCapture && uri != null) {
++                secureSessionUris.add(uri)
++            }
++
++            val gen = ++galleryGen
+             galleryButtonUri = uri
+ 
+             // When keyguard is unlocked, we want media from MediaStore, else we only trust the
+@@ -2118,20 +2246,28 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                     fallback(R.drawable.ic_image)
+                     listener(
+                         onCancel = {
++                            if (gen != galleryGen) return@listener
+                             galleryButtonPreviewImageView.isVisible = false
+                             galleryButtonIconImageView.isVisible = true
+                         },
+                         onError = { _, _ ->
++                            if (gen != galleryGen) return@listener
+                             galleryButtonPreviewImageView.isVisible = false
+                             galleryButtonIconImageView.isVisible = true
+                         },
+                         onSuccess = { _, _ ->
++                            if (gen != galleryGen) {
++                                galleryButtonPreviewImageView.isVisible = false
++                                galleryButtonIconImageView.isVisible = true
++                                return@listener
++                            }
+                             galleryButtonPreviewImageView.isVisible = true
+                             galleryButtonIconImageView.isVisible = false
+                         }
+                     )
+                 }
+             } ?: run {
++                galleryButtonPreviewImageView.dispose()
+                 galleryButtonIconImageView.isVisible = true
+                 galleryButtonPreviewImageView.isVisible = false
+             }
+@@ -2386,11 +2522,15 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+ 
+         when (gestureAction) {
+             GestureAction.SHUTTER -> {
+-                if (viewModel.cameraMode.value == CameraMode.VIDEO
+-                    && viewModel.isShutterButtonEnabled.value
+-                    && event?.repeatCount == 0
+-                ) {
+-                    shutterButton.performClick()
++                val mode = viewModel.cameraMode.value
++                if (event?.repeatCount == 0) {
++                    hardwareShutterConsumedOnDown =
++                        hardwareKey == HardwareKey.CAMERA && mode == CameraMode.PHOTO
++                    if (viewModel.isShutterButtonEnabled.value && shutterButton.isEnabled) {
++                        if (mode == CameraMode.VIDEO || hardwareShutterConsumedOnDown) {
++                            shutterButton.performClick()
++                        }
++                    }
+                 }
+                 true
+             }
+@@ -2454,8 +2594,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+ 
+         when (gestureAction) {
+             GestureAction.SHUTTER -> {
+-                if (viewModel.cameraMode.value != CameraMode.QR
++                if (hardwareShutterConsumedOnDown) {
++                    hardwareShutterConsumedOnDown = false
++                } else if (viewModel.cameraMode.value != CameraMode.QR
+                     && viewModel.isShutterButtonEnabled.value
++                    && shutterButton.isEnabled
+                 ) {
+                     shutterButton.performClick()
+                 }
+diff --git a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+index a9223a3..b917599 100644
+--- a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
++++ b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+@@ -62,7 +62,7 @@ object MindOneMaxResCapturer {
+     const val PREVIEW_HEIGHT = 960
+     private const val PREVIEW_CONVERGE_TIMEOUT_MS = 450L
+     private const val PREVIEW_MIN_FRAMES = 3
+-    private const val AF_SETTLE_TIMEOUT_MS = 900L
++    private const val AF_SETTLE_TIMEOUT_MS = 550L
+     private const val CAPTURE_TIMEOUT_MS = 8000L
+     private const val CLOSE_TIMEOUT_MS = 1500L
+     private const val TAP_FOCUS_RESET_MS = 4000L
+@@ -595,7 +595,8 @@ object MindOneMaxResCapturer {
+                                 set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+                             }
+                         }
++                        set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
+                         set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY)
+                         set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
+                         if (!request.inSingleCaptureMode && request.location != null) {
+                             set(CaptureRequest.JPEG_GPS_LOCATION, request.location)
+@@ -1122,6 +1123,8 @@ object MindOneMaxResCapturer {
+     }
+ 
+     private fun mirrorOrientation(orientation: Int): Int = when (orientation) {
++        ExifInterface.ORIENTATION_UNDEFINED,
++        ExifInterface.ORIENTATION_NORMAL -> ExifInterface.ORIENTATION_FLIP_HORIZONTAL
+         ExifInterface.ORIENTATION_ROTATE_90 -> ExifInterface.ORIENTATION_TRANSPOSE
+         ExifInterface.ORIENTATION_ROTATE_180 -> ExifInterface.ORIENTATION_FLIP_VERTICAL
+         ExifInterface.ORIENTATION_ROTATE_270 -> ExifInterface.ORIENTATION_TRANSVERSE
+@@ -1160,11 +1163,38 @@ object MindOneMaxResCapturer {
+         }
+     }
+ 
++    suspend fun awaitCameraAvailable(
++        context: Context,
++        cameraId: String,
++        timeoutMs: Long = 1000L,
++    ) = withContext(Dispatchers.IO) {
++        val cameraManager = context.getSystemService(CameraManager::class.java) ?: return@withContext
++        val available = CompletableDeferred<Unit>()
++        val thread = HandlerThread("ApertureWaitAvail").apply { start() }
++        val handler = Handler(thread.looper)
++        val callback = object : CameraManager.AvailabilityCallback() {
++            override fun onCameraAvailable(id: String) {
++                if (id == cameraId) {
++                    available.complete(Unit)
++                }
++            }
++        }
++        try {
++            cameraManager.registerAvailabilityCallback(callback, handler)
++            withTimeoutOrNull(timeoutMs) { available.await() }
++        } finally {
++            runCatching { cameraManager.unregisterAvailabilityCallback(callback) }
++            thread.quitSafely()
++            runCatching { thread.join(300L) }
++        }
++    }
++
+     private fun patchIfdOrientation(
+         bytes: ByteArray,
+         tiffEnd: Int,
+         ifdAbs: Int,
+         littleEndian: Boolean,
++        mirror: Boolean,
+     ): Boolean {
+         if (ifdAbs < 0 || ifdAbs + 2 > tiffEnd) return false
+         val count = readU16(bytes, ifdAbs, littleEndian)
+@@ -1178,14 +1208,21 @@ object MindOneMaxResCapturer {
+                 val valCount = readU32(bytes, entry + 4, littleEndian)
+                 if (type != 3 || valCount != 1L) return false
+                 val cur = readU16(bytes, entry + 8, littleEndian)
+-                writeU16(bytes, entry + 8, mirrorOrientation(cur), littleEndian)
++                val target = if (mirror) {
++                    mirrorOrientation(cur)
++                } else if (cur == ExifInterface.ORIENTATION_UNDEFINED) {
++                    ExifInterface.ORIENTATION_NORMAL
++                } else {
++                    return false
++                }
++                writeU16(bytes, entry + 8, target, littleEndian)
+                 return true
+             }
+         }
+         return false
+     }
+ 
+-    fun patchExifOrientationInPlace(bytes: ByteArray): Boolean {
++    fun patchExifOrientationInPlace(bytes: ByteArray, mirror: Boolean = true): Boolean {
+         if (bytes.size < 16) return false
+         if ((bytes[0].toInt() and 0xFF) != 0xFF || (bytes[1].toInt() and 0xFF) != 0xD8) {
+             return false
+@@ -1226,17 +1263,23 @@ object MindOneMaxResCapturer {
+                 val ifd0Rel = readU32(bytes, tiffStart + 4, littleEndian)
+                 if (ifd0Rel < 8L || ifd0Rel > (segEnd - tiffStart).toLong()) return false
+                 val ifd0Abs = tiffStart + ifd0Rel.toInt()
+-                val patched = patchIfdOrientation(bytes, segEnd, ifd0Abs, littleEndian)
+-                if (!patched) return false
++                val patched0 = patchIfdOrientation(bytes, segEnd, ifd0Abs, littleEndian, mirror)
++                var patched1 = false
+                 val ifd0Count = readU16(bytes, ifd0Abs, littleEndian)
+                 val nextPtrPos = ifd0Abs + 2 + ifd0Count * 12
+                 if (nextPtrPos + 4 <= segEnd) {
+                     val ifd1Rel = readU32(bytes, nextPtrPos, littleEndian)
+                     if (ifd1Rel >= 8L && ifd1Rel <= (segEnd - tiffStart).toLong()) {
+-                        patchIfdOrientation(bytes, segEnd, tiffStart + ifd1Rel.toInt(), littleEndian)
++                        patched1 = patchIfdOrientation(
++                            bytes,
++                            segEnd,
++                            tiffStart + ifd1Rel.toInt(),
++                            littleEndian,
++                            mirror,
++                        )
+                     }
+                 }
+-                return true
++                return patched0 || patched1
+             }
+             pos = segEnd
+         }
+@@ -1268,7 +1311,7 @@ object MindOneMaxResCapturer {
+         jpegBytes: ByteArray,
+     ): Result {
+         val needsMirror = request.isFront && request.mirrorFront
+-        val patchedInPlace = needsMirror && patchExifOrientationInPlace(jpegBytes)
++        val patchedInPlace = patchExifOrientationInPlace(jpegBytes, mirror = needsMirror)
+ 
+         if (request.inSingleCaptureMode) {
+             val outBytes = if (needsMirror && !patchedInPlace) {
+diff --git a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+index b32d937..de4dd68 100644
+--- a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
++++ b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+@@ -674,15 +674,24 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+             )
+         } ?: 0
+ 
++    fun isMaxResolutionSupported(cameraConfiguration: CameraConfiguration): Boolean =
++        cameraConfiguration is CameraConfiguration.Photo &&
++                cameraConfiguration.camera.maxResolutionPhotoSize != null &&
++                cameraConfiguration.photoOutputFormat == PhotoOutputFormat.JPEG &&
++                cameraConfiguration.extensionMode == ExtensionMode.NONE
++
++    val photoMaxResolutionPreference = preferencesRepository.photoMaxResolution
++        .stateIn(
++            scope = viewModelScope,
++            started = SharingStarted.Eagerly,
++            initialValue = preferencesRepository.photoMaxResolution.value,
++        )
++
+     @OptIn(ExperimentalCoroutinesApi::class)
+     val isPhotoMaxResolutionSupported = cameraConfiguration
+         .mapLatest { cameraConfiguration ->
+-            cameraConfiguration is CameraConfiguration.Photo &&
+-                    cameraConfiguration.camera.maxResolutionPhotoSize != null &&
+-                    cameraConfiguration.photoOutputFormat == PhotoOutputFormat.JPEG &&
+-                    cameraConfiguration.extensionMode == ExtensionMode.NONE
++            isMaxResolutionSupported(cameraConfiguration)
+         }
+-        .flowOn(Dispatchers.IO)
+         .stateIn(
+             scope = viewModelScope,
+             started = SharingStarted.Eagerly,
+@@ -694,7 +703,6 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+         .mapLatest { cameraConfiguration ->
+             (cameraConfiguration as? CameraConfiguration.Photo)?.camera?.maxResolutionPhotoSize
+         }
+-        .flowOn(Dispatchers.IO)
+         .stateIn(
+             scope = viewModelScope,
+             started = SharingStarted.Eagerly,
+@@ -702,12 +710,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+         )
+ 
+     val photoMaxResolution = combine(
+-        isPhotoMaxResolutionSupported,
+-        preferencesRepository.photoMaxResolution,
+-    ) { supported, enabled ->
+-        supported && enabled
++        cameraConfiguration,
++        photoMaxResolutionPreference,
++    ) { cameraConfiguration, enabled ->
++        enabled && isMaxResolutionSupported(cameraConfiguration)
+     }
+-        .flowOn(Dispatchers.IO)
+         .stateIn(
+             scope = viewModelScope,
+             started = SharingStarted.Eagerly,
+-- 
+2.54.0 (Apple Git-157)
+

@@ -9,11 +9,13 @@
 #include "CameraDevice.h"
 #include "FlipWatcher.h"
 #include "StreamConvert.h"
+#include "ZslPolicy.h"
 
 #include <aidl/android/hardware/camera/common/Status.h>
 #include <android-base/properties.h>
 #include <android/hardware/camera/provider/2.6/ICameraProviderCallback.h>
 #include <log/log.h>
+#include <system/camera_metadata.h>
 
 #include <map>
 #include <mutex>
@@ -215,6 +217,38 @@ static SensorOwner::Timing loadSensorTiming() {
     return timing;
 }
 
+static uint32_t loadZslModeTag(const ::android::sp<hp::V2_6::ICameraProvider>& backend) {
+    std::vector<ZslVendorTag> discovered;
+    auto status = backend->getVendorTags([&](auto code, const auto& sections) {
+        if (code != hc::Status::OK) return;
+        for (const auto& section : sections) {
+            for (const auto& entry : section.tags) {
+                discovered.push_back(ZslVendorTag{
+                        .section = section.sectionName.c_str(),
+                        .name = entry.tagName.c_str(),
+                        .tagId = entry.tagId,
+                        .tagType = static_cast<uint8_t>(entry.tagType),
+                });
+            }
+        }
+    });
+    if (!status.isOk()) {
+        ALOGW("Backend getVendorTags failed; session ZSL disabled");
+        return 0;
+    }
+    const uint32_t tag = resolveMtkZslModeTag(discovered);
+    if (!tag || get_camera_metadata_tag_type(tag) != TYPE_BYTE) {
+        ALOGW("No TYPE_BYTE %s.%s vendor tag (resolved 0x%x); session ZSL disabled",
+              kMtkZslSection, kMtkZslName, tag);
+        return 0;
+    }
+    if (tag != kMtkZslExpectedTag) {
+        ALOGW("MTK ZSL tag 0x%x differs from expected 0x%x", tag, kMtkZslExpectedTag);
+    }
+    ALOGI("MTK ZSL session mode tag resolved to 0x%x", tag);
+    return tag;
+}
+
 CameraProvider::CameraProvider(const ::android::sp<hp::V2_6::ICameraProvider>& backend,
                                const MaximumResolution& maximumResolution, bool ois)
     : mBackend(backend),
@@ -224,7 +258,8 @@ CameraProvider::CameraProvider(const ::android::sp<hp::V2_6::ICameraProvider>& b
       mQueue(CallbackQueue::create()),
       mFlip(createFlip(mBackend, mNames, mSensor, mLinks, mQueue)),
       mMaximumResolution(maximumResolution),
-      mOis(ois) {}
+      mOis(ois),
+      mZslModeTag(loadZslModeTag(mBackend)) {}
 
 ScopedAStatus CameraProvider::setCallback(
         const std::shared_ptr<ap::ICameraProviderCallback>& callback) {
@@ -293,7 +328,8 @@ ScopedAStatus CameraProvider::getCameraDeviceInterface(
     if (!result.isOk()) return status(hc::Status::INTERNAL_ERROR);
     if (value != hc::Status::OK) return status(value);
     if (!backend) return status(hc::Status::INTERNAL_ERROR);
-    return createCameraDevice(backend, name, mNames, mSensor, mMaximumResolution, mOis, device);
+    return createCameraDevice(backend, name, mNames, mSensor, mMaximumResolution, mOis, mZslModeTag,
+                              device);
 }
 
 ScopedAStatus CameraProvider::notifyDeviceStateChange(int64_t state) {

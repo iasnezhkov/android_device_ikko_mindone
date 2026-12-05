@@ -289,14 +289,14 @@ void load_file_locked(const char* path) {
     g_config.config = parsed;
     __android_log_print(ANDROID_LOG_INFO, kTag,
                         "%s loaded: ccm mask %#x %s (cct=%zu), ggm mask %#x %s, color %s, "
-                        "hsbc %s, nvram %d, log %d",
+                        "hsbc %s, nvram %d, ae.street %d, log %d",
                         path, parsed.ccm.mask,
                         camcolor::ccm_is_identity(parsed.ccm) ? "identity" : "active",
                         parsed.ccm.cct_count, parsed.ggm.mask,
                         camcolor::ggm_is_identity(parsed.ggm) ? "identity" : "active",
                         camcolor::color_is_identity(parsed.color) ? "identity" : "active",
                         camcolor::hsbc_is_identity(parsed.hsbc) ? "identity" : "active",
-                        parsed.nvram_patch ? 1 : 0, parsed.log ? 1 : 0);
+                        parsed.nvram_patch ? 1 : 0, parsed.ae_street, parsed.log ? 1 : 0);
 }
 
 bool override_config_allowed_locked() {
@@ -693,16 +693,21 @@ CAMCOLOR_EXPORT unsigned int GetCameraDefaultPara(
                 camcolor::nvram_patch_3a(reinterpret_cast<uint8_t*>(a3), camcolor::k3aNvramSize,
                                          &stats);
                 __android_log_print(ANDROID_LOG_INFO, kTag,
-                                    "awb 3a patch sensor %#x: tables=%zu", sensor_id,
-                                    stats.tables_patched);
+                                    "awb 3a patch sensor %#x: patched=%zu already=%zu aborted=%d",
+                                    sensor_id, stats.tables_patched, stats.tables_already_patched,
+                                    stats.aborted ? 1 : 0);
             }
             if (ae != nullptr) {
                 camcolor::AePlinePatchStats stats;
                 camcolor::nvram_patch_ae_pline(reinterpret_cast<uint8_t*>(ae),
-                                               camcolor::kAePlineSize, &stats);
-                __android_log_print(ANDROID_LOG_INFO, kTag,
-                                    "ae pline patch sensor %#x: custom1=%d", sensor_id,
-                                    stats.custom1_pline ? 1 : 0);
+                                               camcolor::kAePlineSize, config.ae_street, &stats);
+                __android_log_print(
+                        ANDROID_LOG_INFO, kTag,
+                        "ae pline patch sensor %#x: custom1=%d street=%d eids=%u rows=%u/%u "
+                        "err=%.4f aborted=%d",
+                        sensor_id, stats.custom1_pline ? 1 : 0, config.ae_street,
+                        stats.eids_patched, stats.rows_changed[0], stats.rows_changed[1],
+                        stats.max_rel_err, stats.aborted ? 1 : 0);
             }
         }
     }

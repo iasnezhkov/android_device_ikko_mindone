@@ -51,6 +51,7 @@ class CameraProvider : public ap::BnCameraProvider {
     const std::shared_ptr<FlipWatcher> mFlip;
     const MaximumResolution mMaximumResolution;
     const bool mOis;
+    const uint32_t mZslModeTag;
 };
 
 }

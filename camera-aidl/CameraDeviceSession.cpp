@@ -32,37 +32,48 @@ static void stripLegacyUnsupportedRequestTags(std::vector<uint8_t>* bytes) {
     });
 }
 static bool zslSwitchEnabled() {
-    return ::android::base::GetBoolProperty("persist.vendor.camera.zsl", false);
+    return ::android::base::GetBoolProperty("persist.vendor.camera.zsl", true);
 }
-static bool requestMtkZslMode(std::vector<uint8_t>* sessionParams) {
-    if (!sessionParams->empty() && !peek<uint8_t>(*sessionParams, kMtkZslModeTag).empty()) {
+static bool requestMtkZslMode(std::vector<uint8_t>* sessionParams, uint32_t zslModeTag) {
+    if (!zslModeTag) return false;
+    if (!sessionParams->empty() && !peek<uint8_t>(*sessionParams, zslModeTag).empty()) {
         return false;
     }
     const uint8_t mode = 1;
     return editMetadata(sessionParams, 1, 8, [&](camera_metadata_t* edit) {
-        return store(edit, kMtkZslModeTag, &mode, 1);
+        return store(edit, zslModeTag, &mode, 1);
     });
 }
-static void applyZslToStillRequest(std::vector<uint8_t>* bytes) {
-    if (bytes->empty()) return;
-    if (!peek<uint8_t>(*bytes, ANDROID_CONTROL_ENABLE_ZSL).empty()) return;
+static bool applyZslToStillRequest(std::vector<uint8_t>* bytes, bool zslSession,
+                                   uint8_t lastAeState, bool hasInputBuffer) {
+    if (bytes->empty()) return false;
+    const auto existing = peek<uint8_t>(*bytes, ANDROID_CONTROL_ENABLE_ZSL);
+    if (existing.empty() || existing[0] == ANDROID_CONTROL_ENABLE_ZSL_FALSE) return false;
     const auto intent = peek<uint8_t>(*bytes, ANDROID_CONTROL_CAPTURE_INTENT);
-    if (intent.empty()) return;
-    const auto controlMode = peek<uint8_t>(*bytes, ANDROID_CONTROL_MODE);
-    const auto flash = peek<uint8_t>(*bytes, ANDROID_FLASH_MODE);
-    const auto ae = peek<uint8_t>(*bytes, ANDROID_CONTROL_AE_MODE);
-    const auto aePrecapture = peek<uint8_t>(*bytes, ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER);
-    const auto afTrigger = peek<uint8_t>(*bytes, ANDROID_CONTROL_AF_TRIGGER);
-    const uint8_t mode = controlMode.empty() ? ANDROID_CONTROL_MODE_AUTO : controlMode[0];
-    const uint8_t flashMode = flash.empty() ? ANDROID_FLASH_MODE_OFF : flash[0];
-    const uint8_t aeMode = ae.empty() ? ANDROID_CONTROL_AE_MODE_ON : ae[0];
-    const uint8_t aeTrig = aePrecapture.empty() ? ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE
-                                                : aePrecapture[0];
-    const uint8_t afTrig = afTrigger.empty() ? ANDROID_CONTROL_AF_TRIGGER_IDLE : afTrigger[0];
-    if (!zslEligibleStillRequest(intent[0], mode, aeMode, flashMode, aeTrig, afTrig)) return;
-    const uint8_t enable = ANDROID_CONTROL_ENABLE_ZSL_TRUE;
-    editMetadata(bytes, 1, 8, [&](camera_metadata_t* edit) {
-        return store(edit, ANDROID_CONTROL_ENABLE_ZSL, &enable, 1);
+    const bool eligible = zslSession && !intent.empty() && [&] {
+        const auto controlMode = peek<uint8_t>(*bytes, ANDROID_CONTROL_MODE);
+        const auto flash = peek<uint8_t>(*bytes, ANDROID_FLASH_MODE);
+        const auto ae = peek<uint8_t>(*bytes, ANDROID_CONTROL_AE_MODE);
+        const auto aePrecapture = peek<uint8_t>(*bytes, ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER);
+        const auto afTrigger = peek<uint8_t>(*bytes, ANDROID_CONTROL_AF_TRIGGER);
+        const auto pixelMode = peek<uint8_t>(*bytes, ANDROID_SENSOR_PIXEL_MODE);
+        const uint8_t mode = controlMode.empty() ? ANDROID_CONTROL_MODE_AUTO : controlMode[0];
+        const uint8_t flashMode = flash.empty() ? ANDROID_FLASH_MODE_OFF : flash[0];
+        const uint8_t aeMode = ae.empty() ? ANDROID_CONTROL_AE_MODE_ON : ae[0];
+        const uint8_t aeTrig = aePrecapture.empty() ? ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE
+                                                    : aePrecapture[0];
+        const uint8_t afTrig = afTrigger.empty() ? ANDROID_CONTROL_AF_TRIGGER_IDLE : afTrigger[0];
+        const uint8_t pxMode =
+                pixelMode.empty() ? ANDROID_SENSOR_PIXEL_MODE_DEFAULT : pixelMode[0];
+        return zslEligibleStillRequest(intent[0], mode, aeMode, flashMode, aeTrig, afTrig,
+                                       lastAeState, pxMode, hasInputBuffer);
+    }();
+    if (zslRequestAction(zslSession, true, existing[0], eligible) != ZslRequestAction::Disable) {
+        return false;
+    }
+    const uint8_t disable = ANDROID_CONTROL_ENABLE_ZSL_FALSE;
+    return editMetadata(bytes, 0, 0, [&](camera_metadata_t* edit) {
+        return store(edit, ANDROID_CONTROL_ENABLE_ZSL, &disable, 1);
     });
 }
 static ScopedAStatus status(hc::Status value) {
@@ -95,10 +106,11 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
   public:
     CameraDeviceSession(const ::android::sp<hd::V3_2::ICameraDeviceSession>& backend,
                         const ::android::sp<hd::V3_5::ICameraDeviceCallback>& callback,
-                        std::unique_ptr<SensorOwner::Hold> hold, Reopen reopen)
+                        std::unique_ptr<SensorOwner::Hold> hold, Reopen reopen,
+                        uint32_t zslModeTag)
         : mBackend(backend), mCallback(callback), mQueues(getMetadataQueues(callback)),
           mHold(std::move(hold)), mReopen(std::move(reopen)),
-          mRetry(mHold && mHold->handover() && mReopen) {}
+          mRetry(mHold && mHold->handover() && mReopen), mZslModeTag(zslModeTag) {}
     ~CameraDeviceSession() override {
         mQueues->oisModes.park();
         if (!mClosed && mBackendOpen) mBackend->close();
@@ -155,12 +167,13 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
                     .usage = static_cast<int64_t>(stream.usage),
             });
         }
-        const bool zslCandidate = zslSwitchEnabled() &&
+        const bool zslCandidate = mZslModeTag != 0 && zslSwitchEnabled() &&
                                   zslEligibleSession(
                                           source.operationMode ==
                                                   ad::StreamConfigurationMode::NORMAL_MODE,
                                           zslStreams, wantHighFps);
         mZslSession = false;
+        mQueues->lastAeState.store(0, std::memory_order_relaxed);
         ad::StreamConfiguration adjusted;
         const ad::StreamConfiguration* target = &source;
         if (wantHighFps) {
@@ -168,9 +181,10 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
             if (requestHighFps(&adjusted.sessionParams.metadata)) target = &adjusted;
         } else if (zslCandidate) {
             adjusted = source;
-            if (requestMtkZslMode(&adjusted.sessionParams.metadata)) {
+            if (requestMtkZslMode(&adjusted.sessionParams.metadata, mZslModeTag)) {
                 target = &adjusted;
                 mZslSession = true;
+                ALOGI("ZSL session enabled via vendor tag 0x%x", mZslModeTag);
             }
         }
         bool internal = false;
@@ -315,9 +329,17 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
             !metadata->metadata.empty()) {
             const uint8_t quality = kDefaultStillJpegQuality;
             const uint8_t thumbQuality = kDefaultThumbnailJpegQuality;
-            if (!editMetadata(&metadata->metadata, 2, 16, [&](camera_metadata_t* edit) {
-                    return store(edit, ANDROID_JPEG_QUALITY, &quality, 1) &&
-                           store(edit, ANDROID_JPEG_THUMBNAIL_QUALITY, &thumbQuality, 1);
+            const bool enableDefaultZsl =
+                    type == ad::RequestTemplate::STILL_CAPTURE && mZslModeTag != 0 &&
+                    zslSwitchEnabled();
+            const uint8_t enableZsl = ANDROID_CONTROL_ENABLE_ZSL_TRUE;
+            if (!editMetadata(&metadata->metadata, 3, 24, [&](camera_metadata_t* edit) {
+                    bool ok = store(edit, ANDROID_JPEG_QUALITY, &quality, 1) &&
+                              store(edit, ANDROID_JPEG_THUMBNAIL_QUALITY, &thumbQuality, 1);
+                    if (ok && enableDefaultZsl) {
+                        ok = store(edit, ANDROID_CONTROL_ENABLE_ZSL, &enableZsl, 1);
+                    }
+                    return ok;
                 })) {
                 value = hc::Status::INTERNAL_ERROR;
             }
@@ -448,19 +470,24 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
                 if (pixelModes.enabled()) pixelModes.keep(frames, 0);
                 return status(hc::Status::ILLEGAL_ARGUMENT);
             }
+            const uint8_t lastAeState = mQueues->lastAeState.load(std::memory_order_relaxed);
             for (size_t i = 0; i < full.size(); ++i) {
                 stripLegacyUnsupportedRequestTags(&settings[i]);
-                if (mZslSession) applyZslToStillRequest(&settings[i]);
+                applyZslToStillRequest(&settings[i], mZslSession, lastAeState,
+                                       requests[i].inputBuffer.streamId != -1);
                 full[i].v3_4.v3_2.settings = settings[i];
             }
         } else {
+            const uint8_t lastAeState = mQueues->lastAeState.load(std::memory_order_relaxed);
             for (size_t i = 0; i < full.size(); ++i) {
                 const auto& source = full[i].v3_4.v3_2.settings;
                 if (source.size() == 0) continue;
                 std::vector<uint8_t> bytes(source.begin(), source.end());
                 stripLegacyUnsupportedRequestTags(&bytes);
-                if (mZslSession) applyZslToStillRequest(&bytes);
-                if (mZslSession || bytes.size() != source.size()) {
+                const bool zslModified =
+                        applyZslToStillRequest(&bytes, mZslSession, lastAeState,
+                                               requests[i].inputBuffer.streamId != -1);
+                if (zslModified || bytes.size() != source.size()) {
                     full[i].v3_4.v3_2.settings = bytes;
                 }
             }
@@ -517,6 +544,7 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
     bool mClosed = false;
     bool mHighFpsStreams = false;
     bool mZslSession = false;
+    const uint32_t mZslModeTag;
     std::set<int32_t> mConfiguredStreams;
     std::map<int32_t, std::pair<int32_t, int32_t>> mInputSizes;
     ::android::sp<hd::V3_3::ICameraDeviceSession> m33;
@@ -528,10 +556,10 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
 std::shared_ptr<ad::ICameraDeviceSession> createCameraDeviceSession(
         const ::android::sp<hd::V3_2::ICameraDeviceSession>& backend,
         const ::android::sp<hd::V3_5::ICameraDeviceCallback>& callback,
-        std::unique_ptr<SensorOwner::Hold> hold, Reopen reopen) {
+        std::unique_ptr<SensorOwner::Hold> hold, Reopen reopen, uint32_t zslModeTag) {
     auto session = ndk::SharedRefBase::make<CameraDeviceSession>(backend, callback,
                                                                  std::move(hold),
-                                                                 std::move(reopen));
+                                                                 std::move(reopen), zslModeTag);
     if (session->initialize()) return session;
     session->close();
     return nullptr;

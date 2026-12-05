@@ -4,6 +4,7 @@
  */
 
 #include "CameraDeviceCallback.h"
+#include "MetadataEdit.h"
 #include <hidl/Status.h>
 #include <aidlcommonsupport/NativeHandle.h>
 #include <log/log.h>
@@ -29,6 +30,7 @@ class CameraDeviceCallback : public hd::V3_5::ICameraDeviceCallback {
                 if (code == hd::V3_2::ErrorCode::ERROR_DEVICE) {
                     queues->pixelModes.clear();
                     queues->oisModes.clear();
+                    queues->lastAeState.store(0, std::memory_order_relaxed);
                 } else if (code == hd::V3_2::ErrorCode::ERROR_REQUEST ||
                            code == hd::V3_2::ErrorCode::ERROR_RESULT) {
                     queues->pixelModes.forget(message.msg.error.frameNumber);
@@ -91,6 +93,10 @@ class CameraDeviceCallback : public hd::V3_5::ICameraDeviceCallback {
             t.frameNumber = s.frameNumber;
             t.partialResult = s.partialResult;
             auto editResult = [&](std::vector<uint8_t>* bytes) {
+                const auto aeState = peek<uint8_t>(*bytes, ANDROID_CONTROL_AE_STATE);
+                if (!aeState.empty()) {
+                    queues->lastAeState.store(aeState[0], std::memory_order_relaxed);
+                }
                 return queues->pixelModes.mapResult(s.frameNumber, s.partialResult, bytes) &&
                        queues->oisModes.mapResult(s.frameNumber, s.partialResult, bytes);
             };

@@ -179,15 +179,50 @@ int main() {
                 {true, 33, 8192, 6144, 0},
         };
         assert(!zslEligibleSession(true, maxResStreams, false));
-        assert(zslEligibleStillRequest(2, 1, 1, 0, 0, 0));
+        using mindone::camera::ZslRequestAction;
+        using mindone::camera::ZslVendorTag;
+        using mindone::camera::kMtkZslExpectedTag;
+        using mindone::camera::kMtkZslName;
+        using mindone::camera::kMtkZslSection;
+        using mindone::camera::kMtkZslTagTypeByte;
+        using mindone::camera::resolveMtkZslModeTag;
+        using mindone::camera::zslRequestAction;
+
+        assert(kMtkZslExpectedTag == 0x800b000a);
+        assert(resolveMtkZslModeTag({}) == 0);
+        assert(resolveMtkZslModeTag({
+                       {"com.mediatek.hdrfeature", "zsl.mode", 0x8003000a, kMtkZslTagTypeByte},
+                       {kMtkZslSection, kMtkZslName, 0x800b000a, 1},
+               }) == 0);
+        assert(resolveMtkZslModeTag({
+                       {"com.mediatek.hdrfeature", "zsl.mode", 0x8003000a, kMtkZslTagTypeByte},
+                       {kMtkZslSection, kMtkZslName, 0x800b000a, kMtkZslTagTypeByte},
+               }) == 0x800b000a);
+
+        assert(zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false));
+        assert(zslEligibleStillRequest(2, 1, 2, 0, 0, 0, 2, 0, false));
+        assert(!zslEligibleStillRequest(2, 1, 2, 0, 0, 0, 4, 0, false));
+        assert(!zslEligibleStillRequest(2, 1, 2, 0, 0, 0, 5, 0, false));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 1, false));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, true));
         assert(!zslEligibleStillRequest(1, 1, 1, 0, 0, 0));
         assert(!zslEligibleStillRequest(2, 0, 1, 0, 0, 0));
+        assert(!zslEligibleStillRequest(2, 2, 1, 0, 0, 0));
         assert(!zslEligibleStillRequest(2, 1, 0, 0, 0, 0));
-        assert(!zslEligibleStillRequest(2, 1, 2, 0, 0, 0));
         assert(!zslEligibleStillRequest(2, 1, 3, 0, 0, 0));
+        assert(!zslEligibleStillRequest(2, 1, 4, 0, 0, 0));
+        assert(!zslEligibleStillRequest(2, 1, 5, 0, 0, 0));
         assert(!zslEligibleStillRequest(2, 1, 1, 1, 0, 0));
+        assert(!zslEligibleStillRequest(2, 1, 2, 2, 0, 0));
         assert(!zslEligibleStillRequest(2, 1, 1, 0, 1, 0));
         assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 1));
+
+        assert(zslRequestAction(true, true, 1, true) == ZslRequestAction::Keep);
+        assert(zslRequestAction(true, true, 1, false) == ZslRequestAction::Disable);
+        assert(zslRequestAction(false, true, 1, true) == ZslRequestAction::Disable);
+        assert(zslRequestAction(true, true, 0, true) == ZslRequestAction::Keep);
+        assert(zslRequestAction(true, false, 0, true) == ZslRequestAction::Keep);
+        assert(zslRequestAction(false, false, 0, false) == ZslRequestAction::Keep);
     }
 
     return 0;

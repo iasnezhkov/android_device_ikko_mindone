@@ -57,6 +57,7 @@ persist.vendor.camera.gyro_shim=true
 persist.vendor.camera.hfps60=true
 persist.vendor.camera.maxres=2
 persist.vendor.camera.color.enable=true
+persist.vendor.camera.zsl=true
 
 persist.vendor.connsys.chipid=-1
 persist.vendor.connsys.dynamic.dump=0

@@ -6,14 +6,25 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace mindone::camera {
 
-constexpr uint32_t kMtkZslModeTag = 0x8003000a;
+constexpr char kMtkZslSection[] = "com.mediatek.control.capture";
+constexpr char kMtkZslName[] = "zsl.mode";
+constexpr uint32_t kMtkZslExpectedTag = 0x800b000a;
+constexpr uint8_t kMtkZslTagTypeByte = 0;
 constexpr int32_t kZslMaxWidth = 4096;
 constexpr int32_t kZslMaxHeight = 3072;
 constexpr int64_t kUsageVideoEncoder = 0x10000;
+
+struct ZslVendorTag {
+    std::string section;
+    std::string name;
+    uint32_t tagId = 0;
+    uint8_t tagType = 0;
+};
 
 struct ZslStreamSummary {
     bool isOutput = true;
@@ -22,6 +33,21 @@ struct ZslStreamSummary {
     int32_t height = 0;
     int64_t usage = 0;
 };
+
+enum class ZslRequestAction : uint8_t {
+    Keep = 0,
+    Disable = 1,
+};
+
+inline uint32_t resolveMtkZslModeTag(const std::vector<ZslVendorTag>& tags) {
+    for (const auto& tag : tags) {
+        if (tag.section == kMtkZslSection && tag.name == kMtkZslName &&
+            tag.tagType == kMtkZslTagTypeByte && tag.tagId != 0) {
+            return tag.tagId;
+        }
+    }
+    return 0;
+}
 
 inline bool zslEligibleSession(bool normalMode, const std::vector<ZslStreamSummary>& streams,
                                bool highFpsRequested) {
@@ -45,18 +71,40 @@ inline bool zslEligibleSession(bool normalMode, const std::vector<ZslStreamSumma
 
 inline bool zslEligibleStillRequest(uint8_t captureIntent, uint8_t controlMode, uint8_t aeMode,
                                     uint8_t flashMode, uint8_t aePrecaptureTrigger,
-                                    uint8_t afTrigger) {
+                                    uint8_t afTrigger, uint8_t lastAeState = 0,
+                                    uint8_t sensorPixelMode = 0, bool hasInputBuffer = false) {
     constexpr uint8_t kIntentStillCapture = 2;
-    constexpr uint8_t kControlModeOff = 0;
+    constexpr uint8_t kControlModeAuto = 1;
     constexpr uint8_t kAeModeOn = 1;
+    constexpr uint8_t kAeModeOnAutoFlash = 2;
+    constexpr uint8_t kAeStateFlashRequired = 4;
+    constexpr uint8_t kAeStatePrecapture = 5;
     constexpr uint8_t kFlashOff = 0;
     constexpr uint8_t kTriggerIdle = 0;
+    constexpr uint8_t kPixelModeMaxRes = 1;
+    if (hasInputBuffer) return false;
     if (captureIntent != kIntentStillCapture) return false;
-    if (controlMode == kControlModeOff) return false;
-    if (aeMode != kAeModeOn) return false;
+    if (controlMode != kControlModeAuto) return false;
+    if (aeMode != kAeModeOn && aeMode != kAeModeOnAutoFlash) return false;
+    if (aeMode == kAeModeOnAutoFlash &&
+        (lastAeState == kAeStateFlashRequired || lastAeState == kAeStatePrecapture)) {
+        return false;
+    }
     if (flashMode != kFlashOff) return false;
     if (aePrecaptureTrigger != kTriggerIdle || afTrigger != kTriggerIdle) return false;
+    if (sensorPixelMode == kPixelModeMaxRes) return false;
     return true;
+}
+
+inline ZslRequestAction zslRequestAction(bool zslSession, bool hasEnableZsl,
+                                         uint8_t currentEnableZsl, bool eligible) {
+    if (!hasEnableZsl || currentEnableZsl == 0) {
+        return ZslRequestAction::Keep;
+    }
+    if (!zslSession || !eligible) {
+        return ZslRequestAction::Disable;
+    }
+    return ZslRequestAction::Keep;
 }
 
 }

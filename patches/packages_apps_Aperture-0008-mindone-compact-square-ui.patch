@@ -1,6 +1,6 @@
-From 8a3247fde15c931ae7ee96c09fb1f2bf23c90331 Mon Sep 17 00:00:00 2001
+From 9e1b7a765515c6e38924fdc9d19edb242850ce03 Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
-Date: Sat, 5 Dec 2026 00:21:43 +0900
+Date: Sat, 5 Dec 2026 19:07:16 +0900
 Subject: [PATCH] mindone: compact camera UI for 1080x1240 square display
 
 Adjust Aperture layouts and window insets for MindOne's 4.02-inch 1080x1240
@@ -15,12 +15,19 @@ display (454.7x522.1 dp at 380 dpi):
 - Compact secondaryBottomBarLayout, primaryBarLayout, shutter/side buttons, and
   cameraModeSelectorLayout vertical padding to reclaim ~126px of viewfinder
   height while keeping interactive targets >= 48dp.
+- Set android:scaleType="fitCenter" and android:padding="0dp" on shutterButton
+  so the 72dp shutter vector scales cleanly inside 64dp without octagon clipping.
+- Update camera_mode_selector_text.xml to theme-aware colorOnSecondaryContainer
+  (selected) and #CCFFFFFF (unselected) with a 5px/1.5px shadow halo in
+  camera_mode_button.xml for legibility over bright sky and dark scenes.
 ---
  .../org/lineageos/aperture/CameraActivity.kt  |  9 ++++++
- app/src/main/res/layout/activity_camera.xml   | 29 ++++++++++---------
+ .../res/color/camera_mode_selector_text.xml   |  4 +--
+ app/src/main/res/layout/activity_camera.xml   | 31 ++++++++++---------
+ .../main/res/layout/camera_mode_button.xml    |  4 +++
  .../layout/camera_mode_selector_layout.xml    |  3 +-
  app/src/main/res/values/themes.xml            |  2 +-
- 4 files changed, 27 insertions(+), 16 deletions(-)
+ 6 files changed, 35 insertions(+), 18 deletions(-)
 
 diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
 index 150ec79..ea8ac61 100644
@@ -42,8 +49,21 @@ index 150ec79..ea8ac61 100644
  
              cameraModeSelectorLayout.updateLayoutParams<ViewGroup.MarginLayoutParams> {
                  bottomMargin = insets.bottom
+diff --git a/app/src/main/res/color/camera_mode_selector_text.xml b/app/src/main/res/color/camera_mode_selector_text.xml
+index debe4a5..28c6284 100644
+--- a/app/src/main/res/color/camera_mode_selector_text.xml
++++ b/app/src/main/res/color/camera_mode_selector_text.xml
+@@ -4,6 +4,6 @@
+      SPDX-License-Identifier: Apache-2.0
+ -->
+ <selector xmlns:android="http://schemas.android.com/apk/res/android">
+-    <item android:color="@color/dark_grey" android:state_enabled="true" />
+-    <item android:color="@android:color/white" android:state_enabled="false" />
++    <item android:color="?attr/colorOnSecondaryContainer" android:state_enabled="false" />
++    <item android:color="#CCFFFFFF" />
+ </selector>
 diff --git a/app/src/main/res/layout/activity_camera.xml b/app/src/main/res/layout/activity_camera.xml
-index 1cf31ef..31ab719 100644
+index 1cf31ef..a36e930 100644
 --- a/app/src/main/res/layout/activity_camera.xml
 +++ b/app/src/main/res/layout/activity_camera.xml
 @@ -116,8 +116,9 @@
@@ -102,7 +122,7 @@ index 1cf31ef..31ab719 100644
          app:layout_constraintBottom_toTopOf="@+id/primaryBarLayout"
          app:layout_constraintEnd_toEndOf="parent"
          app:layout_constraintStart_toStartOf="parent">
-@@ -304,15 +305,15 @@
+@@ -304,17 +305,19 @@
          android:background="#33000000"
          android:layout_width="0dp"
          android:layout_height="wrap_content"
@@ -120,8 +140,12 @@ index 1cf31ef..31ab719 100644
 +            android:layout_height="64dp"
              android:background="@null"
              android:contentDescription="@string/shutter_button_description"
++            android:padding="0dp"
++            android:scaleType="fitCenter"
              android:soundEffectsEnabled="false"
-@@ -324,8 +325,8 @@
+             android:src="@drawable/avd_photo_capture"
+             app:layout_constraintBottom_toBottomOf="parent"
+@@ -324,8 +327,8 @@
  
          <androidx.cardview.widget.CardView
              android:id="@+id/galleryButtonCardView"
@@ -132,7 +156,7 @@ index 1cf31ef..31ab719 100644
              android:layout_gravity="center"
              android:layout_marginStart="32dp"
              android:backgroundTint="?colorSecondaryContainer"
-@@ -362,8 +363,8 @@
+@@ -362,8 +365,8 @@
  
          <ImageButton
              android:id="@+id/flipCameraButton"
@@ -143,6 +167,21 @@ index 1cf31ef..31ab719 100644
              android:layout_marginEnd="32dp"
              android:background="@null"
              android:contentDescription="@string/flip_camera_button_description"
+diff --git a/app/src/main/res/layout/camera_mode_button.xml b/app/src/main/res/layout/camera_mode_button.xml
+index ce5f072..9567178 100644
+--- a/app/src/main/res/layout/camera_mode_button.xml
++++ b/app/src/main/res/layout/camera_mode_button.xml
+@@ -9,6 +9,10 @@
+     android:layout_height="wrap_content"
+     android:backgroundTint="@android:color/transparent"
+     android:padding="0dp"
++    android:shadowColor="#99000000"
++    android:shadowDx="0"
++    android:shadowDy="1.5"
++    android:shadowRadius="5"
+     android:textAllCaps="true"
+     android:textColor="@color/camera_mode_selector_text"
+     android:textStyle="bold"
 diff --git a/app/src/main/res/layout/camera_mode_selector_layout.xml b/app/src/main/res/layout/camera_mode_selector_layout.xml
 index 03f1e30..cbbaa93 100644
 --- a/app/src/main/res/layout/camera_mode_selector_layout.xml

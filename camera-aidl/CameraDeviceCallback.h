@@ -11,6 +11,7 @@
 #include <android/hardware/camera/device/3.5/ICameraDeviceCallback.h>
 #include <fmq/AidlMessageQueue.h>
 #include <fmq/MessageQueue.h>
+#include <atomic>
 #include <mutex>
 #include <cstring>
 #include <system/camera_metadata.h>
@@ -35,6 +36,7 @@ struct MetadataQueues {
     std::mutex requestMutex, resultMutex;
     PixelModes pixelModes;
     OisModes oisModes;
+    std::atomic<uint8_t> lastAeState{0};
 };
 std::shared_ptr<MetadataQueues> getMetadataQueues(
         const ::android::sp<hd::V3_5::ICameraDeviceCallback>& callback);

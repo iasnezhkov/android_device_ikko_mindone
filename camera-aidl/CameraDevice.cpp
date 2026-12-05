@@ -34,9 +34,9 @@ class CameraDevice : public ad::BnCameraDevice {
   public:
     CameraDevice(const ::android::sp<hd::V3_2::ICameraDevice>& backend, const std::string& name,
                  const std::shared_ptr<NameMap>& names, const std::shared_ptr<SensorOwner>& sensor,
-                 const MaximumResolution& maximumResolution, bool ois)
+                 const MaximumResolution& maximumResolution, bool ois, uint32_t zslModeTag)
         : mBackend(backend), mName(name), mNames(names), mSensor(sensor),
-          mMaximumResolution(maximumResolution), mOis(ois) {}
+          mMaximumResolution(maximumResolution), mOis(ois), mZslModeTag(zslModeTag) {}
     ScopedAStatus getCameraCharacteristics(ad::CameraMetadata* metadata) override {
         hc::Status value = hc::Status::INTERNAL_ERROR;
         auto result = mBackend->getCameraCharacteristics([&](auto code, const auto& bytes) {
@@ -194,7 +194,7 @@ class CameraDevice : public ad::BnCameraDevice {
             value = code;
             if (code == hc::Status::OK && backend) {
                 *session = createCameraDeviceSession(backend, adapter, std::move(hold),
-                                                     std::move(reopen));
+                                                     std::move(reopen), mZslModeTag);
             }
             if (code == hc::Status::OK && !*session) value = hc::Status::INTERNAL_ERROR;
         });
@@ -225,13 +225,14 @@ class CameraDevice : public ad::BnCameraDevice {
     const std::shared_ptr<SensorOwner> mSensor;
     const MaximumResolution mMaximumResolution;
     const bool mOis;
+    const uint32_t mZslModeTag;
 };
 ScopedAStatus createCameraDevice(const ::android::sp<hd::V3_2::ICameraDevice>& backend,
         const std::string& name, const std::shared_ptr<NameMap>& names,
         const std::shared_ptr<SensorOwner>& sensor, const MaximumResolution& maximumResolution,
-        bool ois, std::shared_ptr<ad::ICameraDevice>* device) {
+        bool ois, uint32_t zslModeTag, std::shared_ptr<ad::ICameraDevice>* device) {
     *device = ndk::SharedRefBase::make<CameraDevice>(backend, name, names, sensor,
-                                                     maximumResolution, ois);
+                                                     maximumResolution, ois, zslModeTag);
     return ScopedAStatus::ok();
 }
 }
