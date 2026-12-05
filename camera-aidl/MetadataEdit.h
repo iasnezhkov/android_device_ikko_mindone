@@ -12,6 +12,11 @@
 #include <memory>
 #include <vector>
 
+extern "C" {
+ANDROID_API metadata_vendor_id_t get_camera_metadata_vendor_id(const camera_metadata_t* meta);
+ANDROID_API void set_camera_metadata_vendor_id(camera_metadata_t* meta, metadata_vendor_id_t id);
+}
+
 namespace mindone::camera {
 
 using Metadata = std::unique_ptr<camera_metadata_t, decltype(&free_camera_metadata)>;

@@ -6,32 +6,22 @@
 #define LOG_TAG "mindone.camera.aidl"
 
 #include "HighFps.h"
+#include "MetadataEdit.h"
 
 #include <android-base/properties.h>
 #include <log/log.h>
-#include <system/camera_metadata.h>
 #include <system/graphics.h>
-
-#include <cstring>
-#include <memory>
 
 namespace mindone::camera {
 namespace {
 
 namespace ad = ::aidl::android::hardware::camera::device;
-using Metadata = std::unique_ptr<camera_metadata_t, decltype(&free_camera_metadata)>;
 
 constexpr char kSwitch[] = "persist.vendor.camera.hfps60";
 constexpr int64_t kMaxWidth = 2048;
 constexpr int64_t kMaxHeight = 1152;
 constexpr uint32_t kHfpsModeTag = 0x80080002;
 constexpr int32_t kHfpsMode60 = 1;
-
-std::vector<uint64_t> aligned(const std::vector<uint8_t>& bytes) {
-    std::vector<uint64_t> words((bytes.size() + 7) / 8);
-    std::memcpy(words.data(), bytes.data(), bytes.size());
-    return words;
-}
 
 }
 
@@ -63,37 +53,21 @@ bool highFpsStreams(const ad::StreamConfiguration& config) {
 }
 
 bool highFpsRequested(const std::vector<uint8_t>& sessionParams) {
-    if (sessionParams.empty()) return false;
-    auto words = aligned(sessionParams);
-    const auto* metadata = reinterpret_cast<const camera_metadata_t*>(words.data());
-    camera_metadata_ro_entry_t entry;
-    if (find_camera_metadata_ro_entry(metadata, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry) != 0 ||
-        entry.count != 2) {
-        return false;
-    }
-    return entry.data.i32[1] > kNormalMaxFps;
+    const auto fps = peek<int32_t>(sessionParams, ANDROID_CONTROL_AE_TARGET_FPS_RANGE);
+    return fps.size() == 2 && fps[1] > kNormalMaxFps;
 }
 
 bool requestHighFps(std::vector<uint8_t>* sessionParams) {
-    auto words = aligned(*sessionParams);
-    const auto* source = reinterpret_cast<const camera_metadata_t*>(words.data());
-    camera_metadata_ro_entry_t entry;
-    if (find_camera_metadata_ro_entry(source, kHfpsModeTag, &entry) == 0) {
+    if (!sessionParams->empty() && !peek<int32_t>(*sessionParams, kHfpsModeTag).empty()) {
         ALOGI("hfpsMode is set by the client, kept");
         return false;
     }
-    Metadata metadata(allocate_camera_metadata(get_camera_metadata_entry_count(source) + 1,
-                                               get_camera_metadata_data_count(source) + 8),
-                      free_camera_metadata);
-    if (!metadata || append_camera_metadata(metadata.get(), source) != 0 ||
-        !store(metadata.get(), kHfpsModeTag, &kHfpsMode60, 1)) {
+    if (!editMetadata(sessionParams, 1, 8, [&](camera_metadata_t* edit) {
+            return store(edit, kHfpsModeTag, &kHfpsMode60, 1);
+        })) {
         ALOGE("Cannot add hfpsMode to the session parameters, the session stays at 30 fps");
         return false;
     }
-    Metadata compact(clone_camera_metadata(metadata.get()), free_camera_metadata);
-    if (!compact) return false;
-    const auto* raw = reinterpret_cast<const uint8_t*>(compact.get());
-    sessionParams->assign(raw, raw + get_camera_metadata_size(compact.get()));
     ALOGI("Session asks for more than %d fps on outputs within %lldx%lld: hfpsMode=%d",
           kNormalMaxFps, static_cast<long long>(kMaxWidth), static_cast<long long>(kMaxHeight),
           kHfpsMode60);
