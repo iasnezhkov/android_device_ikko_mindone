@@ -3,8 +3,14 @@
 
 package org.mindone.keyhandler;
 
+import android.Manifest;
 import android.content.Context;
 import android.content.Intent;
+import android.hardware.camera2.CameraManager;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.os.UserHandle;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.InputDevice;
@@ -15,6 +21,9 @@ import com.android.internal.os.DeviceKeyHandler;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
 
 public class CameraFlipKeyHandler implements DeviceKeyHandler {
     private static final String TAG = "MindOneCameraFlip";
@@ -24,23 +33,76 @@ public class CameraFlipKeyHandler implements DeviceKeyHandler {
     private static final String HALL_POSITION_PATH =
             "/sys/devices/platform/soc/10010000.kp/hall_position";
 
+    private static final String ACTION_SCREEN_CAMERA_GESTURE =
+            "lineageos.intent.action.SCREEN_CAMERA_GESTURE";
+
+    private static final long CAMERA_LAUNCH_WAKELOCK_MS = 3000L;
+
     private final Context mContext;
+    private final CameraManager mCameraManager;
+    private final PowerManager.WakeLock mCameraWakeLock;
+    private final Set<String> mCameraInUse = Collections.synchronizedSet(new HashSet<>());
+    private volatile boolean mCameraLaunchConsumed;
+
+    private final CameraManager.AvailabilityCallback mCameraAvailabilityCallback =
+            new CameraManager.AvailabilityCallback() {
+                @Override
+                public void onCameraAvailable(String cameraId) {
+                    mCameraInUse.remove(cameraId);
+                }
+
+                @Override
+                public void onCameraUnavailable(String cameraId) {
+                    if (mCameraManager == null) {
+                        return;
+                    }
+                    try {
+                        mCameraManager.getCameraCharacteristics(cameraId);
+                    } catch (Exception e) {
+                        return;
+                    }
+                    mCameraInUse.add(cameraId);
+                }
+            };
 
     public CameraFlipKeyHandler(Context context) {
         mContext = context;
+        PowerManager powerManager = context.getSystemService(PowerManager.class);
+        if (powerManager != null) {
+            mCameraWakeLock = powerManager.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK, "MindOneKeyHandler:CameraLaunch");
+            mCameraWakeLock.setReferenceCounted(false);
+        } else {
+            mCameraWakeLock = null;
+        }
+        mCameraManager = context.getSystemService(CameraManager.class);
+        if (mCameraManager != null) {
+            try {
+                mCameraManager.registerAvailabilityCallback(
+                        mCameraAvailabilityCallback, new Handler(Looper.getMainLooper()));
+            } catch (Exception e) {
+                Log.w(TAG, "failed to register camera availability callback", e);
+            }
+        }
         tryInitializeFromKernelBootState();
     }
 
     @Override
     public KeyEvent handleKeyEvent(KeyEvent event) {
         final int keyCode = event.getKeyCode();
-        if (keyCode != KeyEvent.KEYCODE_F2 && keyCode != KeyEvent.KEYCODE_F3) {
+        if (keyCode != KeyEvent.KEYCODE_F2
+                && keyCode != KeyEvent.KEYCODE_F3
+                && keyCode != KeyEvent.KEYCODE_CAMERA) {
             return event;
         }
 
         final InputDevice device = event.getDevice();
         if (device == null || !CameraFlipContract.INPUT_DEVICE_NAME.equals(device.getName())) {
             return event;
+        }
+
+        if (keyCode == KeyEvent.KEYCODE_CAMERA) {
+            return handleCameraKey(event);
         }
 
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
@@ -51,6 +113,40 @@ public class CameraFlipKeyHandler implements DeviceKeyHandler {
         }
 
         return null;
+    }
+
+    private KeyEvent handleCameraKey(KeyEvent event) {
+        final int action = event.getAction();
+        if (action == KeyEvent.ACTION_DOWN) {
+            if (event.getRepeatCount() == 0) {
+                if (!mCameraInUse.isEmpty()) {
+                    mCameraLaunchConsumed = false;
+                    return event;
+                }
+                mCameraLaunchConsumed = true;
+                launchCamera();
+                return null;
+            }
+            return mCameraLaunchConsumed ? null : event;
+        }
+        if (action == KeyEvent.ACTION_UP) {
+            if (mCameraLaunchConsumed) {
+                mCameraLaunchConsumed = false;
+                return null;
+            }
+            return event;
+        }
+        return mCameraLaunchConsumed ? null : event;
+    }
+
+    private void launchCamera() {
+        if (mCameraWakeLock != null) {
+            mCameraWakeLock.acquire(CAMERA_LAUNCH_WAKELOCK_MS);
+        }
+        Intent intent = new Intent(ACTION_SCREEN_CAMERA_GESTURE);
+        mContext.sendBroadcastAsUser(
+                intent, UserHandle.CURRENT, Manifest.permission.STATUS_BAR_SERVICE);
+        Log.i(TAG, "camera button launch broadcast sent");
     }
 
     private static int otherPosition(int position) {
