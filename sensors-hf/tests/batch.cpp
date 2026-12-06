@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 The LineageOS Project
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -12,6 +13,11 @@
 
 constexpr int32_t EX_ILLEGAL_ARGUMENT = -3;
 constexpr int32_t EX_SERVICE_SPECIFIC = -8;
+
+namespace mindone::hf {
+constexpr int32_t SENSOR_TYPE_MAGNETIC_FIELD = 2;
+constexpr int32_t SENSOR_TYPE_MAGNETIC_FIELD_UNCALIBRATED = 14;
+}
 
 namespace ndk {
 struct ScopedAStatus {
@@ -50,6 +56,8 @@ struct Sensors {
     std::mutex mutex_;
     std::unordered_map<int32_t, uint32_t> gainByHandle_;
     std::unordered_map<int32_t, SensorState> state_;
+    std::atomic<bool> magActive_{false};
+    std::atomic<bool> uncalMagActive_{false};
     Backend hf_;
     void ensureEnumerated() {}
     ::ndk::ScopedAStatus activate(int32_t in_sensorHandle, bool in_enabled);

@@ -172,6 +172,7 @@ public class CameraFlipKeyHandler implements DeviceKeyHandler {
                     "org.mindone.keyhandler:CAMERA_LAUNCH");
         }
         Intent intent = new Intent(ACTION_SCREEN_CAMERA_GESTURE);
+        intent.addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
         mContext.sendBroadcastAsUser(
                 intent, UserHandle.CURRENT, Manifest.permission.STATUS_BAR_SERVICE);
         Log.i(TAG, "camera button launch broadcast sent");

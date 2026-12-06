@@ -4,6 +4,16 @@
     SPDX-License-Identifier: Apache-2.0
 -->
 <displayConfiguration>
+    <screenBrightnessMap interpolation="linear">
+        <point>
+            <value>0.0</value>
+            <nits>2.0</nits>
+        </point>
+        <point>
+            <value>1.0</value>
+            <nits>500.0</nits>
+        </point>
+    </screenBrightnessMap>
     <refreshRate>
         <defaultRefreshRate>96</defaultRefreshRate>
         <defaultPeakRefreshRate>96</defaultPeakRefreshRate>

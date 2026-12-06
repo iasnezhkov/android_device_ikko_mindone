@@ -6,6 +6,7 @@
 <resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
     <integer name="config_defaultPeakRefreshRate">96</integer>
     <integer name="config_defaultRefreshRate">0</integer>
+    <integer name="config_screenBrightnessSettingMinimum">8</integer>
 
     <bool name="config_automatic_brightness_available">true</bool>
     <integer-array name="config_autoBrightnessLevels">
@@ -32,11 +33,11 @@
         <item>18432</item>
     </integer-array>
     <integer-array name="config_autoBrightnessLcdBacklightValues">
-        <item>2</item>
-        <item>3</item>
-        <item>4</item>
-        <item>6</item>
         <item>8</item>
+        <item>10</item>
+        <item>13</item>
+        <item>17</item>
+        <item>22</item>
         <item>28</item>
         <item>38</item>
         <item>48</item>

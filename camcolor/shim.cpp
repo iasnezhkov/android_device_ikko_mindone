@@ -301,15 +301,23 @@ void load_file_locked(const char* path) {
 
 bool override_config_allowed_locked() {
     static bool checked = false;
-    static bool allowed = false;
+    static bool debuggable = false;
     if (!checked) {
         const prop_info* info = __system_property_find("ro.debuggable");
         if (info != nullptr) {
-            __system_property_read_callback(info, read_flag, &allowed);
+            __system_property_read_callback(info, read_flag, &debuggable);
         }
         checked = true;
     }
-    return allowed;
+    if (!debuggable) {
+        return false;
+    }
+    bool enabled = false;
+    const prop_info* ovr = __system_property_find("persist.vendor.camera.color.override");
+    if (ovr != nullptr) {
+        __system_property_read_callback(ovr, read_flag, &enabled);
+    }
+    return enabled;
 }
 
 void reload_locked() {
@@ -703,10 +711,12 @@ CAMCOLOR_EXPORT unsigned int GetCameraDefaultPara(
                                                camcolor::kAePlineSize, config.ae_street, &stats);
                 __android_log_print(
                         ANDROID_LOG_INFO, kTag,
-                        "ae pline patch sensor %#x: custom1=%d street=%d eids=%u rows=%u/%u "
-                        "err=%.4f aborted=%d",
-                        sensor_id, stats.custom1_pline ? 1 : 0, config.ae_street,
-                        stats.eids_patched, stats.rows_changed[0], stats.rows_changed[1],
+                        "ae pline patch sensor %#x: custom1=%d eis=%d street=%d eids=%u "
+                        "rows=%u/%u vid_eids=%u vid_rows=%u/%u err=%.4f aborted=%d",
+                        sensor_id, stats.custom1_pline ? 1 : 0, stats.eis_pline ? 1 : 0,
+                        config.ae_street, stats.eids_patched, stats.rows_changed[0],
+                        stats.rows_changed[1], stats.video_eids_patched,
+                        stats.video_rows_changed[0], stats.video_rows_changed[1],
                         stats.max_rel_err, stats.aborted ? 1 : 0);
             }
         }

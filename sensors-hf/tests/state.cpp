@@ -28,6 +28,11 @@ static_assert(offsetof(mindone_hf_state_transition, reserved) == 28);
 constexpr int32_t EX_ILLEGAL_ARGUMENT = -3;
 constexpr int32_t EX_SERVICE_SPECIFIC = -8;
 
+namespace mindone::hf {
+constexpr int32_t SENSOR_TYPE_MAGNETIC_FIELD = 2;
+constexpr int32_t SENSOR_TYPE_MAGNETIC_FIELD_UNCALIBRATED = 14;
+}
+
 namespace ndk {
 struct ScopedAStatus {
     int32_t exception;
@@ -83,6 +88,8 @@ struct Sensors {
     std::unordered_map<int32_t, uint32_t> gainByHandle_{{1, 1000}, {5, 100}};
     std::unordered_map<int32_t, SensorState> state_;
     std::vector<SensorInfo> sensorList_{{1, 0}, {5, 4}};
+    std::atomic<bool> magActive_{false};
+    std::atomic<bool> uncalMagActive_{false};
     Backend hf_;
     void ensureEnumerated() {}
     ndk::ScopedAStatus activate(int32_t, bool);

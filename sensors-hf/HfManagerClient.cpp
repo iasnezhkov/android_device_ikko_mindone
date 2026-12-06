@@ -220,6 +220,22 @@ bool HfManagerClient::configCalibration(uint8_t sensorType, const void* data, ui
     return true;
 }
 
+bool HfManagerClient::setRawData(uint8_t sensorType, bool enable) {
+    hf_manager_cmd cmd{};
+    cmd.sensor_type = sensorType;
+    cmd.action = HF_MANAGER_SENSOR_RAWDATA;
+    cmd.down_sample = 0;
+    cmd.length = 1;
+    cmd.data[0] = enable ? 1 : 0;
+    ssize_t n = ::write(fd_, &cmd, sizeof(cmd));
+    if (n < 0) {
+        ALOGE("hf_manager write(RAWDATA type=%u en=%d) failed: %s", sensorType, enable,
+              strerror(errno));
+        return false;
+    }
+    return true;
+}
+
 namespace {
 bool requestCaliData(int fd, unsigned int ioctlCmd, uint8_t sensorType, bool enable,
                       const char* what) {

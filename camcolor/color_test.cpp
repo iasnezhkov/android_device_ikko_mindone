@@ -432,8 +432,24 @@ void test_shipped_config() {
     CHECK(config.ccm.saturation > 1.0 && config.ccm.saturation <= 1.25);
     CHECK(config.ccm.has_iso_desat);
     CHECK(config.ggm.mask == 0x20 && !camcolor::ggm_is_identity(config.ggm));
-    CHECK(config.ggm.contrast == 0.0 && config.ggm.curve_points == 14);
+    CHECK(config.ggm.contrast == 0.0 && config.ggm.curve_points == 12);
     CHECK(config.ggm.gamma[0] == 1.0 && config.ggm.gamma[1] == 1.0 && config.ggm.gamma[2] == 1.0);
+    CHECK(config.ggm.curve_x[0] == 0.0 && config.ggm.curve_y[0] == 0.0);
+    CHECK(config.ggm.curve_x[1] == 0.04 && config.ggm.curve_y[1] == 0.04);
+    CHECK(config.ggm.curve_x[11] == 1.0 && config.ggm.curve_y[11] == 1.0);
+    double slopes[11];
+    for (size_t i = 1; i < config.ggm.curve_points; ++i) {
+        const double dx = config.ggm.curve_x[i] - config.ggm.curve_x[i - 1];
+        const double dy = config.ggm.curve_y[i] - config.ggm.curve_y[i - 1];
+        slopes[i - 1] = dy / dx;
+        CHECK(slopes[i - 1] >= 0.75 && slopes[i - 1] <= 1.25);
+        if (i >= 2) {
+            CHECK(fabs(slopes[i - 1] - slopes[i - 2]) <= 0.21);
+        }
+        if (i >= 4) {
+            CHECK(slopes[i - 1] < slopes[i - 2]);
+        }
+    }
     for (size_t i = 0; i < config.ccm.cct_count; ++i) {
         for (int row = 0; row < 3; ++row) {
             const double* m = config.ccm.cct_matrix[i];
@@ -459,7 +475,7 @@ void test_shipped_config() {
         const uint32_t g = (lut[i] >> 10) & 0x3ffu;
         const uint32_t b = (lut[i] >> 20) & 0x3ffu;
         CHECK(r == g && g == b);
-        CHECK(g >= prev);
+        CHECK(i == 0 || g > prev);
         prev = g;
         if (in == 1023u) {
             ++sat_before;
@@ -467,16 +483,14 @@ void test_shipped_config() {
         if (g == 1023u) {
             ++sat_after;
         }
-        if (in <= 613u) {
+        if (in <= 40u) {
             CHECK(lut[i] == before[i]);
-        } else {
-            const double x = static_cast<double>(in) / 1023.0;
-            const double u = (x - 0.6) / 0.4;
-            const double exact = (x + 0.16 * u * u * (1.0 - u)) * 1023.0;
-            CHECK(fabs(static_cast<double>(g) - exact) <= 1.0);
+        } else if (in < 1023u) {
+            CHECK(g >= in);
         }
     }
     CHECK((lut[0] & 0x3ffu) == 0u);
+    CHECK(((lut[96] >> 10) & 0x3ffu) == 552u);
     CHECK((lut[camcolor::kGgmWords - 1] & 0x3ffu) == 1023u);
     CHECK(sat_after <= sat_before);
 }
@@ -640,19 +654,21 @@ void test_nvram_patch_ae_pline() {
 
     const size_t base = 0x10e0;
     const size_t stride = 0x1928;
-    const int32_t eids[5] = {0, 1, 2, 5, 32};
-    for (size_t s = 0; s < 5; ++s) {
+    const int32_t eids[7] = {0, 1, 2, 5, 32, 35, 36};
+    for (size_t s = 0; s < 7; ++s) {
         const size_t slot = base + s * stride;
         const int32_t eid = eids[s];
         put_i32(slot + 0, eid);
-        if (eid == 5) {
+        if (eid == 5 || eid == 35 || eid == 36) {
             put_u32(slot + 4, 132u);
             put_i32(slot + 8, -20);
             put_i32(slot + 12, 117);
             put_i32(slot + 16, -15);
             put_row(slot + 0x20, 68u, 1024u, 1024u, 7u);
             put_row(slot + 0xca0 + 100 * 16, 40001u, 1024u, 1024u, 9u);
-            put_u32(slot + stride - 8, 0x55667788u);
+            const uint32_t sentinel =
+                    eid == 5 ? 0x55667788u : (eid == 35 ? 0x66778899u : 0x778899aau);
+            put_u32(slot + stride - 8, sentinel);
         } else {
             put_u32(slot + 4, 162u);
             put_i32(slot + 8, -20);
@@ -673,8 +689,10 @@ void test_nvram_patch_ae_pline() {
                     t60 = 33299u;
                 } else if (i < 130) {
                     t60 = 41663u;
-                } else {
+                } else if (i < 150) {
                     t60 = 66667u;
+                } else {
+                    t60 = 99997u;
                 }
                 double gain60 = ev / static_cast<double>(t60);
                 uint32_t afe60 = static_cast<uint32_t>(lround(gain60 * 1024.0));
@@ -686,6 +704,9 @@ void test_nvram_patch_ae_pline() {
                     isp60 = static_cast<uint32_t>(lround(gain60 / 16.0 * 1024.0));
                     if (isp60 < 1024u) {
                         isp60 = 1024u;
+                    }
+                    if (isp60 > 4096u) {
+                        isp60 = 4096u;
                     }
                     afe60 = 16384u;
                 }
@@ -702,8 +723,10 @@ void test_nvram_patch_ae_pline() {
                     t50 = 29996u;
                 } else if (i < 129) {
                     t50 = 40006u;
-                } else {
+                } else if (i < 150) {
                     t50 = 69997u;
+                } else {
+                    t50 = 99997u;
                 }
                 double gain50 = ev / static_cast<double>(t50);
                 uint32_t afe50 = static_cast<uint32_t>(lround(gain50 * 1024.0));
@@ -715,6 +738,9 @@ void test_nvram_patch_ae_pline() {
                     isp50 = static_cast<uint32_t>(lround(gain50 / 16.0 * 1024.0));
                     if (isp50 < 1024u) {
                         isp50 = 1024u;
+                    }
+                    if (isp50 > 4096u) {
+                        isp50 = 4096u;
                     }
                     afe50 = 16384u;
                 }
@@ -739,20 +765,40 @@ void test_nvram_patch_ae_pline() {
         put_i32(48 + c * 4, 0);
     }
 
-    camcolor::nvram_patch_ae_pline(buf, camcolor::kAePlineSize, 0, &stats);
-    CHECK(!stats.aborted && stats.custom1_pline && stats.eids_patched == 0);
+    const size_t slot2 = base + 2 * stride;
     const size_t slot5 = base + 3 * stride;
+    const size_t slot35 = base + 5 * stride;
+    const size_t slot36 = base + 6 * stride;
+
+    camcolor::nvram_patch_ae_pline(buf, camcolor::kAePlineSize, 0, &stats);
+    CHECK(!stats.aborted && stats.custom1_pline && stats.eis_pline && stats.eids_patched == 0);
+    CHECK(stats.video_eids_patched == 3 && stats.video_rows_changed[0] > 0 &&
+          stats.video_rows_changed[1] > 0);
     CHECK(get_i32(slot5 + 0) == 5 && get_u32(slot5 + 4) == 162u);
     CHECK(get_u32(slot5 + stride - 8) == 0x55667788u);
+    CHECK(get_i32(slot35 + 0) == 35 && get_u32(slot35 + 4) == 162u &&
+          get_i32(slot35 + 12) == 103 && get_i32(slot35 + 16) == -57);
+    CHECK(get_u32(slot35 + stride - 8) == 0x66778899u);
+    CHECK(get_i32(slot36 + 0) == 36 && get_u32(slot36 + 4) == 162u &&
+          get_i32(slot36 + 12) == 103 && get_i32(slot36 + 16) == -57);
+    CHECK(get_u32(slot36 + stride - 8) == 0x778899aau);
+    CHECK(memcmp(buf + base + 0 * stride, stock_copy + base + 0 * stride, stride) == 0);
+    CHECK(memcmp(buf + base + 1 * stride, stock_copy + base + 1 * stride, stride) == 0);
+    CHECK(memcmp(buf + base + 4 * stride, stock_copy + base + 4 * stride, stride) == 0);
 
     memcpy(buf, stock_copy, camcolor::kAePlineSize);
     camcolor::nvram_patch_ae_pline(buf, camcolor::kAePlineSize, 1, &stats);
-    CHECK(!stats.aborted && stats.custom1_pline && stats.eids_patched == 4);
+    CHECK(!stats.aborted && stats.custom1_pline && stats.eis_pline && stats.eids_patched == 4);
+    CHECK(stats.video_eids_patched == 3 && stats.video_rows_changed[0] > 0 &&
+          stats.video_rows_changed[1] > 0);
     CHECK(stats.video_conflicts == 0 && stats.mono_violations == 0 && stats.longer_shutter == 0);
     CHECK(stats.max_rel_err <= 0.008);
     CHECK(stats.rows_changed[0] > 0 && stats.rows_changed[1] > 0);
     CHECK(get_u32(slot5 + stride - 8) == 0x55667788u);
-    CHECK(memcmp(buf + base + 2 * stride, stock_copy + base + 2 * stride, stride) == 0);
+    CHECK(get_u32(slot35 + stride - 8) == 0x66778899u);
+    CHECK(get_u32(slot36 + stride - 8) == 0x778899aau);
+    CHECK(memcmp(buf + slot35 + 0x20, buf + slot2 + 0x20, 0x1900) == 0);
+    CHECK(memcmp(buf + slot36 + 0x20, buf + slot2 + 0x20, 0x1900) == 0);
     CHECK(memcmp(buf, stock_copy, 0x10e0) == 0);
     for (uint32_t i = 0; i < 162; ++i) {
         const uint32_t t60 = get_u32(slot5 + 0x20 + i * 16);
@@ -764,15 +810,92 @@ void test_nvram_patch_ae_pline() {
             CHECK(afe60 <= 15360u && isp60 == 1024u);
         }
     }
+    const size_t vslots[3] = {slot2, slot35, slot36};
+    for (const size_t vslot : vslots) {
+        uint32_t max_afe60_30 = 0;
+        uint32_t max_isp60_30 = 0;
+        uint32_t max_afe60_24 = 0;
+        uint32_t max_isp60_24 = 0;
+        uint32_t max_afe50_30 = 0;
+        uint32_t max_isp50_30 = 0;
+        uint32_t max_afe50_24 = 0;
+        uint32_t max_isp50_24 = 0;
+        bool saw_tail60 = false;
+        bool saw_tail50 = false;
+        for (uint32_t i = 0; i < 162; ++i) {
+            const uint32_t st60 = get_u32(slot2 + 0x20 + i * 16);
+            const uint32_t st50 = get_u32(slot2 + 0xca0 + i * 16);
+            const uint32_t t60 = get_u32(vslot + 0x20 + i * 16);
+            const uint32_t afe60 = get_u32(vslot + 0x20 + i * 16 + 4);
+            const uint32_t isp60 = get_u32(vslot + 0x20 + i * 16 + 8);
+            const uint32_t t50 = get_u32(vslot + 0xca0 + i * 16);
+            const uint32_t afe50 = get_u32(vslot + 0xca0 + i * 16 + 4);
+            const uint32_t isp50 = get_u32(vslot + 0xca0 + i * 16 + 8);
+            if (st60 < 33299u) {
+                CHECK(memcmp(buf + vslot + 0x20 + i * 16, stock_copy + slot2 + 0x20 + i * 16, 16) ==
+                      0);
+            }
+            if (st50 < 29996u) {
+                CHECK(memcmp(buf + vslot + 0xca0 + i * 16, stock_copy + slot2 + 0xca0 + i * 16,
+                             16) == 0);
+            }
+            if (10000000u / t60 >= 285u &&
+                static_cast<uint64_t>(afe60) * isp60 >
+                        static_cast<uint64_t>(max_afe60_30) * max_isp60_30) {
+                max_afe60_30 = afe60;
+                max_isp60_30 = isp60;
+            }
+            if (10000000u / t60 >= 228u &&
+                static_cast<uint64_t>(afe60) * isp60 >
+                        static_cast<uint64_t>(max_afe60_24) * max_isp60_24) {
+                max_afe60_24 = afe60;
+                max_isp60_24 = isp60;
+            }
+            if (10000000u / t50 >= 285u &&
+                static_cast<uint64_t>(afe50) * isp50 >
+                        static_cast<uint64_t>(max_afe50_30) * max_isp50_30) {
+                max_afe50_30 = afe50;
+                max_isp50_30 = isp50;
+            }
+            if (10000000u / t50 >= 228u &&
+                static_cast<uint64_t>(afe50) * isp50 >
+                        static_cast<uint64_t>(max_afe50_24) * max_isp50_24) {
+                max_afe50_24 = afe50;
+                max_isp50_24 = isp50;
+            }
+            if (t60 == 99997u && afe60 == 16384u) {
+                saw_tail60 = true;
+            }
+            if (t50 == 99997u && afe50 == 16384u) {
+                saw_tail50 = true;
+            }
+        }
+        CHECK(max_afe60_30 == 16384u && max_isp60_30 >= 3500u);
+        CHECK(max_afe60_24 == 16384u && max_isp60_24 >= 3500u);
+        CHECK(max_afe50_30 == 16384u && max_isp50_30 >= 3500u);
+        CHECK(max_afe50_24 == 16384u && max_isp50_24 >= 3500u);
+        CHECK(saw_tail60 && saw_tail50);
+    }
 
     uint8_t* patched_copy = static_cast<uint8_t*>(malloc(camcolor::kAePlineSize));
     CHECK(patched_copy != nullptr);
     memcpy(patched_copy, buf, camcolor::kAePlineSize);
     camcolor::nvram_patch_ae_pline(buf, camcolor::kAePlineSize, 1, &stats);
-    CHECK(!stats.aborted && !stats.custom1_pline && stats.rows_changed[0] == 0 &&
-          stats.rows_changed[1] == 0);
+    CHECK(!stats.aborted && !stats.custom1_pline && !stats.eis_pline &&
+          stats.rows_changed[0] == 0 && stats.rows_changed[1] == 0 &&
+          stats.video_rows_changed[0] == 0 && stats.video_rows_changed[1] == 0);
     CHECK(memcmp(buf, patched_copy, camcolor::kAePlineSize) == 0);
 
+    memcpy(buf, stock_copy, camcolor::kAePlineSize);
+    put_u32(slot36 + 4, 0u);
+    uint8_t* missing_copy = static_cast<uint8_t*>(malloc(camcolor::kAePlineSize));
+    CHECK(missing_copy != nullptr);
+    memcpy(missing_copy, buf, camcolor::kAePlineSize);
+    camcolor::nvram_patch_ae_pline(buf, camcolor::kAePlineSize, 1, &stats);
+    CHECK(stats.aborted && stats.eids_missing == 1);
+    CHECK(memcmp(buf, missing_copy, camcolor::kAePlineSize) == 0);
+
+    free(missing_copy);
     free(patched_copy);
     free(stock_copy);
     free(buf);
@@ -880,13 +1003,84 @@ void test_nvram_patch_3a() {
             for (size_t k = 0; k < 10; ++k) {
                 put_i32(base + 0x360 + k * 4, cct_tab[k]);
             }
+            put_i32(base + 0x3d4, 1);
+            put_i32(base + 0x3d8, 20);
+            for (size_t k = 0; k < 8 * 23; ++k) {
+                put_gain(base + 0x3dc + k * 12, 512, 512, 512);
+            }
             put_gain(base + 0x4f0, 518, 512, 502);
+            put_gain(base + 0x3dc + (1 * 23 + 8) * 12, 458, 512, 552);
+            put_gain(base + 0x3dc + (2 * 23 + 8) * 12, 442, 512, 572);
+            put_gain(base + 0x3dc + (3 * 23 + 12) * 12, 542, 512, 452);
+            put_gain(base + 0x3dc + (5 * 23 + 12) * 12, 532, 512, 470);
+            put_gain(base + 0x3dc + (6 * 23 + 12) * 12, 522, 512, 482);
+            put_gain(base + 0x3dc + (7 * 23 + 13) * 12, 543, 512, 522);
+            put_i32(base + 0xc7c, 115);
+            put_i32(base + 0xc80, 155);
+            put_i32(base + 0xc84, 80);
+            put_i32(base + 0xc88, 135);
             for (size_t k = 0; k < 16; ++k) {
                 put_gain(base + 0x1064 + k * 0x78, 1369, 512, 1017);
                 if (k == 0) {
                     put_win(base + 0x1070 + k * 0x78, -68, -341, -782, -882);
                 }
             }
+        }
+    };
+
+    auto apply_legacy_table = [&](size_t base) {
+        auto scale_ch = [](int32_t v, int64_t num, int64_t den) {
+            return static_cast<int32_t>((static_cast<int64_t>(v) * num + den / 2) / den);
+        };
+        auto scale_g = [&](size_t off) {
+            const int32_t r = get_i32(off);
+            const int32_t g = get_i32(off + 4);
+            const int32_t b = get_i32(off + 8);
+            if (g != 512 || (r == 512 && b == 512) || r <= 0 || b <= 0) {
+                return;
+            }
+            put_i32(off, scale_ch(r, 1148, 1212));
+            put_i32(off + 8, scale_ch(b, 1074, 1261));
+        };
+        auto shift_w = [&](size_t off) {
+            int32_t w[4];
+            for (size_t k = 0; k < 4; ++k) {
+                w[k] = get_i32(off + k * 4);
+                if (w[k] >= 4096 || w[k] <= -4096) {
+                    return;
+                }
+            }
+            if ((w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0) || w[0] < w[1] || w[2] < w[3]) {
+                return;
+            }
+            put_win(off, w[0] + 54, w[1] + 54, w[2] + 70, w[3] + 70);
+        };
+        scale_g(base + 0x054);
+        for (size_t k = 0; k < 8; ++k) {
+            scale_g(base + 0x140 + k * 12);
+            scale_g(base + 0x300 + k * 12);
+        }
+        for (size_t k = 0; k < 5; ++k) {
+            scale_g(base + 0x1b4 + k * 12);
+        }
+        for (size_t k = 0; k < 16; ++k) {
+            scale_g(base + 0x1064 + k * 0x78);
+            shift_w(base + 0x1070 + k * 0x78);
+        }
+        for (size_t k = 1; k < 8; ++k) {
+            const int32_t ox = get_i32(base + 0x0c0 + k * 8);
+            const int32_t oy = get_i32(base + 0x0c0 + k * 8 + 4);
+            if (ox != 0 || oy != 0) {
+                put_xy(base + 0x0c0 + k * 8, ox + 39, oy + 79);
+            }
+            const int32_t rx = get_i32(base + 0x100 + k * 8);
+            const int32_t ry = get_i32(base + 0x100 + k * 8 + 4);
+            if (rx != 0 || ry != 0) {
+                put_xy(base + 0x100 + k * 8, rx + 54, ry + 70);
+            }
+        }
+        for (size_t k = 1; k < 16; ++k) {
+            shift_w(base + 0x1f0 + k * 16);
         }
     };
 
@@ -897,42 +1091,59 @@ void test_nvram_patch_3a() {
     CHECK(get_i32(0x17a8e8 + 0x054) == 1369);
 
     fill_donor();
+    put_gain(0x17a8e8 + 4 * 0x3858 + 0x3dc + 100 * 12, 512, 0, 512);
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+    CHECK(stats.aborted && stats.tables_patched == 0);
+    CHECK(get_i32(0x17a8e8 + 0x054) == 1369);
+
+    fill_donor();
     camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
     CHECK(!stats.aborted && stats.tables_patched == 5 && stats.tables_already_patched == 0);
+    const int32_t expected_cct[10] = {2300, 2850, 3750, 5100, 6500, -417, -337, -182, -95, 34};
     for (size_t i = 0; i < 5; ++i) {
         const size_t base = 0x17a8e8 + i * 0x3858;
-        CHECK(get_i32(base + 0x054) == 1297 && get_i32(base + 0x058) == 512 &&
-              get_i32(base + 0x05c) == 866);
+        CHECK(get_i32(base + 0x054) == 1410 && get_i32(base + 0x058) == 512 &&
+              get_i32(base + 0x05c) == 960);
         CHECK(get_i32(base + 0x140) == 512 && get_i32(base + 0x148) == 512);
-        CHECK(get_i32(base + 0x140 + 1 * 12) == 807 &&
-              get_i32(base + 0x140 + 1 * 12 + 8) == 1785);
-        CHECK(get_i32(base + 0x140 + 5 * 12) == 1148 &&
-              get_i32(base + 0x140 + 5 * 12 + 8) == 1074);
-        CHECK(get_i32(base + 0x140 + 6 * 12) == 1297 &&
-              get_i32(base + 0x140 + 6 * 12 + 8) == 866);
+        CHECK(get_i32(base + 0x140 + 1 * 12) == 878 &&
+              get_i32(base + 0x140 + 1 * 12 + 8) == 1979);
+        CHECK(get_i32(base + 0x140 + 5 * 12) == 1248 &&
+              get_i32(base + 0x140 + 5 * 12 + 8) == 1190);
+        CHECK(get_i32(base + 0x140 + 6 * 12) == 1410 &&
+              get_i32(base + 0x140 + 6 * 12 + 8) == 960);
         CHECK(get_i32(base + 0x140 + 7 * 12) == 512 &&
               get_i32(base + 0x140 + 7 * 12 + 8) == 512);
-        CHECK(get_i32(base + 0x1b4) == 1297 && get_i32(base + 0x1bc) == 866);
-        CHECK(get_i32(base + 0x300) == 1212 && get_i32(base + 0x308) == 932);
+        CHECK(get_i32(base + 0x1b4) == 1410 && get_i32(base + 0x1bc) == 960);
+        CHECK(get_i32(base + 0x300) == 1318 && get_i32(base + 0x308) == 1033);
         CHECK(get_i32(base + 0x300 + 7 * 12) == 512 &&
               get_i32(base + 0x300 + 7 * 12 + 8) == 512);
-        CHECK(get_i32(base + 0x0c0 + 6 * 8) == 149 && get_i32(base + 0x0c0 + 6 * 8 + 4) == -538);
-        CHECK(get_i32(base + 0x100 + 6 * 8) == 41 && get_i32(base + 0x100 + 6 * 8 + 4) == -556);
-        CHECK(get_i32(base + 0x100 + 7 * 8) == 24 && get_i32(base + 0x100 + 7 * 8 + 4) == -623);
+        CHECK(get_i32(base + 0x0c0 + 6 * 8) == 142 && get_i32(base + 0x0c0 + 6 * 8 + 4) == -607);
+        CHECK(get_i32(base + 0x100 + 6 * 8) == 21 && get_i32(base + 0x100 + 6 * 8 + 4) == -622);
+        CHECK(get_i32(base + 0x100 + 7 * 8) == 4 && get_i32(base + 0x100 + 7 * 8 + 4) == -689);
         CHECK(get_i32(base + 0x1f0) == 0 && get_i32(base + 0x1f4) == 0 &&
               get_i32(base + 0x1f8) == 0 && get_i32(base + 0x1fc) == 0);
-        CHECK(get_i32(base + 0x200) == -237 && get_i32(base + 0x204) == -583 &&
-              get_i32(base + 0x208) == -485 && get_i32(base + 0x20c) == -589);
-        CHECK(get_i32(base + 0x2e0) == -230 && get_i32(base + 0x2e4) == -430 &&
-              get_i32(base + 0x2e8) == -476 && get_i32(base + 0x2ec) == -620);
+        CHECK(get_i32(base + 0x200) == -257 && get_i32(base + 0x204) == -603 &&
+              get_i32(base + 0x208) == -551 && get_i32(base + 0x20c) == -655);
+        CHECK(get_i32(base + 0x2e0) == -250 && get_i32(base + 0x2e4) == -450 &&
+              get_i32(base + 0x2e8) == -542 && get_i32(base + 0x2ec) == -686);
         CHECK(get_i32(base + 0x2f0) == 5000 && get_i32(base + 0x2f4) == -5000 &&
               get_i32(base + 0x2f8) == 5000 && get_i32(base + 0x2fc) == -5000);
-        CHECK(get_i32(base + 0x4f0) == 518 && get_i32(base + 0x4f8) == 502);
-        CHECK(get_i32(base + 0x1064) == 1297 && get_i32(base + 0x106c) == 866);
-        CHECK(get_i32(base + 0x1070) == -14 && get_i32(base + 0x1074) == -287 &&
-              get_i32(base + 0x1078) == -712 && get_i32(base + 0x107c) == -812);
-        CHECK(get_i32(base + 0x1064 + 15 * 0x78) == 1297 &&
-              get_i32(base + 0x1064 + 15 * 0x78 + 8) == 866);
+        for (size_t k = 0; k < 10; ++k) {
+            CHECK(get_i32(base + 0x360 + k * 4) == expected_cct[k]);
+        }
+        CHECK(get_i32(base + 0x3d4) == 1 && get_i32(base + 0x3d8) == 20);
+        for (size_t k = 0; k < 8 * 23; ++k) {
+            CHECK(get_i32(base + 0x3dc + k * 12) == 512 &&
+                  get_i32(base + 0x3dc + k * 12 + 4) == 512 &&
+                  get_i32(base + 0x3dc + k * 12 + 8) == 512);
+        }
+        CHECK(get_i32(base + 0xc7c) == 115 && get_i32(base + 0xc80) == 155 &&
+              get_i32(base + 0xc84) == 80 && get_i32(base + 0xc88) == 135);
+        CHECK(get_i32(base + 0x1064) == 1410 && get_i32(base + 0x106c) == 960);
+        CHECK(get_i32(base + 0x1070) == -34 && get_i32(base + 0x1074) == -307 &&
+              get_i32(base + 0x1078) == -778 && get_i32(base + 0x107c) == -878);
+        CHECK(get_i32(base + 0x1064 + 15 * 0x78) == 1410 &&
+              get_i32(base + 0x1064 + 15 * 0x78 + 8) == 960);
     }
 
     uint8_t* snap = static_cast<uint8_t*>(malloc(camcolor::k3aNvramSize));
@@ -941,6 +1152,43 @@ void test_nvram_patch_3a() {
     camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
     CHECK(!stats.aborted && stats.tables_patched == 0 && stats.tables_already_patched == 5);
     CHECK(memcmp(buf, snap, camcolor::k3aNvramSize) == 0);
+
+    fill_donor();
+    for (size_t i = 0; i < 5; ++i) {
+        apply_legacy_table(0x17a8e8 + i * 0x3858);
+    }
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+    CHECK(!stats.aborted && stats.tables_patched == 5 && stats.tables_already_patched == 0);
+    for (size_t i = 0; i < 5; ++i) {
+        const size_t base = 0x17a8e8 + i * 0x3858;
+        for (size_t off = 0; off < 0x3858; off += 4) {
+            int32_t expected = 0;
+            memcpy(&expected, snap + base + off, sizeof(expected));
+            const int32_t got = get_i32(base + off);
+            if (off == 0x344) {
+                CHECK(abs(got - expected) <= 1);
+            } else {
+                CHECK(got == expected);
+            }
+        }
+    }
+    uint8_t* mig_snap = static_cast<uint8_t*>(malloc(camcolor::k3aNvramSize));
+    CHECK(mig_snap != nullptr);
+    memcpy(mig_snap, buf, camcolor::k3aNvramSize);
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+    CHECK(!stats.aborted && stats.tables_patched == 0 && stats.tables_already_patched == 5);
+    CHECK(memcmp(buf, mig_snap, camcolor::k3aNvramSize) == 0);
+
+    fill_donor();
+    memcpy(buf + 0x17a8e8, snap + 0x17a8e8, 2 * 0x3858);
+    apply_legacy_table(0x17a8e8 + 2 * 0x3858);
+    apply_legacy_table(0x17a8e8 + 3 * 0x3858);
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+    CHECK(!stats.aborted && stats.tables_patched == 3 && stats.tables_already_patched == 2);
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+    CHECK(!stats.aborted && stats.tables_patched == 0 && stats.tables_already_patched == 5);
+
+    free(mig_snap);
     free(snap);
     free(buf);
 }

@@ -1,0 +1,168 @@
+From e5219c6fe12cb2351d4007eae4a54a69bb71d210 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Sun, 6 Dec 2026 14:22:12 +0900
+Subject: [PATCH] mindone: fix RAW thumbnail EXIF orientation and lockscreen
+ camera flip/rotation
+
+---
+ .../org/lineageos/aperture/CameraActivity.kt  | 91 ++++++++++++++++---
+ 1 file changed, 78 insertions(+), 13 deletions(-)
+
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+index 0384702..9c7e4e4 100644
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -17,6 +17,7 @@ import android.graphics.BitmapFactory
+ import android.graphics.Color
+ import android.graphics.Matrix
+ import android.graphics.Rect
++import android.graphics.RectF
+ import android.graphics.SurfaceTexture
+ import android.graphics.drawable.AnimatedVectorDrawable
+ import android.graphics.drawable.ColorDrawable
+@@ -33,6 +34,7 @@ import android.util.Size
+ import android.view.GestureDetector
+ import android.view.KeyEvent
+ import android.view.MotionEvent
++import android.view.Surface
+ import android.view.TextureView
+ import android.view.View
+ import android.view.ViewGroup
+@@ -76,8 +78,14 @@ import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.asFlow
+ import androidx.lifecycle.lifecycleScope
+ import androidx.lifecycle.repeatOnLifecycle
++import coil3.ImageLoader
++import coil3.decode.BitmapFactoryDecoder
++import coil3.decode.Decoder
++import coil3.decode.ExifOrientationStrategy
+ import coil3.dispose
++import coil3.fetch.SourceFetchResult
+ import coil3.load
++import coil3.request.Options
+ import coil3.request.crossfade
+ import coil3.request.error
+ import coil3.request.fallback
+@@ -229,6 +237,21 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+     private val secureSessionUris = mutableSetOf<Uri>()
+     private val isSecureSession: Boolean
+         get() = this is SecureCameraActivity || keyguardManager.isKeyguardLocked
++    private val rawThumbnailDecoderFactory = BitmapFactoryDecoder.Factory(
++        exifOrientationStrategy = ExifOrientationStrategy.RESPECT_ALL,
++    )
++    private val videoFrameDecoderFactory = VideoFrameDecoder.Factory()
++    private val galleryThumbnailDecoderFactory = object : Decoder.Factory {
++        override fun create(
++            result: SourceFetchResult,
++            options: Options,
++            imageLoader: ImageLoader,
++        ): Decoder? = when (result.mimeType) {
++            "image/x-adobe-dng", "image/dng" ->
++                rawThumbnailDecoderFactory.create(result, options, imageLoader)
++            else -> videoFrameDecoderFactory.create(result, options, imageLoader)
++        }
++    }
+ 
+     // System services
+     private val keyguardManager by lazy { getSystemService(KeyguardManager::class.java) }
+@@ -826,6 +849,23 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         }
+     }
+ 
++    private fun syncCameraFlipFacing() {
++        if (assistantIntent?.useFrontCamera != null
++            || intent.action == ShortcutsUtils.SHORTCUT_ID_SELFIE
++            || intent.action == ShortcutsUtils.SHORTCUT_ID_VIDEO
++        ) {
++            return
++        }
++        MindOneCameraFlip.currentPosition(this)?.let {
++            viewModel.setCameraFacing(it)
++        }
++    }
++
++    override fun onStart() {
++        super.onStart()
++        syncCameraFlipFacing()
++    }
++
+     override fun onNewIntent(intent: Intent) {
+         super.onNewIntent(intent)
+         val switchingCaptureKind =
+@@ -844,6 +884,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                 intentActions[action]?.invoke()
+             }
+         }
++        syncCameraFlipFacing()
+     }
+ 
+     override fun onResume() {
+@@ -1830,20 +1871,44 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+ 
+     private fun applyMaxResViewFinderTransform(viewWidth: Int, viewHeight: Int) {
+         if (viewWidth <= 0 || viewHeight <= 0) return
+-        val bufAspect = MindOneMaxResCapturer.PREVIEW_HEIGHT.toFloat() /
+-            MindOneMaxResCapturer.PREVIEW_WIDTH.toFloat()
+-        val viewAspect = viewWidth.toFloat() / viewHeight.toFloat()
+-        val scaleX: Float
+-        val scaleY: Float
+-        if (viewAspect > bufAspect) {
+-            scaleX = 1f
+-            scaleY = viewAspect / bufAspect
++        val cx = viewWidth / 2f
++        val cy = viewHeight / 2f
++        val rotation = display?.rotation ?: Surface.ROTATION_0
++        val matrix = Matrix()
++        if (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) {
++            val bufRect = RectF(
++                0f,
++                0f,
++                MindOneMaxResCapturer.PREVIEW_HEIGHT.toFloat(),
++                MindOneMaxResCapturer.PREVIEW_WIDTH.toFloat(),
++            )
++            val viewRect = RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
++            bufRect.offset(cx - bufRect.centerX(), cy - bufRect.centerY())
++            matrix.setRectToRect(viewRect, bufRect, Matrix.ScaleToFit.FILL)
++            val scale = maxOf(
++                viewHeight.toFloat() / MindOneMaxResCapturer.PREVIEW_HEIGHT.toFloat(),
++                viewWidth.toFloat() / MindOneMaxResCapturer.PREVIEW_WIDTH.toFloat(),
++            )
++            matrix.postScale(scale, scale, cx, cy)
++            matrix.postRotate(if (rotation == Surface.ROTATION_90) 270f else 90f, cx, cy)
+         } else {
+-            scaleX = bufAspect / viewAspect
+-            scaleY = 1f
++            val bufAspect = MindOneMaxResCapturer.PREVIEW_HEIGHT.toFloat() /
++                MindOneMaxResCapturer.PREVIEW_WIDTH.toFloat()
++            val viewAspect = viewWidth.toFloat() / viewHeight.toFloat()
++            val scaleX: Float
++            val scaleY: Float
++            if (viewAspect > bufAspect) {
++                scaleX = 1f
++                scaleY = viewAspect / bufAspect
++            } else {
++                scaleX = bufAspect / viewAspect
++                scaleY = 1f
++            }
++            matrix.setScale(scaleX, scaleY, cx, cy)
++            if (rotation == Surface.ROTATION_180) {
++                matrix.postRotate(180f, cx, cy)
++            }
+         }
+-        val matrix = Matrix()
+-        matrix.setScale(scaleX, scaleY, viewWidth / 2f, viewHeight / 2f)
+         maxResViewFinder.setTransform(matrix)
+     }
+ 
+@@ -2238,7 +2303,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+             // ones coming from the capture
+             uri?.also {
+                 galleryButtonPreviewImageView.load(uri) {
+-                    decoderFactory(VideoFrameDecoder.Factory())
++                    decoderFactory(galleryThumbnailDecoderFactory)
+                     crossfade(true)
+                     scale(Scale.FILL)
+                     size(75.px)
+-- 
+2.54.0 (Apple Git-157)
+

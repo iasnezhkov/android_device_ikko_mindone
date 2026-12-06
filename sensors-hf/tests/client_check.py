@@ -51,7 +51,7 @@ def main():
 
         replaced = re.sub(r"(?<![A-Za-z0-9_])::(open|close|ioctl|write|poll|read)\(", replace, implementation)
         replaced, sleeps = re.subn(r"\busleep\(", "fixture_usleep(", replaced)
-        expected = {"open": 1, "close": 1, "ioctl": 4, "write": 3, "poll": 1, "read": 1}
+        expected = {"open": 1, "close": 1, "ioctl": 4, "write": 4, "poll": 1, "read": 1}
         if found != expected or sleeps != 2:
             raise ValueError(f"Unexpected production OS boundaries: {found}, sleeps={sleeps}")
         substitutions.update(found, usleep=sleeps)

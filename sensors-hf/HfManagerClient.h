@@ -42,6 +42,8 @@ class HfManagerClient {
 
     bool configCalibration(uint8_t sensorType, const void* data, uint8_t length);
 
+    bool setRawData(uint8_t sensorType, bool enable);
+
     bool requestBiasReports(uint8_t sensorType, bool enable);
     bool requestCaliReports(uint8_t sensorType, bool enable);
     bool requestTempReports(uint8_t sensorType, bool enable);

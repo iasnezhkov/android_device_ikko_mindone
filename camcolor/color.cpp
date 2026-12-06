@@ -75,20 +75,33 @@ constexpr size_t kAwbRefGainCount = 5;
 constexpr size_t kAwbWinOffset = 0x1f0;
 constexpr size_t kAwbPresetGainOffset = 0x300;
 constexpr size_t kAwbCctOffset = 0x360;
+constexpr size_t kAwbCctXrOffset = kAwbCctOffset + 5 * 4;
+constexpr size_t kAwbCctCount = 5;
+constexpr size_t kAwbPrefGainOffset = 0x3dc;
+constexpr size_t kAwbPrefGainCount = 8 * 23;
 constexpr size_t kAwbExtraGainOffset = 0x1064;
 constexpr size_t kAwbExtraAreaOffset = 0x1070;
 constexpr size_t kAwbExtraStride = 0x78;
 constexpr size_t kAwbExtraCount = 16;
-constexpr int64_t kAwbScaleRNum = 1148;
-constexpr int64_t kAwbScaleRDen = 1212;
-constexpr int64_t kAwbScaleBNum = 1074;
-constexpr int64_t kAwbScaleBDen = 1261;
-constexpr int32_t kAwbDx = 39;
-constexpr int32_t kAwbDy = 79;
-constexpr int32_t kAwbDxr = 54;
-constexpr int32_t kAwbDyr = 70;
+constexpr int64_t kAwbScaleRNum = 1410;
+constexpr int64_t kAwbScaleRDen = 1369;
+constexpr int64_t kAwbScaleBNum = 960;
+constexpr int64_t kAwbScaleBDen = 1017;
+constexpr int32_t kAwbDx = 32;
+constexpr int32_t kAwbDy = 10;
+constexpr int32_t kAwbDxr = 34;
+constexpr int32_t kAwbDyr = 4;
+constexpr int64_t kLegacyAwbScaleRNum = 1148;
+constexpr int64_t kLegacyAwbScaleRDen = 1212;
+constexpr int64_t kLegacyAwbScaleBNum = 1074;
+constexpr int64_t kLegacyAwbScaleBDen = 1261;
+constexpr int32_t kLegacyAwbDx = 39;
+constexpr int32_t kLegacyAwbDy = 79;
+constexpr int32_t kLegacyAwbDxr = 54;
+constexpr int32_t kLegacyAwbDyr = 70;
 constexpr int32_t kDonorRotMatrix[5] = {11, 251, 50, -183, 128};
 constexpr int32_t kDonorCctTable[10] = {2300, 2850, 3750, 5100, 6500, -451, -371, -216, -129, 0};
+constexpr int32_t kPatchedCctTable[10] = {2300, 2850, 3750, 5100, 6500, -417, -337, -182, -95, 34};
 
 struct AePlineEntry {
     uint32_t exposure_us;
@@ -104,6 +117,16 @@ struct AePlineTier {
 };
 
 constexpr size_t kAeStillSlots[4] = {1, 2, 6, 11};
+constexpr size_t kAeVideoSlot = 3;
+constexpr int32_t kAeEisPlineIds[2] = {36, 35};
+constexpr AePlineTier kAeVideo60[2] = {
+        {33299u, 16384u, 4096u},
+        {41663u, 16384u, 4096u},
+};
+constexpr AePlineTier kAeVideo50[2] = {
+        {29996u, 16384u, 4096u},
+        {40006u, 16384u, 4096u},
+};
 constexpr AePlineTier kAeMotion60[3] = {
         {8331u, 12288u, 1024u},
         {16661u, 16384u, 2048u},
@@ -588,6 +611,7 @@ char* trim(char* begin, char* end) {
 
 enum class AwbTableState {
     Donor,
+    LegacyPatched,
     Patched,
     Unknown,
 };
@@ -625,15 +649,15 @@ int32_t scale_awb_channel(int32_t value, int64_t num, int64_t den) {
     return static_cast<int32_t>(scaled);
 }
 
-void scale_awb_gain(uint8_t* ptr) {
+void scale_awb_gain(uint8_t* ptr, int64_t r_num, int64_t r_den, int64_t b_num, int64_t b_den) {
     const int32_t r = read_i32(ptr);
     const int32_t g = read_i32(ptr + 4);
     const int32_t b = read_i32(ptr + 8);
     if (g != 512 || (r == 512 && b == 512) || r <= 0 || b <= 0) {
         return;
     }
-    write_i32(ptr, scale_awb_channel(r, kAwbScaleRNum, kAwbScaleRDen));
-    write_i32(ptr + 8, scale_awb_channel(b, kAwbScaleBNum, kAwbScaleBDen));
+    write_i32(ptr, scale_awb_channel(r, r_num, r_den));
+    write_i32(ptr + 8, scale_awb_channel(b, b_num, b_den));
 }
 
 bool is_awb_win_sentinel(const uint8_t* ptr) {
@@ -647,33 +671,101 @@ bool is_awb_win_sentinel(const uint8_t* ptr) {
     return (w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0) || w[0] < w[1] || w[2] < w[3];
 }
 
-void shift_awb_win(uint8_t* ptr) {
+void shift_awb_win(uint8_t* ptr, int32_t dxr, int32_t dyr) {
     if (is_awb_win_sentinel(ptr)) {
         return;
     }
-    write_i32(ptr + 0, read_i32(ptr + 0) + kAwbDxr);
-    write_i32(ptr + 4, read_i32(ptr + 4) + kAwbDxr);
-    write_i32(ptr + 8, read_i32(ptr + 8) + kAwbDyr);
-    write_i32(ptr + 12, read_i32(ptr + 12) + kAwbDyr);
+    write_i32(ptr + 0, read_i32(ptr + 0) + dxr);
+    write_i32(ptr + 4, read_i32(ptr + 4) + dxr);
+    write_i32(ptr + 8, read_i32(ptr + 8) + dyr);
+    write_i32(ptr + 12, read_i32(ptr + 12) + dyr);
+}
+
+bool pref_gains_valid(const uint8_t* base) {
+    for (size_t k = 0; k < kAwbPrefGainCount; ++k) {
+        const uint8_t* ptr = base + kAwbPrefGainOffset + k * 12;
+        const int32_t r = read_i32(ptr);
+        const int32_t g = read_i32(ptr + 4);
+        const int32_t b = read_i32(ptr + 8);
+        if (g != 512 || r < 256 || r > 1024 || b < 256 || b > 1024) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool pref_gains_neutral(const uint8_t* base) {
+    for (size_t k = 0; k < kAwbPrefGainCount; ++k) {
+        if (!gain_equals(base + kAwbPrefGainOffset + k * 12, 512, 512, 512)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void transform_awb_table(uint8_t* base, int64_t r_num, int64_t r_den, int64_t b_num, int64_t b_den,
+                         int32_t dx, int32_t dy, int32_t dxr, int32_t dyr) {
+    scale_awb_gain(base + kAwbD65Offset, r_num, r_den, b_num, b_den);
+    for (size_t k = 0; k < 8; ++k) {
+        scale_awb_gain(base + kAwbLightGainOffset + k * 12, r_num, r_den, b_num, b_den);
+        scale_awb_gain(base + kAwbPresetGainOffset + k * 12, r_num, r_den, b_num, b_den);
+    }
+    for (size_t k = 0; k < kAwbRefGainCount; ++k) {
+        scale_awb_gain(base + kAwbRefGainOffset + k * 12, r_num, r_den, b_num, b_den);
+    }
+    for (size_t k = 0; k < kAwbExtraCount; ++k) {
+        scale_awb_gain(base + kAwbExtraGainOffset + k * kAwbExtraStride, r_num, r_den, b_num,
+                       b_den);
+        shift_awb_win(base + kAwbExtraAreaOffset + k * kAwbExtraStride, dxr, dyr);
+    }
+    for (size_t k = 1; k < 8; ++k) {
+        uint8_t* oxy = base + kAwbOrigXyOffset + k * 8;
+        const int32_t ox = read_i32(oxy);
+        const int32_t oy = read_i32(oxy + 4);
+        if (ox != 0 || oy != 0) {
+            write_i32(oxy, ox + dx);
+            write_i32(oxy + 4, oy + dy);
+        }
+        uint8_t* rxy = base + kAwbRotXyOffset + k * 8;
+        const int32_t rx = read_i32(rxy);
+        const int32_t ry = read_i32(rxy + 4);
+        if (rx != 0 || ry != 0) {
+            write_i32(rxy, rx + dxr);
+            write_i32(rxy + 4, ry + dyr);
+        }
+    }
+    for (size_t k = 1; k < 16; ++k) {
+        shift_awb_win(base + kAwbWinOffset + k * 16, dxr, dyr);
+    }
 }
 
 AwbTableState classify_awb_table(const uint8_t* base) {
-    if (!i32_array_equals(base + kAwbRotMatrixOffset, kDonorRotMatrix, 5) ||
-        !i32_array_equals(base + kAwbCctOffset, kDonorCctTable, 10)) {
+    if (!i32_array_equals(base + kAwbRotMatrixOffset, kDonorRotMatrix, 5)) {
         return AwbTableState::Unknown;
     }
-    if (gain_equals(base + kAwbD65Offset, 1369, 512, 1017) &&
-        gain_equals(base + kAwbLightGainOffset + 5 * 12, 1212, 512, 1261) &&
-        gain_equals(base + kAwbLightGainOffset + 6 * 12, 1369, 512, 1017) &&
-        win_equals(base + kAwbWinOffset + 16, -291, -637, -555, -659) &&
-        xy_equals(base + kAwbRotXyOffset + 6 * 8, -13, -626)) {
-        return AwbTableState::Donor;
+    if (i32_array_equals(base + kAwbCctOffset, kDonorCctTable, 10) && pref_gains_valid(base) &&
+        gain_equals(base + kAwbPrefGainOffset + 23 * 12, 518, 512, 502)) {
+        if (gain_equals(base + kAwbD65Offset, 1369, 512, 1017) &&
+            gain_equals(base + kAwbLightGainOffset + 5 * 12, 1212, 512, 1261) &&
+            gain_equals(base + kAwbLightGainOffset + 6 * 12, 1369, 512, 1017) &&
+            win_equals(base + kAwbWinOffset + 16, -291, -637, -555, -659) &&
+            xy_equals(base + kAwbRotXyOffset + 6 * 8, -13, -626)) {
+            return AwbTableState::Donor;
+        }
+        if (gain_equals(base + kAwbD65Offset, 1297, 512, 866) &&
+            gain_equals(base + kAwbLightGainOffset + 5 * 12, 1148, 512, 1074) &&
+            gain_equals(base + kAwbLightGainOffset + 6 * 12, 1297, 512, 866) &&
+            win_equals(base + kAwbWinOffset + 16, -237, -583, -485, -589) &&
+            xy_equals(base + kAwbRotXyOffset + 6 * 8, 41, -556)) {
+            return AwbTableState::LegacyPatched;
+        }
     }
-    if (gain_equals(base + kAwbD65Offset, 1297, 512, 866) &&
-        gain_equals(base + kAwbLightGainOffset + 5 * 12, 1148, 512, 1074) &&
-        gain_equals(base + kAwbLightGainOffset + 6 * 12, 1297, 512, 866) &&
-        win_equals(base + kAwbWinOffset + 16, -237, -583, -485, -589) &&
-        xy_equals(base + kAwbRotXyOffset + 6 * 8, 41, -556)) {
+    if (i32_array_equals(base + kAwbCctOffset, kPatchedCctTable, 10) && pref_gains_neutral(base) &&
+        gain_equals(base + kAwbD65Offset, 1410, 512, 960) &&
+        gain_equals(base + kAwbLightGainOffset + 5 * 12, 1248, 512, 1190) &&
+        gain_equals(base + kAwbLightGainOffset + 6 * 12, 1410, 512, 960) &&
+        win_equals(base + kAwbWinOffset + 16, -257, -603, -551, -655) &&
+        xy_equals(base + kAwbRotXyOffset + 6 * 8, 21, -622)) {
         return AwbTableState::Patched;
     }
     return AwbTableState::Unknown;
@@ -701,14 +793,15 @@ uint32_t round_quantize(uint64_t num, uint64_t den, uint32_t step) {
     return static_cast<uint32_t>(((num + q / 2) / q) * static_cast<uint64_t>(step));
 }
 
-int map_ae_row(const AePlineEntry& src, const AePlineTier* tiers, AePlineEntry* dst) {
+int map_ae_row(const AePlineEntry& src, const AePlineTier* tiers, size_t tier_count,
+               AePlineEntry* dst) {
     *dst = src;
     const uint64_t e0 = ae_exposure(src);
-    int k = 0;
-    while (k < 3 && e0 > ae_tier_cap(tiers[k])) {
+    size_t k = 0;
+    while (k < tier_count && e0 > ae_tier_cap(tiers[k])) {
         ++k;
     }
-    if (k == 3 || tiers[k].exposure_us > src.exposure_us ||
+    if (k == tier_count || tiers[k].exposure_us > src.exposure_us ||
         e0 < (static_cast<uint64_t>(tiers[k].exposure_us) << 20)) {
         return -1;
     }
@@ -736,10 +829,11 @@ int map_ae_row(const AePlineEntry& src, const AePlineTier* tiers, AePlineEntry* 
     dst->exposure_us = tier.exposure_us;
     dst->afe_gain = afe;
     dst->isp_gain = isp;
-    return k;
+    return static_cast<int>(k);
 }
 
-void patch_ae_array(uint8_t* ptr, uint32_t count, const AePlineTier* tiers, size_t freq_idx,
+void patch_ae_array(uint8_t* ptr, uint32_t count, const AePlineTier* tiers, size_t tier_count,
+                    size_t freq_idx, uint32_t* rows_changed, bool track_tiers,
                     AePlinePatchStats* stats) {
     AePlineEntry prev_src = {};
     AePlineEntry prev_dst = {};
@@ -752,7 +846,7 @@ void patch_ae_array(uint8_t* ptr, uint32_t count, const AePlineTier* tiers, size
             ++stats->bad_rows;
             return;
         }
-        const int tier_idx = map_ae_row(src, tiers, &dst);
+        const int tier_idx = map_ae_row(src, tiers, tier_count, &dst);
         const uint64_t e_dst = ae_exposure(dst);
         const double rel_err =
                 fabs(static_cast<double>(e_dst) - static_cast<double>(e_src)) /
@@ -763,11 +857,11 @@ void patch_ae_array(uint8_t* ptr, uint32_t count, const AePlineTier* tiers, size
         if (dst.exposure_us > src.exposure_us) {
             ++stats->longer_shutter;
         }
-        if (tier_idx >= 0) {
+        if (track_tiers && tier_idx >= 0 && tier_idx < 3) {
             ++stats->rows_tier[freq_idx][tier_idx];
         }
         if (memcmp(&src, &dst, sizeof(src)) != 0) {
-            ++stats->rows_changed[freq_idx];
+            ++(*rows_changed);
             memcpy(ptr + static_cast<size_t>(i) * sizeof(AePlineEntry), &dst, sizeof(dst));
         }
         if (i > 0 && e_src > ae_exposure(prev_src) && e_dst <= ae_exposure(prev_dst)) {
@@ -1233,45 +1327,40 @@ void nvram_patch_3a(uint8_t* buf, size_t size, Awb3aPatchStats* stats) {
 
     for (size_t i = 0; i < kAwbNvramCount; ++i) {
         uint8_t* base = work + i * kAwbNvramStride;
-        if (classify_awb_table(base) == AwbTableState::Patched) {
+        const AwbTableState state = classify_awb_table(base);
+        if (state == AwbTableState::Patched) {
             ++stats->tables_already_patched;
             continue;
         }
+        if (state == AwbTableState::LegacyPatched) {
+            transform_awb_table(base, kLegacyAwbScaleRDen, kLegacyAwbScaleRNum,
+                                kLegacyAwbScaleBDen, kLegacyAwbScaleBNum, -kLegacyAwbDx,
+                                -kLegacyAwbDy, -kLegacyAwbDxr, -kLegacyAwbDyr);
+            if (classify_awb_table(base) != AwbTableState::Donor) {
+                stats->tables_patched = 0;
+                stats->tables_already_patched = 0;
+                stats->aborted = true;
+                free(work);
+                return;
+            }
+        }
 
-        scale_awb_gain(base + kAwbD65Offset);
-        for (size_t k = 0; k < 8; ++k) {
-            scale_awb_gain(base + kAwbLightGainOffset + k * 12);
-            scale_awb_gain(base + kAwbPresetGainOffset + k * 12);
+        transform_awb_table(base, kAwbScaleRNum, kAwbScaleRDen, kAwbScaleBNum, kAwbScaleBDen,
+                            kAwbDx, kAwbDy, kAwbDxr, kAwbDyr);
+        for (size_t k = 0; k < kAwbCctCount; ++k) {
+            uint8_t* xr = base + kAwbCctXrOffset + k * 4;
+            write_i32(xr, read_i32(xr) + kAwbDxr);
         }
-        for (size_t k = 0; k < kAwbRefGainCount; ++k) {
-            scale_awb_gain(base + kAwbRefGainOffset + k * 12);
-        }
-        for (size_t k = 0; k < kAwbExtraCount; ++k) {
-            scale_awb_gain(base + kAwbExtraGainOffset + k * kAwbExtraStride);
-            shift_awb_win(base + kAwbExtraAreaOffset + k * kAwbExtraStride);
-        }
-        for (size_t k = 1; k < 8; ++k) {
-            uint8_t* oxy = base + kAwbOrigXyOffset + k * 8;
-            const int32_t ox = read_i32(oxy);
-            const int32_t oy = read_i32(oxy + 4);
-            if (ox != 0 || oy != 0) {
-                write_i32(oxy, ox + kAwbDx);
-                write_i32(oxy + 4, oy + kAwbDy);
-            }
-            uint8_t* rxy = base + kAwbRotXyOffset + k * 8;
-            const int32_t rx = read_i32(rxy);
-            const int32_t ry = read_i32(rxy + 4);
-            if (rx != 0 || ry != 0) {
-                write_i32(rxy, rx + kAwbDxr);
-                write_i32(rxy + 4, ry + kAwbDyr);
-            }
-        }
-        for (size_t k = 1; k < 16; ++k) {
-            shift_awb_win(base + kAwbWinOffset + k * 16);
+        for (size_t k = 0; k < kAwbPrefGainCount; ++k) {
+            uint8_t* pref = base + kAwbPrefGainOffset + k * 12;
+            write_i32(pref, 512);
+            write_i32(pref + 4, 512);
+            write_i32(pref + 8, 512);
         }
 
         if (classify_awb_table(base) != AwbTableState::Patched) {
             stats->tables_patched = 0;
+            stats->tables_already_patched = 0;
             stats->aborted = true;
             free(work);
             return;
@@ -1336,6 +1425,21 @@ void nvram_patch_ae_pline(uint8_t* buf, size_t size, int street, AePlinePatchSta
     for (size_t j = 0; j < 4; ++j) {
         tabs[j] = find_ae_table(work, stats->eid[j], stats);
     }
+    const int32_t video_eids[3] = {
+            read_i32(work + kAeVideoSlot * 4),
+            kAeEisPlineIds[0],
+            kAeEisPlineIds[1],
+    };
+    for (size_t j = 0; j < 3; ++j) {
+        if (contains_i32(stats->eid, 4, video_eids[j]) ||
+            (j > 0 && contains_i32(video_eids, j, video_eids[j]))) {
+            ++stats->video_conflicts;
+        }
+    }
+    uint8_t* vtabs[3];
+    for (size_t j = 0; j < 3; ++j) {
+        vtabs[j] = find_ae_table(work, video_eids[j], stats);
+    }
     if (stats->video_conflicts != 0 || stats->eids_missing != 0 || stats->eids_dup != 0) {
         stats->aborted = true;
         free(work);
@@ -1352,6 +1456,32 @@ void nvram_patch_ae_pline(uint8_t* buf, size_t size, int street, AePlinePatchSta
         stats->custom1_pline = true;
     }
 
+    const bool video_valid = read_u32(vtabs[0] + 4) == 162u && read_i32(vtabs[0] + 12) == 103 &&
+                             read_i32(vtabs[0] + 16) == -57;
+    for (size_t j = 1; j < 3; ++j) {
+        const bool eis_uncalibrated = read_u32(vtabs[j] + 4) == 132u &&
+                                      read_i32(vtabs[j] + 12) == 117 &&
+                                      read_i32(vtabs[j] + 16) == -15;
+        if (video_valid && eis_uncalibrated) {
+            memcpy(vtabs[j] + kAePlineCopyOffset, vtabs[0] + kAePlineCopyOffset,
+                   kAePlineCopyBytes);
+            stats->eis_pline = true;
+        }
+    }
+    for (size_t j = 0; j < 3; ++j) {
+        const uint32_t total = read_u32(vtabs[j] + 4);
+        if (total == 0 || total > kAePlineMaxRows) {
+            stats->aborted = true;
+            free(work);
+            return;
+        }
+        patch_ae_array(vtabs[j] + kAePline60HzOffset, total, kAeVideo60, 2, 0,
+                       &stats->video_rows_changed[0], false, stats);
+        patch_ae_array(vtabs[j] + kAePline50HzOffset, total, kAeVideo50, 2, 1,
+                       &stats->video_rows_changed[1], false, stats);
+        ++stats->video_eids_patched;
+    }
+
     if (street > 0) {
         for (size_t j = 0; j < 4; ++j) {
             const uint32_t total = read_u32(tabs[j] + 4);
@@ -1362,17 +1492,20 @@ void nvram_patch_ae_pline(uint8_t* buf, size_t size, int street, AePlinePatchSta
             }
             const bool four_cell = (street == 2 || j == 2);
             patch_ae_array(tabs[j] + kAePline60HzOffset, total,
-                           four_cell ? kAe4Cell60 : kAeMotion60, 0, stats);
+                           four_cell ? kAe4Cell60 : kAeMotion60, 3, 0, &stats->rows_changed[0],
+                           true, stats);
             patch_ae_array(tabs[j] + kAePline50HzOffset, total,
-                           four_cell ? kAe4Cell50 : kAeMotion50, 1, stats);
+                           four_cell ? kAe4Cell50 : kAeMotion50, 3, 1, &stats->rows_changed[1],
+                           true, stats);
             ++stats->eids_patched;
         }
-        if (stats->bad_rows != 0 || stats->mono_violations != 0 || stats->longer_shutter != 0 ||
-            stats->max_rel_err >= 0.015) {
-            stats->aborted = true;
-            free(work);
-            return;
-        }
+    }
+
+    if (stats->bad_rows != 0 || stats->mono_violations != 0 || stats->longer_shutter != 0 ||
+        stats->max_rel_err >= 0.015) {
+        stats->aborted = true;
+        free(work);
+        return;
     }
 
     memcpy(buf, work, kAePlineSize);

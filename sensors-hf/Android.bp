@@ -17,6 +17,7 @@ cc_defaults {
         "HfManagerClient.cpp",
         "SensorTypeMap.cpp",
         "CalibrationStore.cpp",
+        "MagCalibrator.cpp",
         "NvcfgJson.cpp",
     ],
     export_include_dirs: ["."],

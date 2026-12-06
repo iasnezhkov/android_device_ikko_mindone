@@ -1,0 +1,68 @@
+From bb07c29bec6b0a3e1e7e669ab09fc46e9387ece3 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Sun, 6 Dec 2026 13:56:14 +0900
+Subject: [PATCH] audiopolicy: allow capping default mixed USB output sampling
+ rate via property
+
+When opening a dynamic mixed USB output port (usb_device output) without an
+explicit client config, PolicyAudioPort::pickSamplingRate() selects the
+highest rate advertised by the DAC (such as 192 kHz on high-resolution USB-C
+DACs). Resampling standard 44.1/48 kHz system and media audio to 192 kHz
+quadruples audioserver CPU and USB isochronous traffic, shrinks device ring
+buffer headroom 4x, and causes 192->48 kHz duplicating-thread underruns.
+
+Honor optional property ro.audio.usb.mixer_max_rate on non-direct USB mix
+source ports, falling back to the lowest supported rate if the DAC advertises
+no rate at or below the cap. Direct and bit-perfect USB outputs
+(AUDIO_OUTPUT_FLAG_BIT_PERFECT) and getSupportedMixerAttributes() remain
+unaffected so bit-perfect clients continue to open native DAC rates.
+---
+ .../managerdefinitions/src/PolicyAudioPort.cpp | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/services/audiopolicy/common/managerdefinitions/src/PolicyAudioPort.cpp b/services/audiopolicy/common/managerdefinitions/src/PolicyAudioPort.cpp
+index 60c1c6e..2b6cceb 100644
+--- a/services/audiopolicy/common/managerdefinitions/src/PolicyAudioPort.cpp
++++ b/services/audiopolicy/common/managerdefinitions/src/PolicyAudioPort.cpp
+@@ -19,6 +19,8 @@
+ #include "TypeConverter.h"
+ #include "PolicyAudioPort.h"
+ #include "HwModule.h"
++#include <cstring>
++#include <cutils/properties.h>
+ #include <policy.h>
+ #include <system/audio.h>
+ 
+@@ -94,6 +96,13 @@ void PolicyAudioPort::pickSamplingRate(uint32_t &pickedRate,
+         // For inputs, also see checkCompatibleSamplingRate().
+         if (asAudioPort()->getType() == AUDIO_PORT_TYPE_MIX) {
+             maxRate = UINT_MAX;
++            if (asAudioPort()->getRole() == AUDIO_PORT_ROLE_SOURCE &&
++                strcmp(getModuleName(), "usb") == 0) {
++                const int32_t usbMaxRate = property_get_int32("ro.audio.usb.mixer_max_rate", 0);
++                if (usbMaxRate > 0) {
++                    maxRate = static_cast<uint32_t>(usbMaxRate);
++                }
++            }
+         }
+         // TODO: should mSamplingRates[] be ordered in terms of our preference
+         // and we return the first (and hence most preferred) match?  This is of concern if
+@@ -103,6 +112,15 @@ void PolicyAudioPort::pickSamplingRate(uint32_t &pickedRate,
+                 pickedRate = rate;
+             }
+         }
++        if (pickedRate == 0) {
++            uint32_t minRate = UINT_MAX;
++            for (const auto rate : samplingRates) {
++                if (rate > 0 && rate < minRate) {
++                    minRate = rate;
++                }
++            }
++            pickedRate = (minRate == UINT_MAX) ? 0 : minRate;
++        }
+     }
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

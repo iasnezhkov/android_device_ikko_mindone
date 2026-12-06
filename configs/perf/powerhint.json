@@ -40,8 +40,8 @@
     {
       "Name": "GPUMinFreqIndex",
       "Paths": ["/sys/kernel/ged/hal/custom_boost_gpu_freq"],
-      "Values": ["0", "17", "25", "29", "37"],
-      "DefaultIndex": 4,
+      "Values": ["0", "10", "17", "25", "29", "37"],
+      "DefaultIndex": 5,
       "ResetOnInit": true
     },
     {
@@ -59,6 +59,13 @@
     {
       "Name": "OTHER",
       "Paths": ["<AdpfConfig>:OTHER"],
+      "Values": ["REFRESH_96FPS", "REFRESH_60FPS"],
+      "DefaultIndex": 0,
+      "Type": "Event"
+    },
+    {
+      "Name": "SURFACEFLINGER",
+      "Paths": ["<AdpfConfig>:SURFACEFLINGER"],
       "Values": ["REFRESH_96FPS", "REFRESH_60FPS"],
       "DefaultIndex": 0,
       "Type": "Event"
@@ -107,21 +114,22 @@
     { "PowerHint": "INTERACTION", "Node": "CPULittleClusterMinFreq", "Value": "1200000", "Duration": 600 },
     { "PowerHint": "INTERACTION", "Node": "CPUBigClusterMinFreq", "Value": "1000000", "Duration": 600 },
     { "PowerHint": "INTERACTION", "Node": "TAUClampBoost", "Value": "38", "Duration": 600 },
-    { "PowerHint": "INTERACTION", "Node": "GPUMinFreqIndex", "Value": "29", "Duration": 600 },
+    { "PowerHint": "INTERACTION", "Node": "GPUMinFreqIndex", "Value": "17", "Duration": 600 },
 
     { "PowerHint": "DISPLAY_UPDATE_IMMINENT", "Node": "CPULittleClusterMinFreq", "Value": "1200000", "Duration": 100 },
     { "PowerHint": "DISPLAY_UPDATE_IMMINENT", "Node": "CPUBigClusterMinFreq", "Value": "1000000", "Duration": 100 },
     { "PowerHint": "DISPLAY_UPDATE_IMMINENT", "Node": "TAUClampBoost", "Value": "38", "Duration": 100 },
-    { "PowerHint": "DISPLAY_UPDATE_IMMINENT", "Node": "GPUMinFreqIndex", "Value": "29", "Duration": 100 },
+    { "PowerHint": "DISPLAY_UPDATE_IMMINENT", "Node": "GPUMinFreqIndex", "Value": "17", "Duration": 100 },
 
     { "PowerHint": "LAUNCH", "Node": "CPULittleClusterMinFreq", "Value": "1700000", "Duration": 1000 },
     { "PowerHint": "LAUNCH", "Node": "CPUBigClusterMinFreq", "Value": "1900000", "Duration": 1000 },
     { "PowerHint": "LAUNCH", "Node": "TAUClampBoost", "Value": "50", "Duration": 1000 },
-    { "PowerHint": "LAUNCH", "Node": "GPUMinFreqIndex", "Value": "25", "Duration": 1000 },
+    { "PowerHint": "LAUNCH", "Node": "GPUMinFreqIndex", "Value": "10", "Duration": 1000 },
 
     { "PowerHint": "SUSTAINED_PERFORMANCE", "Node": "CPULittleClusterMaxFreq", "Value": "1500000", "Duration": 0 },
     { "PowerHint": "SUSTAINED_PERFORMANCE", "Node": "CPUBigClusterMaxFreq", "Value": "1600000", "Duration": 0 },
     { "PowerHint": "SUSTAINED_PERFORMANCE", "Node": "OTHER", "Value": "REFRESH_60FPS", "Duration": 0 },
+    { "PowerHint": "SUSTAINED_PERFORMANCE", "Node": "SURFACEFLINGER", "Value": "REFRESH_60FPS", "Duration": 0 },
 
     { "PowerHint": "FIXED_PERFORMANCE", "Node": "CPULittleClusterMinFreq", "Value": "1500000", "Duration": 0 },
     { "PowerHint": "FIXED_PERFORMANCE", "Node": "CPULittleClusterMaxFreq", "Value": "1500000", "Duration": 0 },
@@ -131,15 +139,16 @@
     { "PowerHint": "EXPENSIVE_RENDERING", "Node": "CPULittleClusterMinFreq", "Value": "1200000", "Duration": 0 },
     { "PowerHint": "EXPENSIVE_RENDERING", "Node": "CPUBigClusterMinFreq", "Value": "1300000", "Duration": 0 },
     { "PowerHint": "EXPENSIVE_RENDERING", "Node": "TAUClampBoost", "Value": "38", "Duration": 0 },
-    { "PowerHint": "EXPENSIVE_RENDERING", "Node": "GPUMinFreqIndex", "Value": "25", "Duration": 0 },
+    { "PowerHint": "EXPENSIVE_RENDERING", "Node": "GPUMinFreqIndex", "Value": "10", "Duration": 0 },
     { "PowerHint": "EXPENSIVE_RENDERING", "Node": "PowerHALRenderingState", "Value": "EXPENSIVE_RENDERING", "Duration": 0 },
 
     { "PowerHint": "LOW_POWER", "Node": "CPULittleClusterMaxFreq", "Value": "1200000", "Duration": 0 },
     { "PowerHint": "LOW_POWER", "Node": "CPUBigClusterMaxFreq", "Value": "1300000", "Duration": 0 },
     { "PowerHint": "LOW_POWER", "Node": "OTHER", "Value": "REFRESH_60FPS", "Duration": 0 },
+    { "PowerHint": "LOW_POWER", "Node": "SURFACEFLINGER", "Value": "REFRESH_60FPS", "Duration": 0 },
 
-    { "PowerHint": "DISPLAY_INACTIVE", "Node": "CPULittleClusterMaxFreq", "Value": "1000000", "Duration": 0 },
-    { "PowerHint": "DISPLAY_INACTIVE", "Node": "CPUBigClusterMaxFreq", "Value": "1000000", "Duration": 0 },
+    { "PowerHint": "DISPLAY_INACTIVE", "Node": "CPULittleClusterMaxFreq", "Value": "1500000", "Duration": 0 },
+    { "PowerHint": "DISPLAY_INACTIVE", "Node": "CPUBigClusterMaxFreq", "Value": "1600000", "Duration": 0 },
 
     { "PowerHint": "AUDIO_STREAMING_LOW_LATENCY", "Node": "PowerHALAudioState", "Value": "AUDIO_STREAMING_LOW_LATENCY", "Duration": 0 },
     { "PowerHint": "AUDIO_STREAMING_LOW_LATENCY", "Node": "CPULittleClusterMinFreq", "Value": "1000000", "Duration": 0 },

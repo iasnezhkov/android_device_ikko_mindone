@@ -106,6 +106,13 @@ void Sensors::ensureEnumeratedLocked() {
 
     calibrationStore_.pushAll(hf_);
 
+    if (gainByHandle_.find(::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD) != gainByHandle_.end()) {
+        magCalibrator_.load();
+        if (!hf_.setRawData(::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD, true)) {
+            ALOGE("failed to enable raw magnetometer mode");
+        }
+    }
+
     enumerated_ = true;
 }
 
@@ -134,8 +141,13 @@ void Sensors::readerLoop() {
         if (kevents.empty()) continue;
 
         std::vector<Event> aidlEvents;
-        aidlEvents.reserve(kevents.size());
+        aidlEvents.reserve(kevents.size() * 2);
         for (const auto& ke : kevents) {
+            if (ke.action == ::mindone::hf::RAW_ACTION &&
+                ke.sensor_type == ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD) {
+                translateRawMag(ke, &aidlEvents);
+                continue;
+            }
             auto e = translateEvent(ke);
             if (e) aidlEvents.push_back(std::move(*e));
         }
@@ -160,7 +172,15 @@ std::optional<Event> Sensors::translateEvent(const hf_manager_event& ke) {
         return e;
     }
     if (ke.action != ::mindone::hf::DATA_ACTION) {
-        calibrationStore_.onKernelEvent(ke);
+        if (ke.sensor_type != ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD) {
+            calibrationStore_.onKernelEvent(ke);
+        }
+        return std::nullopt;
+    }
+
+    if (typeInfo->aidlType == SensorType::MAGNETIC_FIELD ||
+        typeInfo->aidlType == SensorType::MAGNETIC_FIELD_UNCALIBRATED) {
+        rearmMagRawMode(ke.timestamp);
         return std::nullopt;
     }
 
@@ -183,6 +203,9 @@ std::optional<Event> Sensors::translateEvent(const hf_manager_event& ke) {
             v3.y = scaled(1);
             v3.z = scaled(2);
             v3.status = status;
+            if (typeInfo->aidlType == SensorType::GYROSCOPE) {
+                recordGyroSample(ke.timestamp, v3.x, v3.y, v3.z);
+            }
             e.payload.set<EventPayload::vec3>(v3);
             break;
         }
@@ -196,6 +219,9 @@ std::optional<Event> Sensors::translateEvent(const hf_manager_event& ke) {
             u.xBias = scaled(3);
             u.yBias = scaled(4);
             u.zBias = scaled(5);
+            if (typeInfo->aidlType == SensorType::GYROSCOPE_UNCALIBRATED) {
+                recordGyroSample(ke.timestamp, u.x - u.xBias, u.y - u.yBias, u.z - u.zBias);
+            }
             e.payload.set<EventPayload::uncal>(u);
             break;
         }
@@ -211,7 +237,8 @@ std::optional<Event> Sensors::translateEvent(const hf_manager_event& ke) {
         case SensorType::ROTATION_VECTOR:
         case SensorType::GEOMAGNETIC_ROTATION_VECTOR: {
             EventPayload::Data data{};
-            for (int i = 0; i < 5; ++i) data.values[i] = scaled(i);
+            for (int i = 0; i < 4; ++i) data.values[i] = scaled(i);
+            data.values[4] = -1.0f;
             e.payload.set<EventPayload::data>(data);
             break;
         }
@@ -223,6 +250,59 @@ std::optional<Event> Sensors::translateEvent(const hf_manager_event& ke) {
             break;
     }
     return e;
+}
+
+void Sensors::translateRawMag(const hf_manager_event& ke, std::vector<Event>* out) {
+    auto gainIt = gainByHandle_.find(::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD);
+    const float gain = (gainIt != gainByHandle_.end() && gainIt->second != 0)
+                                ? static_cast<float>(gainIt->second)
+                                : 1.0f;
+    const float rawX = static_cast<float>(ke.word[0]) / gain;
+    const float rawY = -static_cast<float>(ke.word[1]) / gain;
+    const float rawZ = -static_cast<float>(ke.word[2]) / gain;
+    const auto sample = magCalibrator_.onRawMag(ke.timestamp, rawX, rawY, rawZ);
+    if (magActive_.load(std::memory_order_acquire)) {
+        Event e{};
+        e.timestamp = ke.timestamp;
+        e.sensorHandle = ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD;
+        e.sensorType = SensorType::MAGNETIC_FIELD;
+        EventPayload::Vec3 v3{};
+        v3.x = sample.calX;
+        v3.y = sample.calY;
+        v3.z = sample.calZ;
+        v3.status = static_cast<::aidl::android::hardware::sensors::SensorStatus>(sample.status);
+        e.payload.set<EventPayload::vec3>(v3);
+        out->push_back(std::move(e));
+    }
+    if (uncalMagActive_.load(std::memory_order_acquire)) {
+        Event e{};
+        e.timestamp = ke.timestamp;
+        e.sensorHandle = ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD_UNCALIBRATED;
+        e.sensorType = SensorType::MAGNETIC_FIELD_UNCALIBRATED;
+        EventPayload::Uncal u{};
+        u.x = rawX;
+        u.y = rawY;
+        u.z = rawZ;
+        u.xBias = sample.biasX;
+        u.yBias = sample.biasY;
+        u.zBias = sample.biasZ;
+        e.payload.set<EventPayload::uncal>(u);
+        out->push_back(std::move(e));
+    }
+}
+
+void Sensors::rearmMagRawMode(int64_t timestampNs) {
+    constexpr int64_t kRearmIntervalNs = 1000LL * 1000 * 1000;
+    if (lastMagRearmNs_ != 0 && timestampNs - lastMagRearmNs_ < kRearmIntervalNs) return;
+    lastMagRearmNs_ = timestampNs;
+    hf_.setRawData(::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD, false);
+    if (!hf_.setRawData(::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD, true)) {
+        ALOGE("failed to re-enable raw magnetometer mode");
+    }
+}
+
+void Sensors::recordGyroSample(int64_t timestampNs, float wx, float wy, float wz) {
+    magCalibrator_.onGyro(timestampNs, wx, wy, wz);
 }
 
 void Sensors::postEvents(const std::vector<Event>& events) {
@@ -403,6 +483,11 @@ void Sensors::updateWakeLockLocked(int32_t eventsWritten, int32_t eventsHandled)
     }
     st.active = in_enabled;
 #endif
+    if (in_sensorHandle == ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD) {
+        magActive_.store(in_enabled, std::memory_order_release);
+    } else if (in_sensorHandle == ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD_UNCALIBRATED) {
+        uncalMagActive_.store(in_enabled, std::memory_order_release);
+    }
     return ::ndk::ScopedAStatus::ok();
 }
 

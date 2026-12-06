@@ -23,6 +23,7 @@
 
 #include "CalibrationStore.h"
 #include "HfManagerClient.h"
+#include "MagCalibrator.h"
 #include "SensorTypeMap.h"
 
 namespace mindone {
@@ -78,11 +79,15 @@ class Sensors : public BnSensors {
     void readerLoop();
 
     std::optional<Event> translateEvent(const ::mindone::hf::hf_manager_event& ke);
+    void translateRawMag(const ::mindone::hf::hf_manager_event& ke, std::vector<Event>* out);
+    void rearmMagRawMode(int64_t timestampNs);
+    void recordGyroSample(int64_t timestampNs, float wx, float wy, float wz);
     void postEvents(const std::vector<Event>& events);
 
     ::mindone::hf::HfManagerClient hf_;
 
     ::mindone::hf::CalibrationStore calibrationStore_;
+    ::mindone::hf::MagCalibrator magCalibrator_;
 
     std::mutex mutex_;
     bool enumerated_ = false;
@@ -99,6 +104,9 @@ class Sensors : public BnSensors {
 
     std::thread readerThread_;
     std::atomic<bool> stopReader_{false};
+    std::atomic<bool> magActive_{false};
+    std::atomic<bool> uncalMagActive_{false};
+    int64_t lastMagRearmNs_ = 0;
 
     static constexpr const char* kWakeLockName = "SensorsHAL_WAKEUP";
     std::unordered_map<int32_t, bool> wakeUpByHandle_;

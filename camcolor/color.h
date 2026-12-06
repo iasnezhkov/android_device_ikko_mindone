@@ -95,6 +95,9 @@ struct AePlinePatchStats {
     uint32_t bad_rows;
     double max_rel_err;
     bool custom1_pline;
+    bool eis_pline;
+    uint32_t video_eids_patched;
+    uint32_t video_rows_changed[2];
     bool aborted;
 };
 

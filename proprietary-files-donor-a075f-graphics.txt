@@ -14,7 +14,7 @@ vendor/etc/gralloc/dpu_aeu.xml|e8d574f08b52281c3186591771d423fbdec0e0d6
 vendor/etc/gralloc/gpu.xml|7bb49923b6773c75c906736d9f528c4c9aa48f74
 vendor/etc/gralloc/vpu.xml|85f81eee3f887a98d404e805d31f9dae7e8affdc
 vendor/etc/init/android.hardware.graphics.allocator-V2-service-mediatek.rc|83ae5202259c2096f03cf4dca4c09097261efbfa
-vendor/etc/init/android.hardware.graphics.composer@3.4-service.rc|e12f65741d96fb3d7d48eee62b951bd6bb77bbdf
+vendor/etc/init/android.hardware.graphics.composer@3.4-service.rc|e12f65741d96fb3d7d48eee62b951bd6bb77bbdf|f1ddc323eb8cb7cd49988e6523ed0ca64d72b505
 vendor/etc/mali_platform.config|de535bf1529be92f771e971e1a43565265305c4b
 vendor/etc/pq_flag.xml|c2afdf25d1e5dd40458ab8c25c9167cb658bf231
 vendor/etc/vintf/manifest/manifest_allocator.xml|90aafa80ba997f742158db6814b62e7aab96831b

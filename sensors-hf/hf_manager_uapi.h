@@ -60,12 +60,14 @@ constexpr uint8_t HF_MANAGER_SENSOR_DISABLE = 0;
 constexpr uint8_t HF_MANAGER_SENSOR_ENABLE = 1;
 constexpr uint8_t HF_MANAGER_SENSOR_FLUSH = 2;
 constexpr uint8_t HF_MANAGER_SENSOR_CONFIG_CALI = 4;
+constexpr uint8_t HF_MANAGER_SENSOR_RAWDATA = 6;
 
 constexpr uint8_t DATA_ACTION = 0;
 constexpr uint8_t FLUSH_ACTION = 1;
 constexpr uint8_t BIAS_ACTION = 2;
 constexpr uint8_t CALI_ACTION = 3;
 constexpr uint8_t TEMP_ACTION = 4;
+constexpr uint8_t RAW_ACTION = 6;
 constexpr uint8_t MAX_ACTION = 7;
 
 struct __attribute__((packed, aligned(4))) hf_manager_batch {

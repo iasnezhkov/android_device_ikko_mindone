@@ -344,12 +344,12 @@
       "Type": "SKIN",
       "HotThreshold": [
         "NAN",
-        42.0,
         46.0,
-        50.0,
-        53.0,
-        56.0,
-        60.0
+        51.0,
+        55.0,
+        58.0,
+        61.0,
+        64.0
       ],
       "HotHysteresis": [
         0.0,
@@ -368,7 +368,7 @@
       "PassiveDelay": 5000,
       "BindedCdevInfo": [
         {
-          "_comment": "lcd-backlight max_state=100, bl_percent=100-state (a brightness CEILING, not an override -- it composes with normal per-app brightness requests instead of fighting them). Deliberately left at state 0 through MODERATE/SEVERE (46/50C) so ordinary warm use never dims; only kicks in from CRITICAL up, when the device is genuinely hot and a small forced dim is an honest signal rather than a nuisance. CRITICAL(53C) state 15 (85% brightness ceiling); EMERGENCY(56C) state 30 (70%); SHUTDOWN(60C) state 45 (55%, defense in depth on the way to the framework's forced shutdown). UNCHANGED from v3.",
+          "_comment": "lcd-backlight max_state=100, bl_percent=100-state (a brightness CEILING, not an override -- it composes with normal per-app brightness requests instead of fighting them). Deliberately left at state 0 through MODERATE/SEVERE (51/55C) so ordinary warm use never dims; only kicks in from CRITICAL up (58C PCB, ~44-45C battery/body), when the device is genuinely hot. CRITICAL(58C) state 15 (85% brightness ceiling); EMERGENCY(61C) state 30 (70%); SHUTDOWN(64C) state 45 (55%, defense in depth on the way to the framework's forced shutdown).",
           "CdevRequest": "lcd-backlight",
           "LimitInfo": [
             0,

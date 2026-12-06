@@ -1,6 +1,4 @@
 # SPDX-FileCopyrightText: 2026 The LineageOS Project
 # SPDX-License-Identifier: Apache-2.0
-sys.brightness.disable_gamma_conversion=true
-
 persist.dbg.volte_avail_ovr=1
 persist.dbg.wfc_avail_ovr=1

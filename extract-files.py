@@ -527,6 +527,10 @@ DONOR_FIXUPS['vendor/lib64/mt6789/libmtkcam_grallocutils.so'] = (
 DONOR_FIXUPS['vendor/bin/volte_imcb'] = blob_fixup().call(
     fixup_volte_imcb_verno, need_tmp_dir=False
 )
+DONOR_FIXUPS['vendor/etc/init/android.hardware.graphics.composer@3.4-service.rc'] = (
+    blob_fixup().regex_replace(r'task_profiles ServiceCapacityLow',
+                               'task_profiles ProcessCapacityHigh HighPerformance')
+)
 
 donor_paths = set()
 donor_entries = {}

@@ -233,6 +233,9 @@ void command(uint8_t sensor, uint8_t action, int64_t delay = 0, int64_t latency 
     } else if (action == HF_MANAGER_SENSOR_CONFIG_CALI) {
         expected.length = length;
         if (length) std::memcpy(expected.data, calibration, length);
+    } else if (action == HF_MANAGER_SENSOR_RAWDATA) {
+        expected.length = 1;
+        expected.data[0] = static_cast<int8_t>(delay);
     }
     expect(!context.writes.empty() &&
                    std::memcmp(context.writes.back().data(), &expected, sizeof(expected)) == 0,
@@ -323,6 +326,10 @@ void valid_cycle() {
         }
         expect(client.requestFlush(1), "flush cycle");
         command(1, HF_MANAGER_SENSOR_FLUSH);
+        expect(client.setRawData(2, true), "rawdata enable cycle");
+        command(2, HF_MANAGER_SENSOR_RAWDATA, 1);
+        expect(client.setRawData(2, false), "rawdata disable cycle");
+        command(2, HF_MANAGER_SENSOR_RAWDATA, 0);
         context.pending.push_back(records(1, FLUSH_ACTION));
         expect(client.waitAndReadEvents(100, &output) && output.size() == 1 &&
                        output.front().action == FLUSH_ACTION, "flush completion retains old event API");
@@ -340,8 +347,9 @@ void failures() {
         expect(client.open(), "open failure-control client");
         context.writeError = true;
         expect(!client.setEnable(1, true, 1, 2) && !client.requestFlush(1) &&
-                       !client.configCalibration(1, nullptr, 0), "actual writes propagate negative errno");
-        expect(context.writes.size() == 3, "failed writes are attempted exactly once");
+                       !client.configCalibration(1, nullptr, 0) && !client.setRawData(2, true),
+               "actual writes propagate negative errno");
+        expect(context.writes.size() == 4, "failed writes are attempted exactly once");
         context.writeError = false;
         expect(client.setEnable(1, true, 1, 2), "zero write return remains success");
         sensor_info info;
