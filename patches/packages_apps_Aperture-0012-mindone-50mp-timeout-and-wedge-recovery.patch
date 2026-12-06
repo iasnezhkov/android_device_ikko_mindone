@@ -1,5 +1,5 @@
 From 5d737c0fd902b7ed33e9bb56bf3b6ea64c95f64e Mon Sep 17 00:00:00 2001
-From: Ilia Snezhkov <iasnezhkov@gmail.com>
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
 Date: Sun, 6 Dec 2026 20:46:29 +0900
 Subject: [PATCH] mindone: bound 50MP teardown and recover session after
  timeout or provider restart
@@ -21,8 +21,6 @@ recovery because withTimeout() threw TimeoutCancellationException
   repeating requests onto a failed capture session.
 - Add recoverMaxResSession() awaiting camera availability and triggering
   rebind via maxResRebindNonce after disconnect or capture failure.
-
-Ref: Taiki #2935
 ---
  .../org/lineageos/aperture/CameraActivity.kt  |  77 ++++--
  .../aperture/MindOneMaxResCapturer.kt         | 242 +++++++++++-------
