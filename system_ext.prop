@@ -2,3 +2,4 @@
 # SPDX-License-Identifier: Apache-2.0
 persist.dbg.volte_avail_ovr=1
 persist.dbg.wfc_avail_ovr=1
+ro.system_ext.audio.usb.mixer_max_rate=48000

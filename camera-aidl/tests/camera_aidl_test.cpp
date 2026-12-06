@@ -2,15 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "CameraPolicy.h"
+#include "FlushWatchdog.h"
 #include "SensorOwner.h"
 #include "ZslPolicy.h"
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <set>
+#include <string>
+#include <thread>
 #include <vector>
 
 using mindone::camera::HandoverSteps;
@@ -223,6 +229,41 @@ int main() {
         assert(zslRequestAction(true, true, 0, true) == ZslRequestAction::Keep);
         assert(zslRequestAction(true, false, 0, true) == ZslRequestAction::Keep);
         assert(zslRequestAction(false, false, 0, false) == ZslRequestAction::Keep);
+    }
+
+    {
+        std::mutex m;
+        std::condition_variable cv;
+        std::atomic<int> fires{0};
+        std::string lastOp;
+        int64_t lastElapsed = -1;
+        mindone::camera::CallWatchdog wd([&](const char* op, int64_t elapsedMs) {
+            {
+                std::lock_guard<std::mutex> lock(m);
+                lastOp = op;
+                lastElapsed = elapsedMs;
+            }
+            fires.fetch_add(1);
+            cv.notify_all();
+        });
+
+        {
+            auto disabled = wd.arm("disabled", std::chrono::milliseconds(0));
+            auto quick = wd.arm("quick", std::chrono::milliseconds(100));
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        assert(fires.load() == 0);
+
+        {
+            auto stalled = wd.arm("flush", std::chrono::milliseconds(30));
+            std::unique_lock<std::mutex> lock(m);
+            const bool fired = cv.wait_for(lock, std::chrono::milliseconds(500),
+                                           [&] { return fires.load() == 1; });
+            assert(fired);
+            assert(lastOp == "flush");
+            assert(lastElapsed >= 25);
+        }
     }
 
     return 0;

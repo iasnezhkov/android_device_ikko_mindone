@@ -1,0 +1,173 @@
+From 6f4813c9ed4d89cb615bc5c5280557c816af1036 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Sun, 6 Dec 2026 20:43:38 +0900
+Subject: [PATCH] mindone: refresh gallery thumbnail after keyguard unlocks on
+ open camera
+
+When CameraActivity remains open across lock and fingerprint unlock,
+repeatOnLifecycle(STARTED) can re-collect capturedMedia during
+KEYGUARD_GOING_AWAY while keyguardManager.isKeyguardLocked is still
+true, putting the gallery button into ic_lock secure state. Because
+StateFlow deduplicates unchanged MediaStore emissions, the thumbnail
+stayed locked after keyguard finished dismissing.
+
+Track galleryInSecureState and lastMediaStoreUri, register a
+non-exported ACTION_USER_PRESENT receiver for non-secure
+CameraActivity, and call syncUnlockedGalleryState() from onResume(),
+onWindowFocusChanged(true), and ACTION_USER_PRESENT to clear
+showWhenLocked and restore the unlocked gallery thumbnail without
+affecting SecureCameraActivity.
+
+Ref: Taiki #2936
+---
+ .../org/lineageos/aperture/CameraActivity.kt  | 60 ++++++++++++++++---
+ 1 file changed, 52 insertions(+), 8 deletions(-)
+
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+index 9c7e4e4..9e03704 100644
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -9,9 +9,11 @@ import android.animation.Animator
+ import android.animation.AnimatorListenerAdapter
+ import android.animation.ValueAnimator
+ import android.app.KeyguardManager
++import android.content.BroadcastReceiver
+ import android.content.ClipData
+ import android.content.Context
+ import android.content.Intent
++import android.content.IntentFilter
+ import android.content.pm.ActivityInfo
+ import android.graphics.BitmapFactory
+ import android.graphics.Color
+@@ -234,7 +236,16 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+     private var cameraXSeenActive = false
+     private var hardwareShutterConsumedOnDown = false
+     private var galleryGen = 0
++    private var lastMediaStoreUri: Uri? = null
++    private var galleryInSecureState = false
+     private val secureSessionUris = mutableSetOf<Uri>()
++    private val userPresentReceiver = object : BroadcastReceiver() {
++        override fun onReceive(context: Context, intent: Intent) {
++            if (intent.action == Intent.ACTION_USER_PRESENT) {
++                syncUnlockedGalleryState()
++            }
++        }
++    }
+     private val isSecureSession: Boolean
+         get() = this is SecureCameraActivity || keyguardManager.isKeyguardLocked
+     private val rawThumbnailDecoderFactory = BitmapFactoryDecoder.Factory(
+@@ -477,6 +488,14 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+             null,
+             Context.RECEIVER_EXPORTED,
+         )
++        if (this !is SecureCameraActivity) {
++            ContextCompat.registerReceiver(
++                this,
++                userPresentReceiver,
++                IntentFilter(Intent.ACTION_USER_PRESENT),
++                ContextCompat.RECEIVER_NOT_EXPORTED,
++            )
++        }
+ 
+         // Handle intent
+         intent.action?.let {
+@@ -815,6 +834,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+     }
+ 
+     private fun enterSecureGalleryState() {
++        galleryInSecureState = true
+         galleryGen++
+         galleryButtonUri = null
+         secureSessionUris.clear()
+@@ -825,6 +845,26 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         galleryButtonIconImageView.setImageResource(R.drawable.ic_lock)
+     }
+ 
++    private fun syncUnlockedGalleryState() {
++        if (this is SecureCameraActivity || keyguardManager.isKeyguardLocked) {
++            return
++        }
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
++            setShowWhenLocked(false)
++        }
++        if (!galleryInSecureState || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
++            return
++        }
++        val cameraState = viewModel.cameraState.value
++        if (cameraState.isRecordingVideo ||
++            cameraState == CameraState.PRE_RECORDING_VIDEO
++        ) {
++            return
++        }
++        val uri = galleryButtonUri ?: lastMediaStoreUri ?: viewModel.capturedMedia.value.firstOrNull()
++        updateGalleryButton(uri, false)
++    }
++
+     private suspend fun unbindCameraXAndWait(cameraId: String) {
+         val info = viewModel.cameraController.cameraInfo
+         val seenActive = cameraXSeenActive
+@@ -889,12 +929,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+ 
+     override fun onResume() {
+         super.onResume()
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1
+-            && this !is SecureCameraActivity
+-            && !keyguardManager.isKeyguardLocked
+-        ) {
+-            setShowWhenLocked(false)
+-        }
++        syncUnlockedGalleryState()
+     }
+ 
+     override fun onPause() {
+@@ -911,7 +946,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+ 
+     override fun onWindowFocusChanged(hasFocus: Boolean) {
+         super.onWindowFocusChanged(hasFocus)
+-        if (!hasFocus) {
++        if (hasFocus) {
++            syncUnlockedGalleryState()
++        } else {
+             hardwareShutterConsumedOnDown = false
+         }
+     }
+@@ -919,6 +956,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+     override fun onDestroy() {
+         // mindone
+         unregisterReceiver(cameraFlipReceiver)
++        if (this !is SecureCameraActivity) {
++            unregisterReceiver(userPresentReceiver)
++        }
+ 
+         // Detach CameraController from ScreenFlashView
+         screenFlashView.setController(null)
+@@ -1325,7 +1365,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                     return@collectLatest
+                 }
+ 
+-                updateGalleryButton(capturedMedia.firstOrNull(), false)
++                val latestUri = capturedMedia.firstOrNull()
++                lastMediaStoreUri = latestUri
++                updateGalleryButton(latestUri, false)
+             }
+         }
+ 
+@@ -2286,6 +2328,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+             )
+ 
+             if (secure && !fromCapture) {
++                galleryInSecureState = true
+                 if (galleryButtonUri == null || galleryButtonUri !in secureSessionUris) {
+                     enterSecureGalleryState()
+                 }
+@@ -2296,6 +2339,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                 secureSessionUris.add(uri)
+             }
+ 
++            galleryInSecureState = secure
+             val gen = ++galleryGen
+             galleryButtonUri = uri
+ 
+-- 
+2.54.0 (Apple Git-157)
+

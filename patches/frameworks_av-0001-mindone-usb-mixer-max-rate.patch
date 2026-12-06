@@ -11,7 +11,7 @@ DACs). Resampling standard 44.1/48 kHz system and media audio to 192 kHz
 quadruples audioserver CPU and USB isochronous traffic, shrinks device ring
 buffer headroom 4x, and causes 192->48 kHz duplicating-thread underruns.
 
-Honor optional property ro.audio.usb.mixer_max_rate on non-direct USB mix
+Honor optional property ro.system_ext.audio.usb.mixer_max_rate on non-direct USB mix
 source ports, falling back to the lowest supported rate if the DAC advertises
 no rate at or below the cap. Direct and bit-perfect USB outputs
 (AUDIO_OUTPUT_FLAG_BIT_PERFECT) and getSupportedMixerAttributes() remain
@@ -39,7 +39,7 @@ index 60c1c6e..2b6cceb 100644
              maxRate = UINT_MAX;
 +            if (asAudioPort()->getRole() == AUDIO_PORT_ROLE_SOURCE &&
 +                strcmp(getModuleName(), "usb") == 0) {
-+                const int32_t usbMaxRate = property_get_int32("ro.audio.usb.mixer_max_rate", 0);
++                const int32_t usbMaxRate = property_get_int32("ro.system_ext.audio.usb.mixer_max_rate", 0);
 +                if (usbMaxRate > 0) {
 +                    maxRate = static_cast<uint32_t>(usbMaxRate);
 +                }

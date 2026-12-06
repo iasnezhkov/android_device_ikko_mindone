@@ -77,7 +77,7 @@ mindone::camera_pq::PqPropertySnapshot readCameraPqProperties() {
     props.scltm = ::android::base::GetIntProperty("ro.vendor.pq.mtk_scltm_support", 0);
     props.caltm = ::android::base::GetIntProperty("ro.vendor.pq.mtk_caltm_support", 1);
     props.clearZoom = ::android::base::GetIntProperty("ro.vendor.pq.mtk_clearzoom_support", 1);
-    props.hfg = ::android::base::GetIntProperty("ro.vendor.pq.mtk_hfg_support", 1);
+    props.hfg = ::android::base::GetIntProperty("ro.vendor.pq.mtk_hfg_support", 0);
     props.dre30 = ::android::base::GetIntProperty("ro.vendor.pq.mtk_dre30_support", 0);
     props.ds = ::android::base::GetIntProperty("ro.vendor.pq.mtk_ds_support", 0);
     props.aal = 0;

@@ -1,0 +1,592 @@
+From 5d737c0fd902b7ed33e9bb56bf3b6ea64c95f64e Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Sun, 6 Dec 2026 20:46:29 +0900
+Subject: [PATCH] mindone: bound 50MP teardown and recover session after
+ timeout or provider restart
+
+When the camera HAL stalled inside flush() during a 50MP capture on
+2026-12-06, Aperture hung in MindOneMaxResCapturer.Session.closeResources
+for 49 seconds holding sessionMutex, leaked jpegReader and
+HandlerThread on disconnect, and failed to rebind after provider
+recovery because withTimeout() threw TimeoutCancellationException
+(a CancellationException) bypassing catch(Throwable) recovery paths.
+
+- Bound CameraCaptureSession/CameraDevice teardown in closeResourcesBounded
+  via a dedicated SupervisorJob IO scope so sessionMutex and lifecycle
+  teardown never block indefinitely on a wedged cameraserver.
+- Clean up jpegReader, previewSurface, and HandlerThread off the callback
+  thread on onDisconnected/onError and fail sessionDeferred/jpegDeferred.
+- Replace withTimeout() with withTimeoutOrNull() throwing
+  IllegalStateException so timeout recovery runs and does not submit
+  repeating requests onto a failed capture session.
+- Add recoverMaxResSession() awaiting camera availability and triggering
+  rebind via maxResRebindNonce after disconnect or capture failure.
+
+Ref: Taiki #2935
+---
+ .../org/lineageos/aperture/CameraActivity.kt  |  77 ++++--
+ .../aperture/MindOneMaxResCapturer.kt         | 242 +++++++++++-------
+ 2 files changed, 204 insertions(+), 115 deletions(-)
+
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+index 9e03704..e468b9d 100644
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -98,6 +98,7 @@ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CompletableDeferred
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.collect
+ import kotlinx.coroutines.flow.collectLatest
+ import kotlinx.coroutines.flow.combine
+@@ -227,6 +228,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+     private val zoomLevel by lazy { findViewById<HorizontalSlider>(R.id.zoomLevel) }
+ 
+     private val maxResSession = MindOneMaxResCapturer.Session()
++    private val maxResRebindNonce = MutableStateFlow(0)
+     @Volatile
+     private var maxResSurfaceTexture: SurfaceTexture? = null
+     private var maxResSurfaceReady = CompletableDeferred<SurfaceTexture>()
+@@ -1072,23 +1074,32 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                 combine(
+                     viewModel.cameraConfiguration,
+                     viewModel.photoMaxResolutionPreference,
+-                ) { cameraConfiguration, prefEnabled ->
+-                    cameraConfiguration to (prefEnabled &&
+-                        viewModel.isMaxResolutionSupported(cameraConfiguration))
++                    maxResRebindNonce,
++                ) { cameraConfiguration, prefEnabled, nonce ->
++                    Triple(
++                        cameraConfiguration,
++                        prefEnabled &&
++                            viewModel.isMaxResolutionSupported(cameraConfiguration),
++                        nonce,
++                    )
+                 }.distinctUntilChanged { old, new ->
+-                    val oldPhoto = old.first as? CameraConfiguration.Photo
+-                    val newPhoto = new.first as? CameraConfiguration.Photo
+-                    if (old.second && new.second && oldPhoto != null && newPhoto != null &&
+-                        oldPhoto.camera.maxResolutionPhotoSize != null &&
+-                        newPhoto.camera.maxResolutionPhotoSize != null
+-                    ) {
+-                        oldPhoto.camera.cameraId == newPhoto.camera.cameraId &&
+-                            oldPhoto.camera.maxResolutionPhotoSize ==
+-                            newPhoto.camera.maxResolutionPhotoSize
++                    if (old.third != new.third) {
++                        false
+                     } else {
+-                        old == new
++                        val oldPhoto = old.first as? CameraConfiguration.Photo
++                        val newPhoto = new.first as? CameraConfiguration.Photo
++                        if (old.second && new.second && oldPhoto != null && newPhoto != null &&
++                            oldPhoto.camera.maxResolutionPhotoSize != null &&
++                            newPhoto.camera.maxResolutionPhotoSize != null
++                        ) {
++                            oldPhoto.camera.cameraId == newPhoto.camera.cameraId &&
++                                oldPhoto.camera.maxResolutionPhotoSize ==
++                                newPhoto.camera.maxResolutionPhotoSize
++                        } else {
++                            old == new
++                        }
+                     }
+-                }.collectLatest { (cameraConfiguration, useMaxRes) ->
++                }.collectLatest { (cameraConfiguration, useMaxRes, _) ->
+                     val photoConfig = cameraConfiguration as? CameraConfiguration.Photo
+                     val maxResSize = photoConfig?.camera?.maxResolutionPhotoSize
+                     if (useMaxRes && photoConfig != null && maxResSize != null) {
+@@ -2009,15 +2020,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                 },
+                 onDisconnected = {
+                     lifecycleScope.launch {
+-                        maxResSession.close()
+-                        gridView.customSurfaceView = null
+-                        maxResViewFinder.isVisible = false
+-                        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+-                            viewModel.cameraState.value == CameraState.IDLE
+-                        ) {
+-                            viewModel.currentCameraConfiguration?.let { config ->
+-                                bindCameraUseCases(config)
+-                            }
++                        if (viewModel.cameraState.value == CameraState.IDLE) {
++                            recoverMaxResSession(photoConfig.camera.cameraId)
+                         }
+                     }
+                 },
+@@ -2029,12 +2033,36 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+             maxResSession.close()
+             gridView.customSurfaceView = null
+             maxResViewFinder.isVisible = false
+-            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
++            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
++                viewModel.cameraState.value == CameraState.IDLE
++            ) {
+                 bindCameraUseCases(photoConfig)
+             }
+         }
+     }
+ 
++    private suspend fun recoverMaxResSession(cameraId: String) {
++        maxResSession.close()
++        gridView.customSurfaceView = null
++        maxResViewFinder.isVisible = false
++        val available = MindOneMaxResCapturer.awaitCameraAvailable(
++            this@CameraActivity,
++            cameraId,
++            5000L,
++        )
++        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
++            viewModel.cameraState.value != CameraState.IDLE
++        ) {
++            return
++        }
++        val config = viewModel.currentCameraConfiguration ?: return
++        if (available && config.camera.cameraId == cameraId) {
++            maxResRebindNonce.value++
++        } else {
++            bindCameraUseCases(config)
++        }
++    }
++
+     private fun captureMaxResPhoto(request: MindOneMaxResCapturer.Request) {
+         lifecycleScope.launch {
+             if (maxResSession.isActiveFor(request.cameraId)) {
+@@ -2054,6 +2082,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                         R.string.error_other_recoverable_error,
+                         Toast.LENGTH_SHORT,
+                     ).show()
++                    recoverMaxResSession(request.cameraId)
+                 }
+                 return@launch
+             }
+diff --git a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+index 4768339..2d04fae 100644
+--- a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
++++ b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+@@ -36,12 +36,14 @@ import android.util.Size
+ import android.view.Surface
+ import androidx.exifinterface.media.ExifInterface
+ import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.launch
+ import kotlinx.coroutines.sync.Mutex
+ import kotlinx.coroutines.sync.withLock
+ import kotlinx.coroutines.withContext
+-import kotlinx.coroutines.withTimeout
+ import kotlinx.coroutines.withTimeoutOrNull
+ import org.lineageos.aperture.models.FlashMode
+ import java.io.ByteArrayOutputStream
+@@ -69,6 +71,41 @@ object MindOneMaxResCapturer {
+     private const val JPEG_QUALITY: Byte = 95
+     private const val FILENAME_FORMAT = "yyyy-MM-dd-HH-mm-ss-SSS"
+     private val STORAGE_DESTINATION = "${Environment.DIRECTORY_DCIM}/Camera"
++    private val closeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++
++    private suspend fun closeResourcesBounded(
++        session: CameraCaptureSession?,
++        device: CameraDevice?,
++        jReader: ImageReader?,
++        pReader: ImageReader?,
++        pSurface: Surface?,
++        devClosed: CompletableDeferred<Unit>?,
++        t: HandlerThread?,
++    ) = withContext(NonCancellable) {
++        val job = closeScope.launch {
++            try {
++                runCatching { session?.stopRepeating() }
++                runCatching { session?.close() }
++                if (device != null) {
++                    runCatching { device.close() }
++                    if (devClosed != null) {
++                        withTimeoutOrNull(CLOSE_TIMEOUT_MS) { devClosed.await() }
++                    }
++                }
++            } finally {
++                runCatching { pReader?.close() }
++                runCatching { jReader?.close() }
++                runCatching { pSurface?.release() }
++                if (t != null) {
++                    t.quitSafely()
++                    runCatching { t.join(500L) }
++                }
++            }
++        }
++        if (withTimeoutOrNull(CLOSE_TIMEOUT_MS) { job.join() } == null) {
++            Log.w(LOG_TAG, "Timed out closing 50MP camera resources; detaching teardown")
++        }
++    }
+ 
+     data class Request(
+         val cameraId: String,
+@@ -251,56 +288,79 @@ object MindOneMaxResCapturer {
+                         }
+ 
+                         override fun onDisconnected(camera: CameraDevice) {
+-                            deviceDeferred.completeExceptionally(
+-                                IllegalStateException("Camera $cameraId disconnected")
+-                            )
++                            val err = IllegalStateException("Camera $cameraId disconnected")
++                            deviceDeferred.completeExceptionally(err)
++                            sessionDeferred.completeExceptionally(err)
+                             val cur = active
+                             if (cur != null && cur.device === camera) {
+                                 active = null
+-                                pendingJpeg.getAndSet(null)?.completeExceptionally(
+-                                    IllegalStateException("Camera $cameraId disconnected")
+-                                )
++                                onFirstFrameCallback = null
++                                firstFrameDelivered.set(false)
++                                meteringRegion = null
++                                waitingForAfLock.set(false)
++                                afLockMinFrame.set(0L)
++                                cur.handler.removeCallbacks(resetFocusRunnable)
++                                pendingJpeg.getAndSet(null)?.completeExceptionally(err)
+                                 afSettled.getAndSet(null)?.cancel()
+-                                runCatching { camera.close() }
++                                closeScope.launch {
++                                    closeResourcesBounded(
++                                        session = cur.session,
++                                        device = cur.device,
++                                        jReader = cur.jpegReader,
++                                        pReader = null,
++                                        pSurface = cur.previewSurface,
++                                        devClosed = cur.closedDeferred,
++                                        t = cur.thread,
++                                    )
++                                }
+                                 if (disconnectedNotified.compareAndSet(false, true)) {
+                                     onDisconnected()
+                                 }
+                             } else {
+-                                if (openedDeviceRef.compareAndSet(camera, null)) {
+-                                    runCatching { camera.close() }
+-                                } else {
+-                                    runCatching { camera.close() }
+-                                }
++                                openedDeviceRef.compareAndSet(camera, null)
++                                closeScope.launch { runCatching { camera.close() } }
+                             }
+                         }
+ 
+                         override fun onError(camera: CameraDevice, error: Int) {
+-                            deviceDeferred.completeExceptionally(
+-                                IllegalStateException("Camera $cameraId error $error")
+-                            )
++                            val err = IllegalStateException("Camera $cameraId error $error")
++                            deviceDeferred.completeExceptionally(err)
++                            sessionDeferred.completeExceptionally(err)
+                             val cur = active
+                             if (cur != null && cur.device === camera) {
+                                 active = null
+-                                pendingJpeg.getAndSet(null)?.completeExceptionally(
+-                                    IllegalStateException("Camera $cameraId error $error")
+-                                )
++                                onFirstFrameCallback = null
++                                firstFrameDelivered.set(false)
++                                meteringRegion = null
++                                waitingForAfLock.set(false)
++                                afLockMinFrame.set(0L)
++                                cur.handler.removeCallbacks(resetFocusRunnable)
++                                pendingJpeg.getAndSet(null)?.completeExceptionally(err)
+                                 afSettled.getAndSet(null)?.cancel()
+-                                runCatching { camera.close() }
++                                closeScope.launch {
++                                    closeResourcesBounded(
++                                        session = cur.session,
++                                        device = cur.device,
++                                        jReader = cur.jpegReader,
++                                        pReader = null,
++                                        pSurface = cur.previewSurface,
++                                        devClosed = cur.closedDeferred,
++                                        t = cur.thread,
++                                    )
++                                }
+                                 if (disconnectedNotified.compareAndSet(false, true)) {
+                                     onDisconnected()
+                                 }
+                             } else {
+-                                if (openedDeviceRef.compareAndSet(camera, null)) {
+-                                    runCatching { camera.close() }
+-                                } else {
+-                                    runCatching { camera.close() }
+-                                }
++                                openedDeviceRef.compareAndSet(camera, null)
++                                closeScope.launch { runCatching { camera.close() } }
+                             }
+                         }
+                     },
+                 )
+ 
+-                val device = withTimeout(CAPTURE_TIMEOUT_MS) { deviceDeferred.await() }
++                val device = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { deviceDeferred.await() }
++                    ?: throw IllegalStateException("Timed out opening camera $cameraId")
+ 
+                 surfaceTexture.setDefaultBufferSize(PREVIEW_WIDTH, PREVIEW_HEIGHT)
+                 pSurface = Surface(surfaceTexture)
+@@ -355,7 +415,8 @@ object MindOneMaxResCapturer {
+                 )
+                 device.createCaptureSession(sessionConfig)
+ 
+-                val session = withTimeout(CAPTURE_TIMEOUT_MS) { sessionDeferred.await() }
++                val session = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { sessionDeferred.await() }
++                    ?: throw IllegalStateException("Timed out configuring 50MP session")
+ 
+                 val snap = ActiveSession(
+                     cameraId = cameraId,
+@@ -571,6 +632,7 @@ object MindOneMaxResCapturer {
+                     (request.sensorOrientation + request.deviceRotationDegrees) % 360
+                 }
+ 
++                var captureSucceeded = false
+                 try {
+                     val stillRequest = snap.device.createCaptureRequest(
+                         CameraDevice.TEMPLATE_STILL_CAPTURE
+@@ -647,7 +709,9 @@ object MindOneMaxResCapturer {
+                         snap.handler,
+                     )
+ 
+-                    val jpegBytes = withTimeout(CAPTURE_TIMEOUT_MS) { jpegDeferred.await() }
++                    val jpegBytes = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { jpegDeferred.await() }
++                        ?: throw IllegalStateException("Timed out waiting for 50MP JPEG")
++                    captureSucceeded = true
+                     Log.i(
+                         LOG_TAG,
+                         "Captured ${request.size.width}x${request.size.height} JPEG (${jpegBytes.size} bytes)",
+@@ -656,7 +720,7 @@ object MindOneMaxResCapturer {
+                 } finally {
+                     pendingJpeg.compareAndSet(jpegDeferred, null)
+                     isCapturing = false
+-                    if (active === snap) {
++                    if (captureSucceeded && active === snap) {
+                         if (triggeredAfForCapture) {
+                             cancelAfAndResumeRepeating(snap)
+                         } else {
+@@ -685,9 +749,12 @@ object MindOneMaxResCapturer {
+             afSettled.getAndSet(null)?.cancel()
+             snap?.handler?.removeCallbacks(resetFocusRunnable)
+ 
+-            captureMutex.withLock {
+-                isCapturing = false
++            withTimeoutOrNull(CLOSE_TIMEOUT_MS) {
++                captureMutex.withLock {
++                    isCapturing = false
++                }
+             }
++            isCapturing = false
+ 
+             if (snap != null) {
+                 closeResources(
+@@ -708,22 +775,15 @@ object MindOneMaxResCapturer {
+             pSurface: Surface?,
+             devClosed: CompletableDeferred<Unit>?,
+             t: HandlerThread?,
+-        ) = withContext(Dispatchers.IO + NonCancellable) {
+-            runCatching { session?.stopRepeating() }
+-            runCatching { session?.close() }
+-            if (device != null) {
+-                runCatching { device.close() }
+-                if (devClosed != null) {
+-                    withTimeoutOrNull(CLOSE_TIMEOUT_MS) { devClosed.await() }
+-                }
+-            }
+-            runCatching { jReader?.close() }
+-            runCatching { pSurface?.release() }
+-            if (t != null) {
+-                t.quitSafely()
+-                runCatching { t.join(500L) }
+-            }
+-        }
++        ) = closeResourcesBounded(
++            session = session,
++            device = device,
++            jReader = jReader,
++            pReader = null,
++            pSurface = pSurface,
++            devClosed = devClosed,
++            t = t,
++        )
+ 
+         private fun cancelAfAndResumeRepeating(snap: ActiveSession) {
+             if (active !== snap) return
+@@ -816,6 +876,7 @@ object MindOneMaxResCapturer {
+         val devClosed = CompletableDeferred<Unit>()
+         val deviceDeferred = CompletableDeferred<CameraDevice>()
+         val sessionDeferred = CompletableDeferred<CameraCaptureSession>()
++        val jpegDeferred = CompletableDeferred<ByteArray>()
+         val cameraDeviceRef = AtomicReference<CameraDevice?>(null)
+         val captureSessionRef = AtomicReference<CameraCaptureSession?>(null)
+         var previewReader: ImageReader? = null
+@@ -830,7 +891,7 @@ object MindOneMaxResCapturer {
+                         cameraDeviceRef.set(camera)
+                         if (!deviceDeferred.complete(camera)) {
+                             if (cameraDeviceRef.compareAndSet(camera, null)) {
+-                                runCatching { camera.close() }
++                                closeScope.launch { runCatching { camera.close() } }
+                             }
+                         }
+                     }
+@@ -841,23 +902,26 @@ object MindOneMaxResCapturer {
+ 
+                     override fun onDisconnected(camera: CameraDevice) {
+                         cameraDeviceRef.compareAndSet(camera, null)
+-                        runCatching { camera.close() }
+-                        deviceDeferred.completeExceptionally(
+-                            IllegalStateException("Camera ${request.cameraId} disconnected")
+-                        )
++                        closeScope.launch { runCatching { camera.close() } }
++                        val err = IllegalStateException("Camera ${request.cameraId} disconnected")
++                        deviceDeferred.completeExceptionally(err)
++                        sessionDeferred.completeExceptionally(err)
++                        jpegDeferred.completeExceptionally(err)
+                     }
+ 
+                     override fun onError(camera: CameraDevice, error: Int) {
+                         cameraDeviceRef.compareAndSet(camera, null)
+-                        runCatching { camera.close() }
+-                        deviceDeferred.completeExceptionally(
+-                            IllegalStateException("Camera ${request.cameraId} open error $error")
+-                        )
++                        closeScope.launch { runCatching { camera.close() } }
++                        val err = IllegalStateException("Camera ${request.cameraId} open error $error")
++                        deviceDeferred.completeExceptionally(err)
++                        sessionDeferred.completeExceptionally(err)
++                        jpegDeferred.completeExceptionally(err)
+                     }
+                 },
+             )
+ 
+-            val device = withTimeout(CAPTURE_TIMEOUT_MS) { deviceDeferred.await() }
++            val device = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { deviceDeferred.await() }
++                ?: throw IllegalStateException("Timed out opening camera ${request.cameraId}")
+ 
+             val pReader = ImageReader.newInstance(
+                 PREVIEW_WIDTH,
+@@ -869,7 +933,6 @@ object MindOneMaxResCapturer {
+                 reader.acquireLatestImage()?.close()
+             }, handler)
+ 
+-            val jpegDeferred = CompletableDeferred<ByteArray>()
+             val jReader = ImageReader.newInstance(
+                 request.size.width,
+                 request.size.height,
+@@ -920,7 +983,8 @@ object MindOneMaxResCapturer {
+             )
+             device.createCaptureSession(sessionConfig)
+ 
+-            val session = withTimeout(CAPTURE_TIMEOUT_MS) { sessionDeferred.await() }
++            val session = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { sessionDeferred.await() }
++                ?: throw IllegalStateException("Timed out configuring 50MP capture session")
+ 
+             val previewRequest = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                 addTarget(pReader.surface)
+@@ -971,10 +1035,8 @@ object MindOneMaxResCapturer {
+                 handler,
+             )
+ 
+-            runCatching {
+-                withTimeout(PREVIEW_CONVERGE_TIMEOUT_MS) {
+-                    convergedDeferred.await()
+-                }
++            withTimeoutOrNull(PREVIEW_CONVERGE_TIMEOUT_MS) {
++                convergedDeferred.await()
+             }
+ 
+             val jpegOrientation = if (request.isFront) {
+@@ -1009,6 +1071,7 @@ object MindOneMaxResCapturer {
+                         CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON,
+                     )
+                 }
++                set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
+                 set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
+                 set(
+                     CaptureRequest.NOISE_REDUCTION_MODE,
+@@ -1044,41 +1107,37 @@ object MindOneMaxResCapturer {
+                 handler,
+             )
+ 
+-            val jpegBytes = withTimeout(CAPTURE_TIMEOUT_MS) { jpegDeferred.await() }
++            val jpegBytes = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { jpegDeferred.await() }
++                ?: throw IllegalStateException("Timed out waiting for 50MP JPEG")
+             Log.i(
+                 LOG_TAG,
+                 "Captured ${request.size.width}x${request.size.height} JPEG (${jpegBytes.size} bytes)",
+             )
+ 
+-            withContext(Dispatchers.IO + NonCancellable) {
+-                runCatching { captureSessionRef.getAndSet(null)?.close() }
+-                val devToClose = cameraDeviceRef.getAndSet(null)
+-                if (devToClose != null) {
+-                    runCatching { devToClose.close() }
+-                    withTimeoutOrNull(CLOSE_TIMEOUT_MS) { devClosed.await() }
+-                }
+-                runCatching { previewReader?.close() }
+-                previewReader = null
+-                runCatching { jpegReader?.close() }
+-                jpegReader = null
+-            }
++            closeResourcesBounded(
++                session = captureSessionRef.getAndSet(null),
++                device = cameraDeviceRef.getAndSet(null),
++                jReader = jpegReader.also { jpegReader = null },
++                pReader = previewReader.also { previewReader = null },
++                pSurface = null,
++                devClosed = devClosed,
++                t = null,
++            )
+ 
+             saveJpeg(context, request, jpegBytes)
+         } finally {
+             deviceDeferred.cancel()
+             sessionDeferred.cancel()
+-            withContext(Dispatchers.IO + NonCancellable) {
+-                runCatching { captureSessionRef.getAndSet(null)?.close() }
+-                val devToClose = cameraDeviceRef.getAndSet(null)
+-                if (devToClose != null) {
+-                    runCatching { devToClose.close() }
+-                    withTimeoutOrNull(CLOSE_TIMEOUT_MS) { devClosed.await() }
+-                }
+-                runCatching { previewReader?.close() }
+-                runCatching { jpegReader?.close() }
+-                thread.quitSafely()
+-                runCatching { thread.join(500L) }
+-            }
++            jpegDeferred.cancel()
++            closeResourcesBounded(
++                session = captureSessionRef.getAndSet(null),
++                device = cameraDeviceRef.getAndSet(null),
++                jReader = jpegReader.also { jpegReader = null },
++                pReader = previewReader.also { previewReader = null },
++                pSurface = null,
++                devClosed = devClosed,
++                t = thread,
++            )
+         }
+     }
+ 
+@@ -1167,8 +1226,9 @@ object MindOneMaxResCapturer {
+         context: Context,
+         cameraId: String,
+         timeoutMs: Long = 1000L,
+-    ) = withContext(Dispatchers.IO) {
+-        val cameraManager = context.getSystemService(CameraManager::class.java) ?: return@withContext
++    ): Boolean = withContext(Dispatchers.IO) {
++        val cameraManager = context.getSystemService(CameraManager::class.java)
++            ?: return@withContext false
+         val available = CompletableDeferred<Unit>()
+         val thread = HandlerThread("ApertureWaitAvail").apply { start() }
+         val handler = Handler(thread.looper)
+@@ -1181,7 +1241,7 @@ object MindOneMaxResCapturer {
+         }
+         try {
+             cameraManager.registerAvailabilityCallback(callback, handler)
+-            withTimeoutOrNull(timeoutMs) { available.await() }
++            withTimeoutOrNull(timeoutMs) { available.await() } != null
+         } finally {
+             runCatching { cameraManager.unregisterAvailabilityCallback(callback) }
+             thread.quitSafely()
+-- 
+2.54.0 (Apple Git-157)
+

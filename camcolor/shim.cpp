@@ -32,6 +32,7 @@ struct NVRAM_CAMERA_ISP_PARAM_STRUCT;
 struct NVRAM_CAMERA_3A_STRUCT;
 struct NVRAM_CAMERA_SHADING_STRUCT;
 struct AE_PLINETABLE_T;
+struct NVRAM_LENS_PARA_STRUCT;
 
 namespace {
 
@@ -43,6 +44,7 @@ constexpr char kDefaultConfigPath[] = CAMCOLOR_DEFAULT_CONFIG_PATH;
 constexpr unsigned int kImx766SensorId = 0x0766;
 
 constexpr char kCreateInstance[] = "_ZN11NSIspTuning15IspTuningCustom14createInstanceEjji";
+constexpr char kGetLensDefaultPara[] = "_Z18GetLensDefaultParajjP22NVRAM_LENS_PARA_STRUCT";
 constexpr char kGetCameraDefaultPara[] =
         "_Z20GetCameraDefaultParajjP29NVRAM_CAMERA_ISP_PARAM_STRUCTP22NVRAM_CAMERA_3A_STRUCTP27NVRAM_CAMERA_SHADING_STRUCTP15AE_PLINETABLE_T";
 constexpr char kVtable[] = "_ZTVN11NSIspTuning17CTIspTuningCustomE";
@@ -58,6 +60,7 @@ constexpr char kUserSettingHsbc[] =
 constexpr char kMapZoom[] = "_ZN11NSIspTuning15IspTuningCustom23map_zoom_value_to_indexEi";
 
 constexpr size_t kSlotCreateInstance = 0;
+constexpr size_t kSlotGetLensDefaultPara = 8;
 constexpr size_t kSlotGetCameraDefaultPara = 12;
 
 constexpr size_t kVtableWords = 52;
@@ -99,6 +102,8 @@ constexpr bool same_string(const char* a, const char* b) {
 
 static_assert(same_string(kSymbolNames[kSlotCreateInstance], kCreateInstance),
               "createInstance must be slot 0");
+static_assert(same_string(kSymbolNames[kSlotGetLensDefaultPara], kGetLensDefaultPara),
+              "GetLensDefaultPara must be slot 8");
 static_assert(same_string(kSymbolNames[kSlotGetCameraDefaultPara], kGetCameraDefaultPara),
               "GetCameraDefaultPara must be slot 12");
 
@@ -667,6 +672,29 @@ extern "C" void* camcolor_resolve(size_t index) {
     return address;
 }
 
+CAMCOLOR_EXPORT unsigned int GetLensDefaultPara(unsigned int sensor_id, unsigned int module_id,
+                                                NVRAM_LENS_PARA_STRUCT* lens) {
+    using LensDefaultParaFn =
+            unsigned int (*)(unsigned int, unsigned int, NVRAM_LENS_PARA_STRUCT*);
+    const LensDefaultParaFn real_fn =
+            reinterpret_cast<LensDefaultParaFn>(camcolor_resolve(kSlotGetLensDefaultPara));
+    const unsigned int result = real_fn(sensor_id, module_id, lens);
+    if (sensor_id == kImx766SensorId && lens != nullptr && color_enabled()) {
+        camcolor::Config config;
+        current_config(&config);
+        if (config.nvram_patch) {
+            camcolor::LensAfPatchStats stats;
+            camcolor::nvram_patch_lens(reinterpret_cast<uint8_t*>(lens), camcolor::kLensNvramSize,
+                                       &stats);
+            __android_log_print(ANDROID_LOG_INFO, kTag,
+                                "lens af patch sensor %#x: patched=%zu already=%zu aborted=%d",
+                                sensor_id, stats.tables_patched, stats.tables_already_patched,
+                                stats.aborted ? 1 : 0);
+        }
+    }
+    return result;
+}
+
 CAMCOLOR_EXPORT unsigned int GetCameraDefaultPara(
         unsigned int sensor_id, unsigned int module_id,
         NVRAM_CAMERA_ISP_PARAM_STRUCT* isp, NVRAM_CAMERA_3A_STRUCT* a3,
@@ -690,9 +718,10 @@ CAMCOLOR_EXPORT unsigned int GetCameraDefaultPara(
                                           &stats);
                 __android_log_print(
                         ANDROID_LOG_INFO, kTag,
-                        "nvram patch sensor %#x: ynr=%d ee_cap=%d ee_pre=%d nr3d=%d dng=%d "
-                        "noise=%d",
-                        sensor_id, stats.ynr_capture ? 1 : 0, stats.ee_capture ? 1 : 0,
+                        "nvram patch sensor %#x: ynr=%d cnr=%d hfg=%d ee_cap=%d ee_pre=%d nr3d=%d "
+                        "dng=%d noise=%d",
+                        sensor_id, stats.ynr_capture ? 1 : 0, stats.cnr_capture ? 1 : 0,
+                        stats.hfg_capture ? 1 : 0, stats.ee_capture ? 1 : 0,
                         stats.ee_preview ? 1 : 0, stats.nr3d ? 1 : 0, stats.dng_ccm ? 1 : 0,
                         stats.noise_profile ? 1 : 0);
             }

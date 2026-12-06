@@ -15,6 +15,9 @@ using namespace mindone::camera_pq;
 int main() {
     std::vector<uint8_t> small(kAshmemSize - 1, 0xff);
     PqPropertySnapshot props;
+    assert(props.hfg == 0);
+    assert(props.caltm == 1);
+    assert(props.clearZoom == 1);
     assert(!populatePqAshmem(nullptr, kAshmemSize, nullptr, 0, props));
     assert(!populatePqAshmem(small.data(), small.size(), nullptr, 0, props));
 
@@ -29,7 +32,7 @@ int main() {
     props.scltm = 0;
     props.caltm = 1;
     props.clearZoom = 1;
-    props.hfg = 1;
+    props.hfg = 0;
     props.dre30 = 0;
     props.ds = 0;
     props.aal = 0;
@@ -40,11 +43,13 @@ int main() {
     assert(words[kPropSlotScltm] == 0);
     assert(words[kPropSlotCaltm] == 1);
     assert(words[kPropSlotClearZoom] == 1);
-    assert(words[kPropSlotHfg] == 1);
+    assert(words[kPropSlotHfg] == 0);
+    assert(words[kPropSlotHfgEnable] == 0);
     assert(words[kPropSlotDre30] == 0);
     assert(words[kPropSlotDs] == 0);
     assert(words[kPropSlotAal] == 0);
     assert(words[kPropSlotMdpCcorr] == 0);
+    assert(words[kPropSlotHfgSupport] == 0);
 
     for (size_t i = 0; i < tdshp.size(); ++i) {
         assert(buf[kTdshpIndexByteOffset + i] == tdshp[i]);

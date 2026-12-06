@@ -20,10 +20,12 @@ constexpr size_t kPropSlotScltm = 0x02;
 constexpr size_t kPropSlotCaltm = 0x03;
 constexpr size_t kPropSlotClearZoom = 0x06;
 constexpr size_t kPropSlotHfg = 0x07;
+constexpr size_t kPropSlotHfgEnable = 0x08;
 constexpr size_t kPropSlotDre30 = 0x09;
 constexpr size_t kPropSlotDs = 0x0a;
 constexpr size_t kPropSlotAal = 0x0e;
 constexpr size_t kPropSlotMdpCcorr = 0x10;
+constexpr size_t kPropSlotHfgSupport = 0x39;
 constexpr size_t kPropSlotEnd = 0x42;
 
 static_assert(kAshmemSize % sizeof(int32_t) == 0);
@@ -34,7 +36,7 @@ struct PqPropertySnapshot {
     int32_t scltm = 0;
     int32_t caltm = 1;
     int32_t clearZoom = 1;
-    int32_t hfg = 1;
+    int32_t hfg = 0;
     int32_t dre30 = 0;
     int32_t ds = 0;
     int32_t aal = 0;
@@ -51,10 +53,12 @@ inline bool populatePqAshmem(uint8_t* dst, size_t dstSize, const uint8_t* tdshp,
     words[kPropSlotCaltm] = props.caltm;
     words[kPropSlotClearZoom] = props.clearZoom;
     words[kPropSlotHfg] = props.hfg;
+    words[kPropSlotHfgEnable] = props.hfg;
     words[kPropSlotDre30] = props.dre30;
     words[kPropSlotDs] = props.ds;
     words[kPropSlotAal] = props.aal;
     words[kPropSlotMdpCcorr] = props.mdpCcorr;
+    words[kPropSlotHfgSupport] = props.hfg;
     if (tdshp != nullptr && tdshpSize > 0) {
         std::memcpy(dst + kTdshpIndexByteOffset, tdshp, tdshpSize);
     }

@@ -3,3 +3,4 @@
 
 persist.sys.mindone.vsim.enable u:object_r:system_mindone_vsim_prop:s0 exact enum 0 1
 persist.sys.mindone.vsim.uid    u:object_r:system_mindone_vsim_prop:s0 exact int
+ro.system_ext.audio.usb.mixer_max_rate u:object_r:system_mindone_audio_prop:s0 exact int

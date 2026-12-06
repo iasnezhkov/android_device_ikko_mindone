@@ -1,0 +1,68 @@
+From 0917fd6c676fed32c2420dec48f3bc0848c53666 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Sun, 6 Dec 2026 21:38:31 +0900
+Subject: [PATCH] audio: run non-fast output HAL workers at SCHED_FIFO priority
+ 2
+
+AudioFlinger attaches a SCHED_FIFO FastMixer whenever an output port's
+HAL frame count is 20 ms or below (5 ms speaker, 5.33-10 ms USB DAC),
+but StreamCommonImpl::setWorkerThreadPriority() only elevates worker
+threads for FAST and SPATIALIZER outputs. Non-FAST USB, Bluetooth, and
+primary output workers therefore run as CFS and suffer 15-197 ms
+preemption stalls during screen-wake UI/DRM bursts.
+
+Elevate non-FAST output stream workers to SCHED_FIFO priority 2 (below
+FastMixer priority 3, above all CFS threads) while leaving FAST input,
+FAST output, and SPATIALIZER priorities unchanged.
+---
+ audio/aidl/default/Stream.cpp | 24 ++++++++++++------------
+ 1 file changed, 12 insertions(+), 12 deletions(-)
+
+diff --git a/audio/aidl/default/Stream.cpp b/audio/aidl/default/Stream.cpp
+index 2670c40..df30d8b 100644
+--- a/audio/aidl/default/Stream.cpp
++++ b/audio/aidl/default/Stream.cpp
+@@ -994,21 +994,17 @@ void StreamCommonImpl::cleanupWorker() {
+ void StreamCommonImpl::setWorkerThreadPriority(pid_t workerTid) {
+     // FAST workers should be run with a SCHED_FIFO scheduler, however the host process
+     // might be lacking the capability to request it, thus a failure to set is not an error.
+-    if (auto flags = getContext().getFlags();
+-        (flags.getTag() == AudioIoFlags::Tag::input &&
+-         isBitPositionFlagSet(flags.template get<AudioIoFlags::Tag::input>(),
+-                              AudioInputFlags::FAST)) ||
+-        (flags.getTag() == AudioIoFlags::Tag::output &&
+-         (isBitPositionFlagSet(flags.template get<AudioIoFlags::Tag::output>(),
+-                               AudioOutputFlags::FAST) ||
+-          isBitPositionFlagSet(flags.template get<AudioIoFlags::Tag::output>(),
+-                               AudioOutputFlags::SPATIALIZER)))) {
++    const auto flags = getContext().getFlags();
++    const bool isFastInput = flags.getTag() == AudioIoFlags::Tag::input &&
++                             isBitPositionFlagSet(flags.template get<AudioIoFlags::Tag::input>(),
++                                                  AudioInputFlags::FAST);
++    const bool isOutput = flags.getTag() == AudioIoFlags::Tag::output;
++    if (isFastInput || isOutput) {
+         constexpr int32_t kRTPriorityMin = 1;  // SchedulingPolicyService.PRIORITY_MIN (Java).
+         constexpr int32_t kRTPriorityMax = 3;  // SchedulingPolicyService.PRIORITY_MAX (Java).
+         int priorityBoost = kRTPriorityMax;
+-        if (flags.getTag() == AudioIoFlags::Tag::output &&
+-            isBitPositionFlagSet(flags.template get<AudioIoFlags::Tag::output>(),
+-                                 AudioOutputFlags::SPATIALIZER)) {
++        if (isOutput && isBitPositionFlagSet(flags.template get<AudioIoFlags::Tag::output>(),
++                                             AudioOutputFlags::SPATIALIZER)) {
+             const int32_t sptPrio =
+                     property_get_int32("audio.spatializer.priority", kRTPriorityMin);
+             if (sptPrio >= kRTPriorityMin && sptPrio <= kRTPriorityMax) {
+@@ -1017,6 +1013,10 @@ void StreamCommonImpl::setWorkerThreadPriority(pid_t workerTid) {
+                 LOG(WARNING) << __func__ << ": invalid spatializer priority: " << sptPrio;
+                 return;
+             }
++        } else if (isOutput &&
++                   !isBitPositionFlagSet(flags.template get<AudioIoFlags::Tag::output>(),
++                                         AudioOutputFlags::FAST)) {
++            priorityBoost = kRTPriorityMin + 1;
+         }
+         struct sched_param param = {
+                 .sched_priority = priorityBoost,
+-- 
+2.54.0 (Apple Git-157)
+

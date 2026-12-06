@@ -8,6 +8,7 @@
 #include "CameraDeviceSession.h"
 #include "CameraDeviceCallback.h"
 #include "CameraPolicy.h"
+#include "FlushWatchdog.h"
 #include "HighFps.h"
 #include "MetadataEdit.h"
 #include "ZslPolicy.h"
@@ -16,7 +17,10 @@
 #include <android-base/properties.h>
 #include <android/hardware/camera/device/3.7/ICameraDeviceSession.h>
 #include <log/log.h>
+#include <unistd.h>
 #include <algorithm>
+#include <chrono>
+#include <cinttypes>
 #include <map>
 #include <set>
 namespace mindone::camera {
@@ -24,6 +28,16 @@ namespace hc = ::android::hardware::camera::common::V1_0;
 using ndk::ScopedAStatus;
 using MetadataQueue = ::aidl::android::hardware::common::fmq::MQDescriptor<int8_t,
         ::aidl::android::hardware::common::fmq::SynchronizedReadWrite>;
+static CallWatchdog::Guard armBackendWatchdog(const char* op) {
+    static CallWatchdog* watchdog = new CallWatchdog([](const char* stalledOp, int64_t elapsedMs) {
+        ALOGE("Camera HAL backend %s stalled for %" PRId64 " ms, exiting for service restart",
+              stalledOp, elapsedMs);
+        _exit(1);
+    });
+    const int64_t timeoutMs = ::android::base::GetIntProperty<int64_t>(
+            "persist.vendor.camera.flush_watchdog_ms", 12000, 0, 60000);
+    return watchdog->arm(op, std::chrono::milliseconds(timeoutMs));
+}
 static void stripLegacyUnsupportedRequestTags(std::vector<uint8_t>* bytes) {
     constexpr uint32_t kControlAutoframing = 0x10037;
     if (bytes->empty() || peek<uint8_t>(*bytes, kControlAutoframing).empty()) return;
@@ -113,7 +127,10 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
           mRetry(mHold && mHold->handover() && mReopen), mZslModeTag(zslModeTag) {}
     ~CameraDeviceSession() override {
         mQueues->oisModes.park();
-        if (!mClosed && mBackendOpen) mBackend->close();
+        if (!mClosed && mBackendOpen) {
+            auto guard = armBackendWatchdog("~CameraDeviceSession::close");
+            mBackend->close();
+        }
     }
     template <class T> bool probe(::android::sp<T>* target) {
         auto cast = T::castFrom(mBackend);
@@ -134,7 +151,11 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
     }
     ScopedAStatus close() override {
         mQueues->oisModes.park();
-        bool closed = !mBackendOpen || mBackend->close().isOk();
+        bool closed = true;
+        if (mBackendOpen) {
+            auto guard = armBackendWatchdog("close");
+            closed = mBackend->close().isOk();
+        }
         if (closed) {
             std::lock_guard<std::mutex> lock(mQueues->resultMutex);
             mQueues->backend.reset();
@@ -264,6 +285,7 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
         return ScopedAStatus::ok();
     }
     void closeBackend() {
+        auto guard = armBackendWatchdog("closeBackend");
         if (!mBackend->close().isOk()) ALOGW("%s: closing the HAL session failed",
                                              mHold->name().c_str());
         mBackendOpen = false;
@@ -348,6 +370,7 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
     }
     ScopedAStatus flush() override {
         if (!mBackendOpen) return status(hc::Status::INTERNAL_ERROR);
+        auto guard = armBackendWatchdog("flush");
         auto result = mBackend->flush();
         return status(result.isOk() ? static_cast<hc::Status>(result) : hc::Status::INTERNAL_ERROR);
     }

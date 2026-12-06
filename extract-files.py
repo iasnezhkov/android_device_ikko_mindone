@@ -20,6 +20,7 @@ from audio_param_tuning import (
 from camera_4cell_threshold_fixup import raise_4cell_iso_threshold
 from camera_lenslist_fixup import name_imx766_in_sub_lens_list
 from camera_metastore_fixup import fix_imx766_stream_table
+from camera_pdbuf_fixup import enable_imx766_sub_pdaf_buf
 from camera_video_aspect_fixup import fix_4cell_video_aspect_selection
 from halsensor_poweron_fixup import drop_poweron_sleep
 
@@ -68,6 +69,10 @@ def fixup_halsensor_poweron(ctx, file, file_path, *args, **kwargs):
 
 def fixup_camera_lenslist(ctx, file, file_path, *args, **kwargs):
     name_imx766_in_sub_lens_list(file_path)
+
+
+def fixup_camera_pdbuf(ctx, file, file_path, *args, **kwargs):
+    enable_imx766_sub_pdaf_buf(file_path)
 
 
 def fixup_camera_4cell_threshold(ctx, file, file_path, *args, **kwargs):
@@ -161,6 +166,10 @@ blob_fixups: blob_fixups_user_type = {
         'vendor/lib64/libcameracustom.lens.so',
     ): blob_fixup()
         .call(fixup_camera_lenslist, need_tmp_dir=False),
+    (
+        'vendor/lib64/libcamera.custom.pd_buf_mgr.so',
+    ): blob_fixup()
+        .call(fixup_camera_pdbuf, need_tmp_dir=False),
 
     (
         'vendor/bin/mnld',

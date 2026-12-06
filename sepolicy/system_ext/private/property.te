@@ -2,3 +2,4 @@
 # SPDX-License-Identifier: Apache-2.0
 
 system_internal_prop(system_mindone_vsim_prop)
+system_internal_prop(system_mindone_audio_prop)

@@ -40,6 +40,10 @@ constexpr int32_t kColorFieldMax = 255;
 
 constexpr size_t kYnrCaptureOffset = 0x28394;
 constexpr size_t kYnrStride = 208;
+constexpr size_t kHfgCaptureOffset = 0x5d634;
+constexpr size_t kHfgStride = 116;
+constexpr size_t kCnrCaptureOffset = 0xd0394;
+constexpr size_t kCnrStride = 116;
 constexpr size_t kEePreviewOffset = 0x107f54;
 constexpr size_t kEeCaptureOffset = 0x109054;
 constexpr size_t kEeStride = 136;
@@ -103,6 +107,32 @@ constexpr int32_t kDonorRotMatrix[5] = {11, 251, 50, -183, 128};
 constexpr int32_t kDonorCctTable[10] = {2300, 2850, 3750, 5100, 6500, -451, -371, -216, -129, 0};
 constexpr int32_t kPatchedCctTable[10] = {2300, 2850, 3750, 5100, 6500, -417, -337, -182, -95, 34};
 
+constexpr size_t kLensAfTableOffset = 0x000c;
+constexpr size_t kLensAfTableStride = 0x3b2c;
+constexpr size_t kLensAfVideoIndices[2] = {2, 3};
+
+struct LensAfFieldFix {
+    size_t offset;
+    int32_t stock;
+    int32_t patched;
+};
+
+constexpr LensAfFieldFix kLensAfVideoFixes[19] = {
+        {0x0518, 90, 95},     {0x051c, 96, 98},     {0x052c, 55, 45},
+        {0x0548, 35, 30},     {0x0554, 40, 30},     {0x063c, 20, 50},
+        {0x0640, 2, 5},       {0x064c, 15, 12},     {0x0664, 100, 120},
+        {0x0678, 5, 8},       {0x0914, 15, 45},     {0x0920, 3010, 3020},
+        {0x0924, 2002, 3003}, {0x092c, 2300, 3500}, {0x0930, 3, 5},
+        {0x0984, 400, 700},   {0x0e38, 55, 40},     {0x0e40, 60, 40},
+        {0x0efc, 40, 20},
+};
+
+enum class LensAfTableState {
+    Stock,
+    Patched,
+    Unknown,
+};
+
 struct AePlineEntry {
     uint32_t exposure_us;
     uint32_t afe_gain;
@@ -128,24 +158,24 @@ constexpr AePlineTier kAeVideo50[2] = {
         {40006u, 16384u, 4096u},
 };
 constexpr AePlineTier kAeMotion60[3] = {
-        {8331u, 12288u, 1024u},
-        {16661u, 16384u, 2048u},
-        {33299u, 16384u, 3072u},
+        {8331u, 4096u, 1024u},
+        {16661u, 8192u, 1024u},
+        {41663u, 16384u, 2048u},
 };
 constexpr AePlineTier kAeMotion50[3] = {
-        {9999u, 12288u, 1024u},
-        {19997u, 16384u, 2048u},
-        {29996u, 16384u, 3072u},
+        {9999u, 4096u, 1024u},
+        {19997u, 8192u, 1024u},
+        {40006u, 16384u, 2048u},
 };
 constexpr AePlineTier kAe4Cell60[3] = {
-        {8331u, 12288u, 1024u},
-        {16661u, 15360u, 1024u},
-        {33299u, 15360u, 1024u},
+        {8331u, 4096u, 1024u},
+        {16661u, 8192u, 1024u},
+        {41663u, 15360u, 1024u},
 };
 constexpr AePlineTier kAe4Cell50[3] = {
-        {9999u, 12288u, 1024u},
-        {19997u, 15360u, 1024u},
-        {29996u, 15360u, 1024u},
+        {9999u, 4096u, 1024u},
+        {19997u, 8192u, 1024u},
+        {40006u, 15360u, 1024u},
 };
 
 struct Field {
@@ -908,6 +938,27 @@ bool contains_size(const size_t* arr, size_t count, size_t value) {
     return false;
 }
 
+LensAfTableState classify_lens_af_table(const uint8_t* base) {
+    bool all_stock = true;
+    bool all_patched = true;
+    for (const LensAfFieldFix& fix : kLensAfVideoFixes) {
+        const int32_t value = read_i32(base + fix.offset);
+        if (value != fix.stock) {
+            all_stock = false;
+        }
+        if (value != fix.patched) {
+            all_patched = false;
+        }
+    }
+    if (all_stock) {
+        return LensAfTableState::Stock;
+    }
+    if (all_patched) {
+        return LensAfTableState::Patched;
+    }
+    return LensAfTableState::Unknown;
+}
+
 }
 
 void config_default(Config* config) {
@@ -1161,16 +1212,29 @@ void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats) {
             uint32_t w20;
             uint32_t w21;
             uint32_t w22;
+            uint32_t w27;
+            uint32_t w28;
+            uint32_t w30;
         };
-        constexpr YnrIsoFix kYnrFixes[3] = {
+        constexpr YnrIsoFix kYnrFixes[8] = {
                 {0x09060402u, 0x07050302u, 0x05030201u, 0x02010100u, 0x08050402u, 0x06040301u,
-                 0x04030201u},
+                 0x04030201u, 0x02010100u, 0x0d090602u, 0x0c080602u},
                 {0x0c080603u, 0x0a070503u, 0x08050302u, 0x02020101u, 0x0b070503u, 0x09060402u,
-                 0x07050301u},
+                 0x07050301u, 0x02020101u, 0x0d090602u, 0x0c080602u},
                 {0x0f0b0804u, 0x0d090603u, 0x0a070503u, 0x03020101u, 0x0d090704u, 0x0b080503u,
-                 0x09060402u},
+                 0x09060402u, 0x03020101u, 0x110c0804u, 0x0f0b0704u},
+                {0x18110c06u, 0x130d0905u, 0x0e0a0704u, 0x07050302u, 0x150f0a05u, 0x110c0804u,
+                 0x0c080603u, 0x06040302u, 0x18110c06u, 0x150f0a05u},
+                {0x281c130au, 0x1d140e07u, 0x140e0a05u, 0x0c080603u, 0x24191109u, 0x1a120d06u,
+                 0x120d0905u, 0x0b070503u, 0x25191209u, 0x21161008u},
+                {0x3a281c0fu, 0x281c130au, 0x1b130d07u, 0x110c0804u, 0x3424190du, 0x24191109u,
+                 0x18110c06u, 0x0f0b0704u, 0x2b1d140bu, 0x261a120au},
+                {0x52392815u, 0x38271b0eu, 0x24191109u, 0x140e0a05u, 0x4a332413u, 0x3223180du,
+                 0x20160f08u, 0x120d0905u, 0x2c22160cu, 0x30261c12u},
+                {0x5c402d18u, 0x402c1f10u, 0x281c130au, 0x160f0b06u, 0x52392815u, 0x39281c0fu,
+                 0x24191109u, 0x140e0a05u, 0x32261a0eu, 0x32281e14u},
         };
-        for (size_t iso = 0; iso < 3; ++iso) {
+        for (size_t iso = 0; iso < 8; ++iso) {
             uint8_t* row = ynr + iso * kYnrStride;
             write_u32(row + 14 * 4, kYnrFixes[iso].w14);
             write_u32(row + 16 * 4, kYnrFixes[iso].w16);
@@ -1179,8 +1243,52 @@ void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats) {
             write_u32(row + 20 * 4, kYnrFixes[iso].w20);
             write_u32(row + 21 * 4, kYnrFixes[iso].w21);
             write_u32(row + 22 * 4, kYnrFixes[iso].w22);
+            write_u32(row + 27 * 4, kYnrFixes[iso].w27);
+            write_u32(row + 28 * 4, kYnrFixes[iso].w28);
+            write_u32(row + 30 * 4, kYnrFixes[iso].w30);
         }
         stats->ynr_capture = true;
+    }
+
+    uint8_t* cnr = buf + kCnrCaptureOffset;
+    if (read_u32(cnr + 10 * 4) == 0x0b080503u &&
+        read_u32(cnr + 3 * kCnrStride + 10 * 4) == 0x17100b06u &&
+        read_u32(cnr + 4 * kCnrStride + 10 * 4) == 0x110c0804u &&
+        read_u32(cnr + 7 * kCnrStride + 13 * 4) == 0x0f0b0704u) {
+        struct CnrIsoFix {
+            uint32_t w10;
+            uint32_t w11;
+            uint32_t w12;
+            uint32_t w13;
+        };
+        constexpr CnrIsoFix kCnrCapFixes[4] = {
+                {0x25191209u, 0x21161008u, 0x25191209u, 0x21161008u},
+                {0x38271b0eu, 0x3222180du, 0x38271b0eu, 0x3222180du},
+                {0x50382714u, 0x48322312u, 0x50382714u, 0x48322312u},
+                {0x64463019u, 0x5a3f2b16u, 0x64463019u, 0x5a3f2b16u},
+        };
+        for (size_t iso = 4; iso < 8; ++iso) {
+            uint8_t* row = cnr + iso * kCnrStride;
+            const CnrIsoFix& fix = kCnrCapFixes[iso - 4];
+            write_u32(row + 10 * 4, fix.w10);
+            write_u32(row + 11 * 4, fix.w11);
+            write_u32(row + 12 * 4, fix.w12);
+            write_u32(row + 13 * 4, fix.w13);
+        }
+        stats->cnr_capture = true;
+    }
+
+    uint8_t* hfg = buf + kHfgCaptureOffset;
+    if (read_u32(hfg) == 0u && read_u32(hfg + 1 * kHfgStride) == 0x147fu &&
+        read_u32(hfg + 2 * kHfgStride) == 0x1455u && read_u32(hfg + 4 * kHfgStride) == 0x14a0u &&
+        read_u32(hfg + 4 * kHfgStride + 5 * 4) == 3u) {
+        for (size_t iso = 0; iso < 8; ++iso) {
+            uint8_t* row = hfg + iso * kHfgStride;
+            write_u32(row + 0 * 4, 0u);
+            write_u32(row + 5 * 4, 0u);
+            write_u32(row + 6 * 4, 0u);
+        }
+        stats->hfg_capture = true;
     }
 
     uint8_t* ee_cap = buf + kEeCaptureOffset;
@@ -1199,10 +1307,10 @@ void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats) {
                 {0x002c0675u, 0x00702820u, 0x0098600bu, 0x008496fau, 0x002000feu, 16u},
                 {0x00280850u, 0x00682820u, 0x0090600bu, 0x007c96fau, 0x002000feu, 16u},
                 {0x00240848u, 0x0060281eu, 0x00806009u, 0x007096fbu, 0x002000feu, 15u},
-                {0x001c0a2du, 0x00482817u, 0x00606007u, 0x005496fcu, 0x002000feu, 14u},
-                {0x00180a26u, 0x00402815u, 0x00546006u, 0x004896fcu, 0x002000feu, 13u},
-                {0x00120c18u, 0x00302811u, 0x00406005u, 0x003896feu, 0x002000ffu, 11u},
-                {0x000e0c13u, 0x0024280du, 0x00306003u, 0x002a96feu, 0x002000ffu, 10u},
+                {0x00001000u, 0x0018300cu, 0x00206402u, 0x001896fdu, 0x002000ffu, 8u},
+                {0x00001200u, 0x00123408u, 0x00186802u, 0x001296feu, 0x002000ffu, 6u},
+                {0x00001400u, 0x000c3805u, 0x00106c01u, 0x000c96feu, 0x002000ffu, 5u},
+                {0x00001600u, 0x00083c03u, 0x000c7001u, 0x000896feu, 0x002000ffu, 4u},
         };
         for (size_t iso = 0; iso < 8; ++iso) {
             uint8_t* row = ee_cap + iso * kEeStride;
@@ -1218,7 +1326,9 @@ void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats) {
     }
 
     uint8_t* ee_pre = buf + kEePreviewOffset;
-    if (read_u32(ee_pre + 3 * 4) == 0x1fe60e16u && read_u32(ee_pre + 7 * 4) == 0x00dc0000u) {
+    if (read_u32(ee_pre + 3 * 4) == 0x1fe60e16u && read_u32(ee_pre + 7 * 4) == 0x00dc0000u &&
+        read_u32(ee_pre + 4 * kEeStride + 7 * 4) == 0u &&
+        read_u32(ee_pre + 5 * kEeStride + 9 * 4) == 0x00c86428u) {
         struct EePreFix {
             uint32_t w3;
             uint32_t w7;
@@ -1226,14 +1336,19 @@ void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats) {
             uint32_t w9;
             uint32_t w10;
             uint32_t w11;
+            uint32_t clip;
         };
-        constexpr EePreFix kEePreFixes[4] = {
-                {0x1fe6080cu, 0x00240660u, 0x0060281cu, 0x0080500du, 0x007878fdu, 0x002000feu},
-                {0x1fe6080cu, 0x00240660u, 0x0060281cu, 0x0080500du, 0x007878fdu, 0x002000feu},
-                {0x1fe6070bu, 0x00200840u, 0x0054281au, 0x0070500bu, 0x006878fdu, 0x002000feu},
-                {0x1fe6070bu, 0x00200840u, 0x0054281au, 0x0070500bu, 0x006878fdu, 0x002000feu},
+        constexpr EePreFix kEePreFixes[8] = {
+                {0x1fe6080cu, 0x00240660u, 0x0060281cu, 0x0080500du, 0x007878fdu, 0x002000feu, 0u},
+                {0x1fe6080cu, 0x00240660u, 0x0060281cu, 0x0080500du, 0x007878fdu, 0x002000feu, 0u},
+                {0x1fe6070bu, 0x00200840u, 0x0054281au, 0x0070500bu, 0x006878fdu, 0x002000feu, 0u},
+                {0x1fe6070bu, 0x00200840u, 0x0054281au, 0x0070500bu, 0x006878fdu, 0x002000feu, 0u},
+                {0x1fe30609u, 0x00001000u, 0x00203010u, 0x00306405u, 0x002496fcu, 0x002000ffu, 10u},
+                {0x1fe20508u, 0x00001200u, 0x0016340au, 0x00206803u, 0x001896fdu, 0x002000ffu, 8u},
+                {0x1fe20406u, 0x00001400u, 0x000e3806u, 0x00146c02u, 0x000e96feu, 0x002000ffu, 6u},
+                {0x1fe10305u, 0x00001600u, 0x00083c03u, 0x000c7001u, 0x000896feu, 0x002000ffu, 5u},
         };
-        for (size_t iso = 0; iso < 4; ++iso) {
+        for (size_t iso = 0; iso < 8; ++iso) {
             uint8_t* row = ee_pre + iso * kEeStride;
             write_u32(row + 3 * 4, kEePreFixes[iso].w3);
             write_u32(row + 7 * 4, kEePreFixes[iso].w7);
@@ -1241,6 +1356,11 @@ void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats) {
             write_u32(row + 9 * 4, kEePreFixes[iso].w9);
             write_u32(row + 10 * 4, kEePreFixes[iso].w10);
             write_u32(row + 11 * 4, kEePreFixes[iso].w11);
+            if (kEePreFixes[iso].clip != 0u) {
+                const uint32_t w14 =
+                        (read_u32(row + 14 * 4) & 0xffffff00u) | kEePreFixes[iso].clip;
+                write_u32(row + 14 * 4, w14);
+            }
         }
         stats->ee_preview = true;
     }
@@ -1510,6 +1630,36 @@ void nvram_patch_ae_pline(uint8_t* buf, size_t size, int street, AePlinePatchSta
 
     memcpy(buf, work, kAePlineSize);
     free(work);
+}
+
+void nvram_patch_lens(uint8_t* buf, size_t size, LensAfPatchStats* stats) {
+    memset(stats, 0, sizeof(*stats));
+    if (buf == nullptr || size < kLensNvramSize) {
+        stats->aborted = true;
+        return;
+    }
+
+    LensAfTableState states[2];
+    for (size_t i = 0; i < 2; ++i) {
+        const uint8_t* base = buf + kLensAfTableOffset + kLensAfVideoIndices[i] * kLensAfTableStride;
+        states[i] = classify_lens_af_table(base);
+        if (states[i] == LensAfTableState::Unknown) {
+            stats->aborted = true;
+            return;
+        }
+    }
+
+    for (size_t i = 0; i < 2; ++i) {
+        if (states[i] == LensAfTableState::Patched) {
+            ++stats->tables_already_patched;
+            continue;
+        }
+        uint8_t* base = buf + kLensAfTableOffset + kLensAfVideoIndices[i] * kLensAfTableStride;
+        for (const LensAfFieldFix& fix : kLensAfVideoFixes) {
+            write_i32(base + fix.offset, fix.patched);
+        }
+        ++stats->tables_patched;
+    }
 }
 
 }

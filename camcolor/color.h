@@ -19,6 +19,7 @@ constexpr size_t kCctMax = 6;
 constexpr size_t kIspNvramSize = 0x4d2a30;
 constexpr size_t k3aNvramSize = 0x206d48;
 constexpr size_t kAePlineSize = 0x53bf0;
+constexpr size_t kLensNvramSize = 0x37000;
 constexpr size_t kMaxCamInfoInstances = 4;
 
 struct CcmParams {
@@ -74,6 +75,8 @@ struct Config {
 
 struct NvramPatchStats {
     bool ynr_capture;
+    bool cnr_capture;
+    bool hfg_capture;
     bool ee_capture;
     bool ee_preview;
     bool nr3d;
@@ -102,6 +105,12 @@ struct AePlinePatchStats {
 };
 
 struct Awb3aPatchStats {
+    size_t tables_patched;
+    size_t tables_already_patched;
+    bool aborted;
+};
+
+struct LensAfPatchStats {
     size_t tables_patched;
     size_t tables_already_patched;
     bool aborted;
@@ -138,5 +147,6 @@ bool caminfo_should_clear_awb_lock(CamInfoTracker* tracker, const void* self, in
 void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats);
 void nvram_patch_3a(uint8_t* buf, size_t size, Awb3aPatchStats* stats);
 void nvram_patch_ae_pline(uint8_t* buf, size_t size, int street, AePlinePatchStats* stats);
+void nvram_patch_lens(uint8_t* buf, size_t size, LensAfPatchStats* stats);
 
 }
