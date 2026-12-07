@@ -7,6 +7,7 @@ allow vendor_init sysfs_mindone_gauge_learned:file setattr;
 allow vendor_init sysfs_mindone_charge_control:file setattr;
 allow vendor_init sysfs_mindone_camera_4cell:file setattr;
 allow vendor_init sysfs_mindone_ois:file setattr;
+allow vendor_init sysfs_mindone_touch_prox:file setattr;
 
 set_prop(vendor_init, vendor_dp_prop)
 set_prop(vendor_init, vendor_mindone_camera_prop)

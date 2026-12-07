@@ -19,6 +19,7 @@ cc_defaults {
         "CalibrationStore.cpp",
         "MagCalibrator.cpp",
         "NvcfgJson.cpp",
+        "TouchProximity.cpp",
     ],
     export_include_dirs: ["."],
     header_libs: ["libhardware_legacy_headers"],

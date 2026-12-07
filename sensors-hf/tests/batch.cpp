@@ -60,6 +60,13 @@ struct Sensors {
     std::atomic<bool> uncalMagActive_{false};
     Backend hf_;
     void ensureEnumerated() {}
+    bool isTouchProximityHandle(int32_t) const { return false; }
+    ::ndk::ScopedAStatus activateTouchProximityLocked(bool) {
+        return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
+    ::ndk::ScopedAStatus batchTouchProximityLocked(int64_t, int64_t) {
+        return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
     ::ndk::ScopedAStatus activate(int32_t in_sensorHandle, bool in_enabled);
     ::ndk::ScopedAStatus batch(int32_t in_sensorHandle, int64_t in_samplingPeriodNs,
                              int64_t in_maxReportLatencyNs);

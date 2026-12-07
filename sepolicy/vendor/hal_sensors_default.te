@@ -2,3 +2,4 @@
 # SPDX-License-Identifier: Apache-2.0
 
 allow hal_sensors_default hal_graphics_allocator_default_tmpfs:file { read write };
+allow hal_sensors_default sysfs_mindone_touch_prox:file rw_file_perms;

@@ -133,6 +133,33 @@ enum class LensAfTableState {
     Unknown,
 };
 
+constexpr size_t kStrobePfDutyOffset = 0x118;
+constexpr size_t kStrobeMfDutyMaxOffset = 0x11c;
+constexpr size_t kStrobeMfDutyMinOffset = 0x120;
+constexpr size_t kStrobeVbatLowOffset = 0x128;
+constexpr size_t kStrobePfDutyLowOffset = 0x12c;
+constexpr size_t kStrobeMfDutyMaxLowOffset = 0x130;
+constexpr size_t kStrobeMfDutyMinLowOffset = 0x134;
+constexpr size_t kStrobePfDutySubOffset = 0x13c;
+constexpr size_t kStrobeMfDutyMaxSubOffset = 0x140;
+constexpr size_t kStrobeMfDutyMinSubOffset = 0x144;
+constexpr size_t kStrobeDutyMinOffsets[3] = {
+        kStrobeMfDutyMinOffset,
+        kStrobeMfDutyMinLowOffset,
+        kStrobeMfDutyMinSubOffset,
+};
+constexpr int32_t kStrobeDutyMinPatched = 6;
+
+constexpr size_t kFlashCaliHeaderOffset = 0x008;
+constexpr size_t kFlashCaliYTabOffset = 0x018;
+constexpr size_t kFlashCaliWbGainOffset = 0xc98;
+constexpr size_t kFlashCaliDutyCount = 30;
+constexpr size_t kFlashCaliTorchDutyCount = 7;
+constexpr int16_t kFlashCaliTorchY = 5685;
+constexpr int16_t kFlashCaliStrobeY = 9999;
+constexpr int16_t kFlashCaliWbR = 1349;
+constexpr int16_t kFlashCaliWbB = 1235;
+
 struct AePlineEntry {
     uint32_t exposure_us;
     uint32_t afe_gain;
@@ -229,6 +256,16 @@ uint32_t read_u32(const uint8_t* ptr) {
 }
 
 void write_u32(uint8_t* ptr, uint32_t value) {
+    memcpy(ptr, &value, sizeof(value));
+}
+
+int16_t read_i16(const uint8_t* ptr) {
+    int16_t value = 0;
+    memcpy(&value, ptr, sizeof(value));
+    return value;
+}
+
+void write_i16(uint8_t* ptr, int16_t value) {
     memcpy(ptr, &value, sizeof(value));
 }
 
@@ -1660,6 +1697,108 @@ void nvram_patch_lens(uint8_t* buf, size_t size, LensAfPatchStats* stats) {
         }
         ++stats->tables_patched;
     }
+}
+
+void nvram_patch_strobe(uint8_t* buf, size_t size, StrobePatchStats* stats) {
+    memset(stats, 0, sizeof(*stats));
+    if (buf == nullptr || size < kStrobeNvramSize) {
+        stats->aborted = true;
+        return;
+    }
+    if (read_i32(buf + kStrobePfDutyOffset) != 6 ||
+        read_i32(buf + kStrobeMfDutyMaxOffset) != 25 ||
+        read_i32(buf + kStrobeVbatLowOffset) != 3600 ||
+        read_i32(buf + kStrobePfDutyLowOffset) != 6 ||
+        read_i32(buf + kStrobeMfDutyMaxLowOffset) != 6 ||
+        read_i32(buf + kStrobePfDutySubOffset) != 6 ||
+        read_i32(buf + kStrobeMfDutyMaxSubOffset) != 6) {
+        stats->aborted = true;
+        return;
+    }
+    bool all_stock = true;
+    bool all_patched = true;
+    for (size_t off : kStrobeDutyMinOffsets) {
+        const int32_t value = read_i32(buf + off);
+        if (value != -1) {
+            all_stock = false;
+        }
+        if (value != kStrobeDutyMinPatched) {
+            all_patched = false;
+        }
+    }
+    if (all_patched) {
+        stats->already_patched = true;
+        return;
+    }
+    if (!all_stock) {
+        stats->aborted = true;
+        return;
+    }
+    for (size_t off : kStrobeDutyMinOffsets) {
+        write_i32(buf + off, kStrobeDutyMinPatched);
+    }
+    stats->patched = true;
+}
+
+void nvram_patch_flash_cali(uint8_t* buf, size_t size, FlashCaliPatchStats* stats) {
+    memset(stats, 0, sizeof(*stats));
+    if (buf == nullptr || size < kFlashCaliNvramSize) {
+        stats->aborted = true;
+        return;
+    }
+    if (read_i32(buf + kFlashCaliHeaderOffset + 0) != 10000 ||
+        read_i32(buf + kFlashCaliHeaderOffset + 4) != 1024 ||
+        read_i32(buf + kFlashCaliHeaderOffset + 8) != 1024 ||
+        read_i32(buf + kFlashCaliHeaderOffset + 12) != 0 ||
+        read_i16(buf + kFlashCaliYTabOffset + kFlashCaliDutyCount * 2) != 0) {
+        stats->aborted = true;
+        return;
+    }
+    bool all_patched = true;
+    for (size_t d = 0; d < kFlashCaliDutyCount; ++d) {
+        const int16_t expected_y =
+                d < kFlashCaliTorchDutyCount ? kFlashCaliTorchY : kFlashCaliStrobeY;
+        if (read_i16(buf + kFlashCaliYTabOffset + d * 2) != expected_y ||
+            read_i16(buf + kFlashCaliWbGainOffset + d * 4) != kFlashCaliWbR ||
+            read_i16(buf + kFlashCaliWbGainOffset + d * 4 + 2) != kFlashCaliWbB) {
+            all_patched = false;
+            break;
+        }
+    }
+    if (all_patched) {
+        stats->already_patched = true;
+        return;
+    }
+    const bool is_stock =
+            read_i16(buf + kFlashCaliYTabOffset + 0 * 2) == 9999 &&
+            read_i16(buf + kFlashCaliYTabOffset + 5 * 2) == 9988 &&
+            read_i16(buf + kFlashCaliYTabOffset + 6 * 2) == 5636 &&
+            read_i16(buf + kFlashCaliYTabOffset + 16 * 2) == -1 &&
+            read_i16(buf + kFlashCaliYTabOffset + 17 * 2) == -1 &&
+            read_i16(buf + kFlashCaliYTabOffset + 20 * 2) == -1 &&
+            read_i16(buf + kFlashCaliYTabOffset + 21 * 2) == -1 &&
+            read_i16(buf + kFlashCaliYTabOffset + 29 * 2) == 5692 &&
+            read_i16(buf + kFlashCaliWbGainOffset + 0 * 4) == 514 &&
+            read_i16(buf + kFlashCaliWbGainOffset + 0 * 4 + 2) == 512 &&
+            read_i16(buf + kFlashCaliWbGainOffset + 5 * 4) == 515 &&
+            read_i16(buf + kFlashCaliWbGainOffset + 5 * 4 + 2) == 512 &&
+            read_i16(buf + kFlashCaliWbGainOffset + 6 * 4) == 1350 &&
+            read_i16(buf + kFlashCaliWbGainOffset + 6 * 4 + 2) == 1228 &&
+            read_i16(buf + kFlashCaliWbGainOffset + 16 * 4) == 512 &&
+            read_i16(buf + kFlashCaliWbGainOffset + 16 * 4 + 2) == 512 &&
+            read_i16(buf + kFlashCaliWbGainOffset + 29 * 4) == 1349 &&
+            read_i16(buf + kFlashCaliWbGainOffset + 29 * 4 + 2) == 1237;
+    if (!is_stock) {
+        stats->aborted = true;
+        return;
+    }
+    for (size_t d = 0; d < kFlashCaliDutyCount; ++d) {
+        const int16_t y = d < kFlashCaliTorchDutyCount ? kFlashCaliTorchY : kFlashCaliStrobeY;
+        write_i16(buf + kFlashCaliYTabOffset + d * 2, y);
+        write_i16(buf + kFlashCaliWbGainOffset + d * 4, kFlashCaliWbR);
+        write_i16(buf + kFlashCaliWbGainOffset + d * 4 + 2, kFlashCaliWbB);
+    }
+    stats->patched = true;
 }
 
 }

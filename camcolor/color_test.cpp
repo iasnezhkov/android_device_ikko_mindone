@@ -1382,6 +1382,161 @@ void test_nvram_patch_lens() {
     free(buf);
 }
 
+void test_nvram_patch_strobe() {
+    uint8_t* buf = static_cast<uint8_t*>(calloc(1, camcolor::kStrobeNvramSize));
+    CHECK(buf != nullptr);
+    if (buf == nullptr) {
+        return;
+    }
+    auto put_i32 = [&](size_t off, int32_t v) { memcpy(buf + off, &v, sizeof(v)); };
+    auto get_i32 = [&](size_t off) {
+        int32_t v = 0;
+        memcpy(&v, buf + off, sizeof(v));
+        return v;
+    };
+
+    camcolor::StrobePatchStats stats;
+    camcolor::nvram_patch_strobe(nullptr, camcolor::kStrobeNvramSize, &stats);
+    CHECK(stats.aborted && !stats.patched && !stats.already_patched);
+    camcolor::nvram_patch_strobe(buf, camcolor::kStrobeNvramSize - 1, &stats);
+    CHECK(stats.aborted && !stats.patched);
+    camcolor::nvram_patch_strobe(buf, camcolor::kStrobeNvramSize, &stats);
+    CHECK(stats.aborted && !stats.patched);
+
+    auto fill_stock = [&]() {
+        memset(buf, 0, camcolor::kStrobeNvramSize);
+        put_i32(0x118, 6);
+        put_i32(0x11c, 25);
+        put_i32(0x120, -1);
+        put_i32(0x128, 3600);
+        put_i32(0x12c, 6);
+        put_i32(0x130, 6);
+        put_i32(0x134, -1);
+        put_i32(0x13c, 6);
+        put_i32(0x140, 6);
+        put_i32(0x144, -1);
+        put_i32(0x718, 0x12345678);
+        put_i32(camcolor::kStrobeNvramSize - 4, 0x76543210);
+    };
+
+    fill_stock();
+    put_i32(0x134, 0);
+    camcolor::nvram_patch_strobe(buf, camcolor::kStrobeNvramSize, &stats);
+    CHECK(stats.aborted && !stats.patched && !stats.already_patched);
+    CHECK(get_i32(0x120) == -1 && get_i32(0x144) == -1);
+
+    fill_stock();
+    uint8_t* stock_snap = static_cast<uint8_t*>(malloc(camcolor::kStrobeNvramSize));
+    CHECK(stock_snap != nullptr);
+    memcpy(stock_snap, buf, camcolor::kStrobeNvramSize);
+
+    camcolor::nvram_patch_strobe(buf, camcolor::kStrobeNvramSize, &stats);
+    CHECK(!stats.aborted && stats.patched && !stats.already_patched);
+    CHECK(get_i32(0x120) == 6 && get_i32(0x134) == 6 && get_i32(0x144) == 6);
+    CHECK(get_i32(0x118) == 6 && get_i32(0x11c) == 25);
+    CHECK(memcmp(buf + 0x1cc, stock_snap + 0x1cc, camcolor::kStrobeNvramSize - 0x1cc) == 0);
+
+    uint8_t* patched_snap = static_cast<uint8_t*>(malloc(camcolor::kStrobeNvramSize));
+    CHECK(patched_snap != nullptr);
+    memcpy(patched_snap, buf, camcolor::kStrobeNvramSize);
+    camcolor::nvram_patch_strobe(buf, camcolor::kStrobeNvramSize, &stats);
+    CHECK(!stats.aborted && !stats.patched && stats.already_patched);
+    CHECK(memcmp(buf, patched_snap, camcolor::kStrobeNvramSize) == 0);
+
+    free(patched_snap);
+    free(stock_snap);
+    free(buf);
+}
+
+void test_nvram_patch_flash_cali() {
+    uint8_t* buf = static_cast<uint8_t*>(calloc(1, camcolor::kFlashCaliNvramSize));
+    CHECK(buf != nullptr);
+    if (buf == nullptr) {
+        return;
+    }
+    auto put_i32 = [&](size_t off, int32_t v) { memcpy(buf + off, &v, sizeof(v)); };
+    auto put_i16 = [&](size_t off, int16_t v) { memcpy(buf + off, &v, sizeof(v)); };
+    auto get_i16 = [&](size_t off) {
+        int16_t v = 0;
+        memcpy(&v, buf + off, sizeof(v));
+        return v;
+    };
+
+    camcolor::FlashCaliPatchStats stats;
+    camcolor::nvram_patch_flash_cali(nullptr, camcolor::kFlashCaliNvramSize, &stats);
+    CHECK(stats.aborted && !stats.patched && !stats.already_patched);
+    camcolor::nvram_patch_flash_cali(buf, camcolor::kFlashCaliNvramSize - 1, &stats);
+    CHECK(stats.aborted && !stats.patched);
+    camcolor::nvram_patch_flash_cali(buf, camcolor::kFlashCaliNvramSize, &stats);
+    CHECK(stats.aborted && !stats.patched);
+
+    auto fill_stock = [&]() {
+        memset(buf, 0, camcolor::kFlashCaliNvramSize);
+        put_i32(0x008, 10000);
+        put_i32(0x00c, 1024);
+        put_i32(0x010, 1024);
+        put_i32(0x014, 0);
+        const int16_t ytab[30] = {9999, 9999, 9994, 9992, 9989, 9988, 5636, 5664, 5675, 5675,
+                                  5682, 5686, 5692, 5692, 5697, 5689, -1,   -1,   5688, 5692,
+                                  -1,   -1,   5696, 5689, 5692, 5688, 5683, 5695, 5694, 5692};
+        for (size_t d = 0; d < 30; ++d) {
+            put_i16(0x018 + d * 2, ytab[d]);
+            if (d < 6) {
+                put_i16(0xc98 + d * 4, d == 1 ? 512 : (d < 3 ? 514 : 515));
+                put_i16(0xc98 + d * 4 + 2, 512);
+            } else if (d == 16 || d == 17 || d == 20 || d == 21) {
+                put_i16(0xc98 + d * 4, 512);
+                put_i16(0xc98 + d * 4 + 2, 512);
+            } else {
+                put_i16(0xc98 + d * 4, d <= 7 ? 1350 : 1349);
+                put_i16(0xc98 + d * 4 + 2, d == 6 ? 1228 : 1237);
+            }
+        }
+        for (size_t d = 30; d < 1600; ++d) {
+            put_i16(0xc98 + d * 4, 512);
+            put_i16(0xc98 + d * 4 + 2, 512);
+        }
+        put_i32(0x2598, 0x55aa1234);
+        put_i32(camcolor::kFlashCaliNvramSize - 4, 0x76543210);
+    };
+
+    fill_stock();
+    put_i16(0x018 + 6 * 2, 1234);
+    camcolor::nvram_patch_flash_cali(buf, camcolor::kFlashCaliNvramSize, &stats);
+    CHECK(stats.aborted && !stats.patched && !stats.already_patched);
+    CHECK(get_i16(0x018) == 9999 && get_i16(0xc98) == 514);
+
+    fill_stock();
+    uint8_t* stock_snap = static_cast<uint8_t*>(malloc(camcolor::kFlashCaliNvramSize));
+    CHECK(stock_snap != nullptr);
+    memcpy(stock_snap, buf, camcolor::kFlashCaliNvramSize);
+
+    camcolor::nvram_patch_flash_cali(buf, camcolor::kFlashCaliNvramSize, &stats);
+    CHECK(!stats.aborted && stats.patched && !stats.already_patched);
+    int16_t prev_y = 0;
+    for (size_t d = 0; d < 30; ++d) {
+        const int16_t y = get_i16(0x018 + d * 2);
+        CHECK(y == (d < 7 ? 5685 : 9999));
+        CHECK(y > 0 && y >= prev_y);
+        prev_y = y;
+        CHECK(get_i16(0xc98 + d * 4) == 1349 && get_i16(0xc98 + d * 4 + 2) == 1235);
+    }
+    CHECK(get_i16(0x018 + 30 * 2) == 0);
+    CHECK(get_i16(0xc98 + 30 * 4) == 512 && get_i16(0xc98 + 30 * 4 + 2) == 512);
+    CHECK(memcmp(buf + 0x2598, stock_snap + 0x2598, camcolor::kFlashCaliNvramSize - 0x2598) == 0);
+
+    uint8_t* patched_snap = static_cast<uint8_t*>(malloc(camcolor::kFlashCaliNvramSize));
+    CHECK(patched_snap != nullptr);
+    memcpy(patched_snap, buf, camcolor::kFlashCaliNvramSize);
+    camcolor::nvram_patch_flash_cali(buf, camcolor::kFlashCaliNvramSize, &stats);
+    CHECK(!stats.aborted && !stats.patched && stats.already_patched);
+    CHECK(memcmp(buf, patched_snap, camcolor::kFlashCaliNvramSize) == 0);
+
+    free(patched_snap);
+    free(stock_snap);
+    free(buf);
+}
+
 }
 
 int main() {
@@ -1398,6 +1553,8 @@ int main() {
     test_nvram_patch_3a();
     test_nvram_patch_ae_pline();
     test_nvram_patch_lens();
+    test_nvram_patch_strobe();
+    test_nvram_patch_flash_cali();
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

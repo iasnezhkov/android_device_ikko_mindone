@@ -33,6 +33,8 @@ struct NVRAM_CAMERA_3A_STRUCT;
 struct NVRAM_CAMERA_SHADING_STRUCT;
 struct AE_PLINETABLE_T;
 struct NVRAM_LENS_PARA_STRUCT;
+struct NVRAM_CAMERA_STROBE_STRUCT;
+struct NVRAM_CAMERA_FLASH_CALIBRATION_STRUCT;
 
 namespace {
 
@@ -47,6 +49,10 @@ constexpr char kCreateInstance[] = "_ZN11NSIspTuning15IspTuningCustom14createIns
 constexpr char kGetLensDefaultPara[] = "_Z18GetLensDefaultParajjP22NVRAM_LENS_PARA_STRUCT";
 constexpr char kGetCameraDefaultPara[] =
         "_Z20GetCameraDefaultParajjP29NVRAM_CAMERA_ISP_PARAM_STRUCTP22NVRAM_CAMERA_3A_STRUCTP27NVRAM_CAMERA_SHADING_STRUCTP15AE_PLINETABLE_T";
+constexpr char kGetCameraFlashDefaultPara[] =
+        "_Z25GetCameraFlashDefaultParajjP26NVRAM_CAMERA_STROBE_STRUCT";
+constexpr char kGetCameraFlashDefaultCalData[] =
+        "_Z28GetCameraFlashDefaultCalDatajjP37NVRAM_CAMERA_FLASH_CALIBRATION_STRUCT";
 constexpr char kVtable[] = "_ZTVN11NSIspTuning17CTIspTuningCustomE";
 constexpr char kRefineCamInfo[] = "_ZN11NSIspTuning15IspTuningCustom14refine_CamInfoERNS_13RAWIspCamInfoE";
 constexpr char kRefineCcm[] =
@@ -62,6 +68,8 @@ constexpr char kMapZoom[] = "_ZN11NSIspTuning15IspTuningCustom23map_zoom_value_t
 constexpr size_t kSlotCreateInstance = 0;
 constexpr size_t kSlotGetLensDefaultPara = 8;
 constexpr size_t kSlotGetCameraDefaultPara = 12;
+constexpr size_t kSlotGetCameraFlashDefaultPara = 23;
+constexpr size_t kSlotGetCameraFlashDefaultCalData = 27;
 
 constexpr size_t kVtableWords = 52;
 constexpr size_t kAddressPoint = 2;
@@ -106,6 +114,11 @@ static_assert(same_string(kSymbolNames[kSlotGetLensDefaultPara], kGetLensDefault
               "GetLensDefaultPara must be slot 8");
 static_assert(same_string(kSymbolNames[kSlotGetCameraDefaultPara], kGetCameraDefaultPara),
               "GetCameraDefaultPara must be slot 12");
+static_assert(same_string(kSymbolNames[kSlotGetCameraFlashDefaultPara], kGetCameraFlashDefaultPara),
+              "GetCameraFlashDefaultPara must be slot 23");
+static_assert(same_string(kSymbolNames[kSlotGetCameraFlashDefaultCalData],
+                          kGetCameraFlashDefaultCalData),
+              "GetCameraFlashDefaultCalData must be slot 27");
 
 }
 
@@ -748,6 +761,54 @@ CAMCOLOR_EXPORT unsigned int GetCameraDefaultPara(
                         stats.video_rows_changed[0], stats.video_rows_changed[1],
                         stats.max_rel_err, stats.aborted ? 1 : 0);
             }
+        }
+    }
+    return result;
+}
+
+CAMCOLOR_EXPORT unsigned int GetCameraFlashDefaultPara(unsigned int sensor_id,
+                                                       unsigned int module_id,
+                                                       NVRAM_CAMERA_STROBE_STRUCT* strobe) {
+    using FlashDefaultParaFn =
+            unsigned int (*)(unsigned int, unsigned int, NVRAM_CAMERA_STROBE_STRUCT*);
+    const FlashDefaultParaFn real_fn = reinterpret_cast<FlashDefaultParaFn>(
+            camcolor_resolve(kSlotGetCameraFlashDefaultPara));
+    const unsigned int result = real_fn(sensor_id, module_id, strobe);
+    if (result == 0 && sensor_id == kImx766SensorId && strobe != nullptr && color_enabled()) {
+        camcolor::Config config;
+        current_config(&config);
+        if (config.nvram_patch) {
+            camcolor::StrobePatchStats stats;
+            camcolor::nvram_patch_strobe(reinterpret_cast<uint8_t*>(strobe),
+                                         camcolor::kStrobeNvramSize, &stats);
+            __android_log_print(ANDROID_LOG_INFO, kTag,
+                                "flash strobe patch sensor %#x: patched=%d already=%d aborted=%d",
+                                sensor_id, stats.patched ? 1 : 0, stats.already_patched ? 1 : 0,
+                                stats.aborted ? 1 : 0);
+        }
+    }
+    return result;
+}
+
+CAMCOLOR_EXPORT unsigned int GetCameraFlashDefaultCalData(
+        unsigned int sensor_id, unsigned int module_id,
+        NVRAM_CAMERA_FLASH_CALIBRATION_STRUCT* cal) {
+    using FlashDefaultCalDataFn = unsigned int (*)(
+            unsigned int, unsigned int, NVRAM_CAMERA_FLASH_CALIBRATION_STRUCT*);
+    const FlashDefaultCalDataFn real_fn = reinterpret_cast<FlashDefaultCalDataFn>(
+            camcolor_resolve(kSlotGetCameraFlashDefaultCalData));
+    const unsigned int result = real_fn(sensor_id, module_id, cal);
+    if (result == 0 && sensor_id == kImx766SensorId && cal != nullptr && color_enabled()) {
+        camcolor::Config config;
+        current_config(&config);
+        if (config.nvram_patch) {
+            camcolor::FlashCaliPatchStats stats;
+            camcolor::nvram_patch_flash_cali(reinterpret_cast<uint8_t*>(cal),
+                                             camcolor::kFlashCaliNvramSize, &stats);
+            __android_log_print(ANDROID_LOG_INFO, kTag,
+                                "flash cali patch sensor %#x: patched=%d already=%d aborted=%d",
+                                sensor_id, stats.patched ? 1 : 0, stats.already_patched ? 1 : 0,
+                                stats.aborted ? 1 : 0);
         }
     }
     return result;

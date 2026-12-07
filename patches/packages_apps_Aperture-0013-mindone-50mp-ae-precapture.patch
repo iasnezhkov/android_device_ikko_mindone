@@ -1,0 +1,742 @@
+From 58bc0743a137ae843facc7cd9708a6210ac7f047 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Mon, 7 Dec 2026 09:04:02 +0900
+Subject: [PATCH] mindone: run Camera2 AE precapture before 50MP flash still
+ capture
+
+MindOneMaxResCapturer previously issued TEMPLATE_STILL_CAPTURE directly
+from preview without CONTROL_AE_PRECAPTURE_TRIGGER_START, skipping MTK
+HAL3A pre-flash metering and flash AWB estimation in 50MP mode and
+causing severe overexposure and color shifts on flash shots.
+
+- Run bounded CONTROL_AE_PRECAPTURE_TRIGGER_START in both persistent
+  Session.captureBytes() and standalone capture() when flash is enabled
+  (ON, or AUTO when AE is not already converged or preview parameters
+  changed).
+- Wait for PRECAPTURE -> CONVERGED/LOCKED/FLASH_REQUIRED (or bounded
+  CONVERGED/LOCKED skip frames for AUTO bright scenes) up to 2500ms,
+  protect the full capture sequence with isCapturing + try/finally,
+  cancel AF/AE triggers on completion or cancellation, and wake pending
+  waits on disconnect/error/close.
+---
+ .../aperture/MindOneMaxResCapturer.kt         | 550 ++++++++++++++----
+ 1 file changed, 422 insertions(+), 128 deletions(-)
+
+diff --git a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+index 2d04fae..b4f86c6 100644
+--- a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
++++ b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+@@ -65,6 +65,8 @@ object MindOneMaxResCapturer {
+     private const val PREVIEW_CONVERGE_TIMEOUT_MS = 450L
+     private const val PREVIEW_MIN_FRAMES = 3
+     private const val AF_SETTLE_TIMEOUT_MS = 550L
++    private const val AE_PRECAPTURE_TIMEOUT_MS = 2500L
++    private const val AE_PRECAPTURE_MIN_SKIP_FRAMES = 4L
+     private const val CAPTURE_TIMEOUT_MS = 8000L
+     private const val CLOSE_TIMEOUT_MS = 1500L
+     private const val TAP_FOCUS_RESET_MS = 4000L
+@@ -166,10 +168,17 @@ object MindOneMaxResCapturer {
+         private var isCapturing = false
+ 
+         private val lastAfState = AtomicInteger(CaptureResult.CONTROL_AF_STATE_INACTIVE)
++        private val lastAeState = AtomicInteger(CaptureResult.CONTROL_AE_STATE_INACTIVE)
+         private val waitingForAfLock = AtomicBoolean(false)
+         private val afLockMinFrame = AtomicLong(0L)
++        private val waitingForAePrecapture = AtomicBoolean(false)
++        private val aePrecaptureStarted = AtomicBoolean(false)
++        private val aePrecaptureMinFrame = AtomicLong(0L)
++        @Volatile
++        private var precaptureFlashMode = FlashMode.OFF
+         private val pendingJpeg = AtomicReference<CompletableDeferred<ByteArray>?>(null)
+         private val afSettled = AtomicReference<CompletableDeferred<Unit>?>(null)
++        private val aePrecaptureSettled = AtomicReference<CompletableDeferred<Unit>?>(null)
+         private val firstFrameDelivered = AtomicBoolean(false)
+         @Volatile
+         private var onFirstFrameCallback: (() -> Unit)? = null
+@@ -177,7 +186,7 @@ object MindOneMaxResCapturer {
+             meteringRegion = null
+             val snap = active ?: return@Runnable
+             if (!isCapturing) {
+-                cancelAfAndResumeRepeating(snap)
++                cancelTriggersAndResumeRepeating(snap, cancelAf = true, cancelAe = false)
+             }
+         }
+ 
+@@ -206,6 +215,27 @@ object MindOneMaxResCapturer {
+                     waitingForAfLock.set(false)
+                     afSettled.getAndSet(null)?.complete(Unit)
+                 }
++                val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
++                    ?: CaptureResult.CONTROL_AE_STATE_INACTIVE
++                lastAeState.set(aeState)
++                if (waitingForAePrecapture.get()) {
++                    val minFrame = aePrecaptureMinFrame.get()
++                    if (result.frameNumber >= minFrame) {
++                        if (aeState == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) {
++                            aePrecaptureStarted.set(true)
++                        } else if (isAePrecaptureFinished(
++                                aeState = aeState,
++                                sawPrecapture = aePrecaptureStarted.get(),
++                                frameNumber = result.frameNumber,
++                                minFrame = minFrame,
++                                flashMode = precaptureFlashMode,
++                            )
++                        ) {
++                            waitingForAePrecapture.set(false)
++                            aePrecaptureSettled.getAndSet(null)?.complete(Unit)
++                        }
++                    }
++                }
+             }
+         }
+ 
+@@ -250,8 +280,12 @@ object MindOneMaxResCapturer {
+             currentEvIndex = evIndex
+             meteringRegion = null
+             lastAfState.set(CaptureResult.CONTROL_AF_STATE_INACTIVE)
++            lastAeState.set(CaptureResult.CONTROL_AE_STATE_INACTIVE)
+             waitingForAfLock.set(false)
+             afLockMinFrame.set(0L)
++            waitingForAePrecapture.set(false)
++            aePrecaptureStarted.set(false)
++            aePrecaptureMinFrame.set(0L)
+             firstFrameDelivered.set(false)
+             onFirstFrameCallback = onFirstFrame
+ 
+@@ -299,9 +333,13 @@ object MindOneMaxResCapturer {
+                                 meteringRegion = null
+                                 waitingForAfLock.set(false)
+                                 afLockMinFrame.set(0L)
++                                waitingForAePrecapture.set(false)
++                                aePrecaptureStarted.set(false)
++                                aePrecaptureMinFrame.set(0L)
+                                 cur.handler.removeCallbacks(resetFocusRunnable)
+                                 pendingJpeg.getAndSet(null)?.completeExceptionally(err)
+                                 afSettled.getAndSet(null)?.cancel()
++                                aePrecaptureSettled.getAndSet(null)?.complete(Unit)
+                                 closeScope.launch {
+                                     closeResourcesBounded(
+                                         session = cur.session,
+@@ -334,9 +372,13 @@ object MindOneMaxResCapturer {
+                                 meteringRegion = null
+                                 waitingForAfLock.set(false)
+                                 afLockMinFrame.set(0L)
++                                waitingForAePrecapture.set(false)
++                                aePrecaptureStarted.set(false)
++                                aePrecaptureMinFrame.set(0L)
+                                 cur.handler.removeCallbacks(resetFocusRunnable)
+                                 pendingJpeg.getAndSet(null)?.completeExceptionally(err)
+                                 afSettled.getAndSet(null)?.cancel()
++                                aePrecaptureSettled.getAndSet(null)?.complete(Unit)
+                                 closeScope.launch {
+                                     closeResourcesBounded(
+                                         session = cur.session,
+@@ -546,94 +588,190 @@ object MindOneMaxResCapturer {
+                     throw IllegalStateException("Persistent 50MP session not open for ${request.cameraId}")
+                 }
+ 
+-                currentFlashMode = request.flashMode
+-                currentEvIndex = request.evIndex
+-
++                isCapturing = true
++                snap.handler.removeCallbacks(resetFocusRunnable)
+                 var triggeredAfForCapture = false
+-                val curAf = lastAfState.get()
+-                if (curAf == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN ||
+-                    curAf == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
+-                ) {
+-                    waitingForAfLock.set(false)
+-                    val settle = CompletableDeferred<Unit>()
+-                    afSettled.set(settle)
+-                    val recheck = lastAfState.get()
+-                    if (recheck == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN ||
+-                        recheck == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
++                var triggeredAePrecapture = false
++                var captureSucceeded = false
++                var jpegDeferred: CompletableDeferred<ByteArray>? = null
++                var activeAfDeferred: CompletableDeferred<Unit>? = null
++                var activeAeDeferred: CompletableDeferred<Unit>? = null
++
++                try {
++                    val prevFlashMode = currentFlashMode
++                    val prevEvIndex = currentEvIndex
++                    currentFlashMode = request.flashMode
++                    currentEvIndex = request.evIndex
++                    val previewParamsChanged =
++                        prevFlashMode != request.flashMode || prevEvIndex != request.evIndex
++                    if (previewParamsChanged) {
++                        submitRepeating(snap)
++                    }
++
++                    val curAf = lastAfState.get()
++                    if (curAf == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN ||
++                        curAf == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
++                    ) {
++                        waitingForAfLock.set(false)
++                        val settle = CompletableDeferred<Unit>()
++                        activeAfDeferred = settle
++                        afSettled.set(settle)
++                        val recheck = lastAfState.get()
++                        if (active === snap &&
++                            (recheck == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN ||
++                                recheck == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN)
++                        ) {
++                            withTimeoutOrNull(AF_SETTLE_TIMEOUT_MS) { settle.await() }
++                        }
++                        afSettled.compareAndSet(settle, null)
++                        activeAfDeferred = null
++                    } else if (curAf != CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED &&
++                        curAf != CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+                     ) {
+-                        withTimeoutOrNull(AF_SETTLE_TIMEOUT_MS) { settle.await() }
++                        triggeredAfForCapture = true
++                        val settle = CompletableDeferred<Unit>()
++                        activeAfDeferred = settle
++                        afLockMinFrame.set(Long.MAX_VALUE)
++                        waitingForAfLock.set(true)
++                        afSettled.set(settle)
++                        val submitted = if (active === snap) {
++                            runCatching {
++                                val triggerReq = buildPreviewRequestBuilder(snap).apply {
++                                    set(
++                                        CaptureRequest.CONTROL_AF_TRIGGER,
++                                        CaptureRequest.CONTROL_AF_TRIGGER_START,
++                                    )
++                                }.build()
++                                snap.session.capture(
++                                    triggerReq,
++                                    object : CameraCaptureSession.CaptureCallback() {
++                                        override fun onCaptureStarted(
++                                            session: CameraCaptureSession,
++                                            req: CaptureRequest,
++                                            timestamp: Long,
++                                            frameNumber: Long,
++                                        ) {
++                                            afLockMinFrame.set(frameNumber)
++                                        }
++
++                                        override fun onCaptureCompleted(
++                                            session: CameraCaptureSession,
++                                            req: CaptureRequest,
++                                            result: TotalCaptureResult,
++                                        ) {
++                                            repeatingCallback.onCaptureCompleted(session, req, result)
++                                        }
++
++                                        override fun onCaptureFailed(
++                                            session: CameraCaptureSession,
++                                            req: CaptureRequest,
++                                            failure: CaptureFailure,
++                                        ) {
++                                            waitingForAfLock.set(false)
++                                            afSettled.getAndSet(null)?.complete(Unit)
++                                        }
++                                    },
++                                    snap.handler,
++                                )
++                            }.isSuccess
++                        } else {
++                            false
++                        }
++                        if (submitted) {
++                            withTimeoutOrNull(AF_SETTLE_TIMEOUT_MS) { settle.await() }
++                        }
++                        waitingForAfLock.set(false)
++                        afSettled.compareAndSet(settle, null)
++                        activeAfDeferred = null
+                     }
+-                    afSettled.compareAndSet(settle, null)
+-                } else if (curAf != CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED &&
+-                    curAf != CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+-                ) {
+-                    triggeredAfForCapture = true
+-                    val settle = CompletableDeferred<Unit>()
+-                    afLockMinFrame.set(Long.MAX_VALUE)
+-                    waitingForAfLock.set(true)
+-                    afSettled.set(settle)
+-                    val submitted = runCatching {
+-                        val triggerReq = buildPreviewRequestBuilder(snap).apply {
+-                            set(
+-                                CaptureRequest.CONTROL_AF_TRIGGER,
+-                                CaptureRequest.CONTROL_AF_TRIGGER_START,
+-                            )
+-                        }.build()
+-                        snap.session.capture(
+-                            triggerReq,
+-                            object : CameraCaptureSession.CaptureCallback() {
+-                                override fun onCaptureStarted(
+-                                    session: CameraCaptureSession,
+-                                    req: CaptureRequest,
+-                                    timestamp: Long,
+-                                    frameNumber: Long,
+-                                ) {
+-                                    afLockMinFrame.set(frameNumber)
+-                                }
+ 
+-                                override fun onCaptureCompleted(
+-                                    session: CameraCaptureSession,
+-                                    req: CaptureRequest,
+-                                    result: TotalCaptureResult,
+-                                ) {
+-                                    repeatingCallback.onCaptureCompleted(session, req, result)
+-                                }
++                    if (active !== snap) {
++                        throw IllegalStateException("Persistent 50MP session closed during AF settle")
++                    }
+ 
+-                                override fun onCaptureFailed(
+-                                    session: CameraCaptureSession,
+-                                    req: CaptureRequest,
+-                                    failure: CaptureFailure,
+-                                ) {
+-                                    waitingForAfLock.set(false)
+-                                    afSettled.getAndSet(null)?.complete(Unit)
+-                                }
+-                            },
+-                            snap.handler,
+-                        )
+-                    }.isSuccess
+-                    if (submitted) {
+-                        withTimeoutOrNull(AF_SETTLE_TIMEOUT_MS) { settle.await() }
++                    val needsAePrecapture = shouldRunAePrecapture(
++                        hasFlash = hasFlash,
++                        flashMode = request.flashMode,
++                        lastAeState = lastAeState.get(),
++                        previewParamsChanged = previewParamsChanged,
++                    )
++                    if (needsAePrecapture) {
++                        triggeredAePrecapture = true
++                        val precaptureDone = CompletableDeferred<Unit>()
++                        activeAeDeferred = precaptureDone
++                        precaptureFlashMode = request.flashMode
++                        aePrecaptureMinFrame.set(Long.MAX_VALUE)
++                        aePrecaptureStarted.set(false)
++                        waitingForAePrecapture.set(true)
++                        aePrecaptureSettled.set(precaptureDone)
++                        val submitted = if (active === snap) {
++                            runCatching {
++                                val precaptureReq = buildPreviewRequestBuilder(snap).apply {
++                                    set(
++                                        CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
++                                        CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START,
++                                    )
++                                }.build()
++                                snap.session.capture(
++                                    precaptureReq,
++                                    object : CameraCaptureSession.CaptureCallback() {
++                                        override fun onCaptureStarted(
++                                            session: CameraCaptureSession,
++                                            req: CaptureRequest,
++                                            timestamp: Long,
++                                            frameNumber: Long,
++                                        ) {
++                                            aePrecaptureMinFrame.set(frameNumber)
++                                        }
++
++                                        override fun onCaptureCompleted(
++                                            session: CameraCaptureSession,
++                                            req: CaptureRequest,
++                                            result: TotalCaptureResult,
++                                        ) {
++                                            repeatingCallback.onCaptureCompleted(session, req, result)
++                                        }
++
++                                        override fun onCaptureFailed(
++                                            session: CameraCaptureSession,
++                                            req: CaptureRequest,
++                                            failure: CaptureFailure,
++                                        ) {
++                                            waitingForAePrecapture.set(false)
++                                            aePrecaptureSettled.getAndSet(null)?.complete(Unit)
++                                        }
++                                    },
++                                    snap.handler,
++                                )
++                            }.isSuccess
++                        } else {
++                            false
++                        }
++                        if (submitted) {
++                            withTimeoutOrNull(AE_PRECAPTURE_TIMEOUT_MS) { precaptureDone.await() }
++                        }
++                        waitingForAePrecapture.set(false)
++                        aePrecaptureStarted.set(false)
++                        aePrecaptureSettled.compareAndSet(precaptureDone, null)
++                        activeAeDeferred = null
+                     }
+-                    waitingForAfLock.set(false)
+-                    afSettled.compareAndSet(settle, null)
+-                }
+ 
+-                if (active !== snap) {
+-                    throw IllegalStateException("Persistent 50MP session closed during AF settle")
+-                }
++                    if (active !== snap) {
++                        throw IllegalStateException(
++                            "Persistent 50MP session closed during AE precapture"
++                        )
++                    }
+ 
+-                val jpegDeferred = CompletableDeferred<ByteArray>()
+-                pendingJpeg.getAndSet(jpegDeferred)?.cancel()
+-                isCapturing = true
++                    val pending = CompletableDeferred<ByteArray>()
++                    jpegDeferred = pending
++                    pendingJpeg.getAndSet(pending)?.cancel()
+ 
+-                val jpegOrientation = if (request.isFront) {
+-                    (request.sensorOrientation - request.deviceRotationDegrees + 360) % 360
+-                } else {
+-                    (request.sensorOrientation + request.deviceRotationDegrees) % 360
+-                }
++                    val jpegOrientation = if (request.isFront) {
++                        (request.sensorOrientation - request.deviceRotationDegrees + 360) % 360
++                    } else {
++                        (request.sensorOrientation + request.deviceRotationDegrees) % 360
++                    }
+ 
+-                var captureSucceeded = false
+-                try {
+                     val stillRequest = snap.device.createCaptureRequest(
+                         CameraDevice.TEMPLATE_STILL_CAPTURE
+                     ).apply {
+@@ -709,7 +847,7 @@ object MindOneMaxResCapturer {
+                         snap.handler,
+                     )
+ 
+-                    val jpegBytes = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { jpegDeferred.await() }
++                    val jpegBytes = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { pending.await() }
+                         ?: throw IllegalStateException("Timed out waiting for 50MP JPEG")
+                     captureSucceeded = true
+                     Log.i(
+@@ -718,11 +856,22 @@ object MindOneMaxResCapturer {
+                     )
+                     jpegBytes
+                 } finally {
+-                    pendingJpeg.compareAndSet(jpegDeferred, null)
++                    waitingForAfLock.set(false)
++                    activeAfDeferred?.let { afSettled.compareAndSet(it, null) }
++                    waitingForAePrecapture.set(false)
++                    aePrecaptureStarted.set(false)
++                    activeAeDeferred?.let { aePrecaptureSettled.compareAndSet(it, null) }
++                    jpegDeferred?.let { pendingJpeg.compareAndSet(it, null) }
+                     isCapturing = false
+-                    if (captureSucceeded && active === snap) {
+-                        if (triggeredAfForCapture) {
+-                            cancelAfAndResumeRepeating(snap)
++                    if (active === snap &&
++                        (captureSucceeded || triggeredAfForCapture || triggeredAePrecapture)
++                    ) {
++                        if (triggeredAfForCapture || triggeredAePrecapture) {
++                            cancelTriggersAndResumeRepeating(
++                                snap = snap,
++                                cancelAf = triggeredAfForCapture,
++                                cancelAe = triggeredAePrecapture,
++                            )
+                         } else {
+                             submitRepeating(snap)
+                         }
+@@ -745,8 +894,12 @@ object MindOneMaxResCapturer {
+             meteringRegion = null
+             waitingForAfLock.set(false)
+             afLockMinFrame.set(0L)
++            waitingForAePrecapture.set(false)
++            aePrecaptureStarted.set(false)
++            aePrecaptureMinFrame.set(0L)
+             pendingJpeg.getAndSet(null)?.cancel()
+             afSettled.getAndSet(null)?.cancel()
++            aePrecaptureSettled.getAndSet(null)?.complete(Unit)
+             snap?.handler?.removeCallbacks(resetFocusRunnable)
+ 
+             withTimeoutOrNull(CLOSE_TIMEOUT_MS) {
+@@ -785,14 +938,26 @@ object MindOneMaxResCapturer {
+             t = t,
+         )
+ 
+-        private fun cancelAfAndResumeRepeating(snap: ActiveSession) {
++        private fun cancelTriggersAndResumeRepeating(
++            snap: ActiveSession,
++            cancelAf: Boolean,
++            cancelAe: Boolean,
++        ) {
+             if (active !== snap) return
+             runCatching {
+                 val cancelReq = buildPreviewRequestBuilder(snap).apply {
+-                    set(
+-                        CaptureRequest.CONTROL_AF_TRIGGER,
+-                        CaptureRequest.CONTROL_AF_TRIGGER_CANCEL,
+-                    )
++                    if (cancelAf) {
++                        set(
++                            CaptureRequest.CONTROL_AF_TRIGGER,
++                            CaptureRequest.CONTROL_AF_TRIGGER_CANCEL,
++                        )
++                    }
++                    if (cancelAe) {
++                        set(
++                            CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
++                            CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL,
++                        )
++                    }
+                 }.build()
+                 snap.session.capture(cancelReq, repeatingCallback, snap.handler)
+                 snap.session.setRepeatingRequest(
+@@ -877,6 +1042,7 @@ object MindOneMaxResCapturer {
+         val deviceDeferred = CompletableDeferred<CameraDevice>()
+         val sessionDeferred = CompletableDeferred<CameraCaptureSession>()
+         val jpegDeferred = CompletableDeferred<ByteArray>()
++        val aePrecaptureSettled = AtomicReference<CompletableDeferred<Unit>?>(null)
+         val cameraDeviceRef = AtomicReference<CameraDevice?>(null)
+         val captureSessionRef = AtomicReference<CameraCaptureSession?>(null)
+         var previewReader: ImageReader? = null
+@@ -907,6 +1073,7 @@ object MindOneMaxResCapturer {
+                         deviceDeferred.completeExceptionally(err)
+                         sessionDeferred.completeExceptionally(err)
+                         jpegDeferred.completeExceptionally(err)
++                        aePrecaptureSettled.getAndSet(null)?.complete(Unit)
+                     }
+ 
+                     override fun onError(camera: CameraDevice, error: Int) {
+@@ -916,6 +1083,7 @@ object MindOneMaxResCapturer {
+                         deviceDeferred.completeExceptionally(err)
+                         sessionDeferred.completeExceptionally(err)
+                         jpegDeferred.completeExceptionally(err)
++                        aePrecaptureSettled.getAndSet(null)?.complete(Unit)
+                     }
+                 },
+             )
+@@ -986,52 +1154,87 @@ object MindOneMaxResCapturer {
+             val session = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { sessionDeferred.await() }
+                 ?: throw IllegalStateException("Timed out configuring 50MP capture session")
+ 
+-            val previewRequest = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+-                addTarget(pReader.surface)
+-                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+-                set(
+-                    CaptureRequest.CONTROL_AF_MODE,
+-                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+-                )
+-                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, request.evIndex)
+-                applyFlash(this, request.flashMode, hasFlash)
+-                if (supportsOis) {
++            val buildStandalonePreviewRequest: (Boolean) -> CaptureRequest = { startPrecapture ->
++                device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
++                    addTarget(pReader.surface)
++                    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                     set(
+-                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+-                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON,
++                        CaptureRequest.CONTROL_AF_MODE,
++                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+                     )
+-                }
+-            }.build()
++                    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, request.evIndex)
++                    applyFlash(this, request.flashMode, hasFlash)
++                    if (startPrecapture) {
++                        set(
++                            CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
++                            CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START,
++                        )
++                    }
++                    if (supportsOis) {
++                        set(
++                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
++                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON,
++                        )
++                    }
++                }.build()
++            }
+ 
+             val convergedDeferred = CompletableDeferred<Unit>()
++            val lastAeState = AtomicInteger(CaptureResult.CONTROL_AE_STATE_INACTIVE)
++            val waitingForAePrecapture = AtomicBoolean(false)
++            val aePrecaptureStarted = AtomicBoolean(false)
++            val aePrecaptureMinFrame = AtomicLong(0L)
+             var frameCount = 0
+-            session.setRepeatingRequest(
+-                previewRequest,
+-                object : CameraCaptureSession.CaptureCallback() {
+-                    override fun onCaptureCompleted(
+-                        session: CameraCaptureSession,
+-                        req: CaptureRequest,
+-                        result: TotalCaptureResult,
+-                    ) {
+-                        frameCount++
+-                        if (frameCount < PREVIEW_MIN_FRAMES) return
+-                        val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+-                        val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+-                        val aeOk = aeState == null ||
+-                            aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+-                            aeState == CaptureResult.CONTROL_AE_STATE_LOCKED ||
+-                            aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+-                        val afOk = afState == null ||
+-                            afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
+-                            afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED ||
+-                            afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+-                            afState == CaptureResult.CONTROL_AF_STATE_INACTIVE ||
+-                            afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+-                        if (aeOk && afOk) {
+-                            convergedDeferred.complete(Unit)
++            val previewCallback = object : CameraCaptureSession.CaptureCallback() {
++                override fun onCaptureCompleted(
++                    session: CameraCaptureSession,
++                    req: CaptureRequest,
++                    result: TotalCaptureResult,
++                ) {
++                    frameCount++
++                    val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
++                    if (aeState != null) {
++                        lastAeState.set(aeState)
++                    }
++                    if (waitingForAePrecapture.get()) {
++                        val minFrame = aePrecaptureMinFrame.get()
++                        if (result.frameNumber >= minFrame) {
++                            val resolvedAe = aeState ?: CaptureResult.CONTROL_AE_STATE_INACTIVE
++                            if (resolvedAe == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) {
++                                aePrecaptureStarted.set(true)
++                            } else if (isAePrecaptureFinished(
++                                    aeState = resolvedAe,
++                                    sawPrecapture = aePrecaptureStarted.get(),
++                                    frameNumber = result.frameNumber,
++                                    minFrame = minFrame,
++                                    flashMode = request.flashMode,
++                                )
++                            ) {
++                                waitingForAePrecapture.set(false)
++                                aePrecaptureSettled.getAndSet(null)?.complete(Unit)
++                            }
+                         }
+                     }
+-                },
++                    if (frameCount < PREVIEW_MIN_FRAMES) return
++                    val afState = result.get(CaptureResult.CONTROL_AF_STATE)
++                    val aeOk = aeState == null ||
++                        aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
++                        aeState == CaptureResult.CONTROL_AE_STATE_LOCKED ||
++                        aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
++                    val afOk = afState == null ||
++                        afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
++                        afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED ||
++                        afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
++                        afState == CaptureResult.CONTROL_AF_STATE_INACTIVE ||
++                        afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
++                    if (aeOk && afOk) {
++                        convergedDeferred.complete(Unit)
++                    }
++                }
++            }
++            session.setRepeatingRequest(
++                buildStandalonePreviewRequest(false),
++                previewCallback,
+                 handler,
+             )
+ 
+@@ -1039,6 +1242,61 @@ object MindOneMaxResCapturer {
+                 convergedDeferred.await()
+             }
+ 
++            if (shouldRunAePrecapture(
++                    hasFlash = hasFlash,
++                    flashMode = request.flashMode,
++                    lastAeState = lastAeState.get(),
++                    previewParamsChanged = false,
++                )
++            ) {
++                val precaptureDone = CompletableDeferred<Unit>()
++                aePrecaptureMinFrame.set(Long.MAX_VALUE)
++                aePrecaptureStarted.set(false)
++                waitingForAePrecapture.set(true)
++                aePrecaptureSettled.set(precaptureDone)
++                try {
++                    val submitted = runCatching {
++                        session.capture(
++                            buildStandalonePreviewRequest(true),
++                            object : CameraCaptureSession.CaptureCallback() {
++                                override fun onCaptureStarted(
++                                    session: CameraCaptureSession,
++                                    req: CaptureRequest,
++                                    timestamp: Long,
++                                    frameNumber: Long,
++                                ) {
++                                    aePrecaptureMinFrame.set(frameNumber)
++                                }
++
++                                override fun onCaptureCompleted(
++                                    session: CameraCaptureSession,
++                                    req: CaptureRequest,
++                                    result: TotalCaptureResult,
++                                ) {
++                                    previewCallback.onCaptureCompleted(session, req, result)
++                                }
++
++                                override fun onCaptureFailed(
++                                    session: CameraCaptureSession,
++                                    req: CaptureRequest,
++                                    failure: CaptureFailure,
++                                ) {
++                                    waitingForAePrecapture.set(false)
++                                    aePrecaptureSettled.getAndSet(null)?.complete(Unit)
++                                }
++                            },
++                            handler,
++                        )
++                    }.isSuccess
++                    if (submitted) {
++                        withTimeoutOrNull(AE_PRECAPTURE_TIMEOUT_MS) { precaptureDone.await() }
++                    }
++                } finally {
++                    waitingForAePrecapture.set(false)
++                    aePrecaptureSettled.compareAndSet(precaptureDone, null)
++                }
++            }
++
+             val jpegOrientation = if (request.isFront) {
+                 (request.sensorOrientation - request.deviceRotationDegrees + 360) % 360
+             } else {
+@@ -1141,6 +1399,42 @@ object MindOneMaxResCapturer {
+         }
+     }
+ 
++    private fun shouldRunAePrecapture(
++        hasFlash: Boolean,
++        flashMode: FlashMode,
++        lastAeState: Int,
++        previewParamsChanged: Boolean,
++    ): Boolean {
++        if (!hasFlash) return false
++        return when (flashMode) {
++            FlashMode.ON -> true
++            FlashMode.AUTO -> previewParamsChanged ||
++                lastAeState != CaptureResult.CONTROL_AE_STATE_CONVERGED
++            else -> false
++        }
++    }
++
++    private fun isAePrecaptureFinished(
++        aeState: Int,
++        sawPrecapture: Boolean,
++        frameNumber: Long,
++        minFrame: Long,
++        flashMode: FlashMode,
++    ): Boolean {
++        if (sawPrecapture) {
++            return aeState != CaptureResult.CONTROL_AE_STATE_PRECAPTURE &&
++                aeState != CaptureResult.CONTROL_AE_STATE_SEARCHING
++        }
++        if (flashMode == FlashMode.ON) {
++            return false
++        }
++        if (frameNumber < minFrame + AE_PRECAPTURE_MIN_SKIP_FRAMES) {
++            return false
++        }
++        return aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
++            aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
++    }
++
+     private fun applyFlash(
+         builder: CaptureRequest.Builder,
+         flashMode: FlashMode,
+-- 
+2.54.0 (Apple Git-157)
+

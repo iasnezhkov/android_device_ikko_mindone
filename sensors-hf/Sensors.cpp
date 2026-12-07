@@ -14,6 +14,8 @@
 #include <log/log.h>
 #include <utils/Errors.h>
 
+#include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -40,6 +42,11 @@ constexpr uint32_t kEventQueueFlagBitsEventsRead =
 }
 
 Sensors::Sensors() {
+    if (::pipe2(proxWakePipe_, O_CLOEXEC | O_NONBLOCK) != 0) {
+        proxWakePipe_[0] = -1;
+        proxWakePipe_[1] = -1;
+        ALOGE("pipe2 for touch proximity wake failed: %s", strerror(errno));
+    }
     if (!hf_.open()) {
         ALOGE("could not open /dev/hf_manager - sensors will report an empty list");
     }
@@ -48,6 +55,14 @@ Sensors::Sensors() {
 Sensors::~Sensors() {
     std::lock_guard<std::mutex> lock(mutex_);
     stopReaderLocked();
+    if (hasTouchProximity_) {
+        auto it = state_.find(::mindone::hf::SENSOR_TYPE_PROXIMITY);
+        if (it != state_.end() && it->second.active) {
+            touchProx_.setEnabled(false);
+        }
+    }
+    if (proxWakePipe_[0] >= 0) ::close(proxWakePipe_[0]);
+    if (proxWakePipe_[1] >= 0) ::close(proxWakePipe_[1]);
 }
 
 void Sensors::ensureEnumerated() {
@@ -104,6 +119,34 @@ void Sensors::ensureEnumeratedLocked() {
 
     ALOGI("hf_manager enumeration done: %zu AIDL-mappable sensors found", sensorList_.size());
 
+    hasTouchProximity_ = false;
+    if (gainByHandle_.find(::mindone::hf::SENSOR_TYPE_PROXIMITY) == gainByHandle_.end() &&
+        touchProx_.probe()) {
+        auto typeInfo = ::mindone::hf::lookupSensorTypeInfo(::mindone::hf::SENSOR_TYPE_PROXIMITY);
+        if (typeInfo) {
+            SensorInfo info{};
+            info.sensorHandle = ::mindone::hf::SENSOR_TYPE_PROXIMITY;
+            info.name = "cst3640_prox";
+            info.vendor = "hynitron";
+            info.version = 1;
+            info.type = typeInfo->aidlType;
+            info.typeAsString = typeInfo->typeAsString;
+            info.maxRange = typeInfo->maxRange;
+            info.resolution = typeInfo->resolution;
+            info.power = typeInfo->power;
+            info.minDelayUs = typeInfo->minDelayUs;
+            info.fifoReservedEventCount = typeInfo->fifoReservedEventCount;
+            info.fifoMaxEventCount = typeInfo->fifoMaxEventCount;
+            info.requiredPermission = typeInfo->requiredPermission;
+            info.maxDelayUs = typeInfo->maxDelayUs;
+            info.flags = typeInfo->flags;
+            sensorList_.push_back(info);
+            wakeUpByHandle_[::mindone::hf::SENSOR_TYPE_PROXIMITY] = true;
+            hasTouchProximity_ = true;
+            ALOGI("touch proximity enabled: %s (handle=%d)", info.name.c_str(), info.sensorHandle);
+        }
+    }
+
     calibrationStore_.pushAll(hf_);
 
     if (gainByHandle_.find(::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD) != gainByHandle_.end()) {
@@ -116,19 +159,255 @@ void Sensors::ensureEnumeratedLocked() {
     enumerated_ = true;
 }
 
+void Sensors::signalProxWake() {
+    if (proxWakePipe_[1] < 0) return;
+    const uint8_t byte = 1;
+    ssize_t n = ::write(proxWakePipe_[1], &byte, sizeof(byte));
+    (void)n;
+}
+
 void Sensors::startReaderLocked() {
-    if (readerThread_.joinable()) return;
     stopReader_.store(false);
-    readerThread_ = std::thread(&Sensors::readerLoop, this);
+    if (!readerThread_.joinable()) {
+        readerThread_ = std::thread(&Sensors::readerLoop, this);
+    }
+    if (hasTouchProximity_ && proxWakePipe_[0] >= 0 && !proxThread_.joinable()) {
+        proxThread_ = std::thread(&Sensors::proxLoop, this);
+    }
 }
 
 void Sensors::stopReaderLocked() {
     stopReader_.store(true);
+    signalProxWake();
     if (eventQueueFlag_) eventQueueFlag_->wake(kEventQueueFlagBitsEventsRead);
     if (readerThread_.joinable()) readerThread_.join();
+    if (proxThread_.joinable()) proxThread_.join();
+    if (hasTouchProximity_) {
+        auto it = state_.find(::mindone::hf::SENSOR_TYPE_PROXIMITY);
+        if (it != state_.end() && it->second.active) {
+            touchProx_.setEnabled(false);
+            it->second.active = false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(proxLock_);
+        proxActive_ = false;
+        proxFaulted_ = false;
+        proxHasLastNear_ = false;
+        if (proxPendingOpenFd_ >= 0) {
+            ::close(proxPendingOpenFd_);
+            proxPendingOpenFd_ = -1;
+        }
+        proxPendingEvents_.clear();
+    }
     stopWakeLockThreadLocked();
     if (eventQueueFlag_)
         EventFlag::deleteEventFlag(&eventQueueFlag_);
+}
+
+void Sensors::proxLoop() {
+    int activeFd = -1;
+    while (!stopReader_.load()) {
+        std::vector<Event> pending;
+        {
+            std::lock_guard<std::mutex> lock(proxLock_);
+            if (!proxPendingEvents_.empty()) {
+                pending = std::move(proxPendingEvents_);
+                proxPendingEvents_.clear();
+            }
+            if (proxPendingOpenFd_ >= 0) {
+                if (activeFd >= 0) ::close(activeFd);
+                activeFd = proxPendingOpenFd_;
+                proxPendingOpenFd_ = -1;
+            }
+            if ((!proxActive_ || proxFaulted_) && activeFd >= 0) {
+                ::close(activeFd);
+                activeFd = -1;
+            } else if (proxActive_ && !proxFaulted_ && activeFd < 0) {
+                activeFd = touchProx_.openStateFd();
+                if (activeFd < 0) {
+                    proxFaulted_ = true;
+                    ALOGE("touch proximity openStateFd failed in poll loop: %s", strerror(errno));
+                }
+            }
+        }
+        if (!pending.empty()) {
+            postEvents(pending);
+        }
+        if (stopReader_.load()) break;
+
+        struct pollfd pfds[2]{};
+        pfds[0].fd = proxWakePipe_[0];
+        pfds[0].events = POLLIN;
+        nfds_t nfds = 1;
+        if (activeFd >= 0) {
+            pfds[1].fd = activeFd;
+            pfds[1].events = POLLPRI | POLLERR;
+            nfds = 2;
+        }
+        const int r = ::poll(pfds, nfds, -1);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ALOGE("poll(touch proximity) failed: %s", strerror(errno));
+            break;
+        }
+        if (pfds[0].revents & POLLIN) {
+            char drain[64];
+            while (::read(proxWakePipe_[0], drain, sizeof(drain)) > 0) {}
+        }
+        if (nfds == 2 && (pfds[1].revents & (POLLHUP | POLLNVAL))) {
+            ALOGE("touch proximity sysfs poll hangup/invalid (revents=0x%x)", pfds[1].revents);
+            ::close(activeFd);
+            activeFd = -1;
+            std::lock_guard<std::mutex> lock(proxLock_);
+            proxFaulted_ = true;
+        } else if (nfds == 2 && (pfds[1].revents & (POLLPRI | POLLERR))) {
+            TouchProximity::Sample sample{};
+            if (touchProx_.readStateFd(activeFd, &sample)) {
+                std::optional<Event> ev;
+                {
+                    std::lock_guard<std::mutex> lock(proxLock_);
+                    if (proxActive_ && (!proxHasLastNear_ || sample.near != proxLastNear_)) {
+                        proxHasLastNear_ = true;
+                        proxLastNear_ = sample.near;
+                        int64_t ts = sample.timestampNs > 0 ? sample.timestampNs
+                                                            : ::android::elapsedRealtimeNano();
+                        if (ts <= proxLastTsNs_) ts = proxLastTsNs_ + 1;
+                        proxLastTsNs_ = ts;
+                        Event e{};
+                        e.timestamp = ts;
+                        e.sensorHandle = ::mindone::hf::SENSOR_TYPE_PROXIMITY;
+                        e.sensorType = SensorType::PROXIMITY;
+                        e.payload.set<EventPayload::scalar>(
+                                TouchProximity::distanceCm(sample.near));
+                        ev = std::move(e);
+                    }
+                }
+                if (ev) {
+                    postEvents({*ev});
+                }
+            } else {
+                ALOGE("touch proximity readStateFd failed: %s", strerror(errno));
+                ::close(activeFd);
+                activeFd = -1;
+                std::lock_guard<std::mutex> lock(proxLock_);
+                proxFaulted_ = true;
+            }
+        }
+    }
+    if (activeFd >= 0) ::close(activeFd);
+}
+
+bool Sensors::isTouchProximityHandle(int32_t handle) const {
+    return hasTouchProximity_ && handle == ::mindone::hf::SENSOR_TYPE_PROXIMITY;
+}
+
+::ndk::ScopedAStatus Sensors::activateTouchProximityLocked(bool enabled) {
+    const bool wasActive = state_[::mindone::hf::SENSOR_TYPE_PROXIMITY].active;
+    if (!enabled && !wasActive) {
+        {
+            std::lock_guard<std::mutex> lock(proxLock_);
+            proxActive_ = false;
+            proxFaulted_ = false;
+            proxHasLastNear_ = false;
+            if (proxPendingOpenFd_ >= 0) {
+                ::close(proxPendingOpenFd_);
+                proxPendingOpenFd_ = -1;
+            }
+            proxPendingEvents_.clear();
+        }
+        signalProxWake();
+        return ::ndk::ScopedAStatus::ok();
+    }
+    if (enabled && wasActive) {
+        std::lock_guard<std::mutex> lock(proxLock_);
+        if (!proxFaulted_) {
+            return ::ndk::ScopedAStatus::ok();
+        }
+    }
+    if (!touchProx_.setEnabled(enabled)) {
+        ALOGE("touch proximity setEnabled(%d) failed: %s", enabled ? 1 : 0, strerror(errno));
+        return ::ndk::ScopedAStatus::fromServiceSpecificError(EIO);
+    }
+    if (enabled) {
+        const int newFd = touchProx_.openStateFd();
+        if (newFd < 0) {
+            ALOGE("touch proximity openStateFd failed: %s", strerror(errno));
+            touchProx_.setEnabled(false);
+            return ::ndk::ScopedAStatus::fromServiceSpecificError(EIO);
+        }
+        TouchProximity::Sample sample{};
+        if (!touchProx_.readStateFd(newFd, &sample)) {
+            sample.near = false;
+            sample.timestampNs = ::android::elapsedRealtimeNano();
+        }
+        {
+            std::lock_guard<std::mutex> lock(proxLock_);
+            if (proxPendingOpenFd_ >= 0) ::close(proxPendingOpenFd_);
+            proxPendingOpenFd_ = newFd;
+            proxActive_ = true;
+            proxFaulted_ = false;
+            proxHasLastNear_ = true;
+            proxLastNear_ = sample.near;
+            int64_t ts = sample.timestampNs > 0 ? sample.timestampNs
+                                                : ::android::elapsedRealtimeNano();
+            if (ts <= proxLastTsNs_) ts = proxLastTsNs_ + 1;
+            proxLastTsNs_ = ts;
+            Event e{};
+            e.timestamp = ts;
+            e.sensorHandle = ::mindone::hf::SENSOR_TYPE_PROXIMITY;
+            e.sensorType = SensorType::PROXIMITY;
+            e.payload.set<EventPayload::scalar>(TouchProximity::distanceCm(sample.near));
+            proxPendingEvents_.push_back(std::move(e));
+        }
+        state_[::mindone::hf::SENSOR_TYPE_PROXIMITY].active = true;
+    } else {
+        {
+            std::lock_guard<std::mutex> lock(proxLock_);
+            proxActive_ = false;
+            proxFaulted_ = false;
+            proxHasLastNear_ = false;
+            if (proxPendingOpenFd_ >= 0) {
+                ::close(proxPendingOpenFd_);
+                proxPendingOpenFd_ = -1;
+            }
+            proxPendingEvents_.clear();
+        }
+        state_[::mindone::hf::SENSOR_TYPE_PROXIMITY].active = false;
+    }
+    signalProxWake();
+    return ::ndk::ScopedAStatus::ok();
+}
+
+::ndk::ScopedAStatus Sensors::batchTouchProximityLocked(int64_t samplingPeriodNs,
+                                                        int64_t maxReportLatencyNs) {
+    if (samplingPeriodNs < 0 || maxReportLatencyNs < 0) {
+        return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
+    SensorState& st = state_[::mindone::hf::SENSOR_TYPE_PROXIMITY];
+    st.samplingPeriodNs = samplingPeriodNs;
+    st.maxReportLatencyNs = maxReportLatencyNs;
+    return ::ndk::ScopedAStatus::ok();
+}
+
+::ndk::ScopedAStatus Sensors::flushTouchProximityLocked() {
+    auto it = state_.find(::mindone::hf::SENSOR_TYPE_PROXIMITY);
+    if (it == state_.end() || !it->second.active) {
+        return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
+    Event e{};
+    e.timestamp = 0;
+    e.sensorHandle = ::mindone::hf::SENSOR_TYPE_PROXIMITY;
+    e.sensorType = SensorType::META_DATA;
+    EventPayload::MetaData meta{};
+    meta.what = EventPayload::MetaData::MetaDataEventType::META_DATA_FLUSH_COMPLETE;
+    e.payload.set<EventPayload::meta>(meta);
+    {
+        std::lock_guard<std::mutex> lock(proxLock_);
+        proxPendingEvents_.push_back(std::move(e));
+    }
+    signalProxWake();
+    return ::ndk::ScopedAStatus::ok();
 }
 
 void Sensors::readerLoop() {
@@ -317,8 +596,10 @@ void Sensors::postEvents(const std::vector<Event>& events) {
             if (count > 0) {
                 int32_t wakeUp = 0;
                 for (size_t i = offset; i < offset + count; ++i) {
-                    auto it = wakeUpByHandle_.find(events[i].sensorHandle);
-                    if (it != wakeUpByHandle_.end() && it->second) ++wakeUp;
+                    if (events[i].sensorType != SensorType::META_DATA) {
+                        auto it = wakeUpByHandle_.find(events[i].sensorHandle);
+                        if (it != wakeUpByHandle_.end() && it->second) ++wakeUp;
+                    }
                 }
                 std::lock_guard<std::mutex> wakeLock(wakeLockLock_);
                 const int64_t previousDeadline = autoReleaseWakeLockTime_;
@@ -456,6 +737,9 @@ void Sensors::updateWakeLockLocked(int32_t eventsWritten, int32_t eventsHandled)
 ::ndk::ScopedAStatus Sensors::activate(int32_t in_sensorHandle, bool in_enabled) {
     ensureEnumerated();
     std::lock_guard<std::mutex> lock(mutex_);
+    if (isTouchProximityHandle(in_sensorHandle)) {
+        return activateTouchProximityLocked(in_enabled);
+    }
     if (gainByHandle_.find(in_sensorHandle) == gainByHandle_.end()) {
         return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
@@ -494,6 +778,9 @@ void Sensors::updateWakeLockLocked(int32_t eventsWritten, int32_t eventsHandled)
 ::ndk::ScopedAStatus Sensors::batch(int32_t in_sensorHandle, int64_t in_samplingPeriodNs,
                                      int64_t in_maxReportLatencyNs) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (isTouchProximityHandle(in_sensorHandle)) {
+        return batchTouchProximityLocked(in_samplingPeriodNs, in_maxReportLatencyNs);
+    }
     if (gainByHandle_.find(in_sensorHandle) == gainByHandle_.end()) {
         return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
@@ -529,6 +816,12 @@ void Sensors::updateWakeLockLocked(int32_t eventsWritten, int32_t eventsHandled)
 }
 
 ::ndk::ScopedAStatus Sensors::flush(int32_t in_sensorHandle) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (isTouchProximityHandle(in_sensorHandle)) {
+            return flushTouchProximityLocked();
+        }
+    }
 #if defined(MINDONE_HF_RUST_WIRE)
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = state_.find(in_sensorHandle);

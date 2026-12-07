@@ -1,9 +1,17 @@
 # SPDX-FileCopyrightText: 2026 The LineageOS Project
 # SPDX-License-Identifier: Apache-2.0
 # MTK platform .rc configure
+on init
+    chown system system /sys/devices/platform/soc/11e00000.i2c/i2c-0/0-0058/hyn_prox_enable
+    chmod 0660 /sys/devices/platform/soc/11e00000.i2c/i2c-0/0-0058/hyn_prox_enable
+    chown system system /sys/devices/platform/soc/11e00000.i2c/i2c-0/0-0058/hyn_prox_state
+    chmod 0440 /sys/devices/platform/soc/11e00000.i2c/i2c-0/0-0058/hyn_prox_state
+
 on post-fs-data
-    # calibration
     mkdir /data/vendor/sensor 0770 system system
-    # Sensor
     chmod 0660 /dev/hf_manager
     chown system system /dev/hf_manager
+    chown system system /sys/devices/platform/soc/11e00000.i2c/i2c-0/0-0058/hyn_prox_enable
+    chmod 0660 /sys/devices/platform/soc/11e00000.i2c/i2c-0/0-0058/hyn_prox_enable
+    chown system system /sys/devices/platform/soc/11e00000.i2c/i2c-0/0-0058/hyn_prox_state
+    chmod 0440 /sys/devices/platform/soc/11e00000.i2c/i2c-0/0-0058/hyn_prox_state

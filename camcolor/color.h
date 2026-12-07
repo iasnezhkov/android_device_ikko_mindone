@@ -20,6 +20,8 @@ constexpr size_t kIspNvramSize = 0x4d2a30;
 constexpr size_t k3aNvramSize = 0x206d48;
 constexpr size_t kAePlineSize = 0x53bf0;
 constexpr size_t kLensNvramSize = 0x37000;
+constexpr size_t kStrobeNvramSize = 0x1400;
+constexpr size_t kFlashCaliNvramSize = 0x9648;
 constexpr size_t kMaxCamInfoInstances = 4;
 
 struct CcmParams {
@@ -116,6 +118,18 @@ struct LensAfPatchStats {
     bool aborted;
 };
 
+struct StrobePatchStats {
+    bool patched;
+    bool already_patched;
+    bool aborted;
+};
+
+struct FlashCaliPatchStats {
+    bool patched;
+    bool already_patched;
+    bool aborted;
+};
+
 struct CamInfoSlot {
     const void* self;
     int32_t last_ccm_mode;
@@ -148,5 +162,7 @@ void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats);
 void nvram_patch_3a(uint8_t* buf, size_t size, Awb3aPatchStats* stats);
 void nvram_patch_ae_pline(uint8_t* buf, size_t size, int street, AePlinePatchStats* stats);
 void nvram_patch_lens(uint8_t* buf, size_t size, LensAfPatchStats* stats);
+void nvram_patch_strobe(uint8_t* buf, size_t size, StrobePatchStats* stats);
+void nvram_patch_flash_cali(uint8_t* buf, size_t size, FlashCaliPatchStats* stats);
 
 }

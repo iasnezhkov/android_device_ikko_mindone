@@ -25,6 +25,7 @@
 #include "HfManagerClient.h"
 #include "MagCalibrator.h"
 #include "SensorTypeMap.h"
+#include "TouchProximity.h"
 
 namespace mindone {
 namespace sensors {
@@ -77,6 +78,14 @@ class Sensors : public BnSensors {
     void startReaderLocked();
     void stopReaderLocked();
     void readerLoop();
+    void proxLoop();
+    void signalProxWake();
+
+    bool isTouchProximityHandle(int32_t handle) const;
+    ::ndk::ScopedAStatus activateTouchProximityLocked(bool enabled);
+    ::ndk::ScopedAStatus batchTouchProximityLocked(int64_t samplingPeriodNs,
+                                                    int64_t maxReportLatencyNs);
+    ::ndk::ScopedAStatus flushTouchProximityLocked();
 
     std::optional<Event> translateEvent(const ::mindone::hf::hf_manager_event& ke);
     void translateRawMag(const ::mindone::hf::hf_manager_event& ke, std::vector<Event>* out);
@@ -88,6 +97,18 @@ class Sensors : public BnSensors {
 
     ::mindone::hf::CalibrationStore calibrationStore_;
     ::mindone::hf::MagCalibrator magCalibrator_;
+    TouchProximity touchProx_;
+    bool hasTouchProximity_ = false;
+    int proxWakePipe_[2] = {-1, -1};
+    std::thread proxThread_;
+    std::mutex proxLock_;
+    bool proxActive_ = false;
+    bool proxFaulted_ = false;
+    bool proxHasLastNear_ = false;
+    bool proxLastNear_ = false;
+    int64_t proxLastTsNs_ = 0;
+    int proxPendingOpenFd_ = -1;
+    std::vector<Event> proxPendingEvents_;
 
     std::mutex mutex_;
     bool enumerated_ = false;
