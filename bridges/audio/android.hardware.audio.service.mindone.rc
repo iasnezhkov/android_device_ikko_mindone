@@ -8,5 +8,5 @@ service vendor.audio-hal-aidl /vendor/bin/hw/android.hardware.audio.service.mind
     capabilities BLOCK_SUSPEND SYS_NICE
     rlimit rtprio 10 10
     ioprio rt 4
-    task_profiles ProcessCapacityHigh HighPerformance
+    task_profiles ProcessCapacityHigh HighPerformance AudioHalCpuset
     onrestart restart audioserver

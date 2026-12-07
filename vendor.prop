@@ -3,7 +3,7 @@
 
 aaudio.mmap_exclusive_policy=1
 aaudio.mmap_policy=1
-ro.audio.usb.period_us=10000
+ro.audio.usb.period_us=20000
 
 ro.vendor.mtk_audio_alac_support=1
 ro.vendor.mtk_audio_ape_support=1

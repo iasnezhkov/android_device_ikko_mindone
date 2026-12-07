@@ -51,14 +51,25 @@ static A::GnssData convert(const C21::GnssData& data) {
     result.clock.referenceSignalTypeForIsb.carrierFrequencyHz = signal.carrierFrequencyHz;
     result.clock.referenceSignalTypeForIsb.codeType.assign(signal.codeType.c_str(),
                                                            signal.codeType.size());
-    result.elapsedRealtime.flags = data.elapsedRealtime.flags;
-    if (data.elapsedRealtime.timestampNs <=
-        static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    if ((data.elapsedRealtime.flags & A::ElapsedRealtime::HAS_TIMESTAMP_NS) != 0 &&
+        data.elapsedRealtime.timestampNs <=
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        result.elapsedRealtime.flags = data.elapsedRealtime.flags;
         result.elapsedRealtime.timestampNs = data.elapsedRealtime.timestampNs;
+        result.elapsedRealtime.timeUncertaintyNs = data.elapsedRealtime.timeUncertaintyNs;
     } else {
-        result.elapsedRealtime.flags &= ~A::ElapsedRealtime::HAS_TIMESTAMP_NS;
+        struct timespec ts {};
+        if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+            result.elapsedRealtime.flags = A::ElapsedRealtime::HAS_TIMESTAMP_NS;
+            result.elapsedRealtime.timestampNs =
+                    static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+            result.elapsedRealtime.timeUncertaintyNs = 0.0;
+        } else {
+            result.elapsedRealtime.flags = 0;
+            result.elapsedRealtime.timestampNs = 0;
+            result.elapsedRealtime.timeUncertaintyNs = 0.0;
+        }
     }
-    result.elapsedRealtime.timeUncertaintyNs = data.elapsedRealtime.timeUncertaintyNs;
     result.measurements.reserve(data.measurements.size());
     for (const auto& source : data.measurements) {
         const auto& legacy = source.v2_0.v1_1.v1_0;

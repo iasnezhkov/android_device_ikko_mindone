@@ -532,6 +532,9 @@ std::optional<Event> Sensors::translateEvent(const hf_manager_event& ke) {
 }
 
 void Sensors::translateRawMag(const hf_manager_event& ke, std::vector<Event>* out) {
+    const bool magOn = magActive_.load(std::memory_order_acquire);
+    const bool uncalOn = uncalMagActive_.load(std::memory_order_acquire);
+    if (!magOn && !uncalOn) return;
     auto gainIt = gainByHandle_.find(::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD);
     const float gain = (gainIt != gainByHandle_.end() && gainIt->second != 0)
                                 ? static_cast<float>(gainIt->second)
@@ -540,7 +543,7 @@ void Sensors::translateRawMag(const hf_manager_event& ke, std::vector<Event>* ou
     const float rawY = -static_cast<float>(ke.word[1]) / gain;
     const float rawZ = -static_cast<float>(ke.word[2]) / gain;
     const auto sample = magCalibrator_.onRawMag(ke.timestamp, rawX, rawY, rawZ);
-    if (magActive_.load(std::memory_order_acquire)) {
+    if (magOn) {
         Event e{};
         e.timestamp = ke.timestamp;
         e.sensorHandle = ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD;
@@ -553,7 +556,7 @@ void Sensors::translateRawMag(const hf_manager_event& ke, std::vector<Event>* ou
         e.payload.set<EventPayload::vec3>(v3);
         out->push_back(std::move(e));
     }
-    if (uncalMagActive_.load(std::memory_order_acquire)) {
+    if (uncalOn) {
         Event e{};
         e.timestamp = ke.timestamp;
         e.sensorHandle = ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD_UNCALIBRATED;
@@ -568,6 +571,51 @@ void Sensors::translateRawMag(const hf_manager_event& ke, std::vector<Event>* ou
         e.payload.set<EventPayload::uncal>(u);
         out->push_back(std::move(e));
     }
+}
+
+bool Sensors::enableSensorLocked(int32_t handle, bool nextActive, int64_t nextPeriodNs,
+                                 int64_t nextLatencyNs) {
+    constexpr int32_t kMag = ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD;
+    constexpr int32_t kUncal = ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD_UNCALIBRATED;
+    if (handle != kMag && handle != kUncal) {
+        return hf_.setEnable(static_cast<uint8_t>(handle), nextActive, nextPeriodNs, nextLatencyNs);
+    }
+    auto stOf = [&](int32_t h) {
+        if (h == handle) return SensorState{nextActive, nextPeriodNs, nextLatencyNs};
+        auto it = state_.find(h);
+        return it == state_.end() ? SensorState{} : it->second;
+    };
+    const SensorState magSt = stOf(kMag);
+    const SensorState uncalSt = stOf(kUncal);
+    const bool needRaw = magSt.active || uncalSt.active;
+    int64_t effPeriod = nextPeriodNs;
+    int64_t effLatency = nextLatencyNs;
+    if (magSt.active && uncalSt.active) {
+        effPeriod = std::min(magSt.samplingPeriodNs, uncalSt.samplingPeriodNs);
+        effLatency = std::min(magSt.maxReportLatencyNs, uncalSt.maxReportLatencyNs);
+    } else if (magSt.active) {
+        effPeriod = magSt.samplingPeriodNs;
+        effLatency = magSt.maxReportLatencyNs;
+    } else if (uncalSt.active) {
+        effPeriod = uncalSt.samplingPeriodNs;
+        effLatency = uncalSt.maxReportLatencyNs;
+    }
+    SensorState prevUncal{};
+    if (handle == kUncal) {
+        auto it = state_.find(kUncal);
+        if (it != state_.end()) prevUncal = it->second;
+        if (!hf_.setEnable(static_cast<uint8_t>(kUncal), nextActive, nextPeriodNs, nextLatencyNs)) {
+            return false;
+        }
+    }
+    if (!hf_.setEnable(static_cast<uint8_t>(kMag), needRaw, effPeriod, effLatency)) {
+        if (handle == kUncal) {
+            hf_.setEnable(static_cast<uint8_t>(kUncal), prevUncal.active,
+                          prevUncal.samplingPeriodNs, prevUncal.maxReportLatencyNs);
+        }
+        return false;
+    }
+    return true;
 }
 
 void Sensors::rearmMagRawMode(int64_t timestampNs) {
@@ -753,16 +801,16 @@ void Sensors::updateWakeLockLocked(int32_t eventsWritten, int32_t eventsHandled)
                                   &transition) != 0) {
         return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
-    if (!hf_.setEnable(static_cast<uint8_t>(in_sensorHandle), transition.next.active != 0,
-                        transition.next.period_ns, transition.next.latency_ns)) {
+    if (!enableSensorLocked(in_sensorHandle, transition.next.active != 0,
+                            transition.next.period_ns, transition.next.latency_ns)) {
         return ::ndk::ScopedAStatus::fromServiceSpecificError(EIO);
     }
     state_[in_sensorHandle] = {transition.next.active != 0, transition.next.period_ns,
                                transition.next.latency_ns};
 #else
     SensorState& st = state_[in_sensorHandle];
-    if (!hf_.setEnable(static_cast<uint8_t>(in_sensorHandle), in_enabled, st.samplingPeriodNs,
-                        st.maxReportLatencyNs)) {
+    if (!enableSensorLocked(in_sensorHandle, in_enabled, st.samplingPeriodNs,
+                            st.maxReportLatencyNs)) {
         return ::ndk::ScopedAStatus::fromServiceSpecificError(EIO);
     }
     st.active = in_enabled;
@@ -795,8 +843,8 @@ void Sensors::updateWakeLockLocked(int32_t eventsWritten, int32_t eventsHandled)
         return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
     if (transition.command == MINDONE_HF_STATE_ENABLE &&
-        !hf_.setEnable(static_cast<uint8_t>(in_sensorHandle), transition.next.active != 0,
-                        transition.next.period_ns, transition.next.latency_ns)) {
+        !enableSensorLocked(in_sensorHandle, transition.next.active != 0,
+                            transition.next.period_ns, transition.next.latency_ns)) {
         return ::ndk::ScopedAStatus::fromServiceSpecificError(EIO);
     }
     state_[in_sensorHandle] = {transition.next.active != 0, transition.next.period_ns,
@@ -804,7 +852,7 @@ void Sensors::updateWakeLockLocked(int32_t eventsWritten, int32_t eventsHandled)
 #else
     SensorState& st = state_[in_sensorHandle];
     if (st.active) {
-        if (!hf_.setEnable(static_cast<uint8_t>(in_sensorHandle), true, in_samplingPeriodNs,
+        if (!enableSensorLocked(in_sensorHandle, true, in_samplingPeriodNs,
                             in_maxReportLatencyNs)) {
             return ::ndk::ScopedAStatus::fromServiceSpecificError(EIO);
         }

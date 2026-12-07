@@ -89,6 +89,8 @@ class Sensors : public BnSensors {
 
     std::optional<Event> translateEvent(const ::mindone::hf::hf_manager_event& ke);
     void translateRawMag(const ::mindone::hf::hf_manager_event& ke, std::vector<Event>* out);
+    bool enableSensorLocked(int32_t handle, bool nextActive, int64_t nextPeriodNs,
+                            int64_t nextLatencyNs);
     void rearmMagRawMode(int64_t timestampNs);
     void recordGyroSample(int64_t timestampNs, float wx, float wy, float wz);
     void postEvents(const std::vector<Event>& events);

@@ -67,6 +67,10 @@ struct Sensors {
     ::ndk::ScopedAStatus batchTouchProximityLocked(int64_t, int64_t) {
         return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
+    bool enableSensorLocked(int32_t handle, bool nextActive, int64_t nextPeriodNs,
+                            int64_t nextLatencyNs) {
+        return hf_.setEnable(static_cast<uint8_t>(handle), nextActive, nextPeriodNs, nextLatencyNs);
+    }
     ::ndk::ScopedAStatus activate(int32_t in_sensorHandle, bool in_enabled);
     ::ndk::ScopedAStatus batch(int32_t in_sensorHandle, int64_t in_samplingPeriodNs,
                              int64_t in_maxReportLatencyNs);

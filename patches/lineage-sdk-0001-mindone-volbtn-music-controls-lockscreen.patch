@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iKKO MindOne Maintainer <maintainer@mindone.local>
+Date: Mon, 7 Dec 2026 11:22:40 +0900
+Subject: [PATCH] mindone: support volume-key music track skipping on
+ lockscreen
+
+Allow LineageButtons.handleVolumeKey() to handle long-press volume track
+skipping while the screen is interactive on the lockscreen when an active
+media session is playing. Keep short-press volume adjustments showing the
+volume UI slider on lockscreen, add cancelVolumeKey() for key chords and
+incoming calls, and synchronize active press state across InputReader and
+ButtonHandler threads.
+---
+ .../internal/buttons/LineageButtons.java      | 183 +++++++++++++-----
+ 1 file changed, 136 insertions(+), 47 deletions(-)
+
+diff --git a/sdk/src/java/org/lineageos/internal/buttons/LineageButtons.java b/sdk/src/java/org/lineageos/internal/buttons/LineageButtons.java
+index d154784..153264a 100644
+--- a/sdk/src/java/org/lineageos/internal/buttons/LineageButtons.java
++++ b/sdk/src/java/org/lineageos/internal/buttons/LineageButtons.java
+@@ -5,6 +5,7 @@
+ 
+ package org.lineageos.internal.buttons;
+ 
++import android.app.KeyguardManager;
+ import android.content.ContentResolver;
+ import android.content.Context;
+ import android.content.res.Resources;
+@@ -35,18 +36,48 @@ public final class LineageButtons {
+     private final Context mContext;
+     private final ButtonHandler mHandler;
+     private final MediaSessionManager mMediaSessionManager;
++    private final KeyguardManager mKeyguardManager;
++    private final Object mLock = new Object();
+ 
+     private boolean mIsLongPress = false;
++    private boolean mCanceled = false;
++    private int mActiveKeyCode = KeyEvent.KEYCODE_UNKNOWN;
++    private boolean mActiveInteractive = false;
++    private int mPressSeq = 0;
+ 
+-    private boolean mVolBtnMusicControls = false;
++    private volatile boolean mVolBtnMusicControls = false;
+ 
+     private class ButtonHandler extends Handler {
+         @Override
+         public void handleMessage(Message msg) {
+             switch (msg.what) {
+                 case MSG_DISPATCH_VOLKEY_WITH_WAKELOCK:
++                    final int seq = msg.arg1;
++                    final boolean startedInteractive;
++                    synchronized (mLock) {
++                        if (mCanceled || mActiveKeyCode == KeyEvent.KEYCODE_UNKNOWN
++                                || seq != mPressSeq) {
++                            return;
++                        }
++                        startedInteractive = mActiveInteractive;
++                    }
++                    if (startedInteractive && mKeyguardManager != null
++                            && !mKeyguardManager.isKeyguardLocked()) {
++                        synchronized (mLock) {
++                            if (seq == mPressSeq) {
++                                mCanceled = true;
++                            }
++                        }
++                        return;
++                    }
++                    synchronized (mLock) {
++                        if (mCanceled || mActiveKeyCode == KeyEvent.KEYCODE_UNKNOWN
++                                || seq != mPressSeq) {
++                            return;
++                        }
++                        mIsLongPress = true;
++                    }
+                     KeyEvent ev = (KeyEvent) msg.obj;
+-                    mIsLongPress = true;
+                     if (DEBUG) {
+                         Slog.d(TAG, "Dispatching key to audio service");
+                     }
+@@ -60,71 +91,129 @@ public final class LineageButtons {
+         mContext = context;
+         mHandler = new ButtonHandler();
+         mMediaSessionManager = mContext.getSystemService(MediaSessionManager.class);
++        mKeyguardManager = mContext.getSystemService(KeyguardManager.class);
+ 
+         SettingsObserver observer = new SettingsObserver(new Handler(Looper.getMainLooper()));
+         observer.observe();
+     }
+ 
++    public void cancelVolumeKey() {
++        synchronized (mLock) {
++            if (mActiveKeyCode == KeyEvent.KEYCODE_UNKNOWN) {
++                return;
++            }
++            mCanceled = true;
++        }
++        mHandler.removeMessages(MSG_DISPATCH_VOLKEY_WITH_WAKELOCK);
++    }
++
+     public boolean handleVolumeKey(KeyEvent event, boolean isInteractive) {
++        return handleVolumeKey(event, isInteractive, false);
++    }
++
++    public boolean handleVolumeKey(KeyEvent event, boolean isInteractive,
++            boolean isKeyguardActive) {
+         final boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+         final int keyCode = event.getKeyCode();
+ 
+-        if (isInteractive) {
+-            // nothing to do here for now
+-            if (DEBUG) {
+-                Slog.d(TAG, "Skipping because interactive");
+-            }
++        if (keyCode != KeyEvent.KEYCODE_VOLUME_DOWN && keyCode != KeyEvent.KEYCODE_VOLUME_UP) {
+             return false;
+         }
+ 
+-        switch (keyCode) {
+-            case KeyEvent.KEYCODE_VOLUME_DOWN:
+-            case KeyEvent.KEYCODE_VOLUME_UP:
+-                if (!mVolBtnMusicControls) {
+-                    return false;
++        if (down) {
++            if (!mVolBtnMusicControls) {
++                return false;
++            }
++            if (isInteractive && !isKeyguardActive) {
++                if (DEBUG) {
++                    Slog.d(TAG, "Skipping because interactive");
++                }
++                return false;
++            }
++            if (event.getRepeatCount() > 0) {
++                synchronized (mLock) {
++                    return mActiveKeyCode == keyCode;
+                 }
++            }
++            if (isInteractive && !hasPlayingMediaSession()) {
++                return false;
++            }
+ 
+-                if (down) {
+-                    mIsLongPress = false;
+-                    // queue skip event
+-                    int newKeyCode = (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+-                            ? KeyEvent.KEYCODE_MEDIA_PREVIOUS
+-                            : KeyEvent.KEYCODE_MEDIA_NEXT);
++            final int seq;
++            synchronized (mLock) {
++                mActiveKeyCode = keyCode;
++                mActiveInteractive = isInteractive;
++                mIsLongPress = false;
++                mCanceled = false;
++                seq = ++mPressSeq;
++            }
+ 
+-                    KeyEvent newEvent = new KeyEvent(event.getDownTime(), event.getEventTime(),
+-                            event.getAction(), newKeyCode, 0);
+-                    if (DEBUG) {
+-                        Slog.d(TAG, "Queueing media " +
+-                                (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ? "previous" : "next") +
+-                                " event " + newEvent);
+-                    }
+-                    Message msg = mHandler.obtainMessage(MSG_DISPATCH_VOLKEY_WITH_WAKELOCK,
+-                            newEvent);
+-                    msg.setAsynchronous(true);
+-                    mHandler.sendMessageDelayed(msg, ViewConfiguration.getLongPressTimeout());
+-                } else {
+-                    // cancel skip event
+-                    mHandler.removeMessages(MSG_DISPATCH_VOLKEY_WITH_WAKELOCK);
+-
+-                    if (mIsLongPress) {
+-                        // if key was long pressed, media next/prev action has been performed,
+-                        // so don't change volume
+-                        break;
+-                    }
+-                    // sendVolumeKeyEvent will only change the volume on ACTION_DOWN,
+-                    // so fake the ACTION_DOWN event.
+-                    KeyEvent newEvent = new KeyEvent(KeyEvent.ACTION_DOWN, keyCode);
+-                    MediaSessionLegacyHelper.getHelper(mContext).sendVolumeKeyEvent(newEvent,
+-                            AudioManager.USE_DEFAULT_STREAM_TYPE, true);
+-                }
+-                break;
+-            default:
+-                // key unhandled
++            int newKeyCode = (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
++                    ? KeyEvent.KEYCODE_MEDIA_PREVIOUS
++                    : KeyEvent.KEYCODE_MEDIA_NEXT);
++
++            KeyEvent newEvent = new KeyEvent(event.getDownTime(), event.getEventTime(),
++                    event.getAction(), newKeyCode, 0);
++            if (DEBUG) {
++                Slog.d(TAG, "Queueing media " +
++                        (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ? "previous" : "next") +
++                        " event " + newEvent);
++            }
++            mHandler.removeMessages(MSG_DISPATCH_VOLKEY_WITH_WAKELOCK);
++            Message msg = mHandler.obtainMessage(MSG_DISPATCH_VOLKEY_WITH_WAKELOCK,
++                    seq, 0, newEvent);
++            msg.setAsynchronous(true);
++            mHandler.sendMessageDelayed(msg, ViewConfiguration.getLongPressTimeout());
++            return true;
++        }
++
++        final boolean wasLongPress;
++        final boolean wasCanceled;
++        final boolean wasInteractive;
++        synchronized (mLock) {
++            if (mActiveKeyCode != keyCode) {
+                 return false;
++            }
++            wasLongPress = mIsLongPress;
++            wasCanceled = mCanceled;
++            wasInteractive = mActiveInteractive;
++            mActiveKeyCode = KeyEvent.KEYCODE_UNKNOWN;
++            mActiveInteractive = false;
++            mIsLongPress = false;
++            mCanceled = false;
++        }
++        mHandler.removeMessages(MSG_DISPATCH_VOLKEY_WITH_WAKELOCK);
++
++        if (wasLongPress || wasCanceled) {
++            return true;
++        }
++        final boolean musicOnly = !(wasInteractive || isInteractive);
++        KeyEvent downEvent = new KeyEvent(KeyEvent.ACTION_DOWN, keyCode);
++        MediaSessionLegacyHelper.getHelper(mContext).sendVolumeKeyEvent(downEvent,
++                AudioManager.USE_DEFAULT_STREAM_TYPE, musicOnly);
++        if (!musicOnly) {
++            KeyEvent upEvent = new KeyEvent(KeyEvent.ACTION_UP, keyCode);
++            MediaSessionLegacyHelper.getHelper(mContext).sendVolumeKeyEvent(upEvent,
++                    AudioManager.USE_DEFAULT_STREAM_TYPE, false);
+         }
+         return true;
+     }
+ 
++    private boolean hasPlayingMediaSession() {
++        if (mMediaSessionManager == null) {
++            return false;
++        }
++        final List<MediaController> sessions = mMediaSessionManager.getActiveSessionsForUser(
++                null, UserHandle.ALL);
++        for (MediaController mediaController : sessions) {
++            if (PlaybackState.STATE_PLAYING ==
++                    getMediaControllerPlaybackState(mediaController)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
+     private void triggerKeyEvents(KeyEvent evDown, MediaController controller) {
+         final KeyEvent evUp = KeyEvent.changeAction(evDown, KeyEvent.ACTION_UP);
+         mHandler.post(() -> controller.dispatchMediaButtonEvent(evDown));
+-- 
+2.54.0 (Apple Git-157)
+

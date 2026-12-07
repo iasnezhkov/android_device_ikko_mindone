@@ -53,20 +53,21 @@ class MagCalibrator {
 
     struct KinPair {
         int64_t tsNs;
+        float dtSec;
         std::array<float, 3> bMid;
         std::array<float, 3> dbDt;
         std::array<float, 3> omega;
     };
 
     static constexpr size_t kMaxSamples = 64;
-    static constexpr size_t kMinSamples = 12;
+    static constexpr size_t kMinSamples = 20;
     static constexpr size_t kMaxKinPairs = 96;
     static constexpr size_t kMinKinPairs = 16;
     static constexpr int64_t kWindowNs = 60LL * 1000 * 1000 * 1000;
-    static constexpr int64_t kMinPersistIntervalMs = 5000;
+    static constexpr int64_t kMinPersistIntervalMs = 30000;
 
     void resetBuffers();
-    void trySolve();
+    void trySolve(int64_t nowTsNs);
     void schedulePersist(const std::array<float, 3>& bias, float radius);
     void persistLoop();
 
@@ -75,12 +76,17 @@ class MagCalibrator {
     float radius_ = 45.0f;
     bool hasBias_ = false;
     uint8_t status_ = 0;
+    double bestFitRms_ = 4.0;
+    double bestFitSpread2_ = 10.0;
 
     std::deque<Point> points_;
     std::deque<KinPair> kinPairs_;
     bool havePrevRaw_ = false;
     int64_t prevRawTsNs_ = 0;
     std::array<float, 3> prevRaw_{0.0f, 0.0f, 0.0f};
+    bool haveKinPrevRaw_ = false;
+    int64_t kinPrevRawTsNs_ = 0;
+    std::array<float, 3> kinPrevRaw_{0.0f, 0.0f, 0.0f};
     bool haveGyro_ = false;
     int64_t lastGyroTsNs_ = 0;
     std::array<float, 3> lastGyro_{0.0f, 0.0f, 0.0f};

@@ -16,7 +16,7 @@ on post-fs-data
     write /sys/devices/system/cpu/cpufreq/policy6/scaling_governor schedutil
     write /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 1000
     write /sys/devices/system/cpu/cpufreq/policy6/schedutil/rate_limit_us 500
-    write /proc/sys/kernel/sched_util_clamp_min_rt_default 384
+    write /proc/sys/kernel/sched_util_clamp_min_rt_default 256
 
     write /dev/cpuctl/system/cpu.uclamp.min 100
     write /dev/cpuctl/system/cpu.uclamp.latency_sensitive 1

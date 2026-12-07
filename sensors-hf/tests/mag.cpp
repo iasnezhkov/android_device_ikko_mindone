@@ -210,6 +210,70 @@ void testSpinLog(const std::string& path) {
     require(std::abs(az) < 20.0, "live spin start heading within 20 deg of North");
 }
 
+void testSubwayDriftAnd100HzKinematics(const std::string& persistPath) {
+    const std::array<float, 3> trueBias{-66.0f, 93.0f, -247.0f};
+    constexpr float trueRadius = 45.0f;
+    {
+        mindone::hf::MagCalibrator cal(persistPath);
+        int64_t ts = 1000000000LL;
+        for (int i = 0; i < 400; ++i) {
+            const float t = static_cast<float>(i) * 0.05f;
+            const float theta = t * 1.3f;
+            const float phi = std::sin(t * 0.7f) * 1.15f;
+            const float bx = trueRadius * std::cos(phi) * std::cos(theta);
+            const float by = trueRadius * std::cos(phi) * std::sin(theta);
+            const float bz = trueRadius * std::sin(phi);
+            cal.onRawMag(ts, trueBias[0] + bx, trueBias[1] + by, trueBias[2] + bz);
+            ts += 20000000LL;
+        }
+        require(cal.status() == 3, "clean 3D baseline calibrates to ACCURACY_HIGH");
+
+        for (int i = 0; i < 300; ++i) {
+            const float t = static_cast<float>(i) * 0.04f;
+            cal.onGyro(ts, 0.02f, -0.01f, 0.01f);
+            const float dx = -120.0f + 42.0f * std::cos(t * 1.4f) * std::cos(std::sin(t * 0.8f));
+            const float dy = 35.0f + 42.0f * std::cos(std::sin(t * 0.8f)) * std::sin(t * 1.4f);
+            const float dz = -310.0f + 42.0f * std::sin(std::sin(t * 0.8f));
+            cal.onRawMag(ts, dx, dy, dz);
+            ts += 20000000LL;
+        }
+        require(cal.status() == 0, "stationary subway 3D magnetic drift drops to ACCURACY_UNRELIABLE");
+        const auto b = cal.bias();
+        const float shift = std::sqrt((b[0] - trueBias[0]) * (b[0] - trueBias[0]) +
+                                      (b[1] - trueBias[1]) * (b[1] - trueBias[1]) +
+                                      (b[2] - trueBias[2]) * (b[2] - trueBias[2]));
+        require(shift < 2.0f, "stationary subway drift does not corrupt good bias");
+    }
+
+    mindone::hf::MagCalibrator reloaded(persistPath);
+    reloaded.load();
+    require(reloaded.status() == 3, "persisted outdoor bias survives subway drift");
+    const auto rb = reloaded.bias();
+    const float rerr = std::sqrt((rb[0] - trueBias[0]) * (rb[0] - trueBias[0]) +
+                                 (rb[1] - trueBias[1]) * (rb[1] - trueBias[1]) +
+                                 (rb[2] - trueBias[2]) * (rb[2] - trueBias[2]));
+    require(rerr < 2.0f, "persisted file retains true outdoor bias after subway drift");
+
+    mindone::hf::MagCalibrator cal100("");
+    const std::array<float, 3> bias100{-70.0f, 90.0f, -250.0f};
+    constexpr float bh = 32.0f;
+    constexpr float bv = -33.0f;
+    int64_t ts = 1000000000LL;
+    for (int i = 0; i < 400; ++i) {
+        const float dt = 0.01f;
+        const float wz = -1.5f;
+        const float a = static_cast<float>(i) * dt * (-wz);
+        cal100.onGyro(ts, 0.0f, 0.0f, wz);
+        cal100.onRawMag(ts, bias100[0] + bh * std::cos(a), bias100[1] + bh * std::sin(a),
+                        bias100[2] + bv);
+        ts += 10000000LL;
+    }
+    require(cal100.status() == 2, "100 Hz mag with gyro converges to ACCURACY_MEDIUM");
+    const auto b100 = cal100.bias();
+    const float xyErr = std::hypot(b100[0] - bias100[0], b100[1] - bias100[1]);
+    require(xyErr < 2.0f, "100 Hz mag XY bias error < 2 uT");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -220,6 +284,7 @@ int main(int argc, char** argv) {
     testSensorTypeMap();
     testFigure8AndPersistence(argv[1]);
     testFlatSpinAndStepRecovery();
+    testSubwayDriftAnd100HzKinematics(std::string(argv[1]) + ".subway");
     if (argc >= 3 && argv[2][0] != '\0') {
         testSpinLog(argv[2]);
     }

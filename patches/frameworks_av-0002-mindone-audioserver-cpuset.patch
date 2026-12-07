@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iKKO MindOne Maintainer <maintainer@mindone.local>
+Date: Mon, 7 Dec 2026 11:41:28 +0900
+Subject: [PATCH] mindone: create audio-app cpuset off CPU 7 and join from
+ audioserver
+
+Create /dev/cpuset/audio-app (CPUs 1-6) in system init domain via
+audioserver.rc so it has full cgroup permissions without vendor_init
+SELinux denials, and join AudioHalCpuset on audioserver startup so
+FastMixer and AudioOut real-time threads never share CPU 7 with
+non-preemptible TrustKernel TEE SMC execution.
+---
+ media/audioserver/audioserver.rc | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/media/audioserver/audioserver.rc b/media/audioserver/audioserver.rc
+index 56ddf15..2a73b2d 100644
+--- a/media/audioserver/audioserver.rc
++++ b/media/audioserver/audioserver.rc
+@@ -7,7 +7,7 @@ service audioserver /system/bin/audioserver
+     # match rtprio cur / max with sensor service as we handle AR/VR HID sensor data.
+     rlimit rtprio 10 10
+     ioprio rt 4
+-    task_profiles ProcessCapacityHigh HighPerformance
++    task_profiles ProcessCapacityHigh HighPerformance AudioHalCpuset
+     onrestart restart vendor.audio-hal
+     onrestart restart vendor.audio-hal-aidl
+     onrestart restart vendor.audio-effect-hal-aidl
+@@ -65,3 +65,11 @@ on property:sys.audio.restart.hal=1
+ 
+ on init
+     mkdir /dev/socket/audioserver 0775 audioserver audioserver
++    mkdir /dev/cpuset/audio-app
++    copy /dev/cpuset/mems /dev/cpuset/audio-app/mems
++    write /dev/cpuset/audio-app/cpus 1-6
++    chown system system /dev/cpuset/audio-app
++    chown system system /dev/cpuset/audio-app/tasks
++    chown system system /dev/cpuset/audio-app/cgroup.procs
++    chmod 0664 /dev/cpuset/audio-app/tasks
++    chmod 0664 /dev/cpuset/audio-app/cgroup.procs
+-- 
+2.54.0 (Apple Git-157)
+

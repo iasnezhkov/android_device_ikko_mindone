@@ -23,8 +23,10 @@ namespace {
 
 constexpr const char* kPersistKey = "mag_bias_ap";
 constexpr float kPersistScale = 1000.0f;
-constexpr float kMinRadiusUt = 20.0f;
-constexpr float kMaxRadiusUt = 75.0f;
+constexpr float kMinRadiusUt = 25.0f;
+constexpr float kMaxRadiusUt = 65.0f;
+constexpr float kNoGyroMinRadiusUt = 28.0f;
+constexpr float kNoGyroMaxRadiusUt = 62.0f;
 constexpr float kMaxBiasUt = 2000.0f;
 constexpr float kMinSpacingSq = 36.0f;
 constexpr float kMaxClusterSpanSq = 130.0f * 130.0f;
@@ -35,10 +37,23 @@ constexpr float kNormMaxUt = 85.0f;
 constexpr int kAnomalyLimit = 15;
 constexpr float kMinSpread0 = 14.0f;
 constexpr float kMinSpread1 = 12.0f;
-constexpr float kFull3dSpread2 = 7.0f;
-constexpr float kMaxRmsUt = 6.5f;
-constexpr float kMaxRelRms = 0.16f;
-constexpr float kMinPersistDeltaSq = 4.0f;
+constexpr float kFull3dSpread0 = 18.0f;
+constexpr float kFull3dSpread1 = 14.0f;
+constexpr float kFull3dSpread2 = 10.0f;
+constexpr size_t kFull3dMinSamples = 24;
+constexpr size_t kNoGyroMinSamples = 36;
+constexpr float kNoGyroSpread2 = 14.0f;
+constexpr float kNoGyroMaxRmsUt = 2.5f;
+constexpr float kMaxRmsUt = 4.0f;
+constexpr float kMaxRelRms = 0.09f;
+constexpr double kMaxKinStepRmsUt = 8.0;
+constexpr double kKinMinDtSec = 0.04;
+constexpr double kKinMaxDtSec = 0.15;
+constexpr double kGyroFreshSec = 0.08;
+constexpr double kGyroRecentSec = 1.0;
+constexpr float kKinMinOmega = 0.6f;
+constexpr float kKinMaxOmega = 12.0f;
+constexpr float kMinPersistDeltaSq = 16.0f;
 
 int64_t nowMs() {
     struct timespec ts;
@@ -181,6 +196,7 @@ void MagCalibrator::onGyro(int64_t timestampNs, float wx, float wy, float wz) {
 void MagCalibrator::resetBuffers() {
     points_.clear();
     kinPairs_.clear();
+    haveKinPrevRaw_ = false;
     anomalyCount_ = 0;
 }
 
@@ -216,6 +232,7 @@ MagCalibrator::Sample MagCalibrator::onRawMag(int64_t timestampNs, float rawX, f
         const float stepLimit = std::max(kStepJumpUt, static_cast<float>(dtSec) * 350.0f);
         if ((dtSec > 0.0 && dtSec < 0.5 && jump > stepLimit) || spanExceeded) {
             status_ = 0;
+            hasBias_ = false;
             resetBuffers();
         }
     }
@@ -235,25 +252,42 @@ MagCalibrator::Sample MagCalibrator::onRawMag(int64_t timestampNs, float rawX, f
         }
     }
 
-    if (havePrevRaw_ && haveGyro_) {
-        const double dtSec = static_cast<double>(timestampNs - prevRawTsNs_) * 1e-9;
-        const double gyroGapSec = std::abs(static_cast<double>(timestampNs - lastGyroTsNs_)) * 1e-9;
-        if (dtSec >= 0.015 && dtSec <= 0.12 && gyroGapSec <= 0.08) {
-            const float wx = lastGyro_[0];
-            const float wy = lastGyro_[1];
-            const float wz = lastGyro_[2];
-            const float wn = std::sqrt(wx * wx + wy * wy + wz * wz);
-            if (wn >= 0.25f && wn <= 12.0f) {
-                const float invDt = static_cast<float>(1.0 / dtSec);
-                KinPair pair{};
-                pair.tsNs = timestampNs;
-                pair.bMid = {0.5f * (rawX + prevRaw_[0]), 0.5f * (rawY + prevRaw_[1]),
-                             0.5f * (rawZ + prevRaw_[2])};
-                pair.dbDt = {(rawX - prevRaw_[0]) * invDt, (rawY - prevRaw_[1]) * invDt,
-                             (rawZ - prevRaw_[2]) * invDt};
-                pair.omega = lastGyro_;
-                kinPairs_.push_back(pair);
-                if (kinPairs_.size() > kMaxKinPairs) kinPairs_.pop_front();
+    if (haveGyro_) {
+        if (!haveKinPrevRaw_) {
+            kinPrevRaw_ = {rawX, rawY, rawZ};
+            kinPrevRawTsNs_ = timestampNs;
+            haveKinPrevRaw_ = true;
+        } else {
+            const double dtKin = static_cast<double>(timestampNs - kinPrevRawTsNs_) * 1e-9;
+            if (dtKin < 0.0 || dtKin > kKinMaxDtSec) {
+                kinPrevRaw_ = {rawX, rawY, rawZ};
+                kinPrevRawTsNs_ = timestampNs;
+            } else if (dtKin >= kKinMinDtSec) {
+                const double gyroGapSec =
+                        std::abs(static_cast<double>(timestampNs - lastGyroTsNs_)) * 1e-9;
+                if (gyroGapSec <= kGyroFreshSec) {
+                    const float wx = lastGyro_[0];
+                    const float wy = lastGyro_[1];
+                    const float wz = lastGyro_[2];
+                    const float wn = std::sqrt(wx * wx + wy * wy + wz * wz);
+                    if (wn >= kKinMinOmega && wn <= kKinMaxOmega) {
+                        const float invDt = static_cast<float>(1.0 / dtKin);
+                        KinPair pair{};
+                        pair.tsNs = timestampNs;
+                        pair.dtSec = static_cast<float>(dtKin);
+                        pair.bMid = {0.5f * (rawX + kinPrevRaw_[0]),
+                                     0.5f * (rawY + kinPrevRaw_[1]),
+                                     0.5f * (rawZ + kinPrevRaw_[2])};
+                        pair.dbDt = {(rawX - kinPrevRaw_[0]) * invDt,
+                                     (rawY - kinPrevRaw_[1]) * invDt,
+                                     (rawZ - kinPrevRaw_[2]) * invDt};
+                        pair.omega = lastGyro_;
+                        kinPairs_.push_back(pair);
+                        if (kinPairs_.size() > kMaxKinPairs) kinPairs_.pop_front();
+                    }
+                }
+                kinPrevRaw_ = {rawX, rawY, rawZ};
+                kinPrevRawTsNs_ = timestampNs;
             }
         }
     }
@@ -275,14 +309,14 @@ MagCalibrator::Sample MagCalibrator::onRawMag(int64_t timestampNs, float rawX, f
     if (diverse) {
         points_.push_back({timestampNs, rawX, rawY, rawZ});
         if (points_.size() > kMaxSamples) points_.pop_front();
-        if (points_.size() >= kMinSamples) trySolve();
+        if (points_.size() >= kMinSamples) trySolve(timestampNs);
     }
 
     return {rawX - bias_[0], rawY - bias_[1], rawZ - bias_[2], bias_[0], bias_[1], bias_[2],
             status_};
 }
 
-void MagCalibrator::trySolve() {
+void MagCalibrator::trySolve(int64_t nowTsNs) {
     const size_t n = points_.size();
     const double invN = 1.0 / static_cast<double>(n);
     double mx = 0.0;
@@ -313,7 +347,8 @@ void MagCalibrator::trySolve() {
     const double s2 = std::sqrt(std::max(0.0, evals[2]));
     if (s0 < kMinSpread0 || s1 < kMinSpread1) return;
 
-    const bool full3d = (s2 >= kFull3dSpread2);
+    const bool full3d = (n >= kFull3dMinSamples && s0 >= kFull3dSpread0 &&
+                         s1 >= kFull3dSpread1 && s2 >= kFull3dSpread2);
     if (!full3d && status_ == 3) return;
 
     double m[4][4] = {};
@@ -332,6 +367,13 @@ void MagCalibrator::trySolve() {
     }
 
     const bool usedGyro = kinPairs_.size() >= kMinKinPairs;
+    const bool gyroActiveRecently =
+            haveGyro_ &&
+            std::abs(static_cast<double>(nowTsNs - lastGyroTsNs_)) * 1e-9 <= kGyroRecentSec;
+    if (gyroActiveRecently && !usedGyro) {
+        return;
+    }
+
     if (usedGyro) {
         const double wScale = 0.5 * static_cast<double>(n) / static_cast<double>(kinPairs_.size());
         const double sqrtW = std::sqrt(wScale);
@@ -363,8 +405,10 @@ void MagCalibrator::trySolve() {
     if (!full3d) {
         const double* v2 = evecs[2];
         double target = 0.0;
-        if (hasBias_ && status_ >= 2) {
-            target = (bias_[0] - mx) * v2[0] + (bias_[1] - my) * v2[1] + (bias_[2] - mz) * v2[2];
+        if (hasBias_) {
+            const double proj =
+                    (bias_[0] - mx) * v2[0] + (bias_[1] - my) * v2[1] + (bias_[2] - mz) * v2[2];
+            if (std::abs(proj) <= 45.0) target = proj;
         }
         const double reg = usedGyro ? 0.5 : 2.0;
         for (int i = 0; i < 3; ++i) {
@@ -403,10 +447,55 @@ void MagCalibrator::trySolve() {
         return;
     }
 
+    if (usedGyro) {
+        double kinErrSqSum = 0.0;
+        for (const auto& kp : kinPairs_) {
+            const double wx = kp.omega[0];
+            const double wy = kp.omega[1];
+            const double wz = kp.omega[2];
+            const double bx = kp.bMid[0] - cx;
+            const double by = kp.bMid[1] - cy;
+            const double bz = kp.bMid[2] - cz;
+            const double dt = kp.dtSec;
+            const double ex = (kp.dbDt[0] + (wy * bz - wz * by)) * dt;
+            const double ey = (kp.dbDt[1] + (wz * bx - wx * bz)) * dt;
+            const double ez = (kp.dbDt[2] + (wx * by - wy * bx)) * dt;
+            kinErrSqSum += ex * ex + ey * ey + ez * ez;
+        }
+        const double kinRms = std::sqrt(kinErrSqSum / static_cast<double>(kinPairs_.size()));
+        if (kinRms > kMaxKinStepRmsUt) {
+            return;
+        }
+    } else if (full3d) {
+        if (n < kNoGyroMinSamples || s2 < kNoGyroSpread2 || rms > kNoGyroMaxRmsUt ||
+            r < kNoGyroMinRadiusUt || r > kNoGyroMaxRadiusUt) {
+            return;
+        }
+    }
+
+    if (status_ == 3) {
+        double oldErrSqSum = 0.0;
+        for (const auto& p : points_) {
+            const double dx = p.x - bias_[0];
+            const double dy = p.y - bias_[1];
+            const double dz = p.z - bias_[2];
+            const double e = std::sqrt(dx * dx + dy * dy + dz * dz) - radius_;
+            oldErrSqSum += e * e;
+        }
+        const double oldRms = std::sqrt(oldErrSqSum * invN);
+        if (oldRms <= kMaxRmsUt && !(rms < oldRms * 0.85 && s2 >= bestFitSpread2_ * 0.9)) {
+            return;
+        }
+    }
+
     bias_ = {static_cast<float>(cx), static_cast<float>(cy), static_cast<float>(cz)};
     radius_ = static_cast<float>(r);
     hasBias_ = true;
     status_ = full3d ? 3 : 2;
+    if (full3d) {
+        bestFitRms_ = rms;
+        bestFitSpread2_ = s2;
+    }
     anomalyCount_ = 0;
     if (full3d) schedulePersist(bias_, radius_);
 }

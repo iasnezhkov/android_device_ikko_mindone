@@ -384,6 +384,7 @@ PRODUCT_PACKAGES += android.hardware.tetheroffload-service.mindone
 
 PRODUCT_PACKAGES += \
     SettingsOverlayMindone \
-    TetheringConfigOverlayMindone
+    TetheringConfigOverlayMindone \
+    UpdaterOverlayMindone
 
 PRODUCT_PACKAGES += mindone_gauged
