@@ -1,5 +1,21 @@
 [
   {
+    "datetime": 1796711301,
+    "files": [
+      {
+        "filename": "lineage-24.0-20261208-UNOFFICIAL-mindone.zip",
+        "os_patch_level": "2026-12-01",
+        "os_sdk_level": 37,
+        "ota_property_files": "payload_metadata.bin:5045:102854,payload.bin:5045:961335308,payload_properties.txt:961340411:155,apex_info.pb:2274:1511,care_map.pb:3832:1166,metadata:69:669,metadata.pb:806:1420",
+        "sha256": "9c2fc1e9e31a6eee6246bcbc8c4ee8929bcffc9dbf188b629d8b4b4f9b7943c7",
+        "size": 961343444,
+        "url": "https://dl.nonbiri.dev/releases/lineage-24.0-20261208/lineage-24.0-20261208-UNOFFICIAL-mindone.zip"
+      }
+    ],
+    "type": "UNOFFICIAL",
+    "version": "24.0"
+  },
+  {
     "datetime": 1796615699,
     "files": [
       {
