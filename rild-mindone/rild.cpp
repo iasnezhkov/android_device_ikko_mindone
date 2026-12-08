@@ -86,6 +86,14 @@ bool IsAirplaneModeOn() {
     return property_get_bool("persist.radio.airplane_mode_on", 0) != 0;
 }
 
+bool IsWfcEnabled() {
+    return property_get_int32("persist.vendor.mtk.wfc.enable", 0) != 0;
+}
+
+bool ShouldPowerOffModemForAirplaneMode() {
+    return IsAirplaneModeOn() && !IsWfcEnabled();
+}
+
 bool IsModemPoweredOffAtInit() {
     return property_get_int32("vendor.ril.ipo.radiooff", 0) == 1;
 }
@@ -324,7 +332,7 @@ int main(int argc, char** argv) {
             [](RIL_Token token, int error, void* response, size_t length) {
                 g_orig_env.OnRequestComplete(token, error, response, length);
             },
-            &IsAirplaneModeOn, &MainProtocolSlot, &ScheduleTransitionTimeout,
+            &ShouldPowerOffModemForAirplaneMode, &MainProtocolSlot, &ScheduleTransitionTimeout,
             IsModemPoweredOffAtInit());
     g_modem_power_shim.store(shim, std::memory_order_release);
 

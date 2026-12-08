@@ -575,6 +575,17 @@ vendor/etc/ecc_list_OP236.xml
 vendor/etc/ecc_list_preference.xml
 vendor/etc/ipsec/ipsec.conf
 vendor/etc/ipsec/strongswan.conf
+vendor/etc/ipsec/ipsec.d/cacerts/Entrust.net_Certification_Authority_2048.cer:vendor/etc/ipsec/ipsec.d/carrier_cacerts/Entrust.net_Certification_Authority_2048.cer
+vendor/etc/ipsec/ipsec.d/cacerts/EntrustRootCertificationAuthorityG2_root.crt:vendor/etc/ipsec/ipsec.d/carrier_cacerts/EntrustRootCertificationAuthorityG2_root.crt
+vendor/etc/ipsec/ipsec.d/cacerts/GeoTrust_PCA_G3_Root.der:vendor/etc/ipsec/ipsec.d/carrier_cacerts/GeoTrust_PCA_G3_Root.der
+vendor/etc/ipsec/ipsec.d/cacerts/GeoTrust_Primary_CA.der:vendor/etc/ipsec/ipsec.d/carrier_cacerts/GeoTrust_Primary_CA.der
+vendor/etc/ipsec/ipsec.d/cacerts/GeoTrust_Primary_CA_G2_ECC.der:vendor/etc/ipsec/ipsec.d/carrier_cacerts/GeoTrust_Primary_CA_G2_ECC.der
+vendor/etc/ipsec/ipsec.d/cacerts/GlobalSign_root_CA.crt:vendor/etc/ipsec/ipsec.d/carrier_cacerts/GlobalSign_root_CA.crt
+vendor/etc/ipsec/ipsec.d/cacerts/LibertyGlobalEnterprise-Root-CA-G1.crt:vendor/etc/ipsec/ipsec.d/carrier_cacerts/LibertyGlobalEnterprise-Root-CA-G1.crt
+vendor/etc/ipsec/ipsec.d/cacerts/VeriSignClass3G4.der:vendor/etc/ipsec/ipsec.d/carrier_cacerts/VeriSignClass3G4.der
+vendor/etc/ipsec/ipsec.d/cacerts/VeriSignClass3G5.der:vendor/etc/ipsec/ipsec.d/carrier_cacerts/VeriSignClass3G5.der
+vendor/etc/ipsec/ipsec.d/cacerts/VeriSignUniversalRootCertification.der:vendor/etc/ipsec/ipsec.d/carrier_cacerts/VeriSignUniversalRootCertification.der
+vendor/etc/ipsec/ipsec.d/cacerts/thawte.der:vendor/etc/ipsec/ipsec.d/carrier_cacerts/thawte.der
 vendor/etc/smsdbvisitor.xml
 vendor/etc/special_pws_channel.xml
 vendor/etc/vendor-apns-conf.xml

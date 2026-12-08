@@ -43,6 +43,14 @@ privileged callers as an unnamed value; no public API changes.
 
 Test: atest NoSubscriptionRadioPowerControllerTest (not run)
 ---
+ .../internal/telephony/GsmCdmaPhone.java      |  10 +
+ .../NoSubscriptionRadioPowerController.java   | 211 ++++++++++++++
+ .../SubscriptionManagerService.java           |  14 +
+ ...oSubscriptionRadioPowerControllerTest.java | 257 ++++++++++++++++++
+ 4 files changed, 492 insertions(+)
+ create mode 100644 src/java/com/android/internal/telephony/NoSubscriptionRadioPowerController.java
+ create mode 100644 tests/telephonytests/src/com/android/internal/telephony/NoSubscriptionRadioPowerControllerTest.java
+
 diff --git a/src/java/com/android/internal/telephony/GsmCdmaPhone.java b/src/java/com/android/internal/telephony/GsmCdmaPhone.java
 index ef655d7..c2d5251 100644
 --- a/src/java/com/android/internal/telephony/GsmCdmaPhone.java
@@ -80,7 +88,7 @@ index ef655d7..c2d5251 100644
              mCallWaitingController.dump(pw);
 diff --git a/src/java/com/android/internal/telephony/NoSubscriptionRadioPowerController.java b/src/java/com/android/internal/telephony/NoSubscriptionRadioPowerController.java
 new file mode 100644
-index 0000000..df77660
+index 0000000..8c4fc67
 --- /dev/null
 +++ b/src/java/com/android/internal/telephony/NoSubscriptionRadioPowerController.java
 @@ -0,0 +1,211 @@
@@ -239,8 +247,8 @@ index 0000000..df77660
 +            case CARD_RESTRICTED:
 +                return true;
 +            case NOT_READY:
-+                return card.isEmptyProfile() || !SubscriptionManagerService.getInstance()
-+                        .areUiccAppsEnabledOnCard(mPhone.getPhoneId());
++                return card.isEmptyProfile() || SubscriptionManagerService.getInstance()
++                        .areUiccAppsDisabledOnCard(mPhone.getPhoneId());
 +            default:
 +                return false;
 +        }
@@ -295,9 +303,34 @@ index 0000000..df77660
 +        mLocalLog.dump(pw);
 +    }
 +}
+diff --git a/src/java/com/android/internal/telephony/subscription/SubscriptionManagerService.java b/src/java/com/android/internal/telephony/subscription/SubscriptionManagerService.java
+index 457f121..46266ed 100644
+--- a/src/java/com/android/internal/telephony/subscription/SubscriptionManagerService.java
++++ b/src/java/com/android/internal/telephony/subscription/SubscriptionManagerService.java
+@@ -1717,6 +1717,20 @@ public class SubscriptionManagerService extends ISub.Stub {
+         return subInfo != null && subInfo.areUiccApplicationsEnabled();
+     }
+ 
++    public boolean areUiccAppsDisabledOnCard(int phoneId) {
++        UiccSlot slot = mUiccController.getUiccSlotForPhone(phoneId);
++        if (slot == null) return false;
++        UiccPort port = mUiccController.getUiccPort(phoneId);
++        String iccId = (port == null) ? null : port.getIccId();
++        if (iccId == null) {
++            return false;
++        }
++
++        SubscriptionInfoInternal subInfo = mSubscriptionDatabaseManager
++                .getSubscriptionInfoInternalByIccId(getStrippedIccid(iccId));
++        return subInfo != null && !subInfo.areUiccApplicationsEnabled();
++    }
++
+     /**
+      * Get ICCID by phone id.
+      *
 diff --git a/tests/telephonytests/src/com/android/internal/telephony/NoSubscriptionRadioPowerControllerTest.java b/tests/telephonytests/src/com/android/internal/telephony/NoSubscriptionRadioPowerControllerTest.java
 new file mode 100644
-index 0000000..ddcb68f
+index 0000000..f5424c3
 --- /dev/null
 +++ b/tests/telephonytests/src/com/android/internal/telephony/NoSubscriptionRadioPowerControllerTest.java
 @@ -0,0 +1,257 @@
@@ -425,7 +458,7 @@ index 0000000..ddcb68f
 +
 +    @Test
 +    public void testPowerOffWhenUiccApplicationsDisabled() {
-+        doReturn(false).when(mSubscriptionManagerService).areUiccAppsEnabledOnCard(PHONE_ID);
++        doReturn(true).when(mSubscriptionManagerService).areUiccAppsDisabledOnCard(PHONE_ID);
 +        notifySimState(IccCardConstants.State.NOT_READY);
 +        advance(POWER_OFF_DELAY_MILLIS);
 +        verify(mPhone).setRadioPowerForReason(false, RADIO_POWER_REASON_NO_SUBSCRIPTION);
@@ -433,7 +466,7 @@ index 0000000..ddcb68f
 +
 +    @Test
 +    public void testNoPowerOffWhileUiccApplicationsAreLoading() {
-+        doReturn(true).when(mSubscriptionManagerService).areUiccAppsEnabledOnCard(PHONE_ID);
++        doReturn(false).when(mSubscriptionManagerService).areUiccAppsDisabledOnCard(PHONE_ID);
 +        notifySimState(IccCardConstants.State.NOT_READY);
 +        advance(POWER_OFF_DELAY_MILLIS);
 +        verify(mPhone, never()).setRadioPowerForReason(anyBoolean(), anyInt());
@@ -471,13 +504,13 @@ index 0000000..ddcb68f
 +
 +    @Test
 +    public void testRestoreWhenUserEnablesUiccApplications() {
-+        doReturn(false).when(mSubscriptionManagerService).areUiccAppsEnabledOnCard(PHONE_ID);
++        doReturn(true).when(mSubscriptionManagerService).areUiccAppsDisabledOnCard(PHONE_ID);
 +        notifySimState(IccCardConstants.State.NOT_READY);
 +        advance(POWER_OFF_DELAY_MILLIS);
 +        verify(mPhone).setRadioPowerForReason(false, RADIO_POWER_REASON_NO_SUBSCRIPTION);
 +        doReturn(Set.of(RADIO_POWER_REASON_NO_SUBSCRIPTION)).when(mPhone)
 +                .getRadioPowerOffReasons();
-+        doReturn(true).when(mSubscriptionManagerService).areUiccAppsEnabledOnCard(PHONE_ID);
++        doReturn(false).when(mSubscriptionManagerService).areUiccAppsDisabledOnCard(PHONE_ID);
 +        mSubscriptionCallback.onUiccApplicationsEnabledChanged(ACTIVE_SUB_ID);
 +        processAllMessages();
 +        verify(mPhone).setRadioPowerForReason(true, RADIO_POWER_REASON_NO_SUBSCRIPTION);
@@ -559,5 +592,5 @@ index 0000000..ddcb68f
 +    }
 +}
 -- 
-2.50.1
+2.54.0 (Apple Git-157)
 

@@ -1,0 +1,77 @@
+From 1ad8bba1c8a91aeffced82910be9ad75e4aef1c0 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Tue, 8 Dec 2026 19:37:41 +0900
+Subject: [PATCH] libui: cache unsupported SMPTE2094_50 metadata in
+ Gralloc5Mapper
+
+Android 17 SkiaRenderEngine and ScreenCaptureOutput query
+StandardMetadataType::SMPTE2094_50 (value 24) on every buffer layer.
+Android 15/16 vendor AIMapper v5 implementations that only support
+StandardMetadataType 1..23 return -AIMAPPER_ERROR_UNSUPPORTED on every
+call and may log an error on every query, flooding logd on the hot
+SurfaceFlinger composition path.
+
+Cache the AIMapper instance once getStandardMetadata returns
+-AIMAPPER_ERROR_UNSUPPORTED for SMPTE2094_50 and return
+UNKNOWN_TRANSACTION directly on subsequent queries.
+---
+ libs/ui/Gralloc5.cpp | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/libs/ui/Gralloc5.cpp b/libs/ui/Gralloc5.cpp
+index d4ec87d..45796ad 100644
+--- a/libs/ui/Gralloc5.cpp
++++ b/libs/ui/Gralloc5.cpp
+@@ -32,6 +32,7 @@
+ #include <ui/GraphicTypes.h>
+ #include <vndksupport/linker.h>
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <memory>
+ #include <sstream>
+@@ -138,7 +139,8 @@ static const Gralloc5 &getInstance() {
+ }
+ 
+ template <StandardMetadataType T>
+-static auto getStandardMetadata(AIMapper *mapper, buffer_handle_t bufferHandle)
++static auto getStandardMetadata(AIMapper *mapper, buffer_handle_t bufferHandle,
++                                bool *outUnsupported = nullptr)
+         -> decltype(StandardMetadata<T>::value::decode(nullptr, 0)) {
+     using Value = typename StandardMetadata<T>::value;
+     // TODO: Tune for common-case better
+@@ -146,6 +148,9 @@ static auto getStandardMetadata(AIMapper *mapper, buffer_handle_t bufferHandle)
+     int32_t sizeRequired = mapper->v5.getStandardMetadata(bufferHandle, static_cast<int64_t>(T),
+                                                           buffer.data(), buffer.size());
+     if (sizeRequired < 0) {
++        if (-AIMAPPER_ERROR_UNSUPPORTED == sizeRequired && outUnsupported != nullptr) {
++            *outUnsupported = true;
++        }
+         ALOGW_IF(-AIMAPPER_ERROR_UNSUPPORTED != sizeRequired,
+                  "Unexpected error %d from valid getStandardMetadata call", -sizeRequired);
+         return std::nullopt;
+@@ -1046,11 +1051,20 @@ status_t Gralloc5Mapper::getStride(buffer_handle_t bufferHandle, uint32_t *outSt
+ 
+ status_t Gralloc5Mapper::getSmpte2094_50(
+         buffer_handle_t bufferHandle, std::optional<std::vector<uint8_t>>* outSmpte2094_50) const {
+-    auto value = getStandardMetadata<StandardMetadataType::SMPTE2094_50>(mMapper, bufferHandle);
++    static std::atomic<const AIMapper*> sUnsupportedMapper{nullptr};
++    if (sUnsupportedMapper.load(std::memory_order_relaxed) == mMapper) {
++        return UNKNOWN_TRANSACTION;
++    }
++    bool unsupported = false;
++    auto value = getStandardMetadata<StandardMetadataType::SMPTE2094_50>(mMapper, bufferHandle,
++                                                                         &unsupported);
+     if (value.has_value()) {
+         *outSmpte2094_50 = std::move(*value);
+         return OK;
+     }
++    if (unsupported) {
++        sUnsupportedMapper.store(mMapper, std::memory_order_relaxed);
++    }
+     return UNKNOWN_TRANSACTION;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

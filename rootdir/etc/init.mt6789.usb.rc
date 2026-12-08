@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 The LineageOS Project
 # SPDX-License-Identifier: Apache-2.0
 
-on early-init && property:vendor.usb.controller=musb-hdrc
+on property:vendor.all.modules.ready=1 && property:vendor.usb.controller=musb-hdrc
     write /sys/module/musb_hdrc/parameters/kernel_init_done 1
 
 on post-fs
@@ -17,10 +17,8 @@ on post-fs
     write /config/usb_gadget/g1/strings/0x409/manufacturer ${ro.product.manufacturer}
     write /config/usb_gadget/g1/strings/0x409/product ${ro.product.model}
     mkdir /config/usb_gadget/g1/functions/accessory.gs2
-    mkdir /config/usb_gadget/g1/functions/audio_source.gs3
     mkdir /config/usb_gadget/g1/functions/ffs.adb
     mkdir /config/usb_gadget/g1/functions/ffs.mtp
-    write /config/usb_gadget/g1/functions/ffs.mtp/os_desc/interface.MTP/compatible_id "MTP"
     mkdir /config/usb_gadget/g1/functions/ffs.ptp
     mkdir /config/usb_gadget/g1/functions/midi.gs5
     mkdir /config/usb_gadget/g1/functions/acm.gs0
@@ -155,12 +153,6 @@ on post-fs
     chown system system /config/usb_gadget/g1/configs/b.1/strings
     chown system system /config/usb_gadget/g1/functions
     chown system system /config/usb_gadget/g1/functions/accessory.gs2
-    chown system system /config/usb_gadget/g1/functions/acm.gs6
-    chown system system /config/usb_gadget/g1/functions/acm.gs6/port_num
-    chown system system /config/usb_gadget/g1/functions/acm.uwb0
-    chown system system /config/usb_gadget/g1/functions/acm.uwb0/port_num
-    chown system system /config/usb_gadget/g1/functions/audio_source.gs3
-    chown system system /config/usb_gadget/g1/functions/dm.gs7
     chown system system /config/usb_gadget/g1/functions/ffs.adb
     chown system system /config/usb_gadget/g1/functions/ffs.mtp
     chown system system /config/usb_gadget/g1/functions/ffs.ptp
@@ -171,11 +163,6 @@ on post-fs
     chown system system /config/usb_gadget/g1/functions/midi.gs5/index
     chown system system /config/usb_gadget/g1/functions/midi.gs5/out_ports
     chown system system /config/usb_gadget/g1/functions/midi.gs5/qlen
-    chown system system /config/usb_gadget/g1/functions/mtp.gs0
-    chown system system /config/usb_gadget/g1/functions/mtp.gs0/os_desc
-    chown system system /config/usb_gadget/g1/functions/mtp.gs0/os_desc/interface.MTP
-    chown system system /config/usb_gadget/g1/functions/mtp.gs0/os_desc/interface.MTP/compatible_id
-    chown system system /config/usb_gadget/g1/functions/mtp.gs0/os_desc/interface.MTP/sub_compatible_id
     chown system system /config/usb_gadget/g1/functions/ncm.gs9
     chown system system /config/usb_gadget/g1/functions/ncm.gs9/dev_addr
     chown system system /config/usb_gadget/g1/functions/ncm.gs9/host_addr
@@ -185,11 +172,6 @@ on post-fs
     chown system system /config/usb_gadget/g1/functions/ncm.gs9/os_desc/interface.ncm/compatible_id
     chown system system /config/usb_gadget/g1/functions/ncm.gs9/os_desc/interface.ncm/sub_compatible_id
     chown system system /config/usb_gadget/g1/functions/ncm.gs9/qmult
-    chown system system /config/usb_gadget/g1/functions/ptp.gs1
-    chown system system /config/usb_gadget/g1/functions/ptp.gs1/os_desc
-    chown system system /config/usb_gadget/g1/functions/ptp.gs1/os_desc/interface.MTP
-    chown system system /config/usb_gadget/g1/functions/ptp.gs1/os_desc/interface.MTP/compatible_id
-    chown system system /config/usb_gadget/g1/functions/ptp.gs1/os_desc/interface.MTP/sub_compatible_id
     chown system system /config/usb_gadget/g1/functions/uvc.0
     chown system system /config/usb_gadget/g1/functions/uvc.0/control
     chown system system /config/usb_gadget/g1/functions/uvc.0/control/bInterfaceNumber
@@ -319,21 +301,6 @@ on post-fs
     setprop vendor.usb.functions.ready 1
 
 on boot
-    write /sys/class/android_usb/android0/f_mtp/cpu_mask 0x80
-    write /sys/module/usb_f_mtp/parameters/mtp_rx_cont 1
-    chmod 0664 /sys/class/android_usb/android0/iSerial
-    chown root system /sys/class/android_usb/android0/iSerial
-
-    chown radio system /sys/class/usb_rawbulk/data/enable
-    chmod 0660 /sys/class/usb_rawbulk/data/enable
-    chown radio system /sys/class/usb_rawbulk/ets/enable
-    chmod 0660 /sys/class/usb_rawbulk/ets/enable
-    chown radio system /sys/class/usb_rawbulk/atc/enable
-    chmod 0660 /sys/class/usb_rawbulk/atc/enable
-    chown radio system /sys/class/usb_rawbulk/pcv/enable
-    chmod 0660 /sys/class/usb_rawbulk/pcv/enable
-    chown radio system /sys/class/usb_rawbulk/gps/enable
-    chmod 0660 /sys/class/usb_rawbulk/gps/enable
     chown system radio /dev/ttyGS0
     chmod 0660 /dev/ttyGS0
     chown system radio /dev/ttyGS1
@@ -343,23 +310,16 @@ on boot
     chown system radio /dev/ttyGS3
     chmod 0660 /dev/ttyGS3
 
-    chmod 0640 /dev/mtk_usb_offload
-    chown media media /dev/mtk_usb_offload
-
     write /sys/module/block/parameters/events_dfl_poll_msecs 1000
 
-    setprop sys.usb.controller ${vendor.usb.controller:-16751000.usb0}
+    setprop sys.usb.controller ${vendor.usb.controller:-musb-hdrc}
 
     chown root system /sys/class/typec/port0/power_role
     chown root system /sys/class/typec/port0/data_role
     chown root system /sys/class/typec/port0/port_type
-    chown root system /sys/class/udc/${sys.usb.controller}/device/mode
-    chown root system /sys/class/udc/${sys.usb.controller}/device/saving
     chmod 664 /sys/class/typec/port0/power_role
     chmod 664 /sys/class/typec/port0/data_role
     chmod 664 /sys/class/typec/port0/port_type
-    chmod 664 /sys/class/udc/${sys.usb.controller}/device/mode
-    chmod 664 /sys/class/udc/${sys.usb.controller}/device/saving
 
     setprop sys.usb.configfs 2
 
@@ -383,7 +343,7 @@ on charger
     write /config/usb_gadget/g1/os_desc/qw_sign "MSFT100"
     write /config/usb_gadget/g1/configs/b.1/MaxPower 500
     symlink /config/usb_gadget/g1/configs/b.1 /config/usb_gadget/g1/os_desc/b.1
-    setprop sys.usb.controller ${vendor.usb.controller:-16751000.usb0}
+    setprop sys.usb.controller ${vendor.usb.controller:-musb-hdrc}
     setprop sys.usb.configfs 1
 
 on property:ro.bootmode=charger

@@ -39,6 +39,7 @@ struct Completion {
 
 struct Harness {
     bool airplane_mode = false;
+    bool wfc_enabled = false;
     int main_slot = 0;
     std::vector<SentRequest> sent;
     std::vector<Completion> completed;
@@ -71,7 +72,7 @@ struct Harness {
                [this](mindone::RilToken tok, int err, void*, size_t) {
                    completed.push_back(Completion{tok, err});
                },
-               [this]() { return airplane_mode; },
+               [this]() { return airplane_mode && !wfc_enabled; },
                [this]() { return main_slot; },
                [this](uint64_t gen) { armed_timeouts.push_back(gen); }, initial_modem_off) {}
 };
@@ -280,6 +281,24 @@ void testDispatchSerializationPreventsReentrantReordering() {
     CHECK(order[0] == 601 && order[1] == 602);
 }
 
+void testAirplaneModeSkipsEpofWhenWfcEnabled() {
+    Harness h;
+    h.airplane_mode = true;
+    h.wfc_enabled = true;
+    int32_t tok1 = 701;
+    int off_args[3] = {0, 0, 0};
+    h.shim.onRequest(mindone::kRequestRadioPower, off_args, sizeof(off_args), &tok1, 0);
+    CHECK(h.sent.size() == 1);
+    CHECK(h.sent[0].request == mindone::kRequestRadioPower);
+    h.shim.onRequestComplete(&tok1, 0, nullptr, 0);
+    CHECK(h.sent.size() == 1);
+    CHECK(h.completed.size() == 1);
+    CHECK(h.completed[0].token == &tok1);
+    CHECK(h.shim.state() == mindone::ModemPowerShim::State::kOn);
+    CHECK(!h.shim.shouldReportRadioOff());
+    CHECK(h.armed_timeouts.empty());
+}
+
 }
 
 int main() {
@@ -290,6 +309,7 @@ int main() {
     testPowerOnFailureStillReplaysRadioPower();
     testTransitionTimeoutRecoversAndIgnoresStaleCompletion();
     testDispatchSerializationPreventsReentrantReordering();
+    testAirplaneModeSkipsEpofWhenWfcEnabled();
     printf("MODEM_POWER_SHIM_TESTS_PASS\n");
     return 0;
 }

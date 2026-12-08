@@ -150,6 +150,18 @@ def fixup_hwc_disable_mdp_compress(ctx, file, file_path, *args, **kwargs):
     Path(file_path).write_bytes(data)
 
 
+def fixup_ipsec_conf(ctx, file, file_path, *args, **kwargs):
+    text = Path(file_path).read_text(encoding='utf-8')
+    include_carrier = 'include /vendor/etc/ipsec/carrier_cacerts.conf'
+    include_wo = 'include /data/vendor/ipsec/wo_apn.conf'
+    if include_carrier in text:
+        return
+    if include_wo not in text:
+        raise ValueError(f'ipsec.conf missing expected line: {include_wo}')
+    text = text.replace(include_wo, f'{include_carrier}\n{include_wo}', 1)
+    Path(file_path).write_text(text, encoding='utf-8')
+
+
 blob_fixups: blob_fixups_user_type = {
     'system_ext/priv-app/ImsService/ImsService.apk': blob_fixup()
         .call(fixup_ims_service_apk, need_tmp_dir=False),
@@ -346,7 +358,11 @@ blob_fixups: blob_fixups_user_type = {
     (
         'vendor/etc/init/init.wod.rc'
     ): blob_fixup()
-        .regex_replace(r'exec rm -f /data/vendor/ipsec/wo', 'rm /data/vendor/ipsec/wo'),
+        .regex_replace(r'[ \t]*exec rm -f /data/vendor/ipsec/wo\n', ''),
+    (
+        'vendor/etc/ipsec/ipsec.conf'
+    ): blob_fixup()
+        .call(fixup_ipsec_conf, need_tmp_dir=False),
     (
         'vendor/etc/init/init.cccifsd.rc',
         'vendor/etc/init/init.cccimdinit.rc',
