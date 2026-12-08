@@ -304,8 +304,9 @@ void testWaitForMuxPtyRecreate() {
     const std::string link_path = std::string(dir) + "/pttycmd1";
     CHECK(symlink("/dev/null", link_path.c_str()) == 0);
 
-    struct stat before_st = {};
-    CHECK(lstat(link_path.c_str(), &before_st) == 0);
+    const mindone::MuxPtySnapshot before_snap = mindone::captureMuxPtySnapshot(link_path.c_str());
+    CHECK(before_snap.valid);
+    CHECK(before_snap.link_target == "/dev/null");
 
     std::thread replacer([link_path]() {
         usleep(20000);
@@ -313,13 +314,13 @@ void testWaitForMuxPtyRecreate() {
         CHECK(symlink("/dev/zero", link_path.c_str()) == 0);
     });
 
-    CHECK(mindone::waitForMuxPtyRecreate(link_path.c_str(), before_st.st_dev, before_st.st_ino,
-                                         500));
+    CHECK(mindone::waitForMuxPtyRecreate(link_path.c_str(), before_snap, 500));
     replacer.join();
 
-    struct stat after_st = {};
-    CHECK(lstat(link_path.c_str(), &after_st) == 0);
-    CHECK(!mindone::waitForMuxPtyRecreate(link_path.c_str(), after_st.st_dev, after_st.st_ino, 30));
+    const mindone::MuxPtySnapshot after_snap = mindone::captureMuxPtySnapshot(link_path.c_str());
+    CHECK(after_snap.valid);
+    CHECK(after_snap.link_target == "/dev/zero");
+    CHECK(!mindone::waitForMuxPtyRecreate(link_path.c_str(), after_snap, 30));
 
     CHECK(unlink(link_path.c_str()) == 0);
     CHECK(rmdir(dir) == 0);

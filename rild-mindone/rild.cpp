@@ -110,12 +110,11 @@ void RepairSingleSimMainProtocolIfNeeded() {
     constexpr int kOpenTimeoutMs = 2000;
     constexpr int kPtyRecreateTimeoutMs = 1000;
 
-    struct stat before_st = {};
-    bool have_before_stat = false;
+    mindone::MuxPtySnapshot before_snap;
     int fd = -1;
     const int64_t open_deadline = mindone::monotonicNowMs() + kOpenTimeoutMs;
     for (;;) {
-        have_before_stat = (lstat(kAtChannelPath, &before_st) == 0);
+        before_snap = mindone::captureMuxPtySnapshot(kAtChannelPath);
         fd = open(kAtChannelPath, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
         if (fd >= 0) {
             break;
@@ -147,9 +146,8 @@ void RepairSingleSimMainProtocolIfNeeded() {
             },
             &report);
     close(fd);
-    if (have_before_stat &&
-        !mindone::waitForMuxPtyRecreate(kAtChannelPath, before_st.st_dev, before_st.st_ino,
-                                        kPtyRecreateTimeoutMs)) {
+    if (before_snap.valid &&
+        !mindone::waitForMuxPtyRecreate(kAtChannelPath, before_snap, kPtyRecreateTimeoutMs)) {
         ALOGW("Pre-init ES3G check: timed out waiting for %s PTY recreate", kAtChannelPath);
     }
 

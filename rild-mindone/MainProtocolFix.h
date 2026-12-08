@@ -242,15 +242,58 @@ inline AtResponse sendAtOnFd(int fd, const char* command, int timeout_ms) {
     }
 }
 
-inline bool waitForMuxPtyRecreate(const char* path, dev_t before_dev, ino_t before_ino,
-                                  int timeout_ms) {
-    if (path == nullptr || timeout_ms <= 0) {
+struct MuxPtySnapshot {
+    bool valid = false;
+    dev_t dev = 0;
+    ino_t ino = 0;
+    int64_t ctime_sec = 0;
+    int64_t ctime_nsec = 0;
+    std::string link_target;
+};
+
+inline MuxPtySnapshot captureMuxPtySnapshot(const char* path) {
+    MuxPtySnapshot snap;
+    if (path == nullptr) {
+        return snap;
+    }
+    struct stat st = {};
+    if (lstat(path, &st) != 0) {
+        return snap;
+    }
+    snap.valid = true;
+    snap.dev = st.st_dev;
+    snap.ino = st.st_ino;
+#if defined(__APPLE__)
+    snap.ctime_sec = static_cast<int64_t>(st.st_ctimespec.tv_sec);
+    snap.ctime_nsec = static_cast<int64_t>(st.st_ctimespec.tv_nsec);
+#else
+    snap.ctime_sec = static_cast<int64_t>(st.st_ctim.tv_sec);
+    snap.ctime_nsec = static_cast<int64_t>(st.st_ctim.tv_nsec);
+#endif
+    if (S_ISLNK(st.st_mode)) {
+        char target[256] = {};
+        ssize_t n = readlink(path, target, sizeof(target) - 1);
+        if (n > 0) {
+            snap.link_target.assign(target, static_cast<size_t>(n));
+        }
+    }
+    return snap;
+}
+
+inline bool waitForMuxPtyRecreate(const char* path, const MuxPtySnapshot& before, int timeout_ms) {
+    if (path == nullptr || !before.valid || timeout_ms <= 0) {
         return false;
     }
+    bool saw_missing = false;
     const int64_t deadline = monotonicNowMs() + timeout_ms;
     while (monotonicNowMs() < deadline) {
-        struct stat st = {};
-        if (lstat(path, &st) == 0 && (st.st_dev != before_dev || st.st_ino != before_ino)) {
+        const MuxPtySnapshot current = captureMuxPtySnapshot(path);
+        if (!current.valid) {
+            saw_missing = true;
+        } else if (saw_missing || current.dev != before.dev || current.ino != before.ino ||
+                   current.ctime_sec != before.ctime_sec ||
+                   current.ctime_nsec != before.ctime_nsec ||
+                   current.link_target != before.link_target) {
             return true;
         }
         usleep(5000);
