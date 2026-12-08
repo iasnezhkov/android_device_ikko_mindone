@@ -114,13 +114,16 @@
     <path name="mic-back">
         <ctl name="ADC L Mux" value="Left Preamplifier"/>
         <ctl name="ADC R Mux" value="Right Preamplifier"/>
-        <ctl name="PGA L Mux" value="AIN2"/>
-        <ctl name="PGA R Mux" value="AIN2"/>
-        <ctl name="UL1_CH1 ADDA_UL_CH1" value="1"/>
+        <ctl name="PGA L Mux" value="AIN0"/>
+        <ctl name="PGA R Mux" value="AIN0"/>
+        <ctl name="PGA Volume" value="4"/>
+        <ctl name="MTKAIF_DMIC" value="On"/>
+        <ctl name="UL1_CH1 ADDA_UL_CH2" value="1"/>
         <ctl name="UL1_CH2 ADDA_UL_CH2" value="1"/>
     </path>
     <path name="mic-back-off">
-        <ctl name="UL1_CH1 ADDA_UL_CH1" value="0"/>
+        <ctl name="MTKAIF_DMIC" value="Off"/>
+        <ctl name="UL1_CH1 ADDA_UL_CH2" value="0"/>
         <ctl name="UL1_CH2 ADDA_UL_CH2" value="0"/>
         <ctl name="ADC L Mux" value="Idle"/>
         <ctl name="ADC R Mux" value="Idle"/>

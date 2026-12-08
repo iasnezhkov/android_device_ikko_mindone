@@ -25,3 +25,10 @@ filegroup {
     name: "mindone_codec2_init_rc",
     srcs: ["configs/media/android.hardware.media.c2-v4l2-mindone.rc"],
 }
+
+install_symlink {
+    name: "mindone_ipsec_cacerts_symlink",
+    vendor: true,
+    installed_location: "etc/ipsec/ipsec.d/cacerts",
+    symlink_target: "/system/etc/security/cacerts",
+}

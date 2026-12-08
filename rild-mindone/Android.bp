@@ -23,3 +23,10 @@ cc_test_host {
     cflags: ["-Wall", "-Wextra", "-Werror"],
     gtest: false,
 }
+
+cc_test_host {
+    name: "rild-mindone-main-protocol-fix-test",
+    srcs: ["tests/main_protocol_fix_test.cpp"],
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+    gtest: false,
+}

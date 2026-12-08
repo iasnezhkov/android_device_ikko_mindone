@@ -1,0 +1,323 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+#include <assert.h>
+#include <errno.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ALOGI(...) ((void)0)
+#define ALOGW(...) ((void)0)
+#define ALOGE(...) ((void)0)
+#define ALOGD(...) ((void)0)
+
+#define PCM_CARD 0
+#define PCM_IN 1
+#define PCM_FORMAT_S16_LE 0
+#define PCM_DEVICE_CAPTURE_MAIN 9
+#define PCM_DEVICE_CAPTURE_VOICE 17
+#define PCM_DEVICE_BTCVSD 46
+
+#define IN_SAMPLING_RATE 48000
+#define IN_PERIOD_SIZE 960
+#define IN_PERIOD_COUNT 4
+#define IN_FAST_PERIOD_SIZE 240
+#define IN_FAST_PERIOD_COUNT 4
+#define IN_CHANNEL_COUNT 2
+#define IN_DIGITAL_GAIN_Q8 3072
+#define IN_DMIC_MUTE_FRAMES 1920
+#define IN_DMIC_RAMP_FRAMES 480
+#define OUT_CHANNEL_COUNT 2
+
+typedef uint32_t audio_devices_t;
+typedef uint32_t audio_input_flags_t;
+typedef uint32_t audio_output_flags_t;
+typedef uint32_t audio_channel_mask_t;
+typedef uint32_t audio_format_t;
+typedef int32_t audio_mode_t;
+typedef int32_t audio_io_handle_t;
+typedef int32_t audio_patch_handle_t;
+
+enum {
+    AUDIO_FORMAT_PCM_16_BIT = 1,
+    AUDIO_CHANNEL_NONE = 0,
+    AUDIO_CHANNEL_IN_MONO = 0x10u,
+    AUDIO_CHANNEL_IN_STEREO = 0x0cu,
+    AUDIO_CHANNEL_IN_5POINT1 = 0xfcu,
+    AUDIO_INPUT_FLAG_NONE = 0,
+    AUDIO_INPUT_FLAG_FAST = 0x1u,
+    AUDIO_INPUT_FLAG_MMAP_NOIRQ = 0x10u,
+    AUDIO_DEVICE_NONE = 0,
+    AUDIO_DEVICE_BIT_IN = 0x80000000u,
+    AUDIO_DEVICE_IN_BUILTIN_MIC = AUDIO_DEVICE_BIT_IN | 0x4u,
+    AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET = AUDIO_DEVICE_BIT_IN | 0x8u,
+    AUDIO_DEVICE_IN_WIRED_HEADSET = AUDIO_DEVICE_BIT_IN | 0x10u,
+    AUDIO_DEVICE_IN_VOICE_CALL = AUDIO_DEVICE_BIT_IN | 0x40u,
+    AUDIO_DEVICE_IN_BACK_MIC = AUDIO_DEVICE_BIT_IN | 0x80u,
+};
+
+struct audio_config {
+    uint32_t sample_rate;
+    audio_channel_mask_t channel_mask;
+    audio_format_t format;
+    size_t frame_count;
+};
+
+struct pcm_config {
+    unsigned int channels, rate, period_size, period_count;
+    int format;
+};
+
+struct pcm {
+    int alive;
+    int dev_id;
+    struct pcm_config config;
+};
+
+struct audio_route {
+    char last_paths[16][64];
+    unsigned int path_count;
+    unsigned int updates;
+};
+
+struct mixer;
+struct mixer_ctl;
+
+PRODUCTION_ENUMS
+PRODUCTION_STRUCTS
+
+static struct pcm g_pcm;
+static int16_t g_fake_pcm_samples[8192];
+static size_t g_fake_pcm_len;
+static unsigned int g_pcm_opens;
+static unsigned int g_pcm_closes;
+static unsigned int g_bt_sco_cfgs;
+
+static void audio_route_apply_path(struct audio_route *route, const char *path)
+{
+    assert(route != NULL && path != NULL);
+    if (route->path_count < 16)
+        snprintf(route->last_paths[route->path_count++], 64, "%s", path);
+}
+
+static void audio_route_update_mixer(struct audio_route *route)
+{
+    assert(route != NULL);
+    route->updates++;
+}
+
+static unsigned int sco_rate(const struct mindone_audio_device *adev)
+{
+    return adev->bt_wb ? 16000 : 8000;
+}
+
+static void sco_pcm_config(const struct mindone_audio_device *adev, struct pcm_config *cfg)
+{
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->channels = 1;
+    cfg->rate = sco_rate(adev);
+    cfg->period_size = 160;
+    cfg->period_count = 4;
+    cfg->format = PCM_FORMAT_S16_LE;
+}
+
+static void bt_sco_configure(struct mindone_audio_device *adev)
+{
+    (void)adev;
+    g_bt_sco_cfgs++;
+}
+
+static struct pcm *pcm_open(unsigned int card, unsigned int device, unsigned int flags,
+                            const struct pcm_config *config)
+{
+    (void)card;
+    (void)flags;
+    g_pcm_opens++;
+    g_pcm.alive = 1;
+    g_pcm.dev_id = (int)device;
+    g_pcm.config = *config;
+    return &g_pcm;
+}
+
+static int pcm_is_ready(const struct pcm *pcm)
+{
+    return pcm && pcm->alive;
+}
+
+static __attribute__((unused)) const char *pcm_get_error(const struct pcm *pcm)
+{
+    (void)pcm;
+    return "mock";
+}
+
+static const struct pcm_config *pcm_get_config(const struct pcm *pcm)
+{
+    return &pcm->config;
+}
+
+static void pcm_close(struct pcm *pcm)
+{
+    assert(pcm && pcm->alive);
+    pcm->alive = 0;
+    g_pcm_closes++;
+}
+
+static int pcm_transfer_frames(struct pcm *pcm, void *buf, size_t frames,
+                               size_t frame_bytes, bool is_read)
+{
+    assert(pcm && pcm->alive && is_read);
+    size_t total_bytes = frames * frame_bytes;
+    assert(total_bytes <= g_fake_pcm_len * sizeof(int16_t));
+    memcpy(buf, g_fake_pcm_samples, total_bytes);
+    return 0;
+}
+
+PRODUCTION_FUNCTIONS
+
+static void reset_device(struct mindone_audio_device *adev, struct audio_route *route)
+{
+    memset(adev, 0, sizeof(*adev));
+    memset(route, 0, sizeof(*route));
+    adev->route = route;
+    pthread_mutex_init(&adev->lock, NULL);
+    g_pcm_opens = 0;
+    g_pcm_closes = 0;
+    g_bt_sco_cfgs = 0;
+}
+
+int main(void)
+{
+    struct mindone_audio_device adev;
+    struct audio_route route;
+    struct mindone_stream_in *in = NULL;
+    struct audio_config cfg;
+
+    reset_device(&adev, &route);
+    cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_5POINT1, .format = AUDIO_FORMAT_PCM_16_BIT };
+    assert(open_input_stream(&adev, 1, AUDIO_DEVICE_IN_BUILTIN_MIC, 0, &cfg, &in) == -EINVAL);
+    assert(in == NULL);
+
+    cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_MONO, .format = AUDIO_FORMAT_PCM_16_BIT };
+    assert(open_input_stream(&adev, 2, AUDIO_DEVICE_IN_BACK_MIC, 0, &cfg, &in) == 0);
+    assert(in != NULL && in->client_channels == 1 && in->frame_size == sizeof(int16_t));
+    assert(cfg.channel_mask == AUDIO_CHANNEL_IN_MONO);
+
+    struct audio_config reported = {0};
+    assert(mindone_audio_input_get_config(in, &reported) == 0);
+    assert(reported.channel_mask == AUDIO_CHANNEL_IN_MONO);
+    assert(reported.frame_count == IN_PERIOD_SIZE * IN_PERIOD_COUNT);
+
+    g_fake_pcm_len = (IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES) * 2;
+    for (size_t i = 0; i < g_fake_pcm_len; i++)
+        g_fake_pcm_samples[i] = 2000;
+    int16_t mono_settle[IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES];
+    assert(in_read(in, mono_settle, sizeof(mono_settle)) == (ssize_t)sizeof(mono_settle));
+    assert(in->routed_device == IN_DEVICE_BACK_MIC);
+    assert(route.path_count == 1 && strcmp(route.last_paths[0], "mic-back") == 0);
+    for (size_t i = 0; i < IN_DMIC_MUTE_FRAMES; i++)
+        assert(mono_settle[i] == 0);
+    assert(mono_settle[IN_DMIC_MUTE_FRAMES] == 0);
+    assert(mono_settle[IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES / 2] == 12000);
+    assert(mono_settle[IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES - 1] > 23900);
+
+    g_fake_pcm_samples[0] = 100;
+    g_fake_pcm_samples[1] = 200;
+    g_fake_pcm_samples[2] = 4000;
+    g_fake_pcm_samples[3] = 4000;
+    g_fake_pcm_len = 4;
+
+    int16_t mono_out[2] = {0};
+    assert(in_read(in, mono_out, sizeof(mono_out)) == (ssize_t)sizeof(mono_out));
+    assert(mono_out[0] == 1800);
+    assert(mono_out[1] == 32767);
+    close_input_stream(in);
+    assert(route.path_count == 2 && strcmp(route.last_paths[1], "mic-back-off") == 0);
+    assert(adev.in_ep_users[IN_DEVICE_BACK_MIC] == 0);
+
+    reset_device(&adev, &route);
+    cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_STEREO, .format = AUDIO_FORMAT_PCM_16_BIT };
+    assert(open_input_stream(&adev, 3, AUDIO_DEVICE_IN_BACK_MIC, 0, &cfg, &in) == 0);
+    assert(in != NULL && in->client_channels == 2 && in->frame_size == 2 * sizeof(int16_t));
+    assert(cfg.channel_mask == AUDIO_CHANNEL_IN_STEREO);
+    assert(mindone_audio_input_get_config(in, &reported) == 0);
+    assert(reported.channel_mask == AUDIO_CHANNEL_IN_STEREO);
+    assert(reported.frame_count == IN_PERIOD_SIZE * IN_PERIOD_COUNT);
+
+    g_fake_pcm_len = (IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES) * 2;
+    for (size_t i = 0; i < IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES; i++) {
+        g_fake_pcm_samples[i * 2] = 1000;
+        g_fake_pcm_samples[i * 2 + 1] = -2000;
+    }
+    int16_t stereo_settle[(IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES) * 2];
+    assert(in_read(in, stereo_settle, sizeof(stereo_settle)) == (ssize_t)sizeof(stereo_settle));
+    assert(in->routed_device == IN_DEVICE_MAIN_MIC);
+    assert(route.path_count == 1 && strcmp(route.last_paths[0], "mic") == 0);
+    for (size_t i = 0; i < IN_DMIC_MUTE_FRAMES * 2; i++)
+        assert(stereo_settle[i] == 0);
+    assert(stereo_settle[(IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES / 2) * 2] == 6000);
+    assert(stereo_settle[(IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES / 2) * 2 + 1] == -12000);
+
+    g_fake_pcm_samples[0] = 100;
+    g_fake_pcm_samples[1] = -250;
+    g_fake_pcm_samples[2] = 4000;
+    g_fake_pcm_samples[3] = -4000;
+    g_fake_pcm_len = 4;
+
+    int16_t stereo_out[4] = {0};
+    assert(in_read(in, stereo_out, sizeof(stereo_out)) == (ssize_t)sizeof(stereo_out));
+    assert(stereo_out[0] == 1200);
+    assert(stereo_out[1] == -3000);
+    assert(stereo_out[2] == 32767);
+    assert(stereo_out[3] == -32768);
+    assert(in->read_frames == IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES + 2);
+    close_input_stream(in);
+    assert(route.path_count == 2 && strcmp(route.last_paths[1], "mic-off") == 0);
+
+    reset_device(&adev, &route);
+    cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_MONO, .format = AUDIO_FORMAT_PCM_16_BIT };
+    assert(open_input_stream(&adev, 6, AUDIO_DEVICE_IN_WIRED_HEADSET, 0, &cfg, &in) == 0);
+    g_fake_pcm_samples[0] = 100;
+    g_fake_pcm_samples[1] = 200;
+    g_fake_pcm_len = 2;
+    int16_t hs_out[1] = {0};
+    assert(in_read(in, hs_out, sizeof(hs_out)) == (ssize_t)sizeof(hs_out));
+    assert(in->routed_device == IN_DEVICE_HEADSET_MIC);
+    assert(hs_out[0] == 1800);
+    close_input_stream(in);
+
+    reset_device(&adev, &route);
+    adev.bt_wb = true;
+    cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_STEREO, .format = AUDIO_FORMAT_PCM_16_BIT };
+    assert(open_input_stream(&adev, 4, AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET, 0, &cfg, &in) == 0);
+    g_fake_pcm_samples[0] = 300;
+    g_fake_pcm_samples[1] = 600;
+    g_fake_pcm_len = 2;
+    int16_t sco_stereo[12] = {0};
+    assert(in_read(in, sco_stereo, sizeof(sco_stereo)) == (ssize_t)sizeof(sco_stereo));
+    assert(sco_stereo[0] == 100 && sco_stereo[1] == 100);
+    assert(sco_stereo[4] == 300 && sco_stereo[5] == 300);
+    assert(sco_stereo[10] == 600 && sco_stereo[11] == 600);
+    assert(in->read_frames == 6);
+    close_input_stream(in);
+
+    reset_device(&adev, &route);
+    cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_STEREO, .format = AUDIO_FORMAT_PCM_16_BIT };
+    assert(open_input_stream(&adev, 5, AUDIO_DEVICE_IN_VOICE_CALL, 0, &cfg, &in) == 0);
+    g_fake_pcm_samples[0] = 777;
+    g_fake_pcm_samples[1] = -888;
+    g_fake_pcm_len = 2;
+    int16_t voice_stereo[4] = {0};
+    assert(in_read(in, voice_stereo, sizeof(voice_stereo)) == (ssize_t)sizeof(voice_stereo));
+    assert(voice_stereo[0] == 777 && voice_stereo[1] == 777);
+    assert(voice_stereo[2] == -888 && voice_stereo[3] == -888);
+    assert(in->read_frames == 2);
+    close_input_stream(in);
+
+    puts("PASS audio-hf input_capture_check: mono/stereo open, mic-back DMIC2 isolation, stereo camcorder dual-DMIC, BT SCO & voice stereo expansion");
+    return 0;
+}

@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Tue, 8 Dec 2026 07:26:02 +0900
+Subject: [PATCH] wm: allow user per-app aspect ratio overrides on
+ close-to-square displays
+
+When config_appCompatUserAppAspectRatioSettingsIsEnabled is enabled on a
+compact close-to-square display (sw < 600dp, aspect ratio <=
+config_closeToSquareDisplayMaxAspectRatio), Settings exposes the per-app
+Aspect ratio picker, but WindowManager ignores the user selection because
+shouldEnableUserAspectRatioSettings() requires
+DisplayContent.getIgnoreOrientationRequest() (which defaults to false
+when sw < 600dp).
+
+Enabling ignoreOrientationRequest globally on a small 4-inch display
+would prevent landscape video players and games from rotating when
+auto-rotate is off. Instead, allow user per-app aspect ratio overrides
+when the display is close-to-square and recalculate smallestScreenWidthDp
+when a user min-aspect-ratio override is applied, keeping default app
+orientation behavior unchanged unless the user opts an app in.
+---
+ .../java/com/android/server/wm/ActivityRecord.java  |  4 +++-
+ .../server/wm/AppCompatAspectRatioOverrides.java    | 13 ++++++++++++-
+ 2 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/services/core/java/com/android/server/wm/ActivityRecord.java b/services/core/java/com/android/server/wm/ActivityRecord.java
+index 85e6a35..0fd8043 100644
+--- a/services/core/java/com/android/server/wm/ActivityRecord.java
++++ b/services/core/java/com/android/server/wm/ActivityRecord.java
+@@ -7762,7 +7762,9 @@ final class ActivityRecord extends WindowToken {
+                         // possible with this logic. Not having smallestScreenWidthDp completely
+                         // accurate on phones shouldn't make the big difference and is expected
+                         // to be already well-tested by apps.
+-                        || (isIgnoreOrientationRequest
++                        || ((isIgnoreOrientationRequest
++                                || mAppCompatController.getAspectRatioOverrides()
++                                        .shouldApplyUserMinAspectRatioOverride())
+                 && aspectRatioPolicy.isAspectRatioApplied()))) {
+             // TODO(b/264034555): Use mDisplayContent to calculate smallestScreenWidthDp from all
+             // rotations and only re-calculate if parent bounds have non-orientation size change.
+diff --git a/services/core/java/com/android/server/wm/AppCompatAspectRatioOverrides.java b/services/core/java/com/android/server/wm/AppCompatAspectRatioOverrides.java
+index cddea6b..4af5ded 100644
+--- a/services/core/java/com/android/server/wm/AppCompatAspectRatioOverrides.java
++++ b/services/core/java/com/android/server/wm/AppCompatAspectRatioOverrides.java
+@@ -231,7 +231,18 @@ class AppCompatAspectRatioOverrides {
+         return !mAllowUserAspectRatioOverrideOptProp.isFalse()
+                 && mAppCompatConfiguration.isUserAppAspectRatioSettingsEnabled()
+                 && mActivityRecord.mDisplayContent != null
+-                && mActivityRecord.mDisplayContent.getIgnoreOrientationRequest();
++                && (mActivityRecord.mDisplayContent.getIgnoreOrientationRequest()
++                        || isCloseToSquareDisplay(mActivityRecord.mDisplayContent));
++    }
++
++    private static boolean isCloseToSquareDisplay(@NonNull DisplayContent dc) {
++        final int width = dc.mBaseDisplayWidth;
++        final int height = dc.mBaseDisplayHeight;
++        if (width <= 0 || height <= 0 || dc.mCloseToSquareMaxAspectRatio <= 1f) {
++            return false;
++        }
++        final float aspectRatio = Math.max(width, height) / (float) Math.min(width, height);
++        return aspectRatio <= dc.mCloseToSquareMaxAspectRatio;
+     }
+ 
+     /**
+-- 
+2.54.0 (Apple Git-157)
+

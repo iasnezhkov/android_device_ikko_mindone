@@ -6,11 +6,16 @@
 #define LOG_TAG "rild-mindone"
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/time.h>
+#include <termios.h>
+#include <unistd.h>
 
 #include <cutils/properties.h>
 #include <log/log.h>
@@ -18,6 +23,7 @@
 #include <atomic>
 #include <vector>
 
+#include "MainProtocolFix.h"
 #include "ModemPowerShim.h"
 
 extern "C" {
@@ -87,6 +93,87 @@ bool IsModemPoweredOffAtInit() {
 int MainProtocolSlot() {
     int sim_switch = property_get_int32("persist.vendor.radio.simswitch", 1);
     return sim_switch > 0 ? sim_switch - 1 : 0;
+}
+
+bool IsSingleSimMode() {
+    char multisim[PROPERTY_VALUE_MAX] = {};
+    property_get("persist.radio.multisim.config", multisim, "ss");
+    return strcmp(multisim, "ss") == 0;
+}
+
+void RepairSingleSimMainProtocolIfNeeded() {
+    if (!IsSingleSimMode()) {
+        return;
+    }
+    constexpr const char* kAtChannelPath = "/dev/radio/pttycmd1";
+    constexpr int kAtTimeoutMs = 2000;
+    constexpr int kOpenTimeoutMs = 2000;
+    constexpr int kPtyRecreateTimeoutMs = 1000;
+
+    struct stat before_st = {};
+    bool have_before_stat = false;
+    int fd = -1;
+    const int64_t open_deadline = mindone::monotonicNowMs() + kOpenTimeoutMs;
+    for (;;) {
+        have_before_stat = (lstat(kAtChannelPath, &before_st) == 0);
+        fd = open(kAtChannelPath, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            break;
+        }
+        if ((errno != ENOENT && errno != EAGAIN) || mindone::monotonicNowMs() >= open_deadline) {
+            ALOGW("Skip pre-init ES3G check: cannot open %s (%s)", kAtChannelPath, strerror(errno));
+            return;
+        }
+        usleep(50000);
+    }
+
+    if (isatty(fd)) {
+        struct termios tio = {};
+        if (tcgetattr(fd, &tio) == 0) {
+            cfmakeraw(&tio);
+            (void)tcsetattr(fd, TCSANOW, &tio);
+        }
+    }
+
+    mindone::MainProtocolFixReport report;
+    const mindone::MainProtocolFixOutcome outcome = mindone::ensureSingleSimMainProtocol(
+            true, [fd](const char* cmd) { return mindone::sendAtOnFd(fd, cmd, kAtTimeoutMs); },
+            [](const char* value) {
+                char current[PROPERTY_VALUE_MAX] = {};
+                property_get("persist.vendor.radio.simswitch", current, "");
+                if (strcmp(current, value) != 0) {
+                    property_set("persist.vendor.radio.simswitch", value);
+                }
+            },
+            &report);
+    close(fd);
+    if (have_before_stat &&
+        !mindone::waitForMuxPtyRecreate(kAtChannelPath, before_st.st_dev, before_st.st_ino,
+                                        kPtyRecreateTimeoutMs)) {
+        ALOGW("Pre-init ES3G check: timed out waiting for %s PTY recreate", kAtChannelPath);
+    }
+
+    switch (outcome) {
+        case mindone::MainProtocolFixOutcome::kAlreadySlot1:
+            ALOGI("Pre-init ES3G check: main protocol already on SIM1");
+            break;
+        case mindone::MainProtocolFixOutcome::kFixedImmediate:
+            ALOGW("Pre-init ES3G fix: switched main protocol mask %d -> %d", report.initial_mask,
+                  report.final_mask);
+            break;
+        case mindone::MainProtocolFixOutcome::kFixedPendingReboot:
+            ALOGW("Pre-init ES3G fix: wrote SIM1 main protocol for mask %d (pending modem reset)",
+                  report.initial_mask);
+            break;
+        case mindone::MainProtocolFixOutcome::kWriteFailed:
+            ALOGE("Pre-init ES3G fix failed for stale mask %d", report.initial_mask);
+            break;
+        case mindone::MainProtocolFixOutcome::kQueryFailed:
+            ALOGW("Pre-init ES3G query failed; continuing to RIL_Init");
+            break;
+        case mindone::MainProtocolFixOutcome::kSkippedNonSingleSim:
+            break;
+    }
 }
 
 void OnTransitionTimeoutCallback(void* param) {
@@ -242,6 +329,8 @@ int main(int argc, char** argv) {
             &IsAirplaneModeOn, &MainProtocolSlot, &ScheduleTransitionTimeout,
             IsModemPoweredOffAtInit());
     g_modem_power_shim.store(shim, std::memory_order_release);
+
+    RepairSingleSimMainProtocolIfNeeded();
 
     void* implementation = dlopen(library_path, RTLD_NOW);
     if (implementation == nullptr) {

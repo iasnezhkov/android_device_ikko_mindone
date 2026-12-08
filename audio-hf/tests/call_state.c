@@ -54,6 +54,7 @@ enum {
     AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET = AUDIO_DEVICE_BIT_IN | 0x8u,
     AUDIO_DEVICE_IN_WIRED_HEADSET = AUDIO_DEVICE_BIT_IN | 0x10u,
     AUDIO_DEVICE_IN_VOICE_CALL = AUDIO_DEVICE_BIT_IN | 0x40u,
+    AUDIO_DEVICE_IN_BACK_MIC = AUDIO_DEVICE_BIT_IN | 0x80u,
 };
 
 enum {
@@ -90,6 +91,7 @@ struct mindone_stream_in {
     audio_io_handle_t io_handle;
     audio_devices_t device;
     enum input_device routed_device;
+    unsigned int client_channels;
     bool standby;
     bool reopen_pending;
 };
@@ -236,12 +238,49 @@ int main(void)
     assert(in_set_route(&in, AUDIO_DEVICE_IN_BUILTIN_MIC) == 0);
     assert(g_standby_calls == 2);
 
+    in.standby = false;
+    in.client_channels = 1;
+    in.routed_device = IN_DEVICE_BACK_MIC;
+    unsigned int route_before = g_input_route_calls;
+    assert(in_set_route(&in, AUDIO_DEVICE_IN_WIRED_HEADSET) == 0);
+    assert(g_standby_calls == 3);
+    assert(g_input_route_calls == route_before);
+
+    in.standby = false;
+    in.client_channels = 1;
+    in.routed_device = IN_DEVICE_HEADSET_MIC;
+    assert(in_set_route(&in, AUDIO_DEVICE_IN_BACK_MIC) == 0);
+    assert(g_standby_calls == 4);
+    assert(g_input_route_calls == route_before);
+
+    in.standby = false;
+    in.client_channels = 1;
+    in.routed_device = IN_DEVICE_MAIN_MIC;
+    assert(in_set_route(&in, AUDIO_DEVICE_IN_BACK_MIC) == 0);
+    assert(g_standby_calls == 4);
+    assert(in.routed_device == IN_DEVICE_BACK_MIC);
+    assert(g_input_route_calls == route_before + 1);
+
+    in.standby = false;
+    in.client_channels = 2;
+    in.routed_device = IN_DEVICE_MAIN_MIC;
+    assert(in_set_route(&in, AUDIO_DEVICE_IN_BACK_MIC) == 0);
+    assert(g_standby_calls == 4);
+    assert(in.routed_device == IN_DEVICE_MAIN_MIC);
+
     reset_env(&adev, &in);
     in.standby = false;
+    in.client_channels = 1;
     in.routed_device = IN_DEVICE_MAIN_MIC;
     struct audio_port_config src = { .type = AUDIO_PORT_TYPE_DEVICE, .ext.device.type = AUDIO_DEVICE_IN_WIRED_HEADSET };
     struct audio_port_config snk = { .type = AUDIO_PORT_TYPE_MIX, .ext.mix.handle = 42 };
     audio_patch_handle_t h = AUDIO_PATCH_HANDLE_NONE;
+    assert(create_audio_patch(&adev, 1, &src, 1, &snk, &h) == 0);
+    assert(in.reopen_pending);
+    assert(g_input_route_calls == 0);
+
+    in.reopen_pending = false;
+    in.routed_device = IN_DEVICE_BACK_MIC;
     assert(create_audio_patch(&adev, 1, &src, 1, &snk, &h) == 0);
     assert(in.reopen_pending);
     assert(g_input_route_calls == 0);

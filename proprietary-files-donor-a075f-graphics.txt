@@ -26,7 +26,7 @@ vendor/lib64/egl/libMEOW_gift.so|afa72f07ca7047c2eac41f8ebca3b4a47fdf2950
 vendor/lib64/egl/libMEOW_qt.so|8205f007412940166f75308c82a47955e693f2c1
 vendor/lib64/egl/libMEOW_trace.so|3ed0f3b2045a5a64fbb81ddc9ca72d5b8ae72c79
 vendor/lib64/egl/mt6789/libGLES_mali.so;SYMLINK=vendor/lib64/egl/libGLES_mali.so|291ad01ba77a6178d733d011f758dfdda30e03d5
-vendor/lib64/hw/hwcomposer.mtk_common.so|9c74699560df8dec4449b9d5fb46634458a6c046|f99b3593f10c2a02b9fa560321c2bdead72fdfad
+vendor/lib64/hw/hwcomposer.mtk_common.so|9c74699560df8dec4449b9d5fb46634458a6c046|8acd56ba4f0f5f0d27049a4dcc5d4841ecbdb886
 vendor/lib64/hw/libsimplehwc.so|1bf42208a70967e38605bddd4ac046152448038a|2b7db590235a3efb4199b9fcd97ef4d549531902
 vendor/lib64/hw/mt6789/android.hardware.graphics.allocator-V2-mediatek.so;SYMLINK=vendor/lib64/hw/android.hardware.graphics.allocator-V2-mediatek.so|575223cd4641da6016e4d73c13a0dd6780226225|3fb090612bd7de09747637df2684104114764a07
 vendor/lib64/hw/mt6789/mapper.mediatek.so;SYMLINK=vendor/lib64/hw/mapper.mediatek.so|41ae8adc03b37e62ccb0f5649cde0496808a8e73|a7ba73a0580260ccd8ad55aa36e5ca1955cb1bf7

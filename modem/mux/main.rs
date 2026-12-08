@@ -87,10 +87,21 @@ impl Properties for LoggedProperties {
 struct OpenBoard { serial: PathBuf, directory: PathBuf, sims: usize }
 impl Opener for OpenBoard {
     fn open(&mut self) -> io::Result<(PosixEndpoint, PtyFactory)> {
-        let serial = PosixEndpoint::open_serial(&self.serial)?;
-        if unsafe { mindone_mux_drop_root() } != 0 { return Err(io::Error::other("Cannot switch to radio")); }
-        let factory = if self.directory == Path::new(LINK_DIRECTORY) { PtyFactory::radio_shared(self.sims)? }
-            else { PtyFactory::new(&self.directory, self.sims, cfg!(target_os = "android"))? };
+        let serial = PosixEndpoint::open_serial(&self.serial).inspect_err(|err| {
+            log(6, &format!("mux open serial {} failed: {err} (errno={:?})", self.serial.display(), err.raw_os_error()));
+        })?;
+        let drop_rc = unsafe { mindone_mux_drop_root() };
+        if drop_rc != 0 {
+            log(6, &format!("mux drop root failed: rc={drop_rc}"));
+            return Err(io::Error::other("Cannot switch to radio"));
+        }
+        let factory = if self.directory == Path::new(LINK_DIRECTORY) {
+            PtyFactory::radio_shared(self.sims)
+        } else {
+            PtyFactory::new(&self.directory, self.sims, cfg!(target_os = "android"))
+        }.inspect_err(|err| {
+            log(6, &format!("mux open dir {} (sims={}) failed: {err} (errno={:?})", self.directory.display(), self.sims, err.raw_os_error()));
+        })?;
         Ok((serial, factory))
     }
 }

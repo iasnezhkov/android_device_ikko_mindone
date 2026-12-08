@@ -72,6 +72,8 @@ _Static_assert(sizeof(struct pcm_config) == 64, "tinyalsa v2 LP64 configuration 
 #define IN_CHANNEL_COUNT    2
 
 #define IN_DIGITAL_GAIN_Q8  3072
+#define IN_DMIC_MUTE_FRAMES 1920
+#define IN_DMIC_RAMP_FRAMES 480
 
 #define MIXER_PATHS_XML     "/vendor/etc/mixer_paths.xml"
 
@@ -89,6 +91,7 @@ enum output_device {
 enum input_device {
     IN_DEVICE_NONE = 0,
     IN_DEVICE_MAIN_MIC,
+    IN_DEVICE_BACK_MIC,
     IN_DEVICE_HEADSET_MIC,
     IN_DEVICE_BT_SCO,
     IN_DEVICE_VOICE_CALL,
@@ -179,6 +182,7 @@ struct mindone_stream_out {
 
 struct mindone_stream_in {
     size_t frame_size;
+    unsigned int client_channels;
 
     pthread_mutex_t lock;
     struct mindone_audio_device *dev;
@@ -193,6 +197,7 @@ struct mindone_stream_in {
 
     bool standby;
     uint64_t read_frames;
+    size_t capture_settle_done;
 
     int16_t *sco_in_buf;
     size_t sco_in_frames;
@@ -446,6 +451,8 @@ static enum input_device input_device_from_mask(audio_devices_t device)
         return IN_DEVICE_BT_SCO;
     if (type & (AUDIO_DEVICE_IN_WIRED_HEADSET & ~AUDIO_DEVICE_BIT_IN))
         return IN_DEVICE_HEADSET_MIC;
+    if (type & (AUDIO_DEVICE_IN_BACK_MIC & ~AUDIO_DEVICE_BIT_IN))
+        return IN_DEVICE_BACK_MIC;
     return IN_DEVICE_MAIN_MIC;
 }
 
@@ -461,6 +468,7 @@ static int input_pcm_device(enum input_device d)
 static const char *input_path_name(enum input_device d)
 {
     switch (d) {
+    case IN_DEVICE_BACK_MIC:    return "mic-back";
     case IN_DEVICE_HEADSET_MIC: return "headset-mic";
     case IN_DEVICE_VOICE_CALL:  return "voice-uplink-capture";
     case IN_DEVICE_BT_SCO:      return NULL;
@@ -472,6 +480,7 @@ static const char *input_path_name(enum input_device d)
 static const char *input_path_off_name(enum input_device d)
 {
     switch (d) {
+    case IN_DEVICE_BACK_MIC:    return "mic-back-off";
     case IN_DEVICE_HEADSET_MIC: return "headset-mic-off";
     case IN_DEVICE_VOICE_CALL:  return "voice-uplink-capture-off";
     case IN_DEVICE_BT_SCO:      return NULL;
@@ -515,6 +524,8 @@ static void apply_input_route(struct mindone_audio_device *adev,
         selected = adev->voice_in_device;
     else if (adev->in_ep_users[IN_DEVICE_MAIN_MIC] > 0)
         selected = IN_DEVICE_MAIN_MIC;
+    else if (adev->in_ep_users[IN_DEVICE_BACK_MIC] > 0)
+        selected = IN_DEVICE_BACK_MIC;
     else if (adev->in_ep_users[IN_DEVICE_HEADSET_MIC] > 0)
         selected = IN_DEVICE_HEADSET_MIC;
     if (adev->input_routed_device != selected) {
@@ -2240,10 +2251,16 @@ static int in_set_route(struct mindone_stream_in *in, audio_devices_t new_mask)
     in->device = new_mask;
     if (!in->standby) {
         enum input_device new_dev = input_device_from_mask(new_mask);
+        if (new_dev == IN_DEVICE_BACK_MIC && in->client_channels == 2)
+            new_dev = IN_DEVICE_MAIN_MIC;
+        bool prev_dmic = (in->routed_device == IN_DEVICE_MAIN_MIC ||
+                          in->routed_device == IN_DEVICE_BACK_MIC);
+        bool next_dmic = (new_dev == IN_DEVICE_MAIN_MIC ||
+                          new_dev == IN_DEVICE_BACK_MIC);
 
         restart = input_pcm_device(new_dev) != input_pcm_device(in->routed_device) ||
-                  (in->routed_device == IN_DEVICE_MAIN_MIC && new_dev == IN_DEVICE_HEADSET_MIC) ||
-                  (in->routed_device == IN_DEVICE_HEADSET_MIC && new_dev == IN_DEVICE_MAIN_MIC);
+                  (prev_dmic && new_dev == IN_DEVICE_HEADSET_MIC) ||
+                  (in->routed_device == IN_DEVICE_HEADSET_MIC && next_dmic);
         if (!restart) {
             apply_input_route(adev, in->routed_device, new_dev);
             in->routed_device = new_dev;
@@ -2291,6 +2308,8 @@ static int start_input_stream(struct mindone_stream_in *in)
 
     pthread_mutex_lock(&adev->lock);
     new_dev = input_device_from_mask(in->device);
+    if (new_dev == IN_DEVICE_BACK_MIC && in->client_channels == 2)
+        new_dev = IN_DEVICE_MAIN_MIC;
     pcm_dev = input_pcm_device(new_dev);
     if (new_dev == IN_DEVICE_BT_SCO) {
         sco_pcm_config(adev, &in->hw_config);
@@ -2322,7 +2341,10 @@ static int start_input_stream(struct mindone_stream_in *in)
 
     in->hw_config = *pcm_get_config(in->pcm);
     pthread_mutex_lock(&adev->lock);
-    if (new_dev != input_device_from_mask(in->device) ||
+    enum input_device cur_dev = input_device_from_mask(in->device);
+    if (cur_dev == IN_DEVICE_BACK_MIC && in->client_channels == 2)
+        cur_dev = IN_DEVICE_MAIN_MIC;
+    if (new_dev != cur_dev ||
         (new_dev == IN_DEVICE_BT_SCO && in->hw_config.rate != sco_rate(adev))) {
         if (new_dev != IN_DEVICE_BT_SCO)
             teardown_input_route(adev, new_dev);
@@ -2337,6 +2359,7 @@ static int start_input_stream(struct mindone_stream_in *in)
     }
     adev->active_in = in;
     in->routed_device = new_dev;
+    in->capture_settle_done = 0;
     in->standby = false;
     pthread_mutex_unlock(&adev->lock);
     return 0;
@@ -2356,6 +2379,31 @@ static int in_aidl_start(struct mindone_stream_in *in)
         do_in_standby(in);
     pthread_mutex_unlock(&in->lock);
     return rc;
+}
+
+static void apply_dmic_anti_pop(struct mindone_stream_in *in,
+                                enum input_device routed_device,
+                                int16_t *dst, size_t frames, size_t client_ch)
+{
+    const size_t total = IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES;
+
+    if (routed_device != IN_DEVICE_MAIN_MIC && routed_device != IN_DEVICE_BACK_MIC)
+        return;
+    if (in->capture_settle_done >= total)
+        return;
+
+    for (size_t i = 0; i < frames && in->capture_settle_done < total; i++) {
+        const size_t pos = in->capture_settle_done++;
+        if (pos < IN_DMIC_MUTE_FRAMES) {
+            for (size_t c = 0; c < client_ch; c++)
+                dst[i * client_ch + c] = 0;
+        } else {
+            const int32_t step = (int32_t)(pos - IN_DMIC_MUTE_FRAMES);
+            for (size_t c = 0; c < client_ch; c++)
+                dst[i * client_ch + c] = (int16_t)(((int32_t)dst[i * client_ch + c] * step) /
+                                                   (int32_t)IN_DMIC_RAMP_FRAMES);
+        }
+    }
 }
 
 static ssize_t in_read(struct mindone_stream_in *in, void *buffer, size_t bytes)
@@ -2395,6 +2443,9 @@ static ssize_t in_read(struct mindone_stream_in *in, void *buffer, size_t bytes)
     routed_device = in->routed_device;
     pthread_mutex_unlock(&in->dev->lock);
 
+    const size_t client_ch = in->client_channels ? in->client_channels : 1;
+    const size_t frames = bytes / frame_size;
+
     if (routed_device == IN_DEVICE_BT_SCO) {
         if (!in->hw_config.rate || in->config.rate < in->hw_config.rate ||
             in->config.rate % in->hw_config.rate) {
@@ -2402,7 +2453,6 @@ static ssize_t in_read(struct mindone_stream_in *in, void *buffer, size_t bytes)
             goto done;
         }
         const unsigned int ratio = in->config.rate / in->hw_config.rate;
-        const size_t frames = bytes / sizeof(int16_t);
         const size_t src_frames = frames / ratio;
         int16_t *dst = (int16_t *)buffer;
         size_t i;
@@ -2430,7 +2480,13 @@ static ssize_t in_read(struct mindone_stream_in *in, void *buffer, size_t bytes)
             const int32_t prev = (k == 0) ? in->sco_last : in->sco_in_buf[k - 1];
             const int32_t cur = in->sco_in_buf[k];
             const int32_t step = (int32_t)(i % ratio) + 1;
-            dst[i] = (int16_t)(prev + (cur - prev) * step / (int32_t)ratio);
+            const int16_t sample = (int16_t)(prev + (cur - prev) * step / (int32_t)ratio);
+            if (client_ch == 2) {
+                dst[i * 2] = sample;
+                dst[i * 2 + 1] = sample;
+            } else {
+                dst[i] = sample;
+            }
         }
         if (src_frames)
             in->sco_last = in->sco_in_buf[src_frames - 1];
@@ -2438,19 +2494,62 @@ static ssize_t in_read(struct mindone_stream_in *in, void *buffer, size_t bytes)
         goto done;
     }
 
-
     if (routed_device == IN_DEVICE_VOICE_CALL || in->config.channels == 1) {
-        ret = pcm_transfer_frames(in->pcm, buffer, bytes / in->frame_size,
-                                  in->frame_size, true);
-        if (ret == 0)
-            in->read_frames += bytes / in->frame_size;
-        else
+        if (client_ch == 1) {
+            ret = pcm_transfer_frames(in->pcm, buffer, frames, sizeof(int16_t), true);
+            if (ret == 0)
+                in->read_frames += frames;
+            else
+                result = ret < 0 ? ret : -EIO;
+            goto done;
+        }
+        if (in->downmix_frames < frames) {
+            int16_t *nb = (int16_t *)realloc(in->downmix_buf,
+                                             frames * IN_CHANNEL_COUNT * sizeof(int16_t));
+            if (!nb) {
+                result = -ENOMEM;
+                goto done;
+            }
+            in->downmix_buf = nb;
+            in->downmix_frames = frames;
+        }
+        ret = pcm_transfer_frames(in->pcm, in->downmix_buf, frames, sizeof(int16_t), true);
+        if (ret != 0) {
             result = ret < 0 ? ret : -EIO;
+            goto done;
+        }
+        int16_t *dst = (int16_t *)buffer;
+        for (size_t i = 0; i < frames; i++) {
+            const int16_t sample = in->downmix_buf[i];
+            dst[i * 2] = sample;
+            dst[i * 2 + 1] = sample;
+        }
+        in->read_frames += frames;
+        goto done;
+    }
+
+    if (client_ch == 2) {
+        int16_t *dst = (int16_t *)buffer;
+        ret = pcm_transfer_frames(in->pcm, dst, frames,
+                                  in->config.channels * sizeof(int16_t), true);
+        if (ret != 0) {
+            result = ret < 0 ? ret : -EIO;
+            goto done;
+        }
+        for (size_t i = 0; i < frames * 2; i++) {
+            int32_t v = ((int32_t)dst[i] * IN_DIGITAL_GAIN_Q8) >> 8;
+            if (v > 32767)
+                v = 32767;
+            else if (v < -32768)
+                v = -32768;
+            dst[i] = (int16_t)v;
+        }
+        apply_dmic_anti_pop(in, routed_device, dst, frames, 2);
+        in->read_frames += frames;
         goto done;
     }
 
     {
-        const size_t frames = bytes / sizeof(int16_t);
         const size_t need = frames * in->config.channels;
         int16_t *dst = (int16_t *)buffer;
         size_t i;
@@ -2483,6 +2582,7 @@ static ssize_t in_read(struct mindone_stream_in *in, void *buffer, size_t bytes)
                 v = -32768;
             dst[i] = (int16_t)v;
         }
+        apply_dmic_anti_pop(in, routed_device, dst, frames, 1);
         in->read_frames += frames;
     }
 
@@ -2642,6 +2742,16 @@ static int open_input_stream(struct mindone_audio_device *adev, audio_io_handle_
     if (flags & AUDIO_INPUT_FLAG_MMAP_NOIRQ)
         return -ENOSYS;
 
+    unsigned int client_channels;
+    if (config->channel_mask == AUDIO_CHANNEL_IN_STEREO) {
+        client_channels = 2;
+    } else if (config->channel_mask == AUDIO_CHANNEL_IN_MONO ||
+               config->channel_mask == AUDIO_CHANNEL_NONE) {
+        client_channels = 1;
+    } else {
+        return -EINVAL;
+    }
+
     in = (struct mindone_stream_in *)calloc(1, sizeof(*in));
     if (!in)
         return -ENOMEM;
@@ -2659,7 +2769,8 @@ static int open_input_stream(struct mindone_audio_device *adev, audio_io_handle_
     in->config.format = PCM_FORMAT_S16_LE;
     in->hw_config = in->config;
 
-    in->frame_size = sizeof(int16_t);
+    in->client_channels = client_channels;
+    in->frame_size = client_channels * sizeof(int16_t);
 
     in->dev = adev;
     in->device = devices;
@@ -2678,7 +2789,8 @@ static int open_input_stream(struct mindone_audio_device *adev, audio_io_handle_
     pthread_mutex_unlock(&adev->lock);
 
     config->format = AUDIO_FORMAT_PCM_16_BIT;
-    config->channel_mask = AUDIO_CHANNEL_IN_MONO;
+    config->channel_mask = (client_channels == 2) ? AUDIO_CHANNEL_IN_STEREO
+                                                  : AUDIO_CHANNEL_IN_MONO;
     config->sample_rate = IN_SAMPLING_RATE;
 
     *stream_in = in;
@@ -2966,13 +3078,20 @@ static int create_audio_patch(struct mindone_audio_device *adev,
             matched = true;
             in->device = sources[0].ext.device.type;
             if (!in->standby) {
-                if (input_pcm_device(d) != input_pcm_device(in->routed_device) ||
-                    (in->routed_device == IN_DEVICE_MAIN_MIC && d == IN_DEVICE_HEADSET_MIC) ||
-                    (in->routed_device == IN_DEVICE_HEADSET_MIC && d == IN_DEVICE_MAIN_MIC)) {
+                enum input_device target = d;
+                if (target == IN_DEVICE_BACK_MIC && in->client_channels == 2)
+                    target = IN_DEVICE_MAIN_MIC;
+                bool prev_dmic = (in->routed_device == IN_DEVICE_MAIN_MIC ||
+                                  in->routed_device == IN_DEVICE_BACK_MIC);
+                bool next_dmic = (target == IN_DEVICE_MAIN_MIC ||
+                                  target == IN_DEVICE_BACK_MIC);
+                if (input_pcm_device(target) != input_pcm_device(in->routed_device) ||
+                    (prev_dmic && target == IN_DEVICE_HEADSET_MIC) ||
+                    (in->routed_device == IN_DEVICE_HEADSET_MIC && next_dmic)) {
                     in->reopen_pending = true;
-                } else if (in->routed_device != d) {
-                    apply_input_route(adev, in->routed_device, d);
-                    in->routed_device = d;
+                } else if (in->routed_device != target) {
+                    apply_input_route(adev, in->routed_device, target);
+                    in->routed_device = target;
                 }
             }
         }
@@ -3307,7 +3426,8 @@ int mindone_audio_input_get_config(struct mindone_stream_in *stream, struct audi
         return -EINVAL;
     *config = (struct audio_config){
         .sample_rate = in_get_sample_rate(stream),
-        .channel_mask = AUDIO_CHANNEL_IN_MONO,
+        .channel_mask = (stream->client_channels == 2) ? AUDIO_CHANNEL_IN_STEREO
+                                                       : AUDIO_CHANNEL_IN_MONO,
         .format = AUDIO_FORMAT_PCM_16_BIT,
         .frame_count = in_get_buffer_size(stream) / stream->frame_size,
     };

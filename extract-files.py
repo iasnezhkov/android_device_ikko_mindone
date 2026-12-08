@@ -135,6 +135,21 @@ def fixup_volte_imcb_verno(ctx, file, file_path, *args, **kwargs):
     Path(file_path).write_bytes(data)
 
 
+def fixup_hwc_disable_mdp_compress(ctx, file, file_path, *args, **kwargs):
+    data = bytearray(Path(file_path).read_bytes())
+    offset = 0x182940
+    expected = bytes.fromhex('686e00396a62007968ca0039')
+    replacement = bytes.fromhex('686e00397f62007968ca0039')
+    count = data.count(expected)
+    if count != 1:
+        raise ValueError(f'hwcomposer.mtk_common.so unexpected pattern count: {count}')
+    actual = bytes(data[offset:offset + len(expected)])
+    if actual != expected:
+        raise ValueError(f'hwcomposer.mtk_common.so mismatch at {hex(offset)}: {actual.hex()}')
+    data[offset:offset + len(replacement)] = replacement
+    Path(file_path).write_bytes(data)
+
+
 blob_fixups: blob_fixups_user_type = {
     'system_ext/priv-app/ImsService/ImsService.apk': blob_fixup()
         .call(fixup_ims_service_apk, need_tmp_dir=False),
@@ -328,6 +343,10 @@ blob_fixups: blob_fixups_user_type = {
         'vendor/etc/init/init.volte_md_status.rc'
     ): blob_fixup()
         .binary_regex_replace(b'system/vendor', b'vendor'),
+    (
+        'vendor/etc/init/init.wod.rc'
+    ): blob_fixup()
+        .regex_replace(r'exec rm -f /data/vendor/ipsec/wo', 'rm /data/vendor/ipsec/wo'),
     (
         'vendor/etc/init/init.cccifsd.rc',
         'vendor/etc/init/init.cccimdinit.rc',
@@ -528,6 +547,10 @@ for path in (
     'vendor/lib64/libsilkybrightnesscore.so',
 ):
     DONOR_FIXUPS.setdefault(path, blob_fixup()).replace_needed('libtinyxml2.so', 'libtinyxml2-mtk.so')
+DONOR_FIXUPS['vendor/lib64/hw/hwcomposer.mtk_common.so'] = (
+    DONOR_FIXUPS['vendor/lib64/hw/hwcomposer.mtk_common.so']
+    .call(fixup_hwc_disable_mdp_compress, need_tmp_dir=False)
+)
 DONOR_FIXUPS['vendor/lib64/mt6789/libmtkcam_grallocutils.so'] = (
     blob_fixup()
     .replace_needed('android.hardware.graphics.common-V5-ndk.so', 'android.hardware.graphics.common-V7-ndk.so')

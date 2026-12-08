@@ -59,6 +59,12 @@
     <bool name="config_showNavigationBar">true</bool>
     <bool name="config_unplugTurnsOnScreen">true</bool>
     <bool name="config_powerOffRadioWhenNoActiveSubscription">true</bool>
+    <bool name="config_appCompatUserAppAspectRatioSettingsIsEnabled">true</bool>
+    <bool name="config_appCompatUserAppAspectRatioFullscreenIsEnabled">true</bool>
+    <bool name="config_device_volte_available">true</bool>
+    <bool name="config_device_wfc_ims_available">true</bool>
+    <bool name="config_carrier_volte_available">true</bool>
+    <bool name="config_carrier_wfc_ims_available">true</bool>
     <integer name="config_safe_media_volume_index">17</integer>
     <string-array name="config_gnssParameters" translatable="false">
         <item>LONGTERM_PSDS_SERVER_1=https://agnss.goog/lto2.dat</item>

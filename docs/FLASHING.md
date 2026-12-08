@@ -118,6 +118,10 @@ or substitute another device's TEE.
   paired with the stock build you updated to.
 - Back up all personal data (including 2FA/TOTP tokens, banking apps, messengers, photos, and
   downloads). Unlocking the bootloader and formatting data wipe `/data`.
+- Remove your screen lock (PIN, pattern, or password) and sign out of your Google account on Stock
+  Android 15 before unlocking or flashing — especially if you plan to install vanilla LineageOS 24
+  without GApps, otherwise Stock Factory Reset Protection (FRP) can prevent setting a new PIN or
+  fingerprint on first boot.
 - Use a **macOS**, **Linux**, or **Windows** host with a data-capable USB-C cable, and charge
   the phone to at least 50%.
   - **Recommended (macOS, Linux, Windows):** desktop Chromium WebUSB installer at
@@ -155,6 +159,11 @@ manually via CLI (Linux or Windows):
 1. Enable **Settings → About phone → Build number** (tap 7 times), then open
    **System → Developer options** and enable **OEM unlocking** and **USB debugging**.
 2. Reboot to the bootloader: `adb reboot bootloader`.
+   MediaTek LK fastboot on MindOne stays on the static **iKKO** logo with no menu UI (sometimes
+   only a small `=> FASTBOOT mode...` line at the bottom) — the phone is **not** frozen, and
+   `Power + Volume Up` does nothing on MindOne. Verify the connection with `fastboot devices`
+   (on Windows, bind a WinUSB driver to `0e8d:201c` via Zadig); hold **Power** for ~10 s to exit
+   fastboot manually.
 3. Confirm unlock capability and current unlock state:
    ```sh
    fastboot flashing get_unlock_ability
@@ -242,10 +251,18 @@ After Setup Wizard, verify:
   off by default (`gyro_shim` and 50 MP max-resolution are enabled by default).
 - **64-bit only runtime:** LineageOS 24 / Android 17 on MindOne is `arm64-v8a` only; legacy
   32-bit-only APKs will not install.
+- **Physical nano-SIM only & carrier IMEI allowlists:** Cellular voice/data/VoLTE uses the
+  physical nano-SIM slot; the stock proprietary iKKO vSIM service is not supported. Some carriers
+  (notably AT&T and Verizon in the US) enforce server-side IMEI allowlists for VoLTE registration
+  independently of ROM settings.
 - **Play Integrity & Google Wallet tap-to-pay:** NFC hardware works (tag reading and HCE apps that
   do not require Play Integrity), but **Google Wallet tap-to-pay** and apps enforcing
   `MEETS_DEVICE_INTEGRITY` or `MEETS_STRONG_INTEGRITY` do not pass on an unlocked bootloader.
   Following LineageOS policy, this ROM does not ship Play Integrity spoofing or attestation bypasses.
+- **Vanilla (no-GApps) PIN or fingerprint blocked after install:** if Stock Android's screen lock
+  was not removed before flashing vanilla LineageOS 24, Android FRP can block setting a new PIN or
+  fingerprint. Boot into LineageOS Recovery and run `adb shell wipe-frp` (never flash or erase the
+  `frp` partition over fastboot).
 - **macOS CLI fastboot:** native macOS CLI `fastboot flash` hangs on MT6789 LK; use the Chrome
   WebUSB installer at `https://nonbiri.dev/mindone/install` (verified end-to-end on macOS) or CLI
   on Linux/Windows.
@@ -514,7 +531,7 @@ whiteouts (character devices marking deletions).
 | no adb, only a hub or a USB billboard on the bus | force a re-enumeration: on a hub that can switch its downstream data lines, cycle the port. This does **not** power-cycle the phone -- it only clears a stuck enumeration on the host side |
 | `0e8d:2000` on the bus, appearing and disappearing | preloader, cycling: the device is trying to boot and failing. Enter the bootloader's fastboot by keys (top-left + Power from power-off, then `[Fastboot Mode]` -- see "Recovery") and write known-good images |
 | `0e8d:2000` on the bus **continuously** | preloader stuck; the same data-line cycle gets it out |
-| `0e8d:201c` on the bus | the bootloader's fastboot -- write from here, or `fastboot reboot` |
+| `0e8d:201c` on the bus | normal LK fastboot (static iKKO logo with no menu UI is expected, not a freeze) -- write from here, run `fastboot reboot`, or hold Power ~10 s to exit |
 | nothing on the bus at all | the device is not bringing up a USB gadget. Re-enumeration cannot help; hold Power ~12 s, then reconnect the cable |
 | adb answers but nothing else works | wait 30 s before acting; a stale transport after a reboot looks like a dead device |
 

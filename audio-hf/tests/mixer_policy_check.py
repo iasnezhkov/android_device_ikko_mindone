@@ -52,6 +52,7 @@ INT_CONTROLS = {
     "PCM_2_PB_CH5 DL1_CH2": (0, 1),
     "UL_MONO_1_CH1 PCM_2_CAP_CH1": (0, 1),
     "UL1_CH1 ADDA_UL_CH1": (0, 1),
+    "UL1_CH1 ADDA_UL_CH2": (0, 1),
     "UL1_CH2 ADDA_UL_CH2": (0, 1),
 }
 
@@ -75,14 +76,13 @@ REQUIRED_POLICY_OUTPUTS = {
 
 REQUIRED_POLICY_INPUTS = {
     "AUDIO_DEVICE_IN_BUILTIN_MIC",
+    "AUDIO_DEVICE_IN_BACK_MIC",
     "AUDIO_DEVICE_IN_WIRED_HEADSET",
     "AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET",
     "AUDIO_DEVICE_IN_VOICE_CALL",
 }
 
-ALLOWED_IMPLICIT_POLICY_DEVICES = {
-    "AUDIO_DEVICE_IN_BACK_MIC",
-}
+ALLOWED_IMPLICIT_POLICY_DEVICES = set()
 
 PLAYBACK_SOURCES = {"primary output", "deep_buffer", "fast", "Voice Call In"}
 
@@ -238,11 +238,17 @@ def check_policy_consistency(device_root, errors):
                 errors.append(f"audio_policy: mixPort {name!r} unsupported format {prof.attrib.get('format')!r}")
             if prof.attrib.get("samplingRates") != "48000":
                 errors.append(f"audio_policy: mixPort {name!r} unsupported rate {prof.attrib.get('samplingRates')!r}")
-            expected_mask = "AUDIO_CHANNEL_OUT_STEREO" if role == "source" else "AUDIO_CHANNEL_IN_MONO"
-            if prof.attrib.get("channelMasks") != expected_mask:
+            if role == "source":
+                expected_masks = {"AUDIO_CHANNEL_OUT_STEREO"}
+            elif name == "voice tx":
+                expected_masks = {"AUDIO_CHANNEL_IN_MONO"}
+            else:
+                expected_masks = {"AUDIO_CHANNEL_IN_MONO", "AUDIO_CHANNEL_IN_STEREO"}
+            actual_masks = set(prof.attrib.get("channelMasks", "").split())
+            if actual_masks != expected_masks:
                 errors.append(
-                    f"audio_policy: mixPort {name!r} channel mask {prof.attrib.get('channelMasks')!r} "
-                    f"!= {expected_mask!r}"
+                    f"audio_policy: mixPort {name!r} channel masks {sorted(actual_masks)!r} "
+                    f"!= {sorted(expected_masks)!r}"
                 )
 
     device_ports = {}

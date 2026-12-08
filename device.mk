@@ -249,7 +249,7 @@ PRODUCT_PACKAGES += \
 
 ENABLE_VENDOR_RIL_SERVICE := true
 
-PRODUCT_PACKAGES += rild-mindone vsim-adaptor
+PRODUCT_PACKAGES += rild-mindone vsim-adaptor mindone_ipsec_cacerts_symlink
 
 PRODUCT_PACKAGES += \
     chipinfo \

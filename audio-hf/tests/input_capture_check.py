@@ -1,0 +1,75 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+
+def extract(source, signature):
+    if source.count(signature) != 1:
+        raise ValueError(f"Expected one definition of {signature}")
+    start = source.index(signature)
+    return source[start:source.index("\n}", start) + 2]
+
+
+def main():
+    tests_dir = Path(__file__).resolve().parent
+    audio_hf_dir = tests_dir.parent
+    audio_hw = (audio_hf_dir / "audio_hw.c").read_text(encoding="utf-8")
+    harness = (tests_dir / "input_capture.c").read_text(encoding="utf-8")
+    out_enum = re.search(r"enum output_device \{.*?\n\};", audio_hw, re.S).group()
+    out_count = re.search(r"^#define OUT_DEVICE_COUNT .+$", audio_hw, re.M).group()
+    in_enum = re.search(r"enum input_device \{.*?\n\};", audio_hw, re.S).group()
+    in_count = re.search(r"^#define IN_DEVICE_COUNT .+$", audio_hw, re.M).group()
+    structs = "\n\n".join(
+        re.search(r"struct " + name + r" \{.*?\n\};", audio_hw, re.S).group()
+        for name in ("mindone_audio_device", "mindone_stream_in")
+    )
+    fns = [
+        extract(audio_hw, "static enum input_device input_device_from_mask("),
+        extract(audio_hw, "static int input_pcm_device("),
+        extract(audio_hw, "static const char *input_path_name("),
+        extract(audio_hw, "static const char *input_path_off_name("),
+        extract(audio_hw, "static void apply_input_route("),
+        extract(audio_hw, "static void teardown_input_route("),
+        extract(audio_hw, "static uint32_t in_get_sample_rate("),
+        extract(audio_hw, "static size_t in_get_buffer_size("),
+        extract(audio_hw, "static int do_in_standby("),
+        extract(audio_hw, "static int in_standby("),
+        extract(audio_hw, "static int start_input_stream("),
+        extract(audio_hw, "static void apply_dmic_anti_pop("),
+        extract(audio_hw, "static ssize_t in_read("),
+        extract(audio_hw, "static int open_input_stream("),
+        extract(audio_hw, "static void close_input_stream("),
+        extract(audio_hw, "int mindone_audio_input_get_config("),
+    ]
+    code = (
+        harness
+        .replace("PRODUCTION_ENUMS", "\n".join([out_enum, out_count, in_enum, in_count]))
+        .replace("PRODUCTION_STRUCTS", structs)
+        .replace("PRODUCTION_FUNCTIONS", "\n\n".join(fns))
+    )
+    cc = os.environ.get("CC", "clang")
+    with tempfile.TemporaryDirectory(prefix="mindone-audio-input-capture-") as tmp:
+        src = Path(tmp) / "input_capture.c"
+        bin_path = Path(tmp) / "input_capture"
+        src.write_text(code, encoding="utf-8")
+        subprocess.run([
+            cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            "-pthread", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            str(src), "-o", str(bin_path),
+        ], check=True, timeout=60)
+        env = dict(
+            os.environ,
+            ASAN_OPTIONS="detect_leaks=0:abort_on_error=1",
+            UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1",
+        )
+        subprocess.run([str(bin_path)], check=True, env=env, timeout=20)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 The LineageOS Project
 # SPDX-License-Identifier: Apache-2.0
 
+allow ipsec vendor_configs_file:lnk_file { read getattr };
+
 allow ipsec self:netlink_xfrm_socket nlmsg;
 allowxperm ipsec self:netlink_xfrm_socket nlmsg {
   XFRM_MSG_NEWSA XFRM_MSG_UPDSA XFRM_MSG_GETSA XFRM_MSG_DELSA XFRM_MSG_FLUSHSA
