@@ -46,16 +46,19 @@ BOARD_INCLUDE_DTB_IN_BOOTIMG := true
 BOARD_USES_GENERIC_KERNEL_IMAGE := true
 
 BOARD_KERNEL_CMDLINE := bootopt=64S3,32N2,64N2
-BOARD_KERNEL_CMDLINE += printk.devkmsg=on
+BOARD_KERNEL_CMDLINE += printk.devkmsg=ratelimit
 BOARD_KERNEL_CMDLINE += ramoops.mem_address=0x9f670000 ramoops.mem_size=0xe0000 ramoops.console_size=0x90000 ramoops.record_size=0x2000 ramoops.pmsg_size=0x40000 ramoops.ftrace_size=0x2000
 BOARD_KERNEL_CMDLINE += loglevel=5
 BOARD_KERNEL_CMDLINE += cpuidle.governor=teo
 BOARD_KERNEL_CMDLINE += workqueue.power_efficient=1
-BOARD_KERNEL_CMDLINE += log_buf_len=2M
+BOARD_KERNEL_CMDLINE += log_buf_len=8M
 BOARD_KERNEL_CMDLINE += rcutree.enable_rcu_lazy=1
 BOARD_KERNEL_CMDLINE += rcu_nocbs=0-7
-BOARD_KERNEL_CMDLINE += softlockup_panic=1 nmi_watchdog=panic sysctl.kernel.hung_task_timeout_secs=45
+BOARD_KERNEL_CMDLINE += sysctl.kernel.hung_task_timeout_secs=45
+ifeq ($(MINDONE_PANIC_DIAG),true)
+BOARD_KERNEL_CMDLINE += softlockup_panic=1 nmi_watchdog=panic
 BOARD_KERNEL_CMDLINE += panic_sys_info=all_bt,blocked_tasks
+endif
 BOARD_KERNEL_CMDLINE += randomize_kstack_offset=on
 BOARD_KERNEL_CMDLINE += pm.dpm_watchdog_enabled=1 pm.dpm_watchdog_all_cpu_backtrace=1
 

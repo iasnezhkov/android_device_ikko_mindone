@@ -21,3 +21,4 @@ allow vendor_init sysfs_mindone_lru_gen_min_ttl:file w_file_perms;
 allow vendor_init sysfs_transparent_hugepage:file w_file_perms;
 allow vendor_init sysfs_therm:dir search;
 allow vendor_init sysfs_therm:file w_file_perms;
+allow vendor_init sysfs_usb_nonplat:file w_file_perms;

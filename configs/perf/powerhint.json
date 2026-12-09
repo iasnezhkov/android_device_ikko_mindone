@@ -73,7 +73,7 @@
     {
       "Name": "SURFACEFLINGER",
       "Paths": ["<AdpfConfig>:SURFACEFLINGER"],
-      "Values": ["REFRESH_96FPS", "REFRESH_60FPS"],
+      "Values": ["SF_96FPS", "SF_60FPS"],
       "DefaultIndex": 0,
       "Type": "Event"
     }
@@ -142,7 +142,7 @@
     { "PowerHint": "SUSTAINED_PERFORMANCE", "Node": "CPULittleClusterMaxFreq", "Value": "1500000", "Duration": 0 },
     { "PowerHint": "SUSTAINED_PERFORMANCE", "Node": "CPUBigClusterMaxFreq", "Value": "1600000", "Duration": 0 },
     { "PowerHint": "SUSTAINED_PERFORMANCE", "Node": "OTHER", "Value": "REFRESH_60FPS", "Duration": 0 },
-    { "PowerHint": "SUSTAINED_PERFORMANCE", "Node": "SURFACEFLINGER", "Value": "REFRESH_60FPS", "Duration": 0 },
+    { "PowerHint": "SUSTAINED_PERFORMANCE", "Node": "SURFACEFLINGER", "Value": "SF_60FPS", "Duration": 0 },
 
     { "PowerHint": "FIXED_PERFORMANCE", "Node": "CPULittleClusterMinFreq", "Value": "1500000", "Duration": 0 },
     { "PowerHint": "FIXED_PERFORMANCE", "Node": "CPULittleClusterMaxFreq", "Value": "1500000", "Duration": 0 },
@@ -159,7 +159,7 @@
     { "PowerHint": "LOW_POWER", "Node": "CPULittleClusterMaxFreq", "Value": "1200000", "Duration": 0 },
     { "PowerHint": "LOW_POWER", "Node": "CPUBigClusterMaxFreq", "Value": "1300000", "Duration": 0 },
     { "PowerHint": "LOW_POWER", "Node": "OTHER", "Value": "REFRESH_60FPS", "Duration": 0 },
-    { "PowerHint": "LOW_POWER", "Node": "SURFACEFLINGER", "Value": "REFRESH_60FPS", "Duration": 0 },
+    { "PowerHint": "LOW_POWER", "Node": "SURFACEFLINGER", "Value": "SF_60FPS", "Duration": 0 },
 
     { "PowerHint": "DISPLAY_INACTIVE", "Node": "CPULittleClusterMaxFreq", "Value": "1500000", "Duration": 0 },
     { "PowerHint": "DISPLAY_INACTIVE", "Node": "CPUBigClusterMaxFreq", "Value": "1600000", "Duration": 0 },
@@ -217,6 +217,50 @@
       "UclampMin_High": 550,
       "UclampMin_Low": 2,
       "ReportingRateLimitNs": 166666660,
+      "TargetTimeFactor": 1.0,
+      "StaleTimeFactor": 10.0
+    },
+    {
+      "Name": "SF_96FPS",
+      "PID_On": true,
+      "PID_Po": 5.0,
+      "PID_Pu": 3.0,
+      "PID_I": 0.001,
+      "PID_I_Init": 200,
+      "PID_I_High": 512,
+      "PID_I_Low": -30,
+      "PID_Do": 500.0,
+      "PID_Du": 0.0,
+      "SamplingWindow_P": 1,
+      "SamplingWindow_I": 0,
+      "SamplingWindow_D": 1,
+      "UclampMin_On": true,
+      "UclampMin_Init": 400,
+      "UclampMin_High": 700,
+      "UclampMin_Low": 400,
+      "ReportingRateLimitNs": 20833330,
+      "TargetTimeFactor": 1.0,
+      "StaleTimeFactor": 10.0
+    },
+    {
+      "Name": "SF_60FPS",
+      "PID_On": true,
+      "PID_Po": 5.0,
+      "PID_Pu": 3.0,
+      "PID_I": 0.001,
+      "PID_I_Init": 200,
+      "PID_I_High": 400,
+      "PID_I_Low": -30,
+      "PID_Do": 500.0,
+      "PID_Du": 0.0,
+      "SamplingWindow_P": 1,
+      "SamplingWindow_I": 0,
+      "SamplingWindow_D": 1,
+      "UclampMin_On": true,
+      "UclampMin_Init": 400,
+      "UclampMin_High": 550,
+      "UclampMin_Low": 400,
+      "ReportingRateLimitNs": 33333330,
       "TargetTimeFactor": 1.0,
       "StaleTimeFactor": 10.0
     }
