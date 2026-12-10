@@ -54,13 +54,14 @@ public:
             std::function<void(RilToken token, int error, void* response, size_t length)>;
     using AirplaneModeFn = std::function<bool()>;
     using MainSlotFn = std::function<int()>;
-    using ScheduleTimeoutFn = std::function<void(uint64_t generation)>;
+    using ScheduleTimeoutFn = std::function<void(uint64_t generation, int request)>;
 
     enum class State {
         kOn,
         kPoweringOff,
         kOff,
         kPoweringOn,
+        kUnknown,
     };
 
     ModemPowerShim(ForwardRequestFn forward_request, CompleteRequestFn complete_request,
@@ -71,7 +72,7 @@ public:
           is_airplane_mode_on_(std::move(is_airplane_mode_on)),
           main_slot_(std::move(main_slot)),
           schedule_timeout_(std::move(schedule_timeout)),
-          state_(initial_modem_off ? State::kOff : State::kOn) {}
+          state_(initial_modem_off ? State::kOff : State::kUnknown) {}
 
     bool isSyntheticToken(RilToken token) const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -109,8 +110,9 @@ public:
         bool own_dispatch = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            pending_queue_.push_back(
-                    PendingRadioPower{power_on != 0, copyPayload(data, datalen), token, slot_id});
+            pending_queue_.push_back(PendingRadioPower{power_on != 0,
+                                                       copyPayload(data, datalen), token, slot_id,
+                                                       false});
             if (!dispatching_) {
                 dispatching_ = true;
                 own_dispatch = true;
@@ -138,19 +140,21 @@ public:
                 if (gen == active_generation_) {
                     active_generation_ = 0;
                     if (state_ == State::kPoweringOff) {
-                        state_ = (error == kRilErrnoSuccess) ? State::kOff : State::kOn;
+                        state_ = (error == kRilErrnoSuccess) ? State::kOff : State::kUnknown;
                     } else if (state_ == State::kPoweringOn) {
-                        state_ = State::kOn;
+                        state_ = (error == kRilErrnoSuccess) ? State::kOn : State::kUnknown;
                     }
                     if (!dispatching_) {
                         dispatching_ = true;
                         own_dispatch = true;
                         drainQueueLocked(&actions);
                     }
-                } else if (active_generation_ == 0 && gen == next_generation_) {
-                    if (req == kRequestModemPowerOff && error == kRilErrnoSuccess &&
-                        pending_queue_.empty()) {
+                } else if (active_generation_ == 0 && gen == last_synthetic_generation_ &&
+                           error == kRilErrnoSuccess && pending_queue_.empty()) {
+                    if (req == kRequestModemPowerOff) {
                         state_ = State::kOff;
+                    } else if (req == kRequestModemPowerOn) {
+                        state_ = State::kOn;
                     }
                 }
             }
@@ -169,8 +173,10 @@ public:
             if (ext != external_modem_power_tokens_.end()) {
                 const bool was_off_req = ext->second;
                 external_modem_power_tokens_.erase(ext);
-                if (error == kRilErrnoSuccess) {
-                    state_ = was_off_req ? State::kOff : State::kOn;
+                if (state_ != State::kPoweringOff && state_ != State::kPoweringOn) {
+                    state_ = error == kRilErrnoSuccess ? (was_off_req ? State::kOff : State::kOn)
+                                                       : State::kUnknown;
+                    airplane_powered_off_ = false;
                 }
             }
 
@@ -181,17 +187,15 @@ public:
                 if (pending_radio_off_tokens_.empty()) {
                     const bool failed = airplane_off_failed_;
                     airplane_off_failed_ = false;
-                    if (!failed && state_ == State::kOn && pending_queue_.empty() &&
-                        is_airplane_mode_on_()) {
+                    pending_off_generation_ = 0;
+                    if (!failed && (state_ == State::kOn || state_ == State::kUnknown) &&
+                        pending_queue_.empty() && is_airplane_mode_on_()) {
                         startSyntheticLocked(kRequestModemPowerOff, State::kPoweringOff, &actions);
                         if (!dispatching_) {
                             dispatching_ = true;
                             own_dispatch = true;
                         } else {
-                            deferred_actions_.insert(deferred_actions_.end(),
-                                                     std::make_move_iterator(actions.begin()),
-                                                     std::make_move_iterator(actions.end()));
-                            actions.clear();
+                            deferActionsLocked(&actions);
                         }
                     }
                 }
@@ -204,19 +208,61 @@ public:
         }
     }
 
+    void onPredicateChanged() {
+        std::vector<Action> actions;
+        bool own_dispatch = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (active_generation_ != 0 || !pending_queue_.empty() ||
+                !pending_radio_off_tokens_.empty()) {
+                return;
+            }
+            if (is_airplane_mode_on_()) {
+                if (!radio_off_requested_ ||
+                    (state_ != State::kOn && state_ != State::kUnknown)) {
+                    return;
+                }
+                startSyntheticLocked(kRequestModemPowerOff, State::kPoweringOff, &actions);
+            } else {
+                if (state_ != State::kOff || !airplane_powered_off_) {
+                    return;
+                }
+                startSyntheticLocked(kRequestModemPowerOn, State::kPoweringOn, &actions);
+            }
+            if (!dispatching_) {
+                dispatching_ = true;
+                own_dispatch = true;
+            } else {
+                deferActionsLocked(&actions);
+            }
+        }
+        if (own_dispatch) {
+            runDispatchLoop(std::move(actions));
+        }
+    }
+
     void onTransitionTimeout(uint64_t generation) {
         std::vector<Action> actions;
         bool own_dispatch = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (generation == 0 || generation != active_generation_) {
+            if (generation == 0) {
+                return;
+            }
+            if (generation == pending_off_generation_) {
+                pending_off_generation_ = 0;
+                pending_radio_off_tokens_.clear();
+                airplane_off_failed_ = false;
+                return;
+            }
+            if (generation != active_generation_) {
                 return;
             }
             active_generation_ = 0;
             if (state_ == State::kPoweringOff) {
                 state_ = State::kOff;
-            } else {
-                state_ = State::kOn;
+            } else if (state_ == State::kPoweringOn) {
+                state_ = State::kUnknown;
             }
             if (!dispatching_) {
                 dispatching_ = true;
@@ -241,6 +287,7 @@ private:
         std::vector<uint8_t> payload;
         RilToken token;
         int slot_id;
+        bool power_on_handshake_tried;
     };
 
     enum class ActionKind {
@@ -269,6 +316,13 @@ private:
         return request == kRequestModemPowerOn ? &kPowerOnInfo : &kPowerOffInfo;
     }
 
+    void deferActionsLocked(std::vector<Action>* actions) {
+        deferred_actions_.insert(deferred_actions_.end(),
+                                 std::make_move_iterator(actions->begin()),
+                                 std::make_move_iterator(actions->end()));
+        actions->clear();
+    }
+
     void startSyntheticLocked(int request, State next_state, std::vector<Action>* actions) {
         auto tok = std::make_unique<SyntheticRilToken>();
         memset(tok.get(), 0, sizeof(SyntheticRilToken));
@@ -278,10 +332,13 @@ private:
         RilToken raw = tok.get();
         synthetic_tokens_.emplace(raw, SyntheticEntry{std::move(tok), gen, request});
         active_generation_ = gen;
+        last_synthetic_generation_ = gen;
         state_ = next_state;
+        airplane_powered_off_ = (request == kRequestModemPowerOff);
 
         Action arm;
         arm.kind = ActionKind::kArmTimeout;
+        arm.request = request;
         arm.generation = gen;
         actions->push_back(std::move(arm));
 
@@ -304,6 +361,7 @@ private:
             PendingRadioPower item = std::move(pending_queue_.front());
             pending_queue_.pop_front();
             if (!item.power_on) {
+                radio_off_requested_ = true;
                 if (state_ == State::kOff) {
                     Action done;
                     done.kind = ActionKind::kCompleteSuccess;
@@ -311,9 +369,15 @@ private:
                     actions->push_back(std::move(done));
                     continue;
                 }
-                if (is_airplane_mode_on_()) {
-                    pending_radio_off_tokens_.insert(item.token);
+                if (pending_radio_off_tokens_.empty()) {
+                    pending_off_generation_ = ++next_generation_;
+                    Action arm;
+                    arm.kind = ActionKind::kArmTimeout;
+                    arm.request = kRequestRadioPower;
+                    arm.generation = pending_off_generation_;
+                    actions->push_back(std::move(arm));
                 }
+                pending_radio_off_tokens_.insert(item.token);
                 Action act;
                 act.kind = ActionKind::kForward;
                 act.request = kRequestRadioPower;
@@ -325,8 +389,10 @@ private:
             }
 
             pending_radio_off_tokens_.clear();
+            pending_off_generation_ = 0;
             airplane_off_failed_ = false;
-            if (state_ == State::kOn) {
+            radio_off_requested_ = false;
+            if (state_ == State::kOn || item.power_on_handshake_tried) {
                 Action act;
                 act.kind = ActionKind::kForward;
                 act.request = kRequestRadioPower;
@@ -337,6 +403,7 @@ private:
                 continue;
             }
 
+            item.power_on_handshake_tried = true;
             pending_queue_.push_front(std::move(item));
             startSyntheticLocked(kRequestModemPowerOn, State::kPoweringOn, actions);
         }
@@ -352,7 +419,7 @@ private:
                     complete_request_(act.token, kRilErrnoSuccess, nullptr, 0);
                 } else if (act.kind == ActionKind::kArmTimeout) {
                     if (schedule_timeout_) {
-                        schedule_timeout_(act.generation);
+                        schedule_timeout_(act.generation, act.request);
                     }
                 }
             }
@@ -375,8 +442,12 @@ private:
     State state_;
     bool dispatching_ = false;
     bool airplane_off_failed_ = false;
+    bool radio_off_requested_ = false;
+    bool airplane_powered_off_ = false;
     uint64_t next_generation_ = 0;
     uint64_t active_generation_ = 0;
+    uint64_t last_synthetic_generation_ = 0;
+    uint64_t pending_off_generation_ = 0;
     std::deque<PendingRadioPower> pending_queue_;
     std::vector<Action> deferred_actions_;
     std::unordered_set<RilToken> pending_radio_off_tokens_;

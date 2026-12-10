@@ -19,8 +19,10 @@
 
 #include <cutils/properties.h>
 #include <log/log.h>
+#include <sys/system_properties.h>
 
 #include <atomic>
+#include <thread>
 #include <vector>
 
 #include "MainProtocolFix.h"
@@ -75,7 +77,10 @@ static_assert(offsetof(RIL_RadioFunctions, onStateRequest) == 16);
 
 namespace {
 
-constexpr time_t kTransitionTimeoutSec = 15;
+constexpr time_t kPowerOffTimeoutSec = 15;
+constexpr time_t kPowerOnTimeoutSec = 3;
+constexpr time_t kRadioOffTimeoutSec = 15;
+constexpr long kPredicateWatchBackoffUs = 200000;
 
 RIL_Env g_orig_env = {};
 std::atomic<RIL_RequestFunc> g_orig_on_request{nullptr};
@@ -192,10 +197,44 @@ void OnTransitionTimeoutCallback(void* param) {
     }
 }
 
-void ScheduleTransitionTimeout(uint64_t generation) {
-    static const struct timeval kTimeout = {kTransitionTimeoutSec, 0};
+void ScheduleTransitionTimeout(uint64_t generation, int request) {
+    static const struct timeval kPowerOffTimeout = {kPowerOffTimeoutSec, 0};
+    static const struct timeval kPowerOnTimeout = {kPowerOnTimeoutSec, 0};
+    static const struct timeval kRadioOffTimeout = {kRadioOffTimeoutSec, 0};
+    const struct timeval* timeout = &kPowerOffTimeout;
+    if (request == mindone::kRequestModemPowerOn) {
+        timeout = &kPowerOnTimeout;
+    } else if (request == mindone::kRequestRadioPower) {
+        timeout = &kRadioOffTimeout;
+    }
     auto* param = new uint64_t(generation);
-    g_orig_env.RequestTimedCallback(&OnTransitionTimeoutCallback, param, &kTimeout);
+    g_orig_env.RequestTimedCallback(&OnTransitionTimeoutCallback, param, timeout);
+}
+
+void WatchModemPowerPredicate() {
+    uint32_t serial = __system_property_area_serial();
+    bool last = ShouldPowerOffModemForAirplaneMode();
+    for (;;) {
+        uint32_t next = serial;
+        if (!__system_property_wait(nullptr, serial, &next, nullptr)) {
+            usleep(kPredicateWatchBackoffUs);
+            continue;
+        }
+        serial = next;
+        const bool now = ShouldPowerOffModemForAirplaneMode();
+        if (now == last) {
+            continue;
+        }
+        last = now;
+        auto* shim = g_modem_power_shim.load(std::memory_order_acquire);
+        if (shim == nullptr) {
+            continue;
+        }
+        ALOGI("Modem power predicate changed: airplane %d wfc %d -> power off %d",
+              static_cast<int>(IsAirplaneModeOn()), static_cast<int>(IsWfcEnabled()),
+              static_cast<int>(now));
+        shim->onPredicateChanged();
+    }
 }
 
 void ShimOnRequest(int request, void* data, size_t datalen, RIL_Token token, int slot_id) {
@@ -372,6 +411,8 @@ int main(int argc, char** argv) {
         wrapped_functions.onStateRequest = &ShimOnStateRequest;
     }
     register_radio(&wrapped_functions);
+
+    std::thread(&WatchModemPowerPredicate).detach();
 
     if (initialize_sap != nullptr) {
         auto register_socket =

@@ -429,7 +429,7 @@ void test_shipped_config() {
     for (size_t i = 0; i < 9; ++i) {
         CHECK(config.ccm.matrix[i] == (i % 4 == 0 ? 1.0 : 0.0));
     }
-    CHECK(config.ccm.saturation > 1.0 && config.ccm.saturation <= 1.25);
+    CHECK(config.ccm.saturation >= 1.07 && config.ccm.saturation <= 1.09);
     CHECK(config.ccm.has_iso_desat);
     CHECK(config.ggm.mask == 0x20 && !camcolor::ggm_is_identity(config.ggm));
     CHECK(config.ggm.contrast == 0.0 && config.ggm.curve_points == 12);
@@ -442,7 +442,7 @@ void test_shipped_config() {
         const double dx = config.ggm.curve_x[i] - config.ggm.curve_x[i - 1];
         const double dy = config.ggm.curve_y[i] - config.ggm.curve_y[i - 1];
         slopes[i - 1] = dy / dx;
-        CHECK(slopes[i - 1] >= 0.75 && slopes[i - 1] <= 1.25);
+        CHECK(slopes[i - 1] >= 0.75 && slopes[i - 1] <= 1.10);
         if (i >= 2) {
             CHECK(fabs(slopes[i - 1] - slopes[i - 2]) <= 0.21);
         }
@@ -450,6 +450,7 @@ void test_shipped_config() {
             CHECK(slopes[i - 1] < slopes[i - 2]);
         }
     }
+    CHECK(slopes[config.ggm.curve_points - 2] < 1.0);
     for (size_t i = 0; i < config.ccm.cct_count; ++i) {
         for (int row = 0; row < 3; ++row) {
             const double* m = config.ccm.cct_matrix[i];
@@ -457,6 +458,20 @@ void test_shipped_config() {
             CHECK(fabs(sum - 1.0) < 1e-6);
         }
     }
+    double stretch[camcolor::kCctMax] = {};
+    for (size_t i = 0; i < config.ccm.cct_count; ++i) {
+        const double* m = config.ccm.cct_matrix[i];
+        for (size_t k = 0; k < 9; ++k) {
+            if (k % 4 != 0) {
+                stretch[i] += fabs(m[k]);
+            }
+        }
+    }
+    const size_t daylight = config.ccm.cct_count - 1;
+    CHECK(config.ccm.cct_kelvin[daylight] == 6500.0);
+    CHECK(config.ccm.cct_matrix[daylight][8] <= config.ccm.cct_matrix[daylight - 1][8]);
+    CHECK(config.ccm.cct_matrix[daylight][2] >= 0.0);
+    CHECK(stretch[daylight] <= stretch[daylight - 1]);
 
     uint32_t lut[camcolor::kGgmWords];
     for (size_t i = 0; i < camcolor::kGgmWords; ++i) {
@@ -507,6 +522,40 @@ void test_caminfo_awb_lock_fix() {
     CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst0, 2, 0));
     CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst1, 0, 1));
     CHECK(camcolor::caminfo_should_clear_awb_lock(&tracker, &inst1, 2, 1));
+}
+
+void test_caminfo_tracker_evicts_oldest_instance() {
+    camcolor::CamInfoTracker tracker = {};
+    int inst[camcolor::kMaxCamInfoInstances + 1];
+    for (size_t i = 0; i < camcolor::kMaxCamInfoInstances; ++i) {
+        CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst[i], 0, 1));
+    }
+    const size_t last = camcolor::kMaxCamInfoInstances;
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst[last], 0, 1));
+    CHECK(camcolor::caminfo_should_clear_awb_lock(&tracker, &inst[last], 1, 1));
+    for (size_t i = 1; i < camcolor::kMaxCamInfoInstances; ++i) {
+        CHECK(camcolor::caminfo_should_clear_awb_lock(&tracker, &inst[i], 1, 1));
+    }
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst[0], 1, 1));
+}
+
+void test_caminfo_pp_sequence_resets_on_return_to_fast() {
+    camcolor::CamInfoTracker tracker = {};
+    int inst = 0;
+    const int32_t kTransformMatrix = 0;
+    const int32_t kFast = 1;
+    const int32_t kHighQuality = 2;
+    const int32_t kLocked = 1;
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst, kFast, kLocked));
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst, kFast, kLocked));
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst, kFast, kLocked));
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst, kTransformMatrix, kLocked));
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst, kTransformMatrix, kLocked));
+    CHECK(camcolor::caminfo_should_clear_awb_lock(&tracker, &inst, kFast, kLocked));
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst, kFast, kLocked));
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst, kTransformMatrix, kLocked));
+    CHECK(camcolor::caminfo_should_clear_awb_lock(&tracker, &inst, kHighQuality, kLocked));
+    CHECK(!camcolor::caminfo_should_clear_awb_lock(&tracker, &inst, kHighQuality, kLocked));
 }
 
 void test_nvram_patch_isp() {
@@ -1549,6 +1598,8 @@ int main() {
     test_cct_and_iso_desat();
     test_shipped_config();
     test_caminfo_awb_lock_fix();
+    test_caminfo_tracker_evicts_oldest_instance();
+    test_caminfo_pp_sequence_resets_on_return_to_fast();
     test_nvram_patch_isp();
     test_nvram_patch_3a();
     test_nvram_patch_ae_pline();

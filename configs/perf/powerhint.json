@@ -33,14 +33,14 @@
     {
       "Name": "TAUClampBoost",
       "Paths": ["/dev/cpuctl/top-app/cpu.uclamp.min"],
-      "Values": ["50", "38", "0"],
+      "Values": ["50", "25", "0"],
       "DefaultIndex": 2,
       "ResetOnInit": true
     },
     {
       "Name": "FGUClampBoost",
       "Paths": ["/dev/cpuctl/foreground/cpu.uclamp.min"],
-      "Values": ["45", "38", "0"],
+      "Values": ["45", "20", "0"],
       "DefaultIndex": 2,
       "ResetOnInit": true
     },
@@ -108,8 +108,8 @@
     {"PowerHint": "MTK_LAUNCH", "Node": "GPUMinFreqIndex", "Value": "0", "Duration": 0},
     {"PowerHint": "MTK_TOUCH", "Node": "CPULittleClusterMinFreq", "Value": "1200000", "Duration": 0},
     {"PowerHint": "MTK_TOUCH", "Node": "CPUBigClusterMinFreq", "Value": "1300000", "Duration": 0},
-    {"PowerHint": "MTK_TOUCH", "Node": "TAUClampBoost", "Value": "50", "Duration": 0},
-    {"PowerHint": "MTK_TOUCH", "Node": "FGUClampBoost", "Value": "38", "Duration": 0},
+    {"PowerHint": "MTK_TOUCH", "Node": "TAUClampBoost", "Value": "25", "Duration": 0},
+    {"PowerHint": "MTK_TOUCH", "Node": "FGUClampBoost", "Value": "20", "Duration": 0},
     {"PowerHint": "MTK_TOUCH", "Node": "GPUMinFreqIndex", "Value": "17", "Duration": 0},
     {"PowerHint": "MTK_CAMERA_LAUNCH", "Node": "CPULittleClusterMinFreq", "Value": "1700000", "Duration": 0},
     {"PowerHint": "MTK_CAMERA_LAUNCH", "Node": "CPUBigClusterMinFreq", "Value": "1900000", "Duration": 0},
@@ -123,14 +123,14 @@
     {"PowerHint": "MTK_CAMERA_HIGH", "Node": "CPUBigClusterMinFreq", "Value": "1300000", "Duration": 0},
     { "PowerHint": "INTERACTION", "Node": "CPULittleClusterMinFreq", "Value": "1200000", "Duration": 600 },
     { "PowerHint": "INTERACTION", "Node": "CPUBigClusterMinFreq", "Value": "1300000", "Duration": 600 },
-    { "PowerHint": "INTERACTION", "Node": "TAUClampBoost", "Value": "50", "Duration": 600 },
-    { "PowerHint": "INTERACTION", "Node": "FGUClampBoost", "Value": "38", "Duration": 600 },
+    { "PowerHint": "INTERACTION", "Node": "TAUClampBoost", "Value": "25", "Duration": 600 },
+    { "PowerHint": "INTERACTION", "Node": "FGUClampBoost", "Value": "20", "Duration": 600 },
     { "PowerHint": "INTERACTION", "Node": "GPUMinFreqIndex", "Value": "17", "Duration": 600 },
 
     { "PowerHint": "DISPLAY_UPDATE_IMMINENT", "Node": "CPULittleClusterMinFreq", "Value": "1200000", "Duration": 400 },
     { "PowerHint": "DISPLAY_UPDATE_IMMINENT", "Node": "CPUBigClusterMinFreq", "Value": "1300000", "Duration": 400 },
-    { "PowerHint": "DISPLAY_UPDATE_IMMINENT", "Node": "TAUClampBoost", "Value": "50", "Duration": 400 },
-    { "PowerHint": "DISPLAY_UPDATE_IMMINENT", "Node": "FGUClampBoost", "Value": "38", "Duration": 400 },
+    { "PowerHint": "DISPLAY_UPDATE_IMMINENT", "Node": "TAUClampBoost", "Value": "25", "Duration": 400 },
+    { "PowerHint": "DISPLAY_UPDATE_IMMINENT", "Node": "FGUClampBoost", "Value": "20", "Duration": 400 },
     { "PowerHint": "DISPLAY_UPDATE_IMMINENT", "Node": "GPUMinFreqIndex", "Value": "17", "Duration": 400 },
 
     { "PowerHint": "LAUNCH", "Node": "CPULittleClusterMinFreq", "Value": "1700000", "Duration": 1000 },
@@ -151,8 +151,8 @@
 
     { "PowerHint": "EXPENSIVE_RENDERING", "Node": "CPULittleClusterMinFreq", "Value": "1200000", "Duration": 0 },
     { "PowerHint": "EXPENSIVE_RENDERING", "Node": "CPUBigClusterMinFreq", "Value": "1300000", "Duration": 0 },
-    { "PowerHint": "EXPENSIVE_RENDERING", "Node": "TAUClampBoost", "Value": "38", "Duration": 0 },
-    { "PowerHint": "EXPENSIVE_RENDERING", "Node": "FGUClampBoost", "Value": "38", "Duration": 0 },
+    { "PowerHint": "EXPENSIVE_RENDERING", "Node": "TAUClampBoost", "Value": "25", "Duration": 0 },
+    { "PowerHint": "EXPENSIVE_RENDERING", "Node": "FGUClampBoost", "Value": "20", "Duration": 0 },
     { "PowerHint": "EXPENSIVE_RENDERING", "Node": "GPUMinFreqIndex", "Value": "10", "Duration": 0 },
     { "PowerHint": "EXPENSIVE_RENDERING", "Node": "PowerHALRenderingState", "Value": "EXPENSIVE_RENDERING", "Duration": 0 },
 

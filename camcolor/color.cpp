@@ -1211,19 +1211,20 @@ void color_apply(const ColorParams& params, uint32_t* regs) {
 
 bool caminfo_should_clear_awb_lock(CamInfoTracker* tracker, const void* self, int32_t ccm_mode,
                                    int32_t awb_lock) {
+    const size_t used =
+            tracker->count < kMaxCamInfoInstances ? tracker->count : kMaxCamInfoInstances;
     size_t slot = kMaxCamInfoInstances;
-    for (size_t i = 0; i < tracker->count; ++i) {
+    for (size_t i = 0; i < used; ++i) {
         if (tracker->slots[i].self == self) {
             slot = i;
             break;
         }
     }
     if (slot == kMaxCamInfoInstances) {
-        if (tracker->count < kMaxCamInfoInstances) {
-            slot = tracker->count++;
-            tracker->slots[slot].self = self;
-            tracker->slots[slot].last_ccm_mode = ccm_mode;
-        }
+        slot = tracker->count % kMaxCamInfoInstances;
+        ++tracker->count;
+        tracker->slots[slot].self = self;
+        tracker->slots[slot].last_ccm_mode = ccm_mode;
         return false;
     }
     const bool exited_transform = tracker->slots[slot].last_ccm_mode == 0 && ccm_mode != 0;

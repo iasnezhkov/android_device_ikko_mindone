@@ -69,6 +69,30 @@ std::vector<T> peek(const std::vector<uint8_t>& bytes, uint32_t tag) {
     return values<T>(metadata, tag);
 }
 
+class MetadataView {
+public:
+    explicit MetadataView(const std::vector<uint8_t>& bytes) {
+        if (bytes.empty()) return;
+        copy_ = aligned(bytes);
+        const auto* candidate = reinterpret_cast<const camera_metadata_t*>(copy_.data());
+        size_t size = bytes.size();
+        if (validate_camera_metadata_structure(candidate, &size) != 0) return;
+        metadata_ = candidate;
+    }
+
+    bool valid() const { return metadata_ != nullptr; }
+
+    template <class T>
+    std::vector<T> read(uint32_t tag) const {
+        if (metadata_ == nullptr) return {};
+        return values<T>(metadata_, tag);
+    }
+
+private:
+    std::vector<uint64_t> copy_;
+    const camera_metadata_t* metadata_ = nullptr;
+};
+
 template <class Edit>
 bool editMetadata(std::vector<uint8_t>* bytes, size_t extraEntries, size_t extraData, Edit edit) {
     Metadata metadata(nullptr, free_camera_metadata);

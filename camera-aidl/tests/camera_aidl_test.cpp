@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "CameraPolicy.h"
+#include "ColorCorrectionPolicy.h"
 #include "FlushWatchdog.h"
 #include "SensorOwner.h"
 #include "ZslPolicy.h"
@@ -19,6 +20,8 @@
 #include <thread>
 #include <vector>
 
+using mindone::camera::ColorCorrectionAction;
+using mindone::camera::ColorCorrectionTracker;
 using mindone::camera::HandoverSteps;
 using mindone::camera::SensorOwner;
 using mindone::camera::kDefaultStillJpegQuality;
@@ -27,6 +30,11 @@ using mindone::camera::kDngColorMatrix1;
 using mindone::camera::kDngColorMatrix2;
 using mindone::camera::kDngForwardMatrix1;
 using mindone::camera::kDngForwardMatrix2;
+using mindone::camera::colorCorrectionRequestAction;
+using mindone::camera::kColorCorrectionModeCct;
+using mindone::camera::kColorCorrectionModeFast;
+using mindone::camera::kColorCorrectionModeHighQuality;
+using mindone::camera::kColorCorrectionModeTransformMatrix;
 using mindone::camera::kDngMatrixDenom;
 using mindone::camera::retryHandover;
 using mindone::camera::validOutputStreamBuffer;
@@ -264,6 +272,98 @@ int main() {
             assert(lastOp == "flush");
             assert(lastElapsed >= 25);
         }
+    }
+
+    {
+        ColorCorrectionTracker tracker;
+        ColorCorrectionAction act =
+                colorCorrectionRequestAction(&tracker, false, 0, true, true);
+        assert(!act.any() && !act.dropTransform && !act.dropGains);
+        assert(!tracker.modeKnown && !tracker.sawTransformMatrix);
+
+        act = colorCorrectionRequestAction(&tracker, true, kColorCorrectionModeFast, false, false);
+        assert(!act.any());
+        assert(tracker.modeKnown && !tracker.sawTransformMatrix);
+
+        act = colorCorrectionRequestAction(&tracker, true, kColorCorrectionModeFast, true, true);
+        assert(!act.any());
+
+        act = colorCorrectionRequestAction(&tracker, true, kColorCorrectionModeTransformMatrix,
+                                           true, true);
+        assert(!act.any());
+        assert(tracker.sawTransformMatrix);
+
+        act = colorCorrectionRequestAction(&tracker, true, kColorCorrectionModeTransformMatrix,
+                                           true, true);
+        assert(!act.any());
+
+        act = colorCorrectionRequestAction(&tracker, true, kColorCorrectionModeFast, true, true);
+        assert(act.dropTransform && act.dropGains);
+
+        act = colorCorrectionRequestAction(&tracker, false, 0, true, true);
+        assert(act.dropTransform && act.dropGains);
+        assert(tracker.mode == kColorCorrectionModeFast);
+
+        act = colorCorrectionRequestAction(&tracker, false, 0, false, false);
+        assert(!act.any());
+
+        act = colorCorrectionRequestAction(&tracker, true, kColorCorrectionModeHighQuality, true,
+                                           true);
+        assert(act.dropTransform && act.dropGains);
+
+        act = colorCorrectionRequestAction(&tracker, true, kColorCorrectionModeCct, true, true);
+        assert(act.dropTransform && act.dropGains);
+
+        act = colorCorrectionRequestAction(&tracker, true, kColorCorrectionModeTransformMatrix,
+                                           true, true);
+        assert(!act.any());
+    }
+
+    {
+        ColorCorrectionTracker manual;
+        ColorCorrectionAction act = colorCorrectionRequestAction(
+                &manual, true, kColorCorrectionModeTransformMatrix, true, true);
+        assert(!act.any() && manual.sawTransformMatrix);
+        act = colorCorrectionRequestAction(&manual, true, kColorCorrectionModeFast, true, true);
+        assert(act.dropTransform && act.dropGains);
+
+        ColorCorrectionTracker reopened;
+        act = colorCorrectionRequestAction(&reopened, true, kColorCorrectionModeFast, true, true);
+        assert(!act.any());
+        assert(!reopened.sawTransformMatrix);
+
+        act = colorCorrectionRequestAction(&reopened, false, 0, true, true);
+        assert(!act.any());
+        act = colorCorrectionRequestAction(&reopened, true, kColorCorrectionModeHighQuality, true,
+                                           true);
+        assert(!act.any());
+        act = colorCorrectionRequestAction(&reopened, true, kColorCorrectionModeCct, true, true);
+        assert(!act.any());
+    }
+
+    {
+        ColorCorrectionTracker session;
+        ColorCorrectionAction act = colorCorrectionRequestAction(
+                &session, true, kColorCorrectionModeTransformMatrix, true, true);
+        assert(!act.any() && session.sawTransformMatrix);
+        act = colorCorrectionRequestAction(&session, true, kColorCorrectionModeFast, true, true);
+        assert(act.dropTransform && act.dropGains);
+
+        session = {};
+        assert(!session.modeKnown && !session.sawTransformMatrix);
+        assert(session.mode == kColorCorrectionModeTransformMatrix);
+        act = colorCorrectionRequestAction(&session, true, kColorCorrectionModeFast, true, true);
+        assert(!act.any());
+        act = colorCorrectionRequestAction(&session, false, 0, true, true);
+        assert(!act.any());
+
+        act = colorCorrectionRequestAction(&session, true, kColorCorrectionModeTransformMatrix,
+                                           true, true);
+        assert(!act.any() && session.sawTransformMatrix);
+        act = colorCorrectionRequestAction(&session, true, kColorCorrectionModeFast, true, false);
+        assert(act.dropTransform && !act.dropGains);
+        act = colorCorrectionRequestAction(&session, true, kColorCorrectionModeFast, false, true);
+        assert(!act.dropTransform && act.dropGains);
     }
 
     return 0;

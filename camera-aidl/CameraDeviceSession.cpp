@@ -8,6 +8,7 @@
 #include "CameraDeviceSession.h"
 #include "CameraDeviceCallback.h"
 #include "CameraPolicy.h"
+#include "ColorCorrectionPolicy.h"
 #include "FlushWatchdog.h"
 #include "HighFps.h"
 #include "MetadataEdit.h"
@@ -44,6 +45,41 @@ static void stripLegacyUnsupportedRequestTags(std::vector<uint8_t>* bytes) {
     editMetadata(bytes, 0, 0, [&](camera_metadata_t* edit) {
         return store(edit, kControlAutoframing, nullptr, 0);
     });
+}
+static bool sanitizeColorCorrectionRequest(std::vector<uint8_t>* bytes,
+                                           ColorCorrectionTracker* tracker) {
+    if (bytes->empty()) return false;
+    const MetadataView view(*bytes);
+    if (!view.valid()) return false;
+    const auto mode = view.read<uint8_t>(ANDROID_COLOR_CORRECTION_MODE);
+    const bool hasTransform =
+            !view.read<camera_metadata_rational_t>(ANDROID_COLOR_CORRECTION_TRANSFORM).empty();
+    const bool hasGains = !view.read<float>(ANDROID_COLOR_CORRECTION_GAINS).empty();
+    const ColorCorrectionAction action = colorCorrectionRequestAction(
+            tracker, !mode.empty(), mode.empty() ? kColorCorrectionModeTransformMatrix : mode[0],
+            hasTransform, hasGains);
+    if (!action.any()) return false;
+    const bool edited = editMetadata(bytes, 0, 0, [&](camera_metadata_t* edit) {
+        bool ok = true;
+        if (action.dropTransform) {
+            ok = store(edit, ANDROID_COLOR_CORRECTION_TRANSFORM, nullptr, 0) && ok;
+        }
+        if (action.dropGains) {
+            ok = store(edit, ANDROID_COLOR_CORRECTION_GAINS, nullptr, 0) && ok;
+        }
+        return ok;
+    });
+    if (edited) {
+        ALOGI("Dropped stale manual color correction tags (transform %d gains %d) in mode %u",
+              static_cast<int>(action.dropTransform), static_cast<int>(action.dropGains),
+              static_cast<unsigned>(tracker->mode));
+    } else {
+        ALOGW("Keeping stale manual color correction tags (transform %d gains %d) in mode %u: "
+              "metadata edit failed",
+              static_cast<int>(action.dropTransform), static_cast<int>(action.dropGains),
+              static_cast<unsigned>(tracker->mode));
+    }
+    return edited;
 }
 static bool zslSwitchEnabled() {
     return ::android::base::GetBoolProperty("persist.vendor.camera.zsl", true);
@@ -194,6 +230,7 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
                                                   ad::StreamConfigurationMode::NORMAL_MODE,
                                           zslStreams, wantHighFps);
         mZslSession = false;
+        mColorCorrection = {};
         mQueues->lastAeState.store(0, std::memory_order_relaxed);
         ad::StreamConfiguration adjusted;
         const ad::StreamConfiguration* target = &source;
@@ -496,6 +533,7 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
             const uint8_t lastAeState = mQueues->lastAeState.load(std::memory_order_relaxed);
             for (size_t i = 0; i < full.size(); ++i) {
                 stripLegacyUnsupportedRequestTags(&settings[i]);
+                sanitizeColorCorrectionRequest(&settings[i], &mColorCorrection);
                 applyZslToStillRequest(&settings[i], mZslSession, lastAeState,
                                        requests[i].inputBuffer.streamId != -1);
                 full[i].v3_4.v3_2.settings = settings[i];
@@ -507,10 +545,12 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
                 if (source.size() == 0) continue;
                 std::vector<uint8_t> bytes(source.begin(), source.end());
                 stripLegacyUnsupportedRequestTags(&bytes);
+                const bool colorModified =
+                        sanitizeColorCorrectionRequest(&bytes, &mColorCorrection);
                 const bool zslModified =
                         applyZslToStillRequest(&bytes, mZslSession, lastAeState,
                                                requests[i].inputBuffer.streamId != -1);
-                if (zslModified || bytes.size() != source.size()) {
+                if (zslModified || colorModified || bytes.size() != source.size()) {
                     full[i].v3_4.v3_2.settings = bytes;
                 }
             }
@@ -568,6 +608,7 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
     bool mHighFpsStreams = false;
     bool mZslSession = false;
     const uint32_t mZslModeTag;
+    ColorCorrectionTracker mColorCorrection;
     std::set<int32_t> mConfiguredStreams;
     std::map<int32_t, std::pair<int32_t, int32_t>> mInputSizes;
     ::android::sp<hd::V3_3::ICameraDeviceSession> m33;
