@@ -173,13 +173,13 @@ jobs:
           test -f "$RUNNER_SCRIPT"
 
       - name: Authenticate to Google Cloud via OIDC
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOYER_SA }}
 
       - name: Set up gcloud CLI
-        uses: google-github-actions/setup-gcloud@v2
+        uses: google-github-actions/setup-gcloud@v3
 
       - name: Pre-flight monthly cap and active VM guard
         id: preflight
@@ -350,13 +350,13 @@ jobs:
           fetch-depth: 0
 
       - name: Authenticate to Google Cloud via OIDC
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOYER_SA }}
 
       - name: Set up gcloud CLI
-        uses: google-github-actions/setup-gcloud@v2
+        uses: google-github-actions/setup-gcloud@v3
 
       - name: Download and verify staged release bundle
         run: |
@@ -387,7 +387,7 @@ jobs:
           PY
 
       - name: Generate SLSA build provenance attestations
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             ${{ runner.temp }}/release-bundle/*.zip

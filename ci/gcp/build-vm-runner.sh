@@ -41,7 +41,7 @@ fi
 KEY_SECRET="$(meta key_secret "mindone-community-keys")"
 VENDOR_TARBALL="$(meta vendor_tarball "blobs/proprietary_vendor_ikko_mindone.tar.zst")"
 TOOLS_TARBALL="$(meta tools_tarball "scripts/mindone-release-tools.tar.zst")"
-UPDATER_URI="$(meta updater_uri "https://mindone.nonbiri.dev/updater/lineageos.json")"
+UPDATER_URI="$(meta updater_uri "https://mindone.nonbiri.dev/updater/{device}/{type}/{incr}")"
 PACKAGE_BASE_URL="$(meta package_base_url "https://github.com/iasnezhkov/android_device_ikko_mindone/releases/download/${RELEASE_TAG}")"
 USE_CCACHE="$(meta use_ccache "1")"
 
