@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 The LineageOS Project
 # SPDX-License-Identifier: Apache-2.0
 
-service mindone_fast_insmod /vendor/bin/mindone-fast-insmod.sh /vendor/etc/init.insmod.${ro.hardware}.cfg
+service mindone_fast_insmod /vendor/bin/mindone-fast-insmod.sh --early
     class main
     user root
     group root system

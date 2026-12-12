@@ -882,6 +882,18 @@ fi
 if [ -f "$BUILD_ROOT/tools/tf-needed-check.py" ]; then
   python3 "$BUILD_ROOT/tools/tf-needed-check.py" "$SIGNED_TF"
 fi
+if [ -f "$BUILD_ROOT/tools/tf-elf-align-check.py" ]; then
+  ELF_ALIGN_PREBUILTS=(--prebuilt-path vendor/lib64/libutils-v32.so)
+  for plist in device/ikko/mindone/proprietary-files.txt device/ikko/mindone/proprietary-files-donor-*.txt; do
+    case "$plist" in
+      *.retire.txt) continue ;;
+    esac
+    if [ -f "$plist" ]; then
+      ELF_ALIGN_PREBUILTS+=(--prebuilts "$plist")
+    fi
+  done
+  python3 "$BUILD_ROOT/tools/tf-elf-align-check.py" "$SIGNED_TF" "${ELF_ALIGN_PREBUILTS[@]}" --quiet
+fi
 if [ -f "$BUILD_ROOT/tools/tf-community-check.py" ]; then
   python3 "$BUILD_ROOT/tools/tf-community-check.py" "$SIGNED_TF" --updater-uri "$UPDATER_URI"
 fi

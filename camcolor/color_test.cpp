@@ -429,7 +429,7 @@ void test_shipped_config() {
     for (size_t i = 0; i < 9; ++i) {
         CHECK(config.ccm.matrix[i] == (i % 4 == 0 ? 1.0 : 0.0));
     }
-    CHECK(config.ccm.saturation >= 1.07 && config.ccm.saturation <= 1.09);
+    CHECK(config.ccm.saturation >= 1.09 && config.ccm.saturation <= 1.11);
     CHECK(config.ccm.has_iso_desat);
     CHECK(config.ggm.mask == 0x20 && !camcolor::ggm_is_identity(config.ggm));
     CHECK(config.ggm.contrast == 0.0 && config.ggm.curve_points == 12);
@@ -442,15 +442,18 @@ void test_shipped_config() {
         const double dx = config.ggm.curve_x[i] - config.ggm.curve_x[i - 1];
         const double dy = config.ggm.curve_y[i] - config.ggm.curve_y[i - 1];
         slopes[i - 1] = dy / dx;
-        CHECK(slopes[i - 1] >= 0.75 && slopes[i - 1] <= 1.10);
+        CHECK(slopes[i - 1] >= 0.85 && slopes[i - 1] <= 1.10);
         if (i >= 2) {
-            CHECK(fabs(slopes[i - 1] - slopes[i - 2]) <= 0.21);
-        }
-        if (i >= 4) {
-            CHECK(slopes[i - 1] < slopes[i - 2]);
+            CHECK(fabs(slopes[i - 1] - slopes[i - 2]) <= 0.12);
         }
     }
-    CHECK(slopes[config.ggm.curve_points - 2] < 1.0);
+    CHECK(config.ggm.curve_y[2] > config.ggm.curve_x[2]);
+    CHECK(config.ggm.curve_y[3] > config.ggm.curve_x[3]);
+    CHECK(config.ggm.curve_y[4] > config.ggm.curve_x[4]);
+    CHECK(config.ggm.curve_y[7] < config.ggm.curve_x[7]);
+    CHECK(config.ggm.curve_y[8] < config.ggm.curve_x[8]);
+    CHECK(config.ggm.curve_y[9] < config.ggm.curve_x[9]);
+    CHECK(config.ggm.curve_y[10] < config.ggm.curve_x[10]);
     for (size_t i = 0; i < config.ccm.cct_count; ++i) {
         for (int row = 0; row < 3; ++row) {
             const double* m = config.ccm.cct_matrix[i];
@@ -500,12 +503,10 @@ void test_shipped_config() {
         }
         if (in <= 40u) {
             CHECK(lut[i] == before[i]);
-        } else if (in < 1023u) {
-            CHECK(g >= in);
         }
     }
     CHECK((lut[0] & 0x3ffu) == 0u);
-    CHECK(((lut[96] >> 10) & 0x3ffu) == 527u);
+    CHECK(((lut[96] >> 10) & 0x3ffu) == 526u);
     CHECK((lut[camcolor::kGgmWords - 1] & 0x3ffu) == 1023u);
     CHECK(sat_after <= sat_before);
 }

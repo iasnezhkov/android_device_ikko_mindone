@@ -679,6 +679,243 @@ void testLatePowerOnSuccessIsCredited() {
     CHECK(h.sent[2].request == mindone::kRequestRadioPower && h.sent[2].token == &tok_on2);
 }
 
+void checkOemHookAt(const SentRequest& req, const char* expected_at, int expected_slot) {
+    CHECK(req.request == mindone::kRequestOemHookStrings);
+    CHECK(req.slot_id == expected_slot);
+    CHECK(req.command_info_req == mindone::kRequestOemHookStrings);
+    CHECK(req.payload.size() == 2 * sizeof(const char*));
+    const char* argv[2] = {nullptr, nullptr};
+    memcpy(argv, req.payload.data(), sizeof(argv));
+    CHECK(argv[0] != nullptr && strcmp(argv[0], expected_at) == 0);
+    CHECK(argv[1] != nullptr && argv[1][0] == '\0');
+}
+
+void testEimsessScreenOffMuteAndScreenOnRestore() {
+    Harness h;
+    int32_t tok1 = 2101;
+    int32_t filter_on = 0x1f;
+    h.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_on, sizeof(filter_on), &tok1,
+                     0);
+    CHECK(h.sent.size() == 1);
+    CHECK(h.sent[0].request == mindone::kRequestSetUnsolResponseFilter);
+    h.shim.onRequestComplete(&tok1, 0, nullptr, 0);
+    CHECK(h.completed.size() == 1);
+
+    int32_t tok2 = 2102;
+    int32_t filter_off = 0x00;
+    h.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_off, sizeof(filter_off),
+                     &tok2, 0);
+    CHECK(h.sent.size() == 3);
+    CHECK(h.sent[1].request == mindone::kRequestSetUnsolResponseFilter);
+    checkOemHookAt(h.sent[2], "AT+EIMSESS=0", 0);
+    CHECK(h.shim.isSyntheticToken(h.sent[2].token));
+    h.shim.onRequestComplete(&tok2, 0, nullptr, 0);
+    h.shim.onRequestComplete(h.sent[2].token, 0, nullptr, 0);
+    CHECK(h.completed.size() == 2);
+    CHECK(!h.shim.isSyntheticToken(h.sent[2].token));
+
+    int32_t tok3 = 2103;
+    int32_t filter_off_signal_only = 0x01;
+    h.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_off_signal_only,
+                     sizeof(filter_off_signal_only), &tok3, 0);
+    CHECK(h.sent.size() == 4);
+    h.shim.onRequestComplete(&tok3, 0, nullptr, 0);
+
+    int32_t tok4 = 2104;
+    int32_t filter_wake = 0x02;
+    h.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_wake, sizeof(filter_wake),
+                     &tok4, 0);
+    CHECK(h.sent.size() == 6);
+    checkOemHookAt(h.sent[5], "AT+EIMSESS=1", 0);
+    h.shim.onRequestComplete(h.sent[5].token, 0, nullptr, 0);
+    h.shim.onRequestComplete(&tok4, 0, nullptr, 0);
+    CHECK(h.completed.size() == 4);
+    CHECK(h.armed_timeouts.empty());
+}
+
+void testEimsessErrorRollbackAndModemOffReset() {
+    Harness h;
+    int32_t tok1 = 2201;
+    int32_t filter_off = 0;
+    h.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_off, sizeof(filter_off),
+                     &tok1, 0);
+    CHECK(h.sent.size() == 2);
+    checkOemHookAt(h.sent[1], "AT+EIMSESS=0", 0);
+    h.shim.onRequestComplete(h.sent[1].token, 2, nullptr, 0);
+    h.shim.onRequestComplete(&tok1, 0, nullptr, 0);
+
+    int32_t tok2 = 2202;
+    h.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_off, sizeof(filter_off),
+                     &tok2, 0);
+    CHECK(h.sent.size() == 4);
+    checkOemHookAt(h.sent[3], "AT+EIMSESS=0", 0);
+    h.shim.onRequestComplete(h.sent[3].token, 0, nullptr, 0);
+    h.shim.onRequestComplete(&tok2, 0, nullptr, 0);
+
+    h.airplane_mode = true;
+    int off_args[3] = {0, 0, 0};
+    int32_t tok_off = 2203;
+    h.shim.onRequest(mindone::kRequestRadioPower, off_args, sizeof(off_args), &tok_off, 0);
+    h.shim.onRequestComplete(&tok_off, 0, nullptr, 0);
+    CHECK(h.sent.size() == 6);
+    CHECK(h.sent[5].request == mindone::kRequestModemPowerOff);
+
+    int32_t tok3 = 2204;
+    int32_t filter_on = 0x1f;
+    h.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_on, sizeof(filter_on), &tok3,
+                     0);
+    CHECK(h.sent.size() == 7);
+    h.shim.onRequestComplete(&tok3, 0, nullptr, 0);
+
+    h.shim.onRequestComplete(h.sent[5].token, 0, nullptr, 0);
+    CHECK(h.shim.state() == mindone::ModemPowerShim::State::kOff);
+
+    int32_t tok4 = 2205;
+    h.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_off, sizeof(filter_off),
+                     &tok4, 0);
+    CHECK(h.sent.size() == 8);
+    h.shim.onRequestComplete(&tok4, 0, nullptr, 0);
+
+    h.airplane_mode = false;
+    int on_args[3] = {1, 0, 0};
+    int32_t tok_on = 2206;
+    h.shim.onRequest(mindone::kRequestRadioPower, on_args, sizeof(on_args), &tok_on, 0);
+    CHECK(h.sent.size() == 9);
+    CHECK(h.sent[8].request == mindone::kRequestModemPowerOn);
+    h.shim.onRequestComplete(h.sent[8].token, 0, nullptr, 0);
+    CHECK(h.shim.state() == mindone::ModemPowerShim::State::kOn);
+    CHECK(h.sent.size() == 11);
+    CHECK(h.sent[9].request == mindone::kRequestRadioPower);
+    checkOemHookAt(h.sent[10], "AT+EIMSESS=0", 0);
+    h.shim.onRequestComplete(h.sent[10].token, 0, nullptr, 0);
+    h.shim.onRequestComplete(&tok_on, 0, nullptr, 0);
+
+    int32_t tok5 = 2207;
+    h.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_off, sizeof(filter_off),
+                     &tok5, 0);
+    CHECK(h.sent.size() == 12);
+    CHECK(h.sent[11].request == mindone::kRequestSetUnsolResponseFilter);
+    h.shim.onRequestComplete(&tok5, 0, nullptr, 0);
+}
+
+void testEimsessSerializationAndPowerFailureRecovery() {
+    Harness h;
+    int32_t tok1 = 2301;
+    int32_t tok2 = 2302;
+    int32_t filter_off = 0x00;
+    int32_t filter_on = 0x1f;
+    h.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_off, sizeof(filter_off),
+                     &tok1, 0);
+    CHECK(h.sent.size() == 2);
+    checkOemHookAt(h.sent[1], "AT+EIMSESS=0", 0);
+
+    h.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_on, sizeof(filter_on), &tok2,
+                     0);
+    CHECK(h.sent.size() == 3);
+    CHECK(h.sent[2].request == mindone::kRequestSetUnsolResponseFilter);
+
+    h.shim.onRequestComplete(h.sent[1].token, 0, nullptr, 0);
+    CHECK(h.sent.size() == 4);
+    checkOemHookAt(h.sent[3], "AT+EIMSESS=1", 0);
+    h.shim.onRequestComplete(h.sent[3].token, 0, nullptr, 0);
+    h.shim.onRequestComplete(&tok1, 0, nullptr, 0);
+    h.shim.onRequestComplete(&tok2, 0, nullptr, 0);
+
+    Harness h_fail;
+    int32_t ftok1 = 2311;
+    int32_t ftok2 = 2312;
+    int32_t ftok3 = 2313;
+    h_fail.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_off, sizeof(filter_off),
+                          &ftok1, 0);
+    CHECK(h_fail.sent.size() == 2);
+    checkOemHookAt(h_fail.sent[1], "AT+EIMSESS=0", 0);
+    h_fail.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_on, sizeof(filter_on),
+                          &ftok2, 0);
+    CHECK(h_fail.sent.size() == 3);
+    h_fail.shim.onRequestComplete(h_fail.sent[1].token, 2, nullptr, 0);
+    CHECK(h_fail.sent.size() == 3);
+    h_fail.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_off, sizeof(filter_off),
+                          &ftok3, 0);
+    CHECK(h_fail.sent.size() == 5);
+    checkOemHookAt(h_fail.sent[4], "AT+EIMSESS=0", 0);
+    h_fail.shim.onRequestComplete(h_fail.sent[4].token, 0, nullptr, 0);
+    h_fail.shim.onRequestComplete(&ftok1, 0, nullptr, 0);
+    h_fail.shim.onRequestComplete(&ftok2, 0, nullptr, 0);
+    h_fail.shim.onRequestComplete(&ftok3, 0, nullptr, 0);
+
+    Harness h_epof;
+    int32_t etok1 = 2321;
+    h_epof.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_off, sizeof(filter_off),
+                          &etok1, 0);
+    CHECK(h_epof.sent.size() == 2);
+    checkOemHookAt(h_epof.sent[1], "AT+EIMSESS=0", 0);
+    h_epof.shim.onRequestComplete(h_epof.sent[1].token, 0, nullptr, 0);
+    h_epof.shim.onRequestComplete(&etok1, 0, nullptr, 0);
+
+    h_epof.airplane_mode = true;
+    int off_args[3] = {0, 0, 0};
+    int32_t etok_off = 2322;
+    h_epof.shim.onRequest(mindone::kRequestRadioPower, off_args, sizeof(off_args), &etok_off, 0);
+    h_epof.shim.onRequestComplete(&etok_off, 0, nullptr, 0);
+    CHECK(h_epof.shim.state() == mindone::ModemPowerShim::State::kPoweringOff);
+    CHECK(h_epof.sent.size() == 4);
+    CHECK(h_epof.sent[3].request == mindone::kRequestModemPowerOff);
+
+    int32_t etok_wake = 2323;
+    h_epof.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_on, sizeof(filter_on),
+                          &etok_wake, 0);
+    CHECK(h_epof.sent.size() == 5);
+    CHECK(h_epof.sent[4].request == mindone::kRequestSetUnsolResponseFilter);
+    h_epof.shim.onRequestComplete(&etok_wake, 0, nullptr, 0);
+
+    h_epof.shim.onRequestComplete(h_epof.sent[3].token, 2, nullptr, 0);
+    CHECK(h_epof.shim.state() == mindone::ModemPowerShim::State::kUnknown);
+    CHECK(h_epof.sent.size() == 6);
+    checkOemHookAt(h_epof.sent[5], "AT+EIMSESS=1", 0);
+    h_epof.shim.onRequestComplete(h_epof.sent[5].token, 0, nullptr, 0);
+
+    std::vector<std::string> cmds;
+    int32_t rtok1 = 2331;
+    int32_t rtok2 = 2332;
+    bool injected = false;
+    mindone::ModemPowerShim* shim_ptr = nullptr;
+    mindone::ModemPowerShim rshim(
+            [&](int req, void* data, size_t datalen, mindone::RilToken tok, int) {
+                if (req == mindone::kRequestSetUnsolResponseFilter && !injected) {
+                    injected = true;
+                    shim_ptr->onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_on,
+                                        sizeof(filter_on), &rtok2, 0);
+                } else if (req == mindone::kRequestOemHookStrings) {
+                    CHECK(datalen == 2 * sizeof(const char*));
+                    const char* const* argv = static_cast<const char* const*>(data);
+                    cmds.emplace_back(argv[0]);
+                    shim_ptr->onRequestComplete(tok, 0, nullptr, 0);
+                }
+            },
+            [](mindone::RilToken, int, void*, size_t) {}, []() { return false; }, []() { return 0; },
+            [](uint64_t, int) {}, false);
+    shim_ptr = &rshim;
+    rshim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_off, sizeof(filter_off), &rtok1,
+                    0);
+    CHECK(cmds.size() == 2);
+    CHECK(cmds[0] == "AT+EIMSESS=0");
+    CHECK(cmds[1] == "AT+EIMSESS=1");
+
+    Harness h_stall;
+    int32_t stok_off = 2341;
+    int32_t stok_flt = 2342;
+    h_stall.shim.onRequest(mindone::kRequestRadioPower, off_args, sizeof(off_args), &stok_off, 0);
+    CHECK(h_stall.armed_timeouts.size() == 1);
+    h_stall.shim.onRequest(mindone::kRequestSetUnsolResponseFilter, &filter_off, sizeof(filter_off),
+                           &stok_flt, 0);
+    CHECK(h_stall.sent.size() == 2);
+    h_stall.shim.onTransitionTimeout(h_stall.armed_timeouts[0].generation);
+    CHECK(h_stall.sent.size() == 3);
+    checkOemHookAt(h_stall.sent[2], "AT+EIMSESS=0", 0);
+    h_stall.shim.onRequestComplete(h_stall.sent[2].token, 0, nullptr, 0);
+    h_stall.shim.onRequestComplete(&stok_flt, 0, nullptr, 0);
+}
+
 }
 
 int main() {
@@ -703,6 +940,9 @@ int main() {
     testStalledRadioOffDoesNotBlockEpofForever();
     testExternalModemPowerTokenDoesNotOverwriteTransition();
     testLatePowerOnSuccessIsCredited();
+    testEimsessScreenOffMuteAndScreenOnRestore();
+    testEimsessErrorRollbackAndModemOffReset();
+    testEimsessSerializationAndPowerFailureRecovery();
     printf("MODEM_POWER_SHIM_TESTS_PASS\n");
     return 0;
 }

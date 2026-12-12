@@ -14,4 +14,7 @@
         <boolean name="allow_adding_apns_bool" value="true" />
         <boolean name="apn_expand_bool" value="true" />
     </carrier_config>
+    <carrier_config mcc="440" mnc="20">
+        <boolean name="carrier_wfc_ims_available_bool" value="false" />
+    </carrier_config>
 </carrier_config_list>

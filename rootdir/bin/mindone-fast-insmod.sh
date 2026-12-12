@@ -11,8 +11,8 @@ if [ -s "$MODDIR/modules.load.system" ]; then
   SYSTEM_LOAD=$MODDIR/modules.load.system
 fi
 
-if [ $# -ne 1 ]; then
-  echo "usage: mindone-fast-insmod.sh <cfg>|--late" >&2
+if [ $# -ne 1 ] || { [ "$1" != "--early" ] && [ "$1" != "--late" ]; }; then
+  echo "usage: mindone-fast-insmod.sh --early|--late" >&2
   exit 2
 fi
 

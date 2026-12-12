@@ -23,6 +23,7 @@ from camera_metastore_fixup import fix_imx766_stream_table
 from camera_pdbuf_fixup import enable_imx766_sub_pdaf_buf
 from camera_video_aspect_fixup import fix_4cell_video_aspect_selection
 from halsensor_poweron_fixup import drop_poweron_sleep
+from wifi_suspend_action_fixup import filter_suspend_foreign_action_frames
 
 from extract_utils.fixups_blob import (
     BlobFixupCtx,
@@ -65,6 +66,10 @@ def fixup_camera_metastore(ctx, file, file_path, *args, **kwargs):
 
 def fixup_halsensor_poweron(ctx, file, file_path, *args, **kwargs):
     drop_poweron_sleep(file_path)
+
+
+def fixup_wifi_suspend_action_filter(ctx, file, file_path, *args, **kwargs):
+    filter_suspend_foreign_action_frames(file_path)
 
 
 def fixup_camera_lenslist(ctx, file, file_path, *args, **kwargs):
@@ -205,10 +210,6 @@ blob_fixups: blob_fixups_user_type = {
         .replace_needed('libsensorndkbridge.so', 'android.hardware.sensors@1.0-convert-shared.so')
         .replace_needed('libmnl.so', 'libmnl_mtk.so'),
     (
-        'vendor/lib64/libformatter_mtk.so',
-    ): blob_fixup()
-        .fix_soname(),
-    (
         'vendor/lib64/hw/hwcomposer.mtk_common.so'
     ): blob_fixup()
         .add_needed('libprocessgroup_shim.so'),
@@ -255,7 +256,6 @@ blob_fixups: blob_fixups_user_type = {
         .add_needed('liblog.so'),
     (
         'vendor/lib64/libcam.utils.sensorprovider.so',
-        'vendor/lib64/libaalservice.so',
     ): blob_fixup()
         .replace_needed('libsensorndkbridge.so', 'android.hardware.sensors@1.0-convert-shared.so'),
     'vendor/lib64/librt_extamp_intf.so': blob_fixup()
@@ -578,6 +578,9 @@ DONOR_FIXUPS['vendor/bin/volte_imcb'] = blob_fixup().call(
 DONOR_FIXUPS['vendor/etc/init/android.hardware.graphics.composer@3.4-service.rc'] = (
     blob_fixup().regex_replace(r'task_profiles ServiceCapacityLow',
                                'task_profiles ProcessCapacityHigh HighPerformance')
+)
+DONOR_FIXUPS['vendor/firmware/WIFI_RAM_CODE_soc2_2_1d_1.bin'] = blob_fixup().call(
+    fixup_wifi_suspend_action_filter, need_tmp_dir=False
 )
 
 donor_paths = set()

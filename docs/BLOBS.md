@@ -67,7 +67,7 @@ makefiles.
 
 LineageOS Charter hygiene verified across all staged vendor binaries: zero non-PIE
 (`ET_EXEC`) ELF executables, zero Megvii/SenseTime blobs, and exact SHA-1 pinning across
-all 144 donor entries (131 Samsung `SM-A075F` `A075FXXU7DZJ5`, 8 Infinix `X6853`
+all 135 donor entries (122 Samsung `SM-A075F` `A075FXXU7DZJ5`, 8 Infinix `X6853`
 `X6853-16.3.0.145SP06(OP005PF001AZ)`, 5 Lenovo `TB351FU` video binaries).
 
 This product inherits `core_64_bit_only.mk`: there is no 32-bit application runtime.
@@ -102,8 +102,13 @@ The Samsung `connsys` group replaces all eight MCU, BT and Wi-Fi firmware files 
 soc2_2 revisions 1d and 1e. Each revision is taken as a complete cohort; mixing revisions
 across MCU, BT and Wi-Fi binaries prevents connsys power-on. Keep the stock `WMT_SOC.cfg` and `BT_FW.cfg`
 for the board antenna and TX-power configuration. The selected Samsung donor Wi-Fi RAM
-firmware (`WIFI_RAM_CODE_soc2_2_1d_1.bin`, 722508 bytes, SHA-256
-`b01ef53c5baeb56f5c60a910bb074a604b8cb10a16c0f4660b015b813e08e953`) is installed unchanged.
+firmware (`WIFI_RAM_CODE_soc2_2_1d_1.bin`, 722508 bytes, input SHA-1
+`221fe26b93156569cccbd5a1f2e7e87e5c017bb1`, SHA-256
+`b01ef53c5baeb56f5c60a910bb074a604b8cb10a16c0f4660b015b813e08e953`) receives a hash-checked
+extraction fixup (`wifi_suspend_action_fixup.py`, post-fixup SHA-1
+`1ff30989047ee185adbe5b547a6711e8cae2a233`, SHA-256
+`46fe4da19d3c9d4bb7e237f6048f07fc0625ddafe037347f95b79db1db71ade0`) that drops unassociated
+Action frames in `rxmProcessActionFrame` during suspend unless P2P/SoftAP/NAN is active.
 
 ## Firmware partitions (`MINDONE_FIRMWARE_SET` and community builds)
 

@@ -23,8 +23,11 @@ namespace mindone {
 using RilToken = void*;
 
 constexpr int kRequestRadioPower = 23;
+constexpr int kRequestOemHookStrings = 60;
+constexpr int kRequestSetUnsolResponseFilter = 139;
 constexpr int kRequestModemPowerOn = 2003;
 constexpr int kRequestModemPowerOff = 2004;
+constexpr int32_t kUnsolFilterFullNetworkState = 0x02;
 constexpr int kRilErrnoSuccess = 0;
 constexpr int kRadioStateOff = 0;
 
@@ -98,6 +101,42 @@ public:
             forward_request_(request, data, datalen, token, slot_id);
             return;
         }
+        if (request == kRequestSetUnsolResponseFilter) {
+            if (data == nullptr || datalen < sizeof(int32_t)) {
+                forward_request_(request, data, datalen, token, slot_id);
+                return;
+            }
+            int32_t filter = 0;
+            memcpy(&filter, data, sizeof(filter));
+            const bool want_muted = (filter & kUnsolFilterFullNetworkState) == 0;
+            std::vector<Action> actions;
+            bool own_dispatch = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                Action fwd;
+                fwd.kind = ActionKind::kForward;
+                fwd.request = request;
+                fwd.payload = copyPayload(data, datalen);
+                fwd.token = token;
+                fwd.slot_id = slot_id;
+                deferred_actions_.push_back(std::move(fwd));
+
+                SlotEimsessState& slot_state = slot_eimsess_[slot_id];
+                slot_state.has_desired = true;
+                slot_state.desired_muted = want_muted;
+                slot_state.suppress_retry = false;
+
+                if (!dispatching_) {
+                    dispatching_ = true;
+                    own_dispatch = true;
+                    drainQueueLocked(&actions);
+                }
+            }
+            if (own_dispatch) {
+                runDispatchLoop(std::move(actions));
+            }
+            return;
+        }
         if (request != kRequestRadioPower || data == nullptr || datalen < sizeof(int)) {
             forward_request_(request, data, datalen, token, slot_id);
             return;
@@ -136,13 +175,43 @@ public:
                 is_synthetic = true;
                 const uint64_t gen = syn->second.generation;
                 const int req = syn->second.request;
+                const bool is_power = syn->second.is_power_transition;
+                const int syn_slot = syn->second.slot_id;
+                const bool target_muted = syn->second.eimsess_target_muted;
                 synthetic_tokens_.erase(syn);
-                if (gen == active_generation_) {
+                if (!is_power) {
+                    if (req == kRequestOemHookStrings) {
+                        auto it = slot_eimsess_.find(syn_slot);
+                        if (it != slot_eimsess_.end() && it->second.in_flight &&
+                            it->second.in_flight_generation == gen) {
+                            it->second.in_flight = false;
+                            it->second.in_flight_generation = 0;
+                            if (error == kRilErrnoSuccess) {
+                                it->second.applied_muted = target_muted;
+                                it->second.suppress_retry = false;
+                            } else if (it->second.has_desired &&
+                                       it->second.desired_muted == target_muted) {
+                                it->second.suppress_retry = true;
+                            }
+                            if (!dispatching_) {
+                                dispatching_ = true;
+                                own_dispatch = true;
+                                drainQueueLocked(&actions);
+                            }
+                        }
+                    }
+                } else if (gen == active_generation_) {
                     active_generation_ = 0;
                     if (state_ == State::kPoweringOff) {
                         state_ = (error == kRilErrnoSuccess) ? State::kOff : State::kUnknown;
+                        if (state_ == State::kOff) {
+                            resetEimsessOnPowerOffLocked();
+                        } else {
+                            clearEimsessRetrySuppressionLocked();
+                        }
                     } else if (state_ == State::kPoweringOn) {
                         state_ = (error == kRilErrnoSuccess) ? State::kOn : State::kUnknown;
+                        clearEimsessRetrySuppressionLocked();
                     }
                     if (!dispatching_) {
                         dispatching_ = true;
@@ -153,8 +222,15 @@ public:
                            error == kRilErrnoSuccess && pending_queue_.empty()) {
                     if (req == kRequestModemPowerOff) {
                         state_ = State::kOff;
+                        resetEimsessOnPowerOffLocked();
                     } else if (req == kRequestModemPowerOn) {
                         state_ = State::kOn;
+                        clearEimsessRetrySuppressionLocked();
+                        if (!dispatching_) {
+                            dispatching_ = true;
+                            own_dispatch = true;
+                            drainQueueLocked(&actions);
+                        }
                     }
                 }
             }
@@ -176,6 +252,16 @@ public:
                 if (state_ != State::kPoweringOff && state_ != State::kPoweringOn) {
                     state_ = error == kRilErrnoSuccess ? (was_off_req ? State::kOff : State::kOn)
                                                        : State::kUnknown;
+                    if (state_ == State::kOff) {
+                        resetEimsessOnPowerOffLocked();
+                    } else {
+                        clearEimsessRetrySuppressionLocked();
+                        if (!dispatching_) {
+                            dispatching_ = true;
+                            own_dispatch = true;
+                            drainQueueLocked(&actions);
+                        }
+                    }
                     airplane_powered_off_ = false;
                 }
             }
@@ -197,6 +283,10 @@ public:
                         } else {
                             deferActionsLocked(&actions);
                         }
+                    } else if (!dispatching_) {
+                        dispatching_ = true;
+                        own_dispatch = true;
+                        drainQueueLocked(&actions);
                     }
                 }
             }
@@ -253,21 +343,27 @@ public:
                 pending_off_generation_ = 0;
                 pending_radio_off_tokens_.clear();
                 airplane_off_failed_ = false;
+                if (!dispatching_) {
+                    dispatching_ = true;
+                    own_dispatch = true;
+                    drainQueueLocked(&actions);
+                }
+            } else if (generation != active_generation_) {
                 return;
-            }
-            if (generation != active_generation_) {
-                return;
-            }
-            active_generation_ = 0;
-            if (state_ == State::kPoweringOff) {
-                state_ = State::kOff;
-            } else if (state_ == State::kPoweringOn) {
-                state_ = State::kUnknown;
-            }
-            if (!dispatching_) {
-                dispatching_ = true;
-                own_dispatch = true;
-                drainQueueLocked(&actions);
+            } else {
+                active_generation_ = 0;
+                if (state_ == State::kPoweringOff) {
+                    state_ = State::kOff;
+                    resetEimsessOnPowerOffLocked();
+                } else if (state_ == State::kPoweringOn) {
+                    state_ = State::kUnknown;
+                    clearEimsessRetrySuppressionLocked();
+                }
+                if (!dispatching_) {
+                    dispatching_ = true;
+                    own_dispatch = true;
+                    drainQueueLocked(&actions);
+                }
             }
         }
         if (own_dispatch) {
@@ -280,6 +376,18 @@ private:
         std::unique_ptr<SyntheticRilToken> token;
         uint64_t generation;
         int request;
+        bool is_power_transition;
+        int slot_id;
+        bool eimsess_target_muted;
+    };
+
+    struct SlotEimsessState {
+        bool has_desired = false;
+        bool desired_muted = false;
+        bool applied_muted = false;
+        bool in_flight = false;
+        bool suppress_retry = false;
+        uint64_t in_flight_generation = 0;
     };
 
     struct PendingRadioPower {
@@ -313,7 +421,66 @@ private:
     static const FakeCommandInfo* commandInfoFor(int request) {
         static const FakeCommandInfo kPowerOnInfo = {kRequestModemPowerOn, nullptr, nullptr};
         static const FakeCommandInfo kPowerOffInfo = {kRequestModemPowerOff, nullptr, nullptr};
+        static const FakeCommandInfo kOemHookStringsInfo = {kRequestOemHookStrings, nullptr,
+                                                            nullptr};
+        if (request == kRequestOemHookStrings) {
+            return &kOemHookStringsInfo;
+        }
         return request == kRequestModemPowerOn ? &kPowerOnInfo : &kPowerOffInfo;
+    }
+
+    void resetEimsessOnPowerOffLocked() {
+        for (auto& entry : slot_eimsess_) {
+            entry.second.applied_muted = false;
+            entry.second.in_flight = false;
+            entry.second.in_flight_generation = 0;
+            entry.second.suppress_retry = false;
+        }
+    }
+
+    void clearEimsessRetrySuppressionLocked() {
+        for (auto& entry : slot_eimsess_) {
+            entry.second.suppress_retry = false;
+        }
+    }
+
+    void reconcileEimsessLocked(std::vector<Action>* actions) {
+        if (state_ != State::kOn && state_ != State::kUnknown) {
+            return;
+        }
+        if (!pending_queue_.empty() || !pending_radio_off_tokens_.empty()) {
+            return;
+        }
+        for (auto& entry : slot_eimsess_) {
+            const int slot_id = entry.first;
+            SlotEimsessState& st = entry.second;
+            if (!st.has_desired || st.in_flight || st.suppress_retry ||
+                st.desired_muted == st.applied_muted) {
+                continue;
+            }
+            auto tok = std::make_unique<SyntheticRilToken>();
+            memset(tok.get(), 0, sizeof(SyntheticRilToken));
+            const uint64_t gen = ++next_generation_;
+            tok->serial = -static_cast<int32_t>(0x4d4f00u + (gen & 0xffffu));
+            tok->command_info = commandInfoFor(kRequestOemHookStrings);
+            RilToken raw = tok.get();
+            const bool target = st.desired_muted;
+            st.in_flight = true;
+            st.in_flight_generation = gen;
+            synthetic_tokens_.emplace(
+                    raw, SyntheticEntry{std::move(tok), gen, kRequestOemHookStrings, false, slot_id,
+                                        target});
+            static const char* const kEimsessOff[2] = {"AT+EIMSESS=0", ""};
+            static const char* const kEimsessOn[2] = {"AT+EIMSESS=1", ""};
+            const char* const* argv = target ? kEimsessOff : kEimsessOn;
+            Action fwd;
+            fwd.kind = ActionKind::kForward;
+            fwd.request = kRequestOemHookStrings;
+            fwd.payload = copyPayload(argv, sizeof(kEimsessOff));
+            fwd.token = raw;
+            fwd.slot_id = slot_id;
+            actions->push_back(std::move(fwd));
+        }
     }
 
     void deferActionsLocked(std::vector<Action>* actions) {
@@ -330,7 +497,8 @@ private:
         tok->serial = -static_cast<int32_t>(0x4d4f00u + (gen & 0xffffu));
         tok->command_info = commandInfoFor(request);
         RilToken raw = tok.get();
-        synthetic_tokens_.emplace(raw, SyntheticEntry{std::move(tok), gen, request});
+        synthetic_tokens_.emplace(
+                raw, SyntheticEntry{std::move(tok), gen, request, true, main_slot_(), false});
         active_generation_ = gen;
         last_synthetic_generation_ = gen;
         state_ = next_state;
@@ -407,6 +575,7 @@ private:
             pending_queue_.push_front(std::move(item));
             startSyntheticLocked(kRequestModemPowerOn, State::kPoweringOn, actions);
         }
+        reconcileEimsessLocked(actions);
     }
 
     void runDispatchLoop(std::vector<Action> actions) {
@@ -453,6 +622,7 @@ private:
     std::unordered_set<RilToken> pending_radio_off_tokens_;
     std::unordered_map<RilToken, bool> external_modem_power_tokens_;
     std::unordered_map<RilToken, SyntheticEntry> synthetic_tokens_;
+    std::unordered_map<int, SlotEimsessState> slot_eimsess_;
 };
 
 }
