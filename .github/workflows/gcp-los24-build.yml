@@ -79,7 +79,7 @@ on:
       max_monthly_runs:
         description: Hard monthly build-count safety cap
         required: true
-        default: "25"
+        default: "100"
         type: string
       package_base_url:
         description: Optional OTA package base URL override (empty uses R2_PUBLIC_BASE_URL/releases/<tag> when R2 mirroring is enabled, else GitHub Releases)

@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Sun, 13 Dec 2026 17:03:19 +0900
+Subject: [PATCH] renderengine: render full-screen blur backdrop at half
+ resolution
+
+When the lowest blurring layer covers the full output with a plain blur
+(radius >= 20, no blur regions or post-process effects), layers behind
+it are overwritten by the blurred output. Render those backdrop layers
+into a half-resolution offscreen surface fed directly to Kawase blur
+(KawaseBlurDualFilterV2 and KawaseBlurFilter) instead of full-res into
+the destination surface.
+
+Can be toggled at runtime via debug.renderengine.reduced_blur_backdrop
+(default true). Adapted from crDroid 5a58b206 for stock LineageOS 24
+Kawase blur filters.
+---
+ libs/renderengine/skia/SkiaRenderEngine.cpp   | 81 ++++++++++++++++++-
+ libs/renderengine/skia/SkiaRenderEngine.h     |  2 +
+ libs/renderengine/skia/filters/BlurFilter.h   |  6 ++
+ .../skia/filters/KawaseBlurDualFilterV2.cpp   | 15 +++-
+ .../skia/filters/KawaseBlurDualFilterV2.h     |  2 +
+ .../skia/filters/KawaseBlurFilter.cpp         |  4 +-
+ .../skia/filters/KawaseBlurFilter.h           |  2 +
+ 7 files changed, 106 insertions(+), 6 deletions(-)
+
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.cpp b/libs/renderengine/skia/SkiaRenderEngine.cpp
+index c4b5c1f..51c81d4 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.cpp
++++ b/libs/renderengine/skia/SkiaRenderEngine.cpp
+@@ -51,6 +51,7 @@
+ #include <SkString.h>
+ #include <SkSurface.h>
+ #include <SkTileMode.h>
++#include <android-base/properties.h>
+ #include <android-base/stringprintf.h>
+ #include <android/ipcrenderbuffer/RenderBufferHelpers.h>
+ #include <common/FlagManager.h>
+@@ -800,6 +801,46 @@ void SkiaRenderEngine::initCanvas(SkCanvas* canvas, const DisplaySettings& displ
+     canvas->translate(-display.clip.left, -display.clip.top);
+ }
+ 
++static constexpr float kReducedBackdropScale = 0.5f;
++static constexpr uint32_t kReducedBackdropMinBlurRadius = 20;
++
++static bool reducedBlurBackdropEnabled() {
++#if defined(__BIONIC__)
++    thread_local base::CachedBoolProperty enabled("debug.renderengine.reduced_blur_backdrop");
++    return enabled.Get(true);
++#else
++    return true;
++#endif
++}
++
++bool SkiaRenderEngine::canDrawBackdropReduced(const LayerSettings& layer,
++                                              const DisplaySettings& display,
++                                              SkCanvas* dstCanvas) {
++    if (!reducedBlurBackdropEnabled() || CC_UNLIKELY(mCapture->isCaptureRunning()) ||
++        !mBlurFilter->supportsScaledInput()) {
++        return false;
++    }
++    if (layer.backgroundBlurRadius < kReducedBackdropMinBlurRadius ||
++        layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius() ||
++        !layer.blurRegions.empty() || layer.postProcessEffect) {
++        return false;
++    }
++
++    SkAutoCanvasRestore autoRestore(dstCanvas, true);
++    initCanvas(dstCanvas, display);
++    dstCanvas->concat(getSkM44(layer.geometry.positionTransform).asM33());
++    const auto [bounds, roundRectClip] =
++            getBoundsAndClip(layer.geometry.boundaries, layer.geometry.roundedCornersCrop,
++                             layer.geometry.roundedCornersRadii);
++    const SkMatrix& matrix = dstCanvas->getTotalMatrix();
++    const SkRect dstClip = SkRect::Make(dstCanvas->getDeviceClipBounds());
++    if (dstClip.isEmpty() || !bounds.isRect() || !roundRectClip.isEmpty() ||
++        !matrix.rectStaysRect()) {
++        return false;
++    }
++    return matrix.mapRect(bounds.rect()).contains(dstClip);
++}
++
+ class AutoSaveRestore {
+ public:
+     AutoSaveRestore(SkCanvas* canvas) : mCanvas(canvas) { mSaveCount = canvas->save(); }
+@@ -971,6 +1012,7 @@ void SkiaRenderEngine::drawLayersInternal(
+     SkCanvas* canvas = dstCanvas;
+     SkiaCapture::OffscreenState offscreenCaptureState;
+     const LayerSettings* blurCompositionLayer = nullptr;
++    float backdropScale = 1.0f;
+     if (mBlurFilter) {
+         bool requiresCompositionLayer = false;
+         bool hasBlur = false;
+@@ -979,6 +1021,25 @@ void SkiaRenderEngine::drawLayersInternal(
+             if (!layerSamplesBehind(layer, ctModifiesAlpha)) {
+                 continue;
+             }
++            if (!hasBlur && &layer != &layers.front() &&
++                canDrawBackdropReduced(layer, display, dstCanvas)) {
++                const SkImageInfo& dstInfo = dstSurface->imageInfo();
++                if ((dstInfo.width() & 1) == 0 && (dstInfo.height() & 1) == 0) {
++                    const int width = std::max(1, dstInfo.width() / 2);
++                    const int height = std::max(1, dstInfo.height() / 2);
++                    sk_sp<SkSurface> backdrop =
++                            dstSurface->makeSurface(dstInfo.makeWH(width, height));
++                    if (backdrop) {
++                        SFTRACE_NAME("ReducedBlurBackdrop");
++                        activeSurface = std::move(backdrop);
++                        canvas = activeSurface->getCanvas();
++                        blurCompositionLayer = &layer;
++                        backdropScale = kReducedBackdropScale;
++                        hasBlur = true;
++                        break;
++                    }
++                }
++            }
+             hasBlur = true;
+             if (layer.postProcessEffect &&
+                 layer.postProcessTarget == LayerSettings::SampleTarget::Behind) {
+@@ -1022,6 +1083,10 @@ void SkiaRenderEngine::drawLayersInternal(
+ 
+     // Clear the entire canvas with a transparent black to prevent ghost images.
+     canvas->clear(SK_ColorTRANSPARENT);
++    if (backdropScale != 1.0f) {
++        dstCanvas->clear(SK_ColorTRANSPARENT);
++        canvas->scale(backdropScale, backdropScale);
++    }
+     initCanvas(canvas, display);
+ 
+     if (kPrintLayerSettings) {
+@@ -1035,17 +1100,20 @@ void SkiaRenderEngine::drawLayersInternal(
+         }
+ 
+         sk_sp<SkImage> blurInput;
++        float blurInputScale = 1.0f;
+         if (blurCompositionLayer == &layer) {
+             LOG_THREAD_STATE_AND_CRASH_IF(activeSurface == dstSurface);
+             LOG_THREAD_STATE_AND_CRASH_IF(canvas == dstCanvas);
+ 
+             blurInput = activeSurface->makeTemporaryImage();
++            blurInputScale = backdropScale;
+ 
+             // blit the offscreen framebuffer into the destination AHB. This ensures that
+             // even if the blurred image does not cover the screen (for example, during
+             // a rotation animation, or if blur regions are used), the entire screen is
+             // initialized.
+-            if (layer.blurRegions.size() || FlagManager::getInstance().restore_blur_step()) {
++            if (backdropScale == 1.0f &&
++                (layer.blurRegions.size() || FlagManager::getInstance().restore_blur_step())) {
+                 SkPaint paint;
+                 paint.setBlendMode(SkBlendMode::kSrc);
+                 if (CC_UNLIKELY(mCapture->isCaptureRunning())) {
+@@ -1063,8 +1131,9 @@ void SkiaRenderEngine::drawLayersInternal(
+ 
+             LOG_THREAD_STATE_AND_CRASH_IF(activeSurface->getCanvas()->getSaveCount() !=
+                                           dstSurface->getCanvas()->getSaveCount());
+-            LOG_THREAD_STATE_AND_CRASH_IF(activeSurface->getCanvas()->getTotalMatrix() !=
+-                                          dstSurface->getCanvas()->getTotalMatrix());
++            LOG_THREAD_STATE_AND_CRASH_IF(backdropScale == 1.0f &&
++                                          activeSurface->getCanvas()->getTotalMatrix() !=
++                                                  dstSurface->getCanvas()->getTotalMatrix());
+ 
+             // assign dstSurface to activeSurface
+             activeSurface = dstSurface;
+@@ -1118,6 +1187,10 @@ void SkiaRenderEngine::drawLayersInternal(
+                 // only the lowest layer will have blurImage populated earlier
+                 if (!blurInput) {
+                     bool requiresCrossFadeWithBlurInput = false;
++                    if (layer.postProcessEffect &&
++                        layer.postProcessTarget == LayerSettings::SampleTarget::Behind) {
++                        requiresCrossFadeWithBlurInput = true;
++                    }
+                     if (layer.backgroundBlurRadius > 0 &&
+                         layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
+                         requiresCrossFadeWithBlurInput = true;
+@@ -1143,10 +1216,12 @@ void SkiaRenderEngine::drawLayersInternal(
+                     // Result is only valid until the next call to generateTemporaryImage (for a
+                     // given BlurFilter). Safe to invalidate after all desired drawBlurRegion
+                     // invocations have been made for a particular blurred SkImage.
++                    mBlurFilter->setInputImageScale(blurInputScale);
+                     temporaryBlurredImage =
+                             mBlurFilter->generateTemporaryImage(context, display,
+                                                                 layer.backgroundBlurRadius,
+                                                                 blurInput, blurRect);
++                    mBlurFilter->setInputImageScale(1.0f);
+ 
+                     mBlurFilter->drawBlurRegion(canvas, bounds, layer.backgroundBlurRadius,
+                                                 layer.backgroundBlurScale, 1.0f, blurRect,
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.h b/libs/renderengine/skia/SkiaRenderEngine.h
+index 25f3038..3dd988a 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.h
++++ b/libs/renderengine/skia/SkiaRenderEngine.h
+@@ -185,6 +185,8 @@ private:
+     std::shared_ptr<AutoBackendTexture::LocalRef> getOrCreateBackendTexture(
+             const sp<GraphicBuffer>& buffer, bool isOutputBuffer) REQUIRES(mRenderingMutex);
+     void initCanvas(SkCanvas* canvas, const DisplaySettings& display);
++    bool canDrawBackdropReduced(const LayerSettings& layer, const DisplaySettings& display,
++                                SkCanvas* dstCanvas);
+     void drawShadow(SkCanvas* canvas, const SkRRect& casterRRect,
+                     const ShadowSettings& shadowSettings);
+     void drawLayersInternal(const std::shared_ptr<std::promise<FenceResult>>&& resultPromise,
+diff --git a/libs/renderengine/skia/filters/BlurFilter.h b/libs/renderengine/skia/filters/BlurFilter.h
+index 74b83a0..da79063 100644
+--- a/libs/renderengine/skia/filters/BlurFilter.h
++++ b/libs/renderengine/skia/filters/BlurFilter.h
+@@ -71,6 +71,12 @@ public:
+         return true;
+     }
+ 
++    virtual bool supportsScaledInput() const { return false; }
++    void setInputImageScale(float scale) { mInputImageScale = scale; }
++
++protected:
++    float mInputImageScale = 1.0f;
++
+ private:
+     // To avoid downscaling artifacts, we interpolate the blurred fbo with the full composited
+     // image, up to this radius.
+diff --git a/libs/renderengine/skia/filters/KawaseBlurDualFilterV2.cpp b/libs/renderengine/skia/filters/KawaseBlurDualFilterV2.cpp
+index 28ae594..fa00e0f 100644
+--- a/libs/renderengine/skia/filters/KawaseBlurDualFilterV2.cpp
++++ b/libs/renderengine/skia/filters/KawaseBlurDualFilterV2.cpp
+@@ -273,12 +273,23 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(SkiaGpuContext* co
+         // For sampling Skia's API expects the inverse of what logically seems appropriate. In this
+         // case one may expect Translate(blurRect.fLeft, blurRect.fTop) * Scale(kInverseInputScale)
+         // but instead we must do the inverse.
+-        SkMatrix blurMatrix = SkMatrix::Translate(-blurRect.fLeft, -blurRect.fTop);
++        const float inputScale = mInputImageScale > 0.0f ? mInputImageScale : 1.0f;
++        SkMatrix blurMatrix = SkMatrix::Scale(1.0f / inputScale, 1.0f / inputScale);
++        blurMatrix.postTranslate(-blurRect.fLeft, -blurRect.fTop);
+         blurMatrix.postScale(kInputScale, kInputScale);
++        SkIRect srcRect = targetBlurRect;
++        if (inputScale != 1.0f) {
++            SkMatrix::Scale(inputScale, inputScale)
++                    .mapRect(SkRect::Make(targetBlurRect))
++                    .roundIn(&srcRect);
++            if (!srcRect.intersect(input->bounds())) {
++                srcRect = input->bounds();
++            }
++        }
+         const auto sourceShader =
+                 input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
+                                   SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone));
+-        blurInto(surfaces[0], std::move(sourceShader), targetBlurRect, blurMatrix,
++        blurInto(surfaces[0], std::move(sourceShader), srcRect, blurMatrix,
+                  usesPreallocatedTextures,
+                  0, // unused blur radius. The blur effect hardcodes the radius.
+                  1.0f, mQuarterResDownSampleBlurEffect);
+diff --git a/libs/renderengine/skia/filters/KawaseBlurDualFilterV2.h b/libs/renderengine/skia/filters/KawaseBlurDualFilterV2.h
+index 5984e70..b601aee 100644
+--- a/libs/renderengine/skia/filters/KawaseBlurDualFilterV2.h
++++ b/libs/renderengine/skia/filters/KawaseBlurDualFilterV2.h
+@@ -54,6 +54,8 @@ public:
+                                           const uint32_t radius, const sk_sp<SkImage> blurInput,
+                                           const SkRect& blurRect) const override;
+ 
++    bool supportsScaledInput() const override { return true; }
++
+     bool areBuffersPreallocated(const SkiaGpuContext* context, ui::Size displaySize) const override;
+     // Note: the buffer preallocation code path is never enabled for the unprotected context on
+     // GaneshGL due to performance reasons (nuance around texture copying logic for wrapped AHBs).
+diff --git a/libs/renderengine/skia/filters/KawaseBlurFilter.cpp b/libs/renderengine/skia/filters/KawaseBlurFilter.cpp
+index f90683f..be2ea2d 100644
+--- a/libs/renderengine/skia/filters/KawaseBlurFilter.cpp
++++ b/libs/renderengine/skia/filters/KawaseBlurFilter.cpp
+@@ -98,7 +98,9 @@ sk_sp<SkImage> KawaseBlurFilter::generateTemporaryImage(SkiaGpuContext* context,
+     // For sampling Skia's API expects the inverse of what logically seems appropriate. In this
+     // case you might expect Translate(blurRect.fLeft, blurRect.fTop) X Scale(kInverseInputScale)
+     // but instead we must do the inverse.
+-    SkMatrix blurMatrix = SkMatrix::Translate(-blurRect.fLeft, -blurRect.fTop);
++    const float inputScale = mInputImageScale > 0.0f ? mInputImageScale : 1.0f;
++    SkMatrix blurMatrix = SkMatrix::Scale(1.0f / inputScale, 1.0f / inputScale);
++    blurMatrix.postTranslate(-blurRect.fLeft, -blurRect.fTop);
+     blurMatrix.postScale(kInputScale, kInputScale);
+ 
+     // start by downscaling and doing the first blur pass
+diff --git a/libs/renderengine/skia/filters/KawaseBlurFilter.h b/libs/renderengine/skia/filters/KawaseBlurFilter.h
+index 9c4402b..3e592f4 100644
+--- a/libs/renderengine/skia/filters/KawaseBlurFilter.h
++++ b/libs/renderengine/skia/filters/KawaseBlurFilter.h
+@@ -48,6 +48,8 @@ public:
+                                           const uint32_t radius, const sk_sp<SkImage> blurInput,
+                                           const SkRect& blurRect) const override;
+ 
++    bool supportsScaledInput() const override { return true; }
++
+ private:
+     sk_sp<SkRuntimeEffect> mBlurEffect;
+ };
+-- 
+2.54.0 (Apple Git-157)
+

@@ -4,22 +4,20 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 from pathlib import Path
 
 STOCK_SHA256 = 'e2a88f370a0bb96f43dfcd38d1d2d97528dc65381e70e10ed34b5e1a3d6d5b50'
-FIXED_SHA256 = '35a3a7771c4bf0ca7658f859fd469970e99fe5630972f085982a29a289244cae'
+PREV_FIXED_SHA256 = '35a3a7771c4bf0ca7658f859fd469970e99fe5630972f085982a29a289244cae'
+FIXED_SHA256 = '6183fa7552446d38668797410c41567ba34283c075c7de794bc55c93f57a40c6'
 
 IMX766_STREAM_TABLE = (
     (0x2bd71, '08', '00'),
     (0x2bd85, '86', '80'),
     (0x2bda8, '5b1588', '1b3a9c'),
     (0x2bdac, '3b7f', '7b44'),
-    (0x2bde8, 'f2240294', '1f2003d5'),
-    (0x2bdf8, 'ee240294', '1f2003d5'),
-    (0x2be08, 'ea240294', '1f2003d5'),
-    (0x2be18, 'e6240294', '1f2003d5'),
-    (0x2be28, 'e2240294', '1f2003d5'),
-    (0x2be38, 'de240294', '1f2003d5'),
+    (0x2be1c, 'f61300f9', 'fb1300f9'),
+    (0x2be2c, 'f61300f9', 'fb1300f9'),
     (0x2bf18, 'a6240294', '1f2003d5'),
     (0x2bf28, 'a2240294', '1f2003d5'),
     (0x2bf3c, '9d240294', '1f2003d5'),
@@ -91,6 +89,19 @@ IMX766_STREAM_TABLE = (
     (0x2cad4, 'b7210294', '1f2003d5'),
     (0x2cae4, 'b3210294', '1f2003d5'),
     (0x2caf4, 'af210294', '1f2003d5'),
+    (0x7ba74, '00e4006f', 'c0000014'),
+)
+
+V1_TO_V2_DELTA = (
+    (0x2bde8, '1f2003d5', 'f2240294'),
+    (0x2bdf8, '1f2003d5', 'ee240294'),
+    (0x2be08, '1f2003d5', 'ea240294'),
+    (0x2be18, '1f2003d5', 'e6240294'),
+    (0x2be1c, 'f61300f9', 'fb1300f9'),
+    (0x2be28, '1f2003d5', 'e2240294'),
+    (0x2be2c, 'f61300f9', 'fb1300f9'),
+    (0x2be38, '1f2003d5', 'de240294'),
+    (0x7ba74, '00e4006f', 'c0000014'),
 )
 
 
@@ -100,14 +111,26 @@ def fix_imx766_stream_table(file_path: str) -> None:
     digest = hashlib.sha256(data).hexdigest()
     if digest == FIXED_SHA256:
         return
-    if digest != STOCK_SHA256:
-        raise ValueError(f'{path.name}: unexpected sha256 {digest}, the IMX766 table patch fits only {STOCK_SHA256}')
-    for offset, old, new in IMX766_STREAM_TABLE:
+    if digest == STOCK_SHA256:
+        patches = IMX766_STREAM_TABLE
+    elif digest == PREV_FIXED_SHA256:
+        patches = V1_TO_V2_DELTA
+    else:
+        raise ValueError(
+            f'{path.name}: unexpected sha256 {digest}, expected {STOCK_SHA256} or {PREV_FIXED_SHA256}'
+        )
+    for offset, old, new in patches:
         before, after = bytes.fromhex(old), bytes.fromhex(new)
         if data[offset:offset + len(before)] != before:
-            raise ValueError(f'{path.name}: bytes at 0x{offset:x} differ from the stock image')
+            raise ValueError(f'{path.name}: bytes at 0x{offset:x} differ from expected image')
         data[offset:offset + len(after)] = after
     digest = hashlib.sha256(data).hexdigest()
     if digest != FIXED_SHA256:
         raise ValueError(f'{path.name}: patched sha256 {digest} != {FIXED_SHA256}')
     path.write_bytes(data)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 2:
+        raise SystemExit(f'usage: {sys.argv[0]} <libmtkcam_metastore.so>')
+    fix_imx766_stream_table(sys.argv[1])

@@ -36,7 +36,6 @@ using mindone::camera::kColorCorrectionModeFast;
 using mindone::camera::kColorCorrectionModeHighQuality;
 using mindone::camera::kColorCorrectionModeTransformMatrix;
 using mindone::camera::kDngMatrixDenom;
-using mindone::camera::maxResRaw16Recoverable;
 using mindone::camera::retryHandover;
 using mindone::camera::validOutputStreamBuffer;
 using mindone::camera::validStreamUseCase;
@@ -365,29 +364,6 @@ int main() {
         assert(act.dropTransform && !act.dropGains);
         act = colorCorrectionRequestAction(&session, true, kColorCorrectionModeFast, false, true);
         assert(!act.dropTransform && act.dropGains);
-    }
-
-    {
-        const std::vector<int32_t> mtkPostUpdateRaw = {
-                0x20, 4096, 3072, 0,
-                0x21, 8192, 6144, 0,
-                0x23, 8192, 6144, 0,
-        };
-        assert(maxResRaw16Recoverable(mtkPostUpdateRaw, 0x20, 0, 4096, 3072, 100000000, 100000000));
-        assert(maxResRaw16Recoverable(mtkPostUpdateRaw, 0x20, 0, 4096, 3072, 100000000, 0));
-        assert(!maxResRaw16Recoverable(mtkPostUpdateRaw, 0x20, 0, 4096, 3072, 0, 100000000));
-        assert(!maxResRaw16Recoverable(mtkPostUpdateRaw, 0x20, 0, 4096, 3072, 100000000, -1));
-        assert(!maxResRaw16Recoverable(mtkPostUpdateRaw, 0x20, 0, 4096, 3072, -1, -1));
-        assert(!maxResRaw16Recoverable(mtkPostUpdateRaw, 0x20, 0, 4000, 3000, 100000000, 100000000));
-        const std::vector<int32_t> noActiveRaw = {
-                0x21, 8192, 6144, 0,
-                0x23, 8192, 6144, 0,
-        };
-        assert(!maxResRaw16Recoverable(noActiveRaw, 0x20, 0, 4096, 3072, 100000000, 100000000));
-        const std::vector<int32_t> inputOnlyRaw = {
-                0x20, 4096, 3072, 1,
-        };
-        assert(!maxResRaw16Recoverable(inputOnlyRaw, 0x20, 0, 4096, 3072, 100000000, 100000000));
     }
 
     return 0;

@@ -6,7 +6,6 @@
 #define LOG_TAG "mindone.camera.aidl"
 
 #include "CharacteristicsFixup.h"
-#include "CameraPolicy.h"
 #include "HighFps.h"
 #include "MetadataEdit.h"
 
@@ -209,18 +208,10 @@ bool findMaximumResolution(const camera_metadata_t* metadata, MaximumResolutionT
                         configs[i + 2] == height &&
                         configs[i + 3] == ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT;
         }
+        if (!offered) continue;
         const int64_t minFrame = lookupDuration(minFrames, format, width, height);
         const int64_t stall = lookupDuration(stalls, format, width, height);
-        if (!offered) {
-            if (format != HAL_PIXEL_FORMAT_RAW16 ||
-                !maxResRaw16Recoverable(configs, HAL_PIXEL_FORMAT_RAW16,
-                                        ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
-                                        active[2], active[3], minFrame, stall)) {
-                continue;
-            }
-            ALOGI("Recovering maximum resolution RAW16 %dx%d from HAL duration tables", width,
-                  height);
-        } else if (minFrame <= 0 || stall < 0) {
+        if (minFrame <= 0 || stall < 0) {
             ALOGW("No HAL durations for format %d %dx%d, left out of maximum resolution", format,
                   width, height);
             continue;

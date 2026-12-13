@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Sun, 13 Dec 2026 17:04:20 +0900
+Subject: [PATCH] telephony: gate satellite evaluation on device satellite
+ support
+
+On devices without PackageManager.FEATURE_TELEPHONY_SATELLITE,
+SatelliteController still registers for ServiceState changes and
+NtnCapabilityResolver re-parses satellite carrier config for every
+PLMN on each WWAN registration update, burning CPU in com.android.phone
+during frequent cell transitions.
+
+Cache PackageManager.FEATURE_TELEPHONY_SATELLITE once in the
+SatelliteController constructor (preserving legacy ungated behavior
+when PackageManager is null in unit tests) and short-circuit
+ServiceState registration, NTN eligibility evaluation, DTC support,
+carrier-roaming satellite mode checks, and NtnCapabilityResolver when
+absent. Ported from crDroid e926c9c1 and 4993d841 (carrier-roaming
+early return) on top of mindone vendor-service support resolution.
+---
+ .../satellite/NtnCapabilityResolver.java      |  3 ++
+ .../satellite/SatelliteController.java        | 33 ++++++++++++++--
+ .../telephony/ServiceStateTrackerTest.java    |  1 +
+ .../satellite/NtnCapabilityResolverTest.java  | 15 ++++++++
+ .../satellite/SatelliteControllerTest.java    | 38 +++++++++++++++++++
+ 5 files changed, 86 insertions(+), 4 deletions(-)
+
+diff --git a/src/java/com/android/internal/telephony/satellite/NtnCapabilityResolver.java b/src/java/com/android/internal/telephony/satellite/NtnCapabilityResolver.java
+index 927cfd4..1aa35d1 100644
+--- a/src/java/com/android/internal/telephony/satellite/NtnCapabilityResolver.java
++++ b/src/java/com/android/internal/telephony/satellite/NtnCapabilityResolver.java
+@@ -54,6 +54,9 @@ public class NtnCapabilityResolver {
+         }
+ 
+         SatelliteController satelliteController = SatelliteController.getInstance();
++        if (!satelliteController.isSatelliteSupportedOnDevice()) {
++            return;
++        }
+         Set<String> allSatellitePlmns = satelliteController.getAllPlmnSet();
+         boolean isNtn = networkRegistrationInfo.isNonTerrestrialNetwork();
+         boolean isDtcSupported =
+diff --git a/src/java/com/android/internal/telephony/satellite/SatelliteController.java b/src/java/com/android/internal/telephony/satellite/SatelliteController.java
+index 7947fe3..63017f6 100644
+--- a/src/java/com/android/internal/telephony/satellite/SatelliteController.java
++++ b/src/java/com/android/internal/telephony/satellite/SatelliteController.java
+@@ -421,6 +421,7 @@ public class SatelliteController extends Handler {
+     private AtomicBoolean mDisableUWBOnSatelliteEnabled = new AtomicBoolean(false);
+     private AtomicBoolean mDisableWifiOnSatelliteEnabled = new AtomicBoolean(false);
+     protected AtomicBoolean mIsSatelliteSupported = null;
++    private final boolean mIsSatelliteSupportedOnDevice;
+     private AtomicBoolean mNeedsSatellitePointing = new AtomicBoolean(false);
+     private AtomicBoolean mIsDemoModeEnabled = new AtomicBoolean(false);
+     private AtomicBoolean mIsEmergency = new AtomicBoolean(false);
+@@ -1043,6 +1044,9 @@ public class SatelliteController extends Handler {
+         mPersistentLogger = SatelliteServiceUtils.getPersistentLogger(context);
+         mContext = context;
+         mFeatureFlags = featureFlags;
++        PackageManager pm = mContext.getPackageManager();
++        mIsSatelliteSupportedOnDevice =
++                pm == null || pm.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_SATELLITE);
+         Phone phone = SatelliteServiceUtils.getPhone();
+         setSatellitePhone(phone);
+         mCi = phone.mCi;
+@@ -4686,6 +4690,10 @@ public class SatelliteController extends Handler {
+                 SatelliteManager.SATELLITE_RESULT_SUCCESS);
+     }
+ 
++    public boolean isSatelliteSupportedOnDevice() {
++        return mIsSatelliteSupportedOnDevice;
++    }
++
+     /**
+      * @return {@code true} if satellite is supported via OEM on the device,
+      * {@code  false} otherwise.
+@@ -5052,6 +5060,10 @@ public class SatelliteController extends Handler {
+         }
+ 
+         int subId = phone.getSubId();
++        if (!isSatelliteSupportedOnDevice() || !isSatelliteSupportedViaCarrier(subId)) {
++            return false;
++        }
++
+         int connectType = getCarrierRoamingNtnConnectType(subId);
+         if (connectType == CARRIER_ROAMING_NTN_CONNECT_MANUAL
+                 || (mFeatureFlags.vzwAstSkyloFallback()
+@@ -5059,10 +5071,6 @@ public class SatelliteController extends Handler {
+             return isInCarrierRoamingNbIotNtn(phone);
+         }
+ 
+-        if (!isSatelliteSupportedViaCarrier(subId)) {
+-            return false;
+-        }
+-
+         ServiceState serviceState = phone.getServiceState();
+         if (serviceState == null) {
+             return false;
+@@ -7698,6 +7706,10 @@ public class SatelliteController extends Handler {
+     }
+ 
+     private void registerForServiceStateChanged() {
++        if (!isSatelliteSupportedOnDevice()) {
++            plogd("registerForServiceStateChanged: skip, satellite is not supported on device");
++            return;
++        }
+         for (Phone phone : PhoneFactory.getPhones()) {
+             phone.registerForServiceStateChanged(this, EVENT_SERVICE_STATE_CHANGED, null);
+         }
+@@ -7711,6 +7723,9 @@ public class SatelliteController extends Handler {
+     }
+ 
+     private void handleEventServiceStateChanged() {
++        if (!isSatelliteSupportedOnDevice()) {
++            return;
++        }
+         evaluateCarrierRoamingNtnEligibilityChange();
+         handleServiceStateForSatelliteConnectionViaCarrier();
+     }
+@@ -7816,6 +7831,9 @@ public class SatelliteController extends Handler {
+      * is null or empty (for legacy device support); {@code false} otherwise.
+      */
+     public boolean isDtcSatelliteTechnologySupported(int subId, @NonNull String plmn) {
++        if (!isSatelliteSupportedOnDevice()) {
++            return false;
++        }
+         logd("isDtcSatelliteTechnologySupported: subId=" + subId + ", plmn=" + plmn);
+ 
+         Set<String> satelliteProviderSet = getAllPlmnSet();
+@@ -8149,6 +8167,9 @@ public class SatelliteController extends Handler {
+     }
+ 
+     private void evaluateCarrierRoamingNtnEligibilityChange() {
++        if (!isSatelliteSupportedOnDevice()) {
++            return;
++        }
+         registerForSatelliteCommunicationAccessStateChanged();
+ 
+         if (isSatelliteEnabledOrBeingEnabled()) {
+@@ -9988,6 +10009,10 @@ public class SatelliteController extends Handler {
+      */
+     @VisibleForTesting(visibility = VisibleForTesting.Visibility.PRIVATE)
+     public boolean isCarrierRoamingNtnEligible(@Nullable Phone phone) {
++        if (!isSatelliteSupportedOnDevice()) {
++            plogd("isCarrierRoamingNtnEligible: satellite is not supported on device");
++            return false;
++        }
+         if (!mIsRadioOn.get()) {
+             plogd("isCarrierRoamingNtnEligible: radio is off");
+             return false;
+diff --git a/tests/telephonytests/src/com/android/internal/telephony/ServiceStateTrackerTest.java b/tests/telephonytests/src/com/android/internal/telephony/ServiceStateTrackerTest.java
+index 36f1a2f..861d3a5 100644
+--- a/tests/telephonytests/src/com/android/internal/telephony/ServiceStateTrackerTest.java
++++ b/tests/telephonytests/src/com/android/internal/telephony/ServiceStateTrackerTest.java
+@@ -239,6 +239,7 @@ public class ServiceStateTrackerTest extends TelephonyTest {
+                 .isUsingNonTerrestrialNetworkViaCarrier();
+         doReturn(false).when(mSatelliteController)
+                 .isUsingNonTerrestrialNetworkViaCarrier(anyInt());
++        doReturn(true).when(mSatelliteController).isSatelliteSupportedOnDevice();
+ 
+         mContextFixture.putResource(R.string.kg_text_message_separator, " \u2014 ");
+ 
+diff --git a/tests/telephonytests/src/com/android/internal/telephony/satellite/NtnCapabilityResolverTest.java b/tests/telephonytests/src/com/android/internal/telephony/satellite/NtnCapabilityResolverTest.java
+index ea6e27b..66979d1 100644
+--- a/tests/telephonytests/src/com/android/internal/telephony/satellite/NtnCapabilityResolverTest.java
++++ b/tests/telephonytests/src/com/android/internal/telephony/satellite/NtnCapabilityResolverTest.java
+@@ -94,6 +94,7 @@ public class NtnCapabilityResolverTest extends TelephonyTest {
+ 
+         replaceInstance(SatelliteController.class, "sInstance", null,
+                 mMockSatelliteController);
++        doReturn(true).when(mMockSatelliteController).isSatelliteSupportedOnDevice();
+         doReturn(SATELLITE_PLMN_SET)
+                 .when(mMockSatelliteController).getAllPlmnSet();
+         doReturn(mSatelliteSupportedServiceList).when(mMockSatelliteController)
+@@ -185,6 +186,20 @@ public class NtnCapabilityResolverTest extends TelephonyTest {
+                 originalNri, emptyPlmnNri);
+     }
+ 
++    @Test
++    public void testResolveNtnCapability_satelliteUnsupportedOnDevice_skipsResolution() {
++        logd("testResolveNtnCapability_satelliteUnsupportedOnDevice_skipsResolution");
++        doReturn(false).when(mMockSatelliteController).isSatelliteSupportedOnDevice();
++        NetworkRegistrationInfo nri = createNetworkRegistrationInfo(SATELLITE_PLMN);
++        NetworkRegistrationInfo originalNri = new NetworkRegistrationInfo(nri);
++
++        NtnCapabilityResolver.resolveNtnCapability(nri, SUB_ID);
++
++        verify(mMockSatelliteController, never()).getAllPlmnSet();
++        assertEquals("nri should be the same as originalNri.", originalNri, nri);
++        assertFalse(nri.isNonTerrestrialNetwork());
++    }
++
+     @Test
+     public void testResolveNtnCapability_whenIsNtnEnabled() {
+         logd("testResolveNtnCapability_whenIsNtnEnabled");
+diff --git a/tests/telephonytests/src/com/android/internal/telephony/satellite/SatelliteControllerTest.java b/tests/telephonytests/src/com/android/internal/telephony/satellite/SatelliteControllerTest.java
+index 32fee72..16719d4 100644
+--- a/tests/telephonytests/src/com/android/internal/telephony/satellite/SatelliteControllerTest.java
++++ b/tests/telephonytests/src/com/android/internal/telephony/satellite/SatelliteControllerTest.java
+@@ -132,6 +132,7 @@ import static org.mockito.Mockito.doReturn;
+ import static org.mockito.Mockito.mock;
+ import static org.mockito.Mockito.never;
+ import static org.mockito.Mockito.reset;
++import static org.mockito.Mockito.spy;
+ import static org.mockito.Mockito.times;
+ import static org.mockito.Mockito.verify;
+ import static org.mockito.Mockito.when;
+@@ -3438,6 +3439,15 @@ public class SatelliteControllerTest extends TelephonyTest {
+                 mSatelliteControllerUT.getSupportedConnectTypeMetrics(SUB_ID));
+     }
+ 
++    @Test
++    public void testCarrierSatelliteMode_withoutSupport_skipsConnectType() {
++        SatelliteController controller = spy(mSatelliteControllerUT);
++        doReturn(false).when(controller).isSatelliteSupportedViaCarrier(SUB_ID);
++
++        assertFalse(controller.isInSatelliteModeForCarrierRoaming(mPhone));
++        verify(controller, never()).getCarrierRoamingNtnConnectType(anyInt());
++    }
++
+     @Test
+     public void testCarrierEnabledSatelliteConnectionHysteresisTime() throws Exception {
+         when(mServiceState.getState()).thenReturn(ServiceState.STATE_OUT_OF_SERVICE);
+@@ -7033,6 +7043,7 @@ public class SatelliteControllerTest extends TelephonyTest {
+         private boolean callOnlySuperMethod = false;
+         public boolean isSatelliteEnabledOrBeingEnabled = false;
+         public boolean mIsSatelliteRestrictedForCarrier = false;
++        public boolean mSatelliteUnsupportedOnDevice = false;
+ 
+         private boolean mLocationServiceEnabled = true;
+ 
+@@ -7050,6 +7061,11 @@ public class SatelliteControllerTest extends TelephonyTest {
+             return super.getSatellitePhone();
+         }
+ 
++        @Override
++        public boolean isSatelliteSupportedOnDevice() {
++            return !mSatelliteUnsupportedOnDevice;
++        }
++
+         @Override
+         protected void initializeSatelliteModeRadios() {
+             logd("initializeSatelliteModeRadios");
+@@ -9213,6 +9229,28 @@ public class SatelliteControllerTest extends TelephonyTest {
+                 mSatelliteControllerUT.getSatelliteEligibilitySource(SUB_ID));
+     }
+ 
++    @Test
++    public void testIsSatelliteSupportedOnDevice_seamDefaultsToSupported() {
++        assertTrue(mSatelliteControllerUT.isSatelliteSupportedOnDevice());
++
++        mSatelliteControllerUT.mSatelliteUnsupportedOnDevice = true;
++        assertFalse(mSatelliteControllerUT.isSatelliteSupportedOnDevice());
++    }
++
++    @Test
++    public void testIsDtcSatelliteTechnologySupported_notSupportedOnDevice_returnsFalse() {
++        mSatelliteControllerUT.mSatelliteUnsupportedOnDevice = true;
++
++        assertFalse(mSatelliteControllerUT.isDtcSatelliteTechnologySupported(SUB_ID, "00101"));
++    }
++
++    @Test
++    public void testIsCarrierRoamingNtnEligible_notSupportedOnDevice_returnsFalse() {
++        mSatelliteControllerUT.mSatelliteUnsupportedOnDevice = true;
++
++        assertFalse(mSatelliteControllerUT.isCarrierRoamingNtnEligible(mPhone));
++    }
++
+     @Test
+     public void testIsDtcSatelliteTechnologySupported() throws Exception {
+         logd("testIsDtcSatelliteTechnologySupported");
+-- 
+2.54.0 (Apple Git-157)
+

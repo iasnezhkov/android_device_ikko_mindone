@@ -748,6 +748,14 @@ if grep -qE 'add-radio-file|\b(dpm|gz|lk|mcupm|md1img|pi_img|scp|spmfw|sspm|tee)
   echo "FATAL: vendor makefiles reference forbidden stock firmware partitions" >&2
   exit 1
 fi
+if [ -f device/ikko/mindone/camera_metastore_fixup.py ]; then
+  if [ ! -f vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so ]; then
+    echo "FATAL: missing vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so for camera_metastore_fixup.py" >&2
+    exit 1
+  fi
+  python3 device/ikko/mindone/camera_metastore_fixup.py vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so
+  echo "Verified libmtkcam_metastore.so v2 fixup"
+fi
 
 tar -I 'zstd -d -T0' -xf "$BUILD_ROOT/tools.tar.zst" -C "$BUILD_ROOT/tools"
 rm -f "$BUILD_ROOT/tools.tar.zst"

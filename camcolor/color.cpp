@@ -119,21 +119,23 @@ constexpr size_t kLensAfVideoIndices[2] = {2, 3};
 struct LensAfFieldFix {
     size_t offset;
     int32_t stock;
+    int32_t legacy;
     int32_t patched;
 };
 
 constexpr LensAfFieldFix kLensAfVideoFixes[19] = {
-        {0x0518, 90, 95},     {0x051c, 96, 98},     {0x052c, 55, 45},
-        {0x0548, 35, 30},     {0x0554, 40, 30},     {0x063c, 20, 50},
-        {0x0640, 2, 5},       {0x064c, 15, 12},     {0x0664, 100, 120},
-        {0x0678, 5, 8},       {0x0914, 15, 45},     {0x0920, 3010, 3020},
-        {0x0924, 2002, 3003}, {0x092c, 2300, 3500}, {0x0930, 3, 5},
-        {0x0984, 400, 700},   {0x0e38, 55, 40},     {0x0e40, 60, 40},
-        {0x0efc, 40, 20},
+        {0x0518, 90, 95, 94},       {0x051c, 96, 98, 97},       {0x052c, 55, 45, 48},
+        {0x0548, 35, 30, 35},       {0x0554, 40, 30, 40},       {0x063c, 20, 50, 30},
+        {0x0640, 2, 5, 3},          {0x064c, 15, 12, 18},       {0x0664, 100, 120, 100},
+        {0x0678, 5, 8, 5},          {0x0914, 15, 45, 25},       {0x0920, 3010, 3020, 3015},
+        {0x0924, 2002, 3003, 2002}, {0x092c, 2300, 3500, 2600}, {0x0930, 3, 5, 3},
+        {0x0984, 400, 700, 500},    {0x0e38, 55, 40, 50},       {0x0e40, 60, 40, 50},
+        {0x0efc, 40, 20, 35},
 };
 
 enum class LensAfTableState {
     Stock,
+    LegacyPatched,
     Patched,
     Unknown,
 };
@@ -985,11 +987,15 @@ bool contains_size(const size_t* arr, size_t count, size_t value) {
 
 LensAfTableState classify_lens_af_table(const uint8_t* base) {
     bool all_stock = true;
+    bool all_legacy = true;
     bool all_patched = true;
     for (const LensAfFieldFix& fix : kLensAfVideoFixes) {
         const int32_t value = read_i32(base + fix.offset);
         if (value != fix.stock) {
             all_stock = false;
+        }
+        if (value != fix.legacy) {
+            all_legacy = false;
         }
         if (value != fix.patched) {
             all_patched = false;
@@ -997,6 +1003,9 @@ LensAfTableState classify_lens_af_table(const uint8_t* base) {
     }
     if (all_stock) {
         return LensAfTableState::Stock;
+    }
+    if (all_legacy) {
+        return LensAfTableState::LegacyPatched;
     }
     if (all_patched) {
         return LensAfTableState::Patched;
