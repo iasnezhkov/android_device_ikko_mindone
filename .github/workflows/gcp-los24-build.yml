@@ -1,14 +1,22 @@
 # SPDX-FileCopyrightText: 2026 The LineageOS Project
 # SPDX-License-Identifier: Apache-2.0
-name: Build LineageOS 24 on GCP (Ephemeral)
+name: Build MindOne Android 17 ROM on GCP (Ephemeral)
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Release tag (e.g. lineage-24.0-20261204-2, or kernel tag like k618-37 in kernel_only mode)
+        description: Release tag (e.g. lineage-24.0-20261213-2, crdroid-13.2-20261214, or k618-37 in kernel_only mode)
         required: true
         type: string
+      rom_flavor:
+        description: ROM flavor built from this unified device tree (lineage = LineageOS 24; crdroid = crDroid 13.2)
+        required: true
+        default: lineage
+        type: choice
+        options:
+          - lineage
+          - crdroid
       build_mode:
         description: Build mode (rom_only uses GCS kernel; kernel_and_rom builds Kleaf 6.18 + ROM on one VM; kernel_only builds Kleaf 6.18 into GCS)
         required: true
@@ -92,9 +100,9 @@ on:
         default: true
         type: boolean
       r2_keep_latest:
-        description: Number of newest R2 release tags to keep in addition to tags referenced by updater/lineageos.json
+        description: Number of newest R2 release tags to keep in addition to tags referenced by active updater feeds
         required: true
-        default: "3"
+        default: "2"
         type: string
 
 concurrency:
@@ -121,6 +129,7 @@ jobs:
       GCP_BUILDER_SA: ${{ vars.GCP_BUILDER_SA }}
       VM_NAME: mindone-los-builder-${{ github.run_id }}
       RELEASE_TAG: ${{ inputs.release_tag }}
+      ROM_FLAVOR: ${{ inputs.rom_flavor }}
       BUILD_MODE: ${{ inputs.build_mode }}
       BUILD_VARIANT: ${{ inputs.build_variant }}
       MACHINE_TYPE: ${{ inputs.machine_type }}
@@ -242,7 +251,7 @@ jobs:
           if [ "$BUILD_MODE" = "kernel_only" ] && [ -z "$EFFECTIVE_KERNEL_TAG" ]; then
             EFFECTIVE_KERNEL_TAG="$RELEASE_TAG"
           fi
-          META="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},run_id=${GITHUB_RUN_ID},month_prefix=${MONTH_PREFIX},build_mode=${BUILD_MODE},build_variant=${BUILD_VARIANT},device_sha=${GITHUB_SHA},promote_kernel_latest=${PROMOTE_KERNEL_LATEST}"
+          META="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},rom_flavor=${ROM_FLAVOR},run_id=${GITHUB_RUN_ID},month_prefix=${MONTH_PREFIX},build_mode=${BUILD_MODE},build_variant=${BUILD_VARIANT},device_sha=${GITHUB_SHA},promote_kernel_latest=${PROMOTE_KERNEL_LATEST}"
           if [ -n "$EFFECTIVE_KERNEL_TAG" ]; then
             META="${META},kernel_release_tag=${EFFECTIVE_KERNEL_TAG}"
           fi
@@ -336,6 +345,7 @@ jobs:
       GCP_ZONE: us-central1-a
       GCP_ASSETS_BUCKET: ${{ vars.GCP_ASSETS_BUCKET }}
       RELEASE_TAG: ${{ inputs.release_tag }}
+      ROM_FLAVOR: ${{ inputs.rom_flavor }}
       MACHINE_TYPE: ${{ inputs.machine_type }}
       PROVISIONING_MODEL: ${{ inputs.provisioning_model }}
       R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
@@ -413,11 +423,13 @@ jobs:
             --public-base-url "$R2_PUBLIC_BASE_URL" \
             --skip-existing
           FEED_ARGS=()
-          if [ -f updater/lineageos.json ]; then
-            FEED_ARGS+=(--feed updater/lineageos.json)
-          elif curl -fsSL https://mindone.nonbiri.dev/updater/lineageos.json -o "$RUNNER_TEMP/live-feed.json"; then
-            FEED_ARGS+=(--feed "$RUNNER_TEMP/live-feed.json")
-          fi
+          for fname in lineageos.json crdroid.json; do
+            if [ -f "updater/${fname}" ]; then
+              FEED_ARGS+=(--feed "updater/${fname}")
+            elif curl -fsSL "https://mindone.nonbiri.dev/updater/${fname}" -o "$RUNNER_TEMP/live-${fname}" 2>/dev/null; then
+              FEED_ARGS+=(--feed "$RUNNER_TEMP/live-${fname}")
+            fi
+          done
           python3 ci/r2-release.py prune \
             --keep-latest "$R2_KEEP_LATEST" \
             --keep-tag "$RELEASE_TAG" \
@@ -438,10 +450,14 @@ jobs:
           set -euo pipefail
           BUNDLE="$RUNNER_TEMP/release-bundle"
           NOTES_FILE="$RUNNER_TEMP/draft-notes.md"
+          ROM_TITLE="LineageOS 24"
+          if [ "$ROM_FLAVOR" = "crdroid" ]; then
+            ROM_TITLE="crDroid 13.2"
+          fi
           if [ -f "$BUNDLE/RELEASE-NOTES.md" ]; then
             cp "$BUNDLE/RELEASE-NOTES.md" "$NOTES_FILE"
           else
-            printf '# LineageOS 24 (%s) for iKKO MindOne\n\n' "$RELEASE_TAG" > "$NOTES_FILE"
+            printf '# %s (%s) for iKKO MindOne\n\n' "$ROM_TITLE" "$RELEASE_TAG" > "$NOTES_FILE"
           fi
           printf '\n## Build provenance\n\n' >> "$NOTES_FILE"
           printf -- '- Built on ephemeral Google Compute Engine VM (`%s`, `%s`, `%s`) via GitHub Actions run `%s`\n' \
@@ -476,7 +492,7 @@ jobs:
               if gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
                 --draft \
                 --target "$GITHUB_SHA" \
-                --title "LineageOS 24 (${RELEASE_TAG}) for iKKO MindOne" \
+                --title "${ROM_TITLE} (${RELEASE_TAG}) for iKKO MindOne" \
                 --notes-file "$NOTES_FILE" \
                 "${PRERELEASE_FLAG[@]}" \
                 --repo "$GITHUB_REPOSITORY"; then

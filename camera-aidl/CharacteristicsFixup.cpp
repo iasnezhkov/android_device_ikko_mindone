@@ -6,6 +6,7 @@
 #define LOG_TAG "mindone.camera.aidl"
 
 #include "CharacteristicsFixup.h"
+#include "CameraPolicy.h"
 #include "HighFps.h"
 #include "MetadataEdit.h"
 

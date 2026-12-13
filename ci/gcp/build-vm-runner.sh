@@ -13,6 +13,15 @@ meta() {
 PROJECT_ID="$(curl -fsS -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/project/project-id")"
 ASSETS_BUCKET="$(meta assets_bucket)"
 RELEASE_TAG="$(meta release_tag "lineage-24.0-$(date -u +%Y%m%d)-gcp")"
+ROM_FLAVOR="$(meta rom_flavor "lineage")"
+case "$ROM_FLAVOR" in
+  lineage|crdroid) ;;
+  *) echo "FATAL: unsupported rom_flavor $ROM_FLAVOR" >&2; exit 1 ;;
+esac
+CCACHE_OBJ="ccache/los24-mindone.tar.zst"
+if [ "$ROM_FLAVOR" = "crdroid" ]; then
+  CCACHE_OBJ="ccache/crdroid13-mindone.tar.zst"
+fi
 RUN_ID="$(meta run_id "")"
 MONTH_PREFIX="$(meta month_prefix "$(date -u +%Y%m)")"
 BUILD_VARIANT="$(meta build_variant "userdebug")"
@@ -41,7 +50,11 @@ fi
 KEY_SECRET="$(meta key_secret "mindone-community-keys")"
 VENDOR_TARBALL="$(meta vendor_tarball "blobs/proprietary_vendor_ikko_mindone.tar.zst")"
 TOOLS_TARBALL="$(meta tools_tarball "scripts/mindone-release-tools.tar.zst")"
-UPDATER_URI="$(meta updater_uri "https://mindone.nonbiri.dev/updater/{device}/{type}/{incr}")"
+DEFAULT_UPDATER_URI="https://mindone.nonbiri.dev/updater/{device}/{type}/{incr}"
+if [ "$ROM_FLAVOR" = "crdroid" ]; then
+  DEFAULT_UPDATER_URI="https://mindone.nonbiri.dev/updater/crdroid/{device}/{incr}"
+fi
+UPDATER_URI="$(meta updater_uri "$DEFAULT_UPDATER_URI")"
 PACKAGE_BASE_URL="$(meta package_base_url "https://github.com/iasnezhkov/android_device_ikko_mindone/releases/download/${RELEASE_TAG}")"
 USE_CCACHE="$(meta use_ccache "1")"
 
@@ -66,9 +79,9 @@ if [ "${MINDONE_AS_BUILDER:-0}" != "1" ]; then
         local ccache_mb ccache_tmp
         ccache_mb="$(du -sm "$BUILD_ROOT/ccache" 2>/dev/null | awk '{print $1}' || echo 0)"
         if [ "${ccache_mb:-0}" -ge 50 ]; then
-          ccache_tmp="gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst.tmp.${RUN_ID:-$$}"
+          ccache_tmp="gs://${ASSETS_BUCKET}/${CCACHE_OBJ}.tmp.${RUN_ID:-$$}"
           if tar -I 'zstd -T0 -1' -cf - -C "$BUILD_ROOT/ccache" . | gcloud storage cp - "$ccache_tmp"; then
-            gcloud storage mv "$ccache_tmp" "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" || true
+            gcloud storage mv "$ccache_tmp" "gs://${ASSETS_BUCKET}/${CCACHE_OBJ}" || true
           else
             gcloud storage rm "$ccache_tmp" >/dev/null 2>&1 || true
           fi
@@ -690,10 +703,10 @@ if [ "$USE_CCACHE" = "1" ]; then
   export CCACHE_EXEC=/usr/bin/ccache
   export CCACHE_DIR="$BUILD_ROOT/ccache"
   export CCACHE_COMPRESS=1
-  if gcloud storage ls "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" >/dev/null 2>&1; then
+  if gcloud storage ls "gs://${ASSETS_BUCKET}/${CCACHE_OBJ}" >/dev/null 2>&1; then
     (
       set -euo pipefail
-      gcloud storage cat "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst" \
+      gcloud storage cat "gs://${ASSETS_BUCKET}/${CCACHE_OBJ}" \
         | tar -I 'zstd -d -T0' -xf - -C "$BUILD_ROOT/ccache"
     ) &
     CCACHE_RESTORE_PID=$!
@@ -702,7 +715,11 @@ fi
 
 T_SYNC_START="$(date +%s)"
 cd "$BUILD_ROOT/los"
-repo init -u https://github.com/LineageOS/android.git -b lineage-24.0 --git-lfs --depth=1 </dev/null
+if [ "$ROM_FLAVOR" = "crdroid" ]; then
+  repo init -u https://github.com/crdroidandroid/android.git -b 17.0 --git-lfs --depth=1 </dev/null
+else
+  repo init -u https://github.com/LineageOS/android.git -b lineage-24.0 --git-lfs --depth=1 </dev/null
+fi
 
 mkdir -p .repo/local_manifests
 cat >.repo/local_manifests/mindone.xml <<EOF
@@ -765,8 +782,8 @@ if [ -d "$BUILD_ROOT/tools/lineage-extra" ]; then
 fi
 
 if [ -x device/ikko/mindone/apply-patches.sh ]; then
-  bash device/ikko/mindone/apply-patches.sh apply --root "$BUILD_ROOT/los"
-  bash device/ikko/mindone/apply-patches.sh check --root "$BUILD_ROOT/los"
+  bash device/ikko/mindone/apply-patches.sh apply --root "$BUILD_ROOT/los" --flavor "$ROM_FLAVOR"
+  bash device/ikko/mindone/apply-patches.sh check --root "$BUILD_ROOT/los" --flavor "$ROM_FLAVOR"
 fi
 
 KERNEL_STAGE="$BUILD_ROOT/kernel-stage"
@@ -848,9 +865,9 @@ if [ "$USE_CCACHE" = "1" ]; then
   ccache -s || true
   (
     set -euo pipefail
-    ccache_tmp="gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst.tmp.${RUN_ID:-$$}"
+    ccache_tmp="gs://${ASSETS_BUCKET}/${CCACHE_OBJ}.tmp.${RUN_ID:-$$}"
     if tar -I 'zstd -T0 -1' -cf - -C "$BUILD_ROOT/ccache" . | gcloud storage cp - "$ccache_tmp"; then
-      if gcloud storage mv "$ccache_tmp" "gs://${ASSETS_BUCKET}/ccache/los24-mindone.tar.zst"; then
+      if gcloud storage mv "$ccache_tmp" "gs://${ASSETS_BUCKET}/${CCACHE_OBJ}"; then
         touch "$BUILD_ROOT/.ccache_saved"
       fi
     else
@@ -877,7 +894,13 @@ if [ -z "$UNSIGNED_TF" ]; then
   (cd "$TF_DIR" && zip -0 -r -q -y -X "$UNSIGNED_TF" .)
 fi
 SIGNED_TF="$BUILD_ROOT/out-release/signed-target_files.zip"
-SIGNED_OTA="$BUILD_ROOT/out-release/lineage-24.0-$(date -u +%Y%m%d)-UNOFFICIAL-mindone.zip"
+if [ "$ROM_FLAVOR" = "crdroid" ]; then
+  CR_VER="$(grep -m1 '^CR_VERSION[[:space:]]*:=' vendor/lineage/config/version.mk 2>/dev/null | sed 's/.*:=[[:space:]]*//' | tr -d '[:space:]' || true)"
+  [ -n "$CR_VER" ] || CR_VER="13.2"
+  SIGNED_OTA="$BUILD_ROOT/out-release/crDroidAndroid-17.0-$(date -u +%Y%m%d)-mindone-v${CR_VER}.zip"
+else
+  SIGNED_OTA="$BUILD_ROOT/out-release/lineage-24.0-$(date -u +%Y%m%d)-UNOFFICIAL-mindone.zip"
+fi
 
 out/host/linux-x86/bin/sign_target_files_apks -o -d "$SHM_KEYS" "$UNSIGNED_TF" "$SIGNED_TF"
 
@@ -944,9 +967,16 @@ if [ -f "$BUILD_ROOT/tools/gitlab-release-prep.py" ]; then
     --package-base-url "$PACKAGE_BASE_URL"
     --out-dir "$BUNDLE_DIR"
   )
+  if python3 "$BUILD_ROOT/tools/gitlab-release-prep.py" --help 2>&1 | grep -Fq -- '--rom-flavor'; then
+    PREP_ARGS+=(--rom-flavor "$ROM_FLAVOR")
+  fi
   [ -n "$RESOLVED_DEVICE_SHA" ] && PREP_ARGS+=(--device-sha "$RESOLVED_DEVICE_SHA")
   [ -n "$RESOLVED_KERNEL_SHA" ] && PREP_ARGS+=(--kernel-sha "$RESOLVED_KERNEL_SHA")
-  [ -f device/ikko/mindone/updater/lineageos.json ] && PREP_ARGS+=(--existing-feed device/ikko/mindone/updater/lineageos.json)
+  EXISTING_FEED="device/ikko/mindone/updater/lineageos.json"
+  if [ "$ROM_FLAVOR" = "crdroid" ]; then
+    EXISTING_FEED="device/ikko/mindone/updater/crdroid.json"
+  fi
+  [ -f "$EXISTING_FEED" ] && PREP_ARGS+=(--existing-feed "$EXISTING_FEED")
   [ -n "$COPY_PARTS_ZIP" ] && PREP_ARGS+=(--copy-partitions "$COPY_PARTS_ZIP")
   [ -f "$BUILD_ROOT/tools/mindone-install.py" ] && PREP_ARGS+=(--installer "$BUILD_ROOT/tools/mindone-install.py")
   python3 "$BUILD_ROOT/tools/gitlab-release-prep.py" "${PREP_ARGS[@]}"

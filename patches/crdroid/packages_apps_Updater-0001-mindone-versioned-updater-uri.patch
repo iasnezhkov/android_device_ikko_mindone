@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Sun, 13 Dec 2026 20:30:21 +0900
+Subject: [PATCH] mindone: expand {incr} placeholder in crDroid updater server
+ URL
+
+---
+ .../updater/data/source/network/UpdatesNetworkDataSource.kt     | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/app/src/main/java/org/lineageos/updater/data/source/network/UpdatesNetworkDataSource.kt b/app/src/main/java/org/lineageos/updater/data/source/network/UpdatesNetworkDataSource.kt
+index e618b61..f97fb72 100644
+--- a/app/src/main/java/org/lineageos/updater/data/source/network/UpdatesNetworkDataSource.kt
++++ b/app/src/main/java/org/lineageos/updater/data/source/network/UpdatesNetworkDataSource.kt
+@@ -6,6 +6,7 @@
+ package org.lineageos.updater.data.source.network
+ 
+ import android.content.Context
++import android.os.Build
+ import kotlinx.serialization.json.Json
+ import okhttp3.OkHttpClient
+ import okhttp3.Request
+@@ -23,6 +24,7 @@ class UpdatesNetworkDataSource(private val context: Context) {
+             }
+             return base
+                 .replace("{device}", DeviceInfoUtils.device)
++                .replace("{incr}", Build.VERSION.INCREMENTAL)
+         }
+ 
+     private val client = OkHttpClient.Builder()
+-- 
+2.54.0 (Apple Git-157)
+

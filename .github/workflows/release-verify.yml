@@ -98,20 +98,32 @@ jobs:
           assert "mindone-install.py" in names, "missing mindone-install.py"
           assert ota_item is not None, "missing ota-package artifact in manifest"
 
-          updater_path = workspace / "updater/lineageos.json"
+          is_crdroid = tag.startswith("crdroid-") or ota_item["name"].startswith("crDroid")
+          updater_path = workspace / ("updater/crdroid.json" if is_crdroid else "updater/lineageos.json")
           if updater_path.is_file():
               feed = json.loads(updater_path.read_text(encoding="utf-8"))
-              matched = [
-                  (entry, f) for entry in feed for f in entry.get("files", [])
-                  if f.get("filename") == ota_item["name"]
-              ]
-              assert matched, f"{updater_path.name} has no entry for {ota_item['name']}"
-              entry, entry_file = matched[0]
-              sdk = entry_file.get("os_sdk_level", entry.get("os_sdk_level"))
-              assert isinstance(sdk, int) and sdk >= 35, f"updater os_sdk_level invalid: {sdk!r}"
-              assert entry_file.get("sha256") == ota_item["sha256"], "updater sha256 mismatch"
-              assert entry_file.get("size") == ota_item["size"], "updater size mismatch"
-              assert str(entry_file.get("url", "")).startswith("https://"), "updater url must be HTTPS"
+              if isinstance(feed, dict) and "response" in feed:
+                  matched = [e for e in feed.get("response", []) if e.get("filename") == ota_item["name"]]
+                  assert matched, f"{updater_path.name} has no entry for {ota_item['name']}"
+                  entry = matched[0]
+                  sdk = entry.get("os_sdk_level")
+                  if sdk is not None:
+                      assert isinstance(sdk, int) and sdk >= 35, f"updater os_sdk_level invalid: {sdk!r}"
+                  assert entry.get("sha256") == ota_item["sha256"], "updater sha256 mismatch"
+                  assert entry.get("size") == ota_item["size"], "updater size mismatch"
+                  assert str(entry.get("download", "")).startswith("https://"), "updater download must be HTTPS"
+              else:
+                  matched = [
+                      (entry, f) for entry in feed for f in entry.get("files", [])
+                      if f.get("filename") == ota_item["name"]
+                  ]
+                  assert matched, f"{updater_path.name} has no entry for {ota_item['name']}"
+                  entry, entry_file = matched[0]
+                  sdk = entry_file.get("os_sdk_level", entry.get("os_sdk_level"))
+                  assert isinstance(sdk, int) and sdk >= 35, f"updater os_sdk_level invalid: {sdk!r}"
+                  assert entry_file.get("sha256") == ota_item["sha256"], "updater sha256 mismatch"
+                  assert entry_file.get("size") == ota_item["size"], "updater size mismatch"
+                  assert str(entry_file.get("url", "")).startswith("https://"), "updater url must be HTTPS"
 
           print(f"PASS release-verify {tag}: {len(names)} artifacts verified, 13 community partitions, 0 forbidden firmware")
           PY

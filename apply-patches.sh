@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 The LineageOS Project
 # SPDX-License-Identifier: Apache-2.0
 set -uo pipefail
-usage() { echo "usage: apply-patches.sh check|apply [--root LINEAGE_ROOT] [--dry-run] [--allow-host-overlay PROJECT]" >&2; exit 2; }
+usage() { echo "usage: apply-patches.sh check|apply [--root LINEAGE_ROOT] [--flavor auto|lineage|crdroid] [--dry-run] [--allow-host-overlay PROJECT]" >&2; exit 2; }
 [ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "Bash 4 or newer is required" >&2; exit 2; }
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || exit 2
 SOURCE_ROOT=$SCRIPT_DIR/../../..
@@ -11,15 +11,28 @@ CMD=$1
 shift
 case "$CMD" in check|apply) ;; *) usage ;; esac
 DRYRUN=0
+FLAVOR=auto
 declare -A ALLOWED_OVERLAY
 while [ $# -gt 0 ]; do
   case "$1" in
     --root) [ $# -ge 2 ] || usage; SOURCE_ROOT=$2; shift 2 ;;
+    --flavor) [ $# -ge 2 ] || usage; FLAVOR=$2; shift 2 ;;
     --dry-run) [ "$CMD" = apply ] || usage; DRYRUN=1; shift ;;
     --allow-host-overlay) [ $# -ge 2 ] || usage; ALLOWED_OVERLAY[$2]=1; shift 2 ;;
     *) usage ;;
   esac
 done
+case "$FLAVOR" in
+  auto)
+    if [ -f "$SOURCE_ROOT/vendor/lineage/config/crdroid.mk" ]; then
+      FLAVOR=crdroid
+    else
+      FLAVOR=lineage
+    fi
+    ;;
+  lineage|crdroid) ;;
+  *) usage ;;
+esac
 export GIT_OPTIONAL_LOCKS=0
 cd "$SOURCE_ROOT" || exit 2
 BRANCH=$(git -C .repo/manifests config branch.default.merge) || { echo "ERROR: no manifest branch in $SOURCE_ROOT/.repo/manifests" >&2; exit 2; }
@@ -234,19 +247,31 @@ resolve_project() {
 }
 
 mkdir -p "$WORK/plist"
-mapfile -t PATCHFILES < <(for patch in "$PATCHDIR"/*.patch; do
-  [ -f "$patch" ] && printf '%s\n' "${patch##*/}"
-done | LC_ALL=C sort)
+mapfile -t PATCHENTRIES < <(
+  for patch in "$PATCHDIR"/*.patch "$PATCHDIR/$FLAVOR"/*.patch; do
+    [ -f "$patch" ] && printf '%s\t%s\n' "${patch##*/}" "$patch"
+  done | LC_ALL=C sort -t $'\t' -k1,1
+)
 UNRESOLVED=0
 declare -A SEEN_PREFIX
-for f in "${PATCHFILES[@]}"; do
+declare -A SEEN_SEQ
+for entry in "${PATCHENTRIES[@]}"; do
+  f=${entry%%$'\t'*}
+  patch_path=${entry#*$'\t'}
   if [[ "$f" =~ ^(.+)-([0-9][0-9][0-9][0-9])-.+\.patch$ ]]; then
     prefix=${BASH_REMATCH[1]}
+    seqnum=${BASH_REMATCH[2]}
   else
     echo "ERROR: unrecognized patch filename: $f"
     UNRESOLVED=1
     continue
   fi
+  if [ -n "${SEEN_SEQ["$prefix:$seqnum"]:-}" ]; then
+    echo "ERROR: duplicate patch sequence $prefix-$seqnum: $patch_path"
+    UNRESOLVED=1
+    continue
+  fi
+  SEEN_SEQ["$prefix:$seqnum"]=1
   if [ -z "${SEEN_PREFIX[$prefix]:-}" ]; then
     SEEN_PREFIX[$prefix]=1
     if proj=$(resolve_project "$prefix"); then
@@ -257,11 +282,11 @@ for f in "${PATCHFILES[@]}"; do
     fi
   fi
   if [ -f "$WORK/plist/${prefix}.proj" ]; then
-    echo "$PATCHDIR/$f" >> "$WORK/plist/${prefix}.files"
+    echo "$patch_path" >> "$WORK/plist/${prefix}.files"
   fi
 done
 
-[ "${#PATCHFILES[@]}" -gt 0 ] || { echo "ERROR: no patch files" >&2; exit 2; }
+[ "${#PATCHENTRIES[@]}" -gt 0 ] || { echo "ERROR: no patch files" >&2; exit 2; }
 [ "$UNRESOLVED" = 0 ] || exit 2
 
 declare -A PROJFILES_PATH

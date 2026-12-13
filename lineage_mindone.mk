@@ -5,6 +5,13 @@
 
 TARGET_SUPPORTS_OMX_SERVICE := false
 TARGET_REQUIRES_HIDL_CAS_HAL := false
+ifeq ($(if $(wildcard vendor/lineage/config/crdroid.mk),true,false),true)
+TARGET_SUPPORTS_QUICK_TAP := false
+TARGET_FACE_UNLOCK_SUPPORTED := false
+TARGET_HAS_UDFPS := false
+TARGET_DISABLE_MATLOG := true
+$(call soong_config_set_bool,libgui,support_mtk_ged_kpi,true)
+endif
 $(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit_only.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/full_base_telephony.mk)
 

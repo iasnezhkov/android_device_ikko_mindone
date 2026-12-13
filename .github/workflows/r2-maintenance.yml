@@ -23,7 +23,7 @@ on:
       keep_latest:
         description: Number of newest release tags to retain during prune (active updater feed tags are always protected)
         required: true
-        default: "3"
+        default: "2"
         type: string
       also_gcs:
         description: Also apply prune or delete-tag to gs://<GCP_ASSETS_BUCKET>/releases/
@@ -95,11 +95,13 @@ jobs:
         run: |
           set -euo pipefail
           FEED_ARGS=()
-          if [ -f updater/lineageos.json ]; then
-            FEED_ARGS+=(--feed updater/lineageos.json)
-          elif curl -fsSL https://mindone.nonbiri.dev/updater/lineageos.json -o "$RUNNER_TEMP/live-feed.json"; then
-            FEED_ARGS+=(--feed "$RUNNER_TEMP/live-feed.json")
-          fi
+          for fname in lineageos.json crdroid.json; do
+            if [ -f "updater/${fname}" ]; then
+              FEED_ARGS+=(--feed "updater/${fname}")
+            elif curl -fsSL "https://mindone.nonbiri.dev/updater/${fname}" -o "$RUNNER_TEMP/live-${fname}" 2>/dev/null; then
+              FEED_ARGS+=(--feed "$RUNNER_TEMP/live-${fname}")
+            fi
+          done
           YES_ARGS=()
           if [ "$DRY_RUN" != "true" ]; then
             YES_ARGS+=(--yes)
@@ -152,8 +154,8 @@ jobs:
             fi
             exit 0
           fi
-          python3 - "$GCP_ASSETS_BUCKET" "$KEEP_LATEST" "$DRY_RUN" <<'PY'
-          import json
+          python3 - "$GCP_ASSETS_BUCKET" "$KEEP_LATEST" "$DRY_RUN" "$RUNNER_TEMP" <<'PY'
+          import importlib.util
           import subprocess
           import sys
           from pathlib import Path
@@ -161,17 +163,20 @@ jobs:
           bucket = sys.argv[1]
           keep_latest = int(sys.argv[2])
           dry_run = sys.argv[3] == "true"
+          runner_temp = Path(sys.argv[4])
+
+          spec = importlib.util.spec_from_file_location("r2_release", Path("ci/r2-release.py"))
+          r2_mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(r2_mod)
 
           protected = set()
-          feed = Path("updater/lineageos.json")
-          if feed.is_file():
-              data = json.loads(feed.read_text(encoding="utf-8"))
-              entries = data.get("response", []) if isinstance(data, dict) else data
-              for e in entries:
-                  for f in e.get("files", []):
-                      u = str(f.get("url", ""))
-                      if "/releases/" in u:
-                          protected.add(u.split("/releases/", 1)[1].split("/", 1)[0])
+          for fname in ("lineageos.json", "crdroid.json"):
+              local_feed = Path("updater") / fname
+              live_feed = runner_temp / f"live-{fname}"
+              if local_feed.is_file():
+                  protected |= r2_mod.extract_protected_tags(local_feed, "releases")
+              elif live_feed.is_file():
+                  protected |= r2_mod.extract_protected_tags(live_feed, "releases")
 
           out = subprocess.check_output(
               ["gcloud", "storage", "ls", f"gs://{bucket}/releases/"],

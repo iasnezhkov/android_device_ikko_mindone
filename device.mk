@@ -172,8 +172,14 @@ PRODUCT_COPY_FILES += \
 $(call inherit-product, hardware/mediatek/overlay/mssi.mk)
 
 
+MINDONE_IS_CRDROID := $(if $(wildcard vendor/lineage/config/crdroid.mk),true,false)
+
 PRODUCT_ENFORCE_RRO_TARGETS := *
-PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS += $(LOCAL_PATH)/overlay/packages/apps/Launcher3
+ifeq ($(MINDONE_IS_CRDROID),true)
+PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS += $(LOCAL_PATH)/overlay-crdroid/packages/apps/Launcher3
+else
+PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS += $(LOCAL_PATH)/overlay-lineage/packages/apps/Launcher3
+endif
 
 PRODUCT_PACKAGES += \
     android.hardware.hardware_keystore_V1.xml
@@ -360,6 +366,11 @@ PRODUCT_COPY_FILES += \
 
 
 DEVICE_PACKAGE_OVERLAYS += $(LOCAL_PATH)/overlay
+ifeq ($(MINDONE_IS_CRDROID),true)
+DEVICE_PACKAGE_OVERLAYS += $(LOCAL_PATH)/overlay-crdroid
+else
+DEVICE_PACKAGE_OVERLAYS += $(LOCAL_PATH)/overlay-lineage
+endif
 
 TARGET_SCREEN_WIDTH := 1080
 TARGET_SCREEN_HEIGHT := 1240
@@ -374,7 +385,12 @@ PRODUCT_PACKAGES += android.hardware.tetheroffload-service.mindone
 PRODUCT_PACKAGES += \
     CarrierConfigOverlayMindone \
     SettingsOverlayMindone \
-    TetheringConfigOverlayMindone \
-    UpdaterOverlayMindone
+    TetheringConfigOverlayMindone
+
+ifeq ($(MINDONE_IS_CRDROID),true)
+PRODUCT_PACKAGES += UpdaterOverlayMindoneCrDroid
+else
+PRODUCT_PACKAGES += UpdaterOverlayMindone
+endif
 
 PRODUCT_PACKAGES += mindone_gauged

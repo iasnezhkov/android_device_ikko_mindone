@@ -181,16 +181,34 @@ def test_prune_and_feed_protection():
         protected = MOD.extract_protected_tags(feed, "releases/")
         assert protected == {"lineage-24.0-20261201-rc1"}, protected
 
+        crdroid_feed = Path(td) / "crdroid.json"
+        crdroid_feed.write_text(
+            json.dumps({
+                "response": [
+                    {
+                        "timestamp": 1796267006,
+                        "download": "https://dl.nonbiri.dev/releases/crdroid-13.2-20261201/crDroidAndroid-17.0-20261201-mindone-v13.2.zip",
+                    }
+                ]
+            }),
+            encoding="utf-8",
+        )
+        cr_protected = MOD.extract_protected_tags(crdroid_feed, "releases/")
+        assert cr_protected == {"crdroid-13.2-20261201"}, cr_protected
+        all_protected = protected | cr_protected
+
         groups = {
             "lineage-24.0-20261201-rc1": {"objects": [], "size": 100, "latest": "2026-12-01T00:00:00Z"},
+            "crdroid-13.2-20261201": {"objects": [], "size": 100, "latest": "2026-12-01T12:00:00Z"},
             "lineage-24.0-20261202-rc2": {"objects": [], "size": 100, "latest": "2026-12-02T00:00:00Z"},
             "lineage-24.0-20261203-rc3": {"objects": [], "size": 100, "latest": "2026-12-03T01:00:00Z"},
             "lineage-24.0-20261203-rc4": {"objects": [], "size": 100, "latest": "2026-12-03T04:00:00Z"},
             "lineage-24.0-20261203": {"objects": [], "size": 100, "latest": "2026-12-03T09:00:00Z"},
         }
-        kept, drop = MOD.compute_prune_plan(groups, keep_latest=2, keep_tags=["lineage-24.0-20261203"], protected_tags=protected)
+        kept, drop = MOD.compute_prune_plan(groups, keep_latest=2, keep_tags=["lineage-24.0-20261203"], protected_tags=all_protected)
         assert kept == {
             "lineage-24.0-20261201-rc1",
+            "crdroid-13.2-20261201",
             "lineage-24.0-20261203",
             "lineage-24.0-20261203-rc4",
             "lineage-24.0-20261203-rc3",

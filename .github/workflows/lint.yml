@@ -128,6 +128,21 @@ jobs:
           required_props = {"payload_metadata.bin", "payload.bin", "payload_properties.txt"}
           for feed in feeds:
               data = json.loads(feed.read_text(encoding="utf-8"))
+              if isinstance(data, dict) and "response" in data:
+                  entries = data.get("response")
+                  assert isinstance(entries, list) and entries, f"{feed}: response must be a non-empty JSON array"
+                  for entry in entries:
+                      assert isinstance(entry.get("timestamp"), int) and entry["timestamp"] > 0
+                      assert isinstance(entry.get("version"), str) and entry["version"]
+                      assert isinstance(entry.get("filename"), str) and entry["filename"].endswith(".zip")
+                      assert re.fullmatch(r"[0-9a-f]{64}", str(entry.get("sha256", "")))
+                      assert isinstance(entry.get("size"), int) and entry["size"] > 0
+                      assert isinstance(entry.get("download"), str) and entry["download"].startswith("https://")
+                      sdk = entry.get("os_sdk_level")
+                      if sdk is not None:
+                          assert isinstance(sdk, int) and sdk >= 35, f"{feed}: os_sdk_level must be >= 35, got {sdk!r}"
+                  print(f"PASS {feed} (crDroid feed, {len(entries)} entries)")
+                  continue
               assert isinstance(data, list) and data, f"{feed}: must be a non-empty JSON array"
               for entry in data:
                   assert isinstance(entry.get("datetime"), int) and entry["datetime"] > 0

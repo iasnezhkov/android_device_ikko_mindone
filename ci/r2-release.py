@@ -427,8 +427,11 @@ def extract_protected_tags(feed_path, prefix):
     pref = prefix.strip("/")
     marker = f"/{pref}/" if pref else "/"
     for entry in entries:
-        for item in entry.get("files", []):
-            url = str(item.get("url", ""))
+        urls = [str(item.get("url", "")) for item in entry.get("files", [])]
+        for key in ("download", "url"):
+            if entry.get(key):
+                urls.append(str(entry[key]))
+        for url in urls:
             if marker in url:
                 tail = url.split(marker, 1)[1]
                 tag = tail.split("/", 1)[0].strip()
@@ -518,7 +521,10 @@ def compute_prune_plan(groups, keep_latest, keep_tags, protected_tags):
 def cmd_prune(args, client):
     objects = client.list_objects(prefix=args.prefix)
     groups = group_tags(objects, args.prefix)
-    feed_tags = extract_protected_tags(Path(args.feed), args.prefix) if args.feed else set()
+    feed_tags = set()
+    for feed in args.feed or []:
+        if feed:
+            feed_tags |= extract_protected_tags(Path(feed), args.prefix)
     kept, to_delete = compute_prune_plan(groups, args.keep_latest, args.keep_tag or [], feed_tags)
     print(f"Protected/kept tags ({len(kept)}): {', '.join(sorted(kept)) or '(none)'}")
     if not to_delete:
@@ -591,9 +597,9 @@ def build_parser():
 
     pr = sub.add_parser("prune", help="Prune old release prefixes while keeping latest N and active feed tags")
     pr.add_argument("--prefix", default="releases/")
-    pr.add_argument("--keep-latest", type=int, default=3)
+    pr.add_argument("--keep-latest", type=int, default=2)
     pr.add_argument("--keep-tag", action="append", default=[])
-    pr.add_argument("--feed", default="")
+    pr.add_argument("--feed", action="append", default=[])
     pr.add_argument("--yes", action="store_true")
 
     dt = sub.add_parser("delete-tag", help="Delete one specific release tag prefix from R2")
