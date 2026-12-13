@@ -773,6 +773,14 @@ if [ -f device/ikko/mindone/camera_metastore_fixup.py ]; then
   python3 device/ikko/mindone/camera_metastore_fixup.py vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so
   echo "Verified libmtkcam_metastore.so v2 fixup"
 fi
+if [ -f device/ikko/mindone/volte_ua_fixup.py ]; then
+  if [ ! -f vendor/ikko/mindone/donor-x6853/ims/vendor/bin/volte_ua ]; then
+    echo "FATAL: missing vendor/ikko/mindone/donor-x6853/ims/vendor/bin/volte_ua for volte_ua_fixup.py" >&2
+    exit 1
+  fi
+  python3 device/ikko/mindone/volte_ua_fixup.py vendor/ikko/mindone/donor-x6853/ims/vendor/bin/volte_ua
+  echo "Verified volte_ua T311 fixup"
+fi
 
 tar -I 'zstd -d -T0' -xf "$BUILD_ROOT/tools.tar.zst" -C "$BUILD_ROOT/tools"
 rm -f "$BUILD_ROOT/tools.tar.zst"

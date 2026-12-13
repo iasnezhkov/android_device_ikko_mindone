@@ -23,6 +23,7 @@ from camera_metastore_fixup import fix_imx766_stream_table
 from camera_pdbuf_fixup import enable_imx766_sub_pdaf_buf
 from camera_video_aspect_fixup import fix_4cell_video_aspect_selection
 from halsensor_poweron_fixup import drop_poweron_sleep
+from volte_ua_fixup import disable_t311_expired_release_call
 from wifi_suspend_action_fixup import filter_suspend_foreign_action_frames
 
 from extract_utils.fixups_blob import (
@@ -70,6 +71,10 @@ def fixup_halsensor_poweron(ctx, file, file_path, *args, **kwargs):
 
 def fixup_wifi_suspend_action_filter(ctx, file, file_path, *args, **kwargs):
     filter_suspend_foreign_action_frames(file_path)
+
+
+def fixup_volte_ua_t311_release(ctx, file, file_path, *args, **kwargs):
+    disable_t311_expired_release_call(file_path)
 
 
 def fixup_camera_lenslist(ctx, file, file_path, *args, **kwargs):
@@ -574,6 +579,9 @@ DONOR_FIXUPS['vendor/lib64/mt6789/libmtkcam_grallocutils.so'] = (
 )
 DONOR_FIXUPS['vendor/bin/volte_imcb'] = blob_fixup().call(
     fixup_volte_imcb_verno, need_tmp_dir=False
+)
+DONOR_FIXUPS['vendor/bin/volte_ua'] = blob_fixup().call(
+    fixup_volte_ua_t311_release, need_tmp_dir=False
 )
 DONOR_FIXUPS['vendor/etc/init/android.hardware.graphics.composer@3.4-service.rc'] = (
     blob_fixup().regex_replace(r'task_profiles ServiceCapacityLow',
