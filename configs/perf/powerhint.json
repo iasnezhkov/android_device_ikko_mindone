@@ -45,6 +45,27 @@
       "ResetOnInit": true
     },
     {
+      "Name": "BGUClampMax",
+      "Paths": ["/dev/cpuctl/background/cpu.uclamp.max"],
+      "Values": ["15", "33"],
+      "DefaultIndex": 1,
+      "ResetOnInit": true
+    },
+    {
+      "Name": "CPUSetBackground",
+      "Paths": ["/dev/cpuset/background/cpus"],
+      "Values": ["0-1", "0-3"],
+      "DefaultIndex": 1,
+      "ResetOnInit": true
+    },
+    {
+      "Name": "CPUSetSystemBackground",
+      "Paths": ["/dev/cpuset/system-background/cpus"],
+      "Values": ["0-2", "0-3"],
+      "DefaultIndex": 1,
+      "ResetOnInit": true
+    },
+    {
       "Name": "GPUMinFreqIndex",
       "Paths": ["/sys/kernel/ged/hal/custom_boost_gpu_freq"],
       "Values": ["0", "10", "17", "25", "29", "37"],
@@ -105,6 +126,9 @@
     {"PowerHint": "MTK_LAUNCH", "Node": "CPUBigClusterMinFreq", "Value": "1900000", "Duration": 0},
     {"PowerHint": "MTK_LAUNCH", "Node": "TAUClampBoost", "Value": "50", "Duration": 0},
     {"PowerHint": "MTK_LAUNCH", "Node": "FGUClampBoost", "Value": "45", "Duration": 0},
+    {"PowerHint": "MTK_LAUNCH", "Node": "BGUClampMax", "Value": "15", "Duration": 0},
+    {"PowerHint": "MTK_LAUNCH", "Node": "CPUSetBackground", "Value": "0-1", "Duration": 0},
+    {"PowerHint": "MTK_LAUNCH", "Node": "CPUSetSystemBackground", "Value": "0-2", "Duration": 0},
     {"PowerHint": "MTK_LAUNCH", "Node": "GPUMinFreqIndex", "Value": "0", "Duration": 0},
     {"PowerHint": "MTK_TOUCH", "Node": "CPULittleClusterMinFreq", "Value": "1200000", "Duration": 0},
     {"PowerHint": "MTK_TOUCH", "Node": "CPUBigClusterMinFreq", "Value": "1300000", "Duration": 0},
@@ -115,6 +139,9 @@
     {"PowerHint": "MTK_CAMERA_LAUNCH", "Node": "CPUBigClusterMinFreq", "Value": "1900000", "Duration": 0},
     {"PowerHint": "MTK_CAMERA_LAUNCH", "Node": "TAUClampBoost", "Value": "50", "Duration": 0},
     {"PowerHint": "MTK_CAMERA_LAUNCH", "Node": "FGUClampBoost", "Value": "45", "Duration": 0},
+    {"PowerHint": "MTK_CAMERA_LAUNCH", "Node": "BGUClampMax", "Value": "15", "Duration": 0},
+    {"PowerHint": "MTK_CAMERA_LAUNCH", "Node": "CPUSetBackground", "Value": "0-1", "Duration": 0},
+    {"PowerHint": "MTK_CAMERA_LAUNCH", "Node": "CPUSetSystemBackground", "Value": "0-2", "Duration": 0},
     {"PowerHint": "MTK_CAMERA_LAUNCH", "Node": "GPUMinFreqIndex", "Value": "0", "Duration": 0},
     {"PowerHint": "MTK_CAMERA_LOW", "Node": "CPULittleClusterMinFreq", "Value": "1000000", "Duration": 0},
     {"PowerHint": "MTK_CAMERA_MID", "Node": "CPULittleClusterMinFreq", "Value": "1200000", "Duration": 0},
@@ -125,6 +152,7 @@
     { "PowerHint": "INTERACTION", "Node": "CPUBigClusterMinFreq", "Value": "1300000", "Duration": 600 },
     { "PowerHint": "INTERACTION", "Node": "TAUClampBoost", "Value": "25", "Duration": 600 },
     { "PowerHint": "INTERACTION", "Node": "FGUClampBoost", "Value": "20", "Duration": 600 },
+    { "PowerHint": "INTERACTION", "Node": "BGUClampMax", "Value": "15", "Duration": 600 },
     { "PowerHint": "INTERACTION", "Node": "GPUMinFreqIndex", "Value": "17", "Duration": 600 },
 
     { "PowerHint": "DISPLAY_UPDATE_IMMINENT", "Node": "CPULittleClusterMinFreq", "Value": "1200000", "Duration": 400 },
@@ -137,6 +165,9 @@
     { "PowerHint": "LAUNCH", "Node": "CPUBigClusterMinFreq", "Value": "1900000", "Duration": 1000 },
     { "PowerHint": "LAUNCH", "Node": "TAUClampBoost", "Value": "50", "Duration": 1000 },
     { "PowerHint": "LAUNCH", "Node": "FGUClampBoost", "Value": "45", "Duration": 1000 },
+    { "PowerHint": "LAUNCH", "Node": "BGUClampMax", "Value": "15", "Duration": 1000 },
+    { "PowerHint": "LAUNCH", "Node": "CPUSetBackground", "Value": "0-1", "Duration": 1000 },
+    { "PowerHint": "LAUNCH", "Node": "CPUSetSystemBackground", "Value": "0-2", "Duration": 1000 },
     { "PowerHint": "LAUNCH", "Node": "GPUMinFreqIndex", "Value": "10", "Duration": 1000 },
 
     { "PowerHint": "SUSTAINED_PERFORMANCE", "Node": "CPULittleClusterMaxFreq", "Value": "1500000", "Duration": 0 },

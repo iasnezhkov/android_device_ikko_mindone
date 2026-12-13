@@ -1,0 +1,467 @@
+From c3996fc174d9277863d67ce52ddc15503401cdfd Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Sun, 13 Dec 2026 10:45:07 +0900
+Subject: [PATCH] mindone: fix DNG RAW GainMap highlight clipping and
+ BaselineExposure
+
+Save CameraX RAW DNG captures to a private temporary file, moderate excessive IMX766 OpcodeList2 GainMap amplification (alpha=0.75), and write a matching negative TIFFTAG_BASELINEEXPOSURE before atomically publishing to MediaStore (IS_PENDING 1 -> 0) so Coil and gallery apps never observe unpatched frames.
+---
+ .../org/lineageos/aperture/MindOneDngFixup.kt | 252 ++++++++++++++++++
+ .../aperture/viewmodels/CameraViewModel.kt    | 137 +++++++---
+ 2 files changed, 357 insertions(+), 32 deletions(-)
+ create mode 100644 app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt
+
+diff --git a/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt b/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt
+new file mode 100644
+index 0000000..1b04f1a
+--- /dev/null
++++ b/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt
+@@ -0,0 +1,252 @@
++/*
++ * SPDX-FileCopyrightText: 2026 The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++package org.lineageos.aperture
++
++import android.content.ContentValues
++import android.content.Context
++import android.net.Uri
++import android.os.Environment
++import android.os.ParcelFileDescriptor
++import android.provider.MediaStore
++import android.system.Os
++import android.util.Log
++import java.io.File
++import java.io.FileDescriptor
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import java.text.SimpleDateFormat
++import java.util.Locale
++import kotlin.math.ln
++import kotlin.math.roundToInt
++
++object MindOneDngFixup {
++    private const val LOG_TAG = "MindOneDngFixup"
++    private const val FILENAME_FORMAT = "yyyy-MM-dd-HH-mm-ss-SSS"
++    private val STORAGE_DESTINATION = "${Environment.DIRECTORY_DCIM}/Camera"
++    private const val TAG_BASELINE_EXPOSURE = 50730
++    private const val TAG_OPCODE_LIST_2 = 51009
++    private const val TYPE_UNDEFINED = 7
++    private const val TYPE_SRATIONAL = 10
++    private const val OPCODE_GAIN_MAP = 9
++    private const val GAIN_MAP_HEADER_BYTES = 76
++    private const val GAIN_MAP_ALPHA = 0.75f
++    private const val BASELINE_EXPOSURE_OFFSET_EV = 0.10
++    private const val BASELINE_EXPOSURE_MIN_HUNDREDTHS = -115
++    private const val BASELINE_EXPOSURE_MAX_HUNDREDTHS = -15
++    private const val MIN_GAIN_MEAN = 1.05
++    private const val MAX_OPCODE_LIST_BYTES = 2 * 1024 * 1024
++
++    fun createTempDngFile(context: Context, timestamp: Long): File =
++        File(context.cacheDir, "mindone_raw_${timestamp}_${System.nanoTime()}.dng")
++
++    fun patchExposureInPlace(file: File): Boolean {
++        return try {
++            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_WRITE).use { pfd ->
++                patchFd(pfd.fileDescriptor, file.name)
++            }
++        } catch (t: Throwable) {
++            Log.w(LOG_TAG, "Failed to patch DNG ${file.name}", t)
++            false
++        }
++    }
++
++    fun patchExposureInPlace(context: Context, uri: Uri): Boolean {
++        return try {
++            val pfd = context.contentResolver.openFileDescriptor(uri, "rw") ?: return false
++            pfd.use { descriptor ->
++                patchFd(descriptor.fileDescriptor, uri.toString())
++            }
++        } catch (t: Throwable) {
++            Log.w(LOG_TAG, "Failed to patch DNG $uri", t)
++            false
++        }
++    }
++
++    fun publishDngToMediaStore(context: Context, tempFile: File, timestamp: Long): Uri? {
++        val resolver = context.contentResolver
++        var insertedUri: Uri? = null
++        return try {
++            val displayName = SimpleDateFormat(FILENAME_FORMAT, Locale.US).format(timestamp)
++            val values = ContentValues().apply {
++                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
++                put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
++                put(MediaStore.Images.Media.RELATIVE_PATH, STORAGE_DESTINATION)
++                put(MediaStore.Images.Media.DATE_TAKEN, timestamp)
++                put(MediaStore.MediaColumns.IS_PENDING, 1)
++            }
++            insertedUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
++                ?: return null
++            val out = resolver.openOutputStream(insertedUri, "w")
++                ?: throw IllegalStateException("Failed to open output stream for $insertedUri")
++            out.use { dst ->
++                tempFile.inputStream().use { src ->
++                    src.copyTo(dst)
++                }
++            }
++            val done = ContentValues().apply {
++                put(MediaStore.MediaColumns.IS_PENDING, 0)
++            }
++            resolver.update(insertedUri, done, null, null)
++            insertedUri
++        } catch (t: Throwable) {
++            Log.w(LOG_TAG, "Failed to publish patched DNG to MediaStore", t)
++            insertedUri?.let {
++                runCatching { resolver.delete(it, null, null) }
++            }
++            null
++        } finally {
++            runCatching { tempFile.delete() }
++        }
++    }
++
++    private fun patchFd(fd: FileDescriptor, label: String): Boolean {
++        val fileSize = Os.fstat(fd).st_size
++        if (fileSize < 16L) return false
++
++        val headerBytes = preadFully(fd, 0L, 8) ?: return false
++        val order = when {
++            headerBytes[0] == 0x49.toByte() && headerBytes[1] == 0x49.toByte() ->
++                ByteOrder.LITTLE_ENDIAN
++            headerBytes[0] == 0x4D.toByte() && headerBytes[1] == 0x4D.toByte() ->
++                ByteOrder.BIG_ENDIAN
++            else -> return false
++        }
++        val header = ByteBuffer.wrap(headerBytes).order(order)
++        if ((header.getShort(2).toInt() and 0xFFFF) != 42) return false
++        val ifd0Offset = header.getInt(4).toLong() and 0xFFFFFFFFL
++        if (ifd0Offset < 8L || ifd0Offset + 2L > fileSize) return false
++
++        val countBytes = preadFully(fd, ifd0Offset, 2) ?: return false
++        val entryCount = ByteBuffer.wrap(countBytes).order(order).getShort(0).toInt() and 0xFFFF
++        val entriesSize = entryCount * 12
++        if (entryCount == 0 || ifd0Offset + 2L + entriesSize > fileSize) return false
++
++        val ifdBytes = preadFully(fd, ifd0Offset + 2L, entriesSize) ?: return false
++        val ifd = ByteBuffer.wrap(ifdBytes).order(order)
++
++        var baselineOffset = -1L
++        var opcodeOffset = -1L
++        var opcodeLen = 0
++        for (i in 0 until entryCount) {
++            val base = i * 12
++            val tag = ifd.getShort(base).toInt() and 0xFFFF
++            val type = ifd.getShort(base + 2).toInt() and 0xFFFF
++            val count = ifd.getInt(base + 4).toLong() and 0xFFFFFFFFL
++            val valOff = ifd.getInt(base + 8).toLong() and 0xFFFFFFFFL
++            if (tag == TAG_BASELINE_EXPOSURE && type == TYPE_SRATIONAL && count == 1L) {
++                if (valOff >= 8L && valOff + 8L <= fileSize) {
++                    baselineOffset = valOff
++                }
++            } else if (tag == TAG_OPCODE_LIST_2 && type == TYPE_UNDEFINED &&
++                count in 20L..MAX_OPCODE_LIST_BYTES.toLong()
++            ) {
++                if (valOff >= 8L && valOff + count <= fileSize) {
++                    opcodeOffset = valOff
++                    opcodeLen = count.toInt()
++                }
++            }
++        }
++
++        if (baselineOffset < 0L || opcodeOffset < 0L) return false
++
++        val currentBeBytes = preadFully(fd, baselineOffset, 8) ?: return false
++        val currentBe = ByteBuffer.wrap(currentBeBytes).order(order)
++        if (currentBe.getInt(0) != 0) return false
++
++        val opcodeBytes = preadFully(fd, opcodeOffset, opcodeLen) ?: return false
++        val opBuf = ByteBuffer.wrap(opcodeBytes).order(ByteOrder.BIG_ENDIAN)
++        val opCount = opBuf.getInt(0)
++        if (opCount !in 1..64) return false
++
++        var pos = 4
++        var rawSum = 0.0
++        var modSum = 0.0
++        var valueCount = 0L
++        for (i in 0 until opCount) {
++            if (pos > opcodeLen - 16) return false
++            val opId = opBuf.getInt(pos)
++            val dataSize = opBuf.getInt(pos + 12)
++            pos += 16
++            if (dataSize < 0 || dataSize > opcodeLen - pos) return false
++            if (opId == OPCODE_GAIN_MAP && dataSize >= GAIN_MAP_HEADER_BYTES) {
++                val mapPtsV = opBuf.getInt(pos + 32)
++                val mapPtsH = opBuf.getInt(pos + 36)
++                val mapPlanes = opBuf.getInt(pos + 72)
++                if (mapPtsV !in 1..256 || mapPtsH !in 1..256 || mapPlanes !in 1..4) {
++                    return false
++                }
++                val nVals = mapPtsV.toLong() * mapPtsH.toLong() * mapPlanes.toLong()
++                if (GAIN_MAP_HEADER_BYTES + nVals * 4L > dataSize.toLong()) return false
++                var vPos = pos + GAIN_MAP_HEADER_BYTES
++                for (k in 0L until nVals) {
++                    val v = opBuf.getFloat(vPos)
++                    if (!v.isFinite() || v <= 0f) return false
++                    rawSum += v.toDouble()
++                    val updated = if (v > 1.0f) 1.0f + GAIN_MAP_ALPHA * (v - 1.0f) else v
++                    opBuf.putFloat(vPos, updated)
++                    modSum += updated.toDouble()
++                    valueCount++
++                    vPos += 4
++                }
++            }
++            pos += dataSize
++        }
++
++        if (valueCount == 0L) return false
++        val rawMean = rawSum / valueCount.toDouble()
++        val modMean = modSum / valueCount.toDouble()
++        if (rawMean <= MIN_GAIN_MEAN || modMean <= MIN_GAIN_MEAN) return false
++
++        val evShift = ln(modMean) / ln(2.0) - BASELINE_EXPOSURE_OFFSET_EV
++        val beHundredths = (-(evShift * 100.0).roundToInt()).coerceIn(
++            BASELINE_EXPOSURE_MIN_HUNDREDTHS,
++            BASELINE_EXPOSURE_MAX_HUNDREDTHS,
++        )
++
++        val newBeBytes = ByteArray(8)
++        ByteBuffer.wrap(newBeBytes).order(order).apply {
++            putInt(0, beHundredths)
++            putInt(4, 100)
++        }
++
++        if (!pwriteFully(fd, opcodeOffset, opcodeBytes)) return false
++        if (!pwriteFully(fd, baselineOffset, newBeBytes)) return false
++
++        Log.i(
++            LOG_TAG,
++            String.format(
++                Locale.US,
++                "Patched DNG %s: gainMean %.2f -> %.2f, baselineExposure %.2f EV",
++                label,
++                rawMean,
++                modMean,
++                beHundredths / 100.0,
++            ),
++        )
++        return true
++    }
++
++    private fun preadFully(fd: FileDescriptor, offset: Long, length: Int): ByteArray? {
++        val out = ByteArray(length)
++        var done = 0
++        while (done < length) {
++            val n = Os.pread(fd, out, done, length - done, offset + done)
++            if (n <= 0) return null
++            done += n
++        }
++        return out
++    }
++
++    private fun pwriteFully(fd: FileDescriptor, offset: Long, data: ByteArray): Boolean {
++        var done = 0
++        while (done < data.size) {
++            val n = Os.pwrite(fd, data, done, data.size - done, offset + done)
++            if (n <= 0) return false
++            done += n
++        }
++        return true
++    }
++}
+diff --git a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+index de4dd68..ce69bf7 100644
+--- a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
++++ b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+@@ -60,6 +60,7 @@ import kotlinx.coroutines.flow.stateIn
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.sync.Mutex
+ import kotlinx.coroutines.sync.withLock
++import org.lineageos.aperture.MindOneDngFixup
+ import org.lineageos.aperture.MindOneMaxResCapturer
+ import org.lineageos.aperture.ext.applicationContext
+ import org.lineageos.aperture.ext.broadcastReceiverFlow
+@@ -96,8 +97,10 @@ import org.lineageos.aperture.repositories.CameraRepository
+ import org.lineageos.aperture.utils.CameraSoundsUtils
+ import org.lineageos.aperture.utils.StorageUtils
+ import java.io.ByteArrayOutputStream
++import java.io.File
+ import java.util.concurrent.ExecutorService
+ import java.util.concurrent.Executors
++import java.util.concurrent.atomic.AtomicBoolean
+ import java.util.concurrent.atomic.AtomicInteger
+ import kotlin.reflect.safeCast
+ 
+@@ -1152,20 +1155,38 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+ 
+         // Create output options object which contains file + metadata
+         val timestamp = System.currentTimeMillis()
+-        val outputOptions = StorageUtils.getPhotoMediaStoreOutputOptions(
+-            applicationContext.contentResolver,
+-            ImageCapture.Metadata().apply {
+-                if (!inSingleCaptureMode.value) {
+-                    location = this@CameraViewModel.location.value
+-                }
+-                if (cameraFacing.value == CameraFacing.FRONT) {
+-                    isReversedHorizontal = preferencesRepository.photoFfcMirror.value
+-                }
+-            },
+-            mimeType,
+-            timestamp,
+-            photoOutputStream,
+-        )
++        val rawTempFile: File? = if (!inSingleCaptureMode.value &&
++            (imageOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW ||
++                imageOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
++        ) {
++            MindOneDngFixup.createTempDngFile(applicationContext, timestamp)
++        } else {
++            null
++        }
++        val rawTempClaimed = AtomicBoolean(false)
++        val photoMetadata = ImageCapture.Metadata().apply {
++            if (!inSingleCaptureMode.value) {
++                location = this@CameraViewModel.location.value
++            }
++            if (cameraFacing.value == CameraFacing.FRONT) {
++                isReversedHorizontal = preferencesRepository.photoFfcMirror.value
++            }
++        }
++        val outputOptions = if (imageOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW &&
++            rawTempFile != null
++        ) {
++            ImageCapture.OutputFileOptions.Builder(rawTempFile)
++                .setMetadata(photoMetadata)
++                .build()
++        } else {
++            StorageUtils.getPhotoMediaStoreOutputOptions(
++                applicationContext.contentResolver,
++                photoMetadata,
++                mimeType,
++                timestamp,
++                photoOutputStream,
++            )
++        }
+ 
+         // Set up image capture listener, which is triggered after photo has
+         // been taken
+@@ -1182,19 +1203,61 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+                     "Photo capture succeeded: ${output.savedUri} format = ${output.imageFormat}"
+                 )
+ 
+-                if (!inSingleCaptureMode.value) {
+-                    output.savedUri?.let {
+-                        mediaRepository.broadcastNewPicture(it)
++                val savedUri = output.savedUri
++                val isRaw = output.imageFormat in RAW_FORMATS
++
++                if (isRaw && (rawTempFile != null || savedUri != null)) {
++                    val suppressEvent = imageOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW_JPEG
++                    val singleCapture = inSingleCaptureMode.value
++                    val tempToPublish =
++                        if (rawTempFile != null && rawTempClaimed.compareAndSet(false, true)) {
++                            rawTempFile
++                        } else {
++                            null
++                        }
++                    viewModelScope.launch(Dispatchers.IO + NonCancellable) {
++                        val finalUri = if (tempToPublish != null) {
++                            MindOneDngFixup.patchExposureInPlace(tempToPublish)
++                            MindOneDngFixup.publishDngToMediaStore(
++                                applicationContext,
++                                tempToPublish,
++                                timestamp,
++                            )
++                        } else {
++                            savedUri?.also {
++                                MindOneDngFixup.patchExposureInPlace(applicationContext, it)
++                            }
++                        }
++                        if (imageCount.decrementAndGet() == 0) {
++                            cameraState.value = CameraState.IDLE
++                        }
++                        if (!singleCapture && finalUri != null) {
++                            mediaRepository.broadcastNewPicture(finalUri)
++                        }
++                        if (!suppressEvent && finalUri != null) {
++                            emitEvent(
++                                Event.PhotoCaptureStatus.MaxResImageSaved(
++                                    finalUri,
++                                    null,
++                                )
++                            )
++                        }
+                     }
++                    return
+                 }
+ 
+                 if (imageCount.decrementAndGet() == 0) {
+                     cameraState.value = CameraState.IDLE
+                 }
+ 
+-                // We only care about JPEG-like formats
++                if (!inSingleCaptureMode.value) {
++                    savedUri?.let {
++                        mediaRepository.broadcastNewPicture(it)
++                    }
++                }
++
+                 if (imageOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW_JPEG
+-                    && output.imageFormat in RAW_FORMATS
++                    && isRaw
+                 ) {
+                     return
+                 }
+@@ -1208,6 +1271,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+             }
+ 
+             override fun onError(exc: ImageCaptureException) {
++                if (rawTempFile != null && rawTempClaimed.compareAndSet(false, true)) {
++                    runCatching { rawTempFile.delete() }
++                }
+                 emitEvent(Event.PhotoCaptureStatus.Error(exc))
+ 
+                 Log.e(LOG_TAG, "Photo capture failed", exc)
+@@ -1218,19 +1284,26 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+         when (imageOutputFormat) {
+             ImageCapture.OUTPUT_FORMAT_RAW_JPEG -> {
+                 // Create output options object which contains raw file + metadata
+-                val rawOutputOptions = StorageUtils.getPhotoMediaStoreOutputOptions(
+-                    applicationContext.contentResolver,
+-                    ImageCapture.Metadata().apply {
+-                        if (!inSingleCaptureMode.value) {
+-                            location = this@CameraViewModel.location.value
+-                        }
+-                        if (cameraFacing.value == CameraFacing.FRONT) {
+-                            isReversedHorizontal = preferencesRepository.photoFfcMirror.value
+-                        }
+-                    },
+-                    "image/x-adobe-dng",
+-                    timestamp,
+-                )
++                val rawMetadata = ImageCapture.Metadata().apply {
++                    if (!inSingleCaptureMode.value) {
++                        location = this@CameraViewModel.location.value
++                    }
++                    if (cameraFacing.value == CameraFacing.FRONT) {
++                        isReversedHorizontal = preferencesRepository.photoFfcMirror.value
++                    }
++                }
++                val rawOutputOptions = if (rawTempFile != null) {
++                    ImageCapture.OutputFileOptions.Builder(rawTempFile)
++                        .setMetadata(rawMetadata)
++                        .build()
++                } else {
++                    StorageUtils.getPhotoMediaStoreOutputOptions(
++                        applicationContext.contentResolver,
++                        rawMetadata,
++                        "image/x-adobe-dng",
++                        timestamp,
++                    )
++                }
+ 
+                 cameraController.takePicture(
+                     rawOutputOptions,
+-- 
+2.54.0 (Apple Git-157)
+

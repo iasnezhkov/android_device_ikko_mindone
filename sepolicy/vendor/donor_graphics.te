@@ -16,8 +16,25 @@ allowxperm {
     system_server
 } proc_ged:file ioctl GED_BRIDGE_IO_HINT_FRAME_INFO;
 
+get_prop({
+    appdomain
+    bootanim
+    cameraserver
+    hal_graphics_allocator_default
+    hal_graphics_composer_default
+    mediacodec
+    mediaserver
+    mediaswcodec
+    mtk_hal_c2
+    mtk_hal_camera
+    mtk_hal_mms
+    surfaceflinger
+    system_server
+}, vendor_mindone_ged_kpi_prop)
+
 set_prop(hal_graphics_composer_default, vendor_mtk_hwc_boot_display_config_prop)
 set_prop(vendor_init, vendor_mtk_hwc_boot_display_config_prop)
+set_prop(vendor_init, vendor_mindone_ged_kpi_prop)
 
 hal_client_domain(surfaceflinger, hal_mtk_mmagent)
 hal_client_domain(surfaceflinger, hal_mtk_composer_ext)

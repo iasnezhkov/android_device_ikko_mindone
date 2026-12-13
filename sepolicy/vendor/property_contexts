@@ -25,3 +25,6 @@ persist.vendor.camera.hfps60 u:object_r:vendor_mindone_camera_prop:s0 exact bool
 persist.vendor.camera.maxres u:object_r:vendor_mindone_camera_prop:s0 exact int
 persist.vendor.camera.ois u:object_r:vendor_mindone_camera_prop:s0 exact bool
 persist.vendor.camera.zsl u:object_r:vendor_mindone_camera_prop:s0 exact bool
+
+ro.vendor.mindone.ged_kpi u:object_r:vendor_mindone_ged_kpi_prop:s0 exact bool
+persist.vendor.mindone.ged_kpi u:object_r:vendor_mindone_ged_kpi_prop:s0 exact bool

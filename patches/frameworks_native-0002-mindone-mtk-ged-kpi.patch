@@ -1,0 +1,402 @@
+From aa09e30e647d12f3ff7d3959cdad981a8a4a9027 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Sun, 13 Dec 2026 16:06:43 +0900
+Subject: [PATCH] libgui: wire runtime-gated MediaTek GED KPI timestamps in
+ Surface
+
+MediaTek's GED frame-based GPU DVFS (ged_kpi.c) expects per-frame
+GED_BRIDGE_IO_GPU_TIMESTAMP ioctls (dequeue TYPE_D, queue TYPE_1 with
+acquire fence, and acquire TYPE_S) on /proc/ged for EGL/Vulkan surfaces.
+LineageOS 24 libgui does not invoke vendor libged_kpi, leaving Mali-G57
+DVFS permanently in loading-based fallback mode on MindOne.
+
+Add a self-contained, Surface.h ABI-neutral GedKpiTracker inside
+Surface.cpp guarded by mSurfaceCount and persist.vendor.mindone.ged_kpi
+(falling back to ro.vendor.mindone.ged_kpi, cached via
+__system_property_area_serial() so non-EGL libgui processes never read
+vendor properties and EGL processes support zero-reboot A/B switching).
+---
+ libs/gui/Surface.cpp | 318 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 318 insertions(+)
+
+diff --git a/libs/gui/Surface.cpp b/libs/gui/Surface.cpp
+index 48fc5be..8f58124 100644
+--- a/libs/gui/Surface.cpp
++++ b/libs/gui/Surface.cpp
+@@ -27,6 +27,19 @@
+ #include <mutex>
+ #include <thread>
+ 
++#if defined(__ANDROID__) && (defined(__aarch64__) || defined(__arm__)) && !defined(NO_BINDER)
++#include <atomic>
++#include <cstring>
++#include <unordered_map>
++#include <vector>
++
++#include <cutils/properties.h>
++#include <fcntl.h>
++#include <sys/ioctl.h>
++#include <sys/system_properties.h>
++#include <unistd.h>
++#endif
++
+ #include <inttypes.h>
+ 
+ #ifndef NO_BINDER
+@@ -104,6 +117,284 @@ bool isInterceptorRegistrationOp(int op) {
+             op == NATIVE_WINDOW_SET_QUERY_INTERCEPTOR;
+ }
+ 
++#if defined(__ANDROID__) && (defined(__aarch64__) || defined(__arm__)) && !defined(NO_BINDER)
++struct GedBridgePackage {
++    uint32_t ui32FunctionID;
++    int32_t i32Size;
++    void* pvParamIn;
++    int32_t i32InBufferSize;
++    void* pvParamOut;
++    int32_t i32OutBufferSize;
++};
++
++struct GedBridgeInGpuTimestamp {
++    int32_t pid;
++    uint64_t ullWnd;
++    int32_t i32FrameID;
++    int32_t fence_fd;
++    int32_t QedBuffer_length;
++    int32_t isSF;
++};
++
++struct GedBridgeOutGpuTimestamp {
++    int32_t eError;
++    int32_t is_ged_kpi_enabled;
++};
++
++static_assert(sizeof(GedBridgeInGpuTimestamp) == 32);
++static_assert(offsetof(GedBridgeInGpuTimestamp, ullWnd) == 8);
++static_assert(sizeof(GedBridgeOutGpuTimestamp) == 8);
++#if defined(__aarch64__)
++static_assert(sizeof(GedBridgePackage) == 40);
++#elif defined(__arm__)
++static_assert(sizeof(GedBridgePackage) == 24);
++#endif
++
++constexpr uint32_t kGedBridgeIoGpuTimestamp =
++        static_cast<uint32_t>(_IOWR('g', 103, GedBridgePackage));
++constexpr int32_t kGedDequeueMarker = -2;
++constexpr int32_t kGedAcquireMarker = -1;
++
++bool parseGedKpiBool(const char* value, bool* out) {
++    if (strcmp(value, "1") == 0 || strcmp(value, "true") == 0) {
++        *out = true;
++        return true;
++    }
++    if (strcmp(value, "0") == 0 || strcmp(value, "false") == 0) {
++        *out = false;
++        return true;
++    }
++    return false;
++}
++
++bool isGedKpiEnabled() {
++    static std::atomic<uint32_t> sCachedSerial{UINT32_MAX};
++    static std::atomic<bool> sCachedEnabled{false};
++    const uint32_t serial = __system_property_area_serial();
++    if (serial != UINT32_MAX && serial == sCachedSerial.load(std::memory_order_acquire)) {
++        return sCachedEnabled.load(std::memory_order_relaxed);
++    }
++    static std::mutex& sPropMutex = *new std::mutex();
++    std::scoped_lock lock(sPropMutex);
++    if (serial != UINT32_MAX && serial == sCachedSerial.load(std::memory_order_relaxed)) {
++        return sCachedEnabled.load(std::memory_order_relaxed);
++    }
++    char buf[PROP_VALUE_MAX] = {};
++    bool enabled = false;
++    bool resolved = false;
++    if (property_get("persist.vendor.mindone.ged_kpi", buf, "") > 0) {
++        resolved = parseGedKpiBool(buf, &enabled);
++    }
++    if (!resolved && property_get("ro.vendor.mindone.ged_kpi", buf, "") > 0) {
++        (void)parseGedKpiBool(buf, &enabled);
++    }
++    sCachedEnabled.store(enabled, std::memory_order_relaxed);
++    if (serial != UINT32_MAX) {
++        sCachedSerial.store(serial, std::memory_order_release);
++    }
++    return enabled;
++}
++
++int32_t detectGedProcessRole() {
++    const int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        return 0;
++    }
++    char buf[128] = {};
++    const ssize_t n = TEMP_FAILURE_RETRY(read(fd, buf, sizeof(buf) - 1));
++    close(fd);
++    if (n <= 0) {
++        return 0;
++    }
++    buf[static_cast<size_t>(n)] = '\0';
++    for (ssize_t i = 0; i < n; ++i) {
++        if (buf[static_cast<size_t>(i)] == '\n') {
++            buf[static_cast<size_t>(i)] = '\0';
++            break;
++        }
++    }
++    const char* slash = strrchr(buf, '/');
++    const char* name = (slash != nullptr) ? (slash + 1) : buf;
++    if (strcmp(name, "surfaceflinger") == 0) {
++        return 1;
++    }
++    if (strcmp(name, "com.android.systemui") == 0) {
++        return -1;
++    }
++    return 0;
++}
++
++bool sendGedTimestampIoctl(int fd, GedBridgeInGpuTimestamp* in, GedBridgeOutGpuTimestamp* out) {
++    *out = {};
++    GedBridgePackage pkg{
++            .ui32FunctionID = kGedBridgeIoGpuTimestamp,
++            .i32Size = static_cast<int32_t>(sizeof(GedBridgePackage)),
++            .pvParamIn = in,
++            .i32InBufferSize = static_cast<int32_t>(sizeof(*in)),
++            .pvParamOut = out,
++            .i32OutBufferSize = static_cast<int32_t>(sizeof(*out)),
++    };
++    return TEMP_FAILURE_RETRY(ioctl(fd, kGedBridgeIoGpuTimestamp, &pkg)) == 0;
++}
++
++struct GedKpiSurfaceState {
++    uint64_t bqId = 0;
++    int32_t nextFrameId = 0;
++    std::vector<int32_t> slotFrameIds;
++};
++
++class GedKpiTracker {
++public:
++    static GedKpiTracker& get() {
++        static GedKpiTracker& sInstance = *new GedKpiTracker();
++        return sInstance;
++    }
++
++    void onConnect(const Surface* surface, uint64_t bqId) {
++        std::scoped_lock lock(mLock);
++        GedKpiSurfaceState& state = mSurfaces[surface];
++        state.bqId = bqId;
++        state.nextFrameId = 0;
++        state.slotFrameIds.clear();
++        mSurfaceCount.store(mSurfaces.size(), std::memory_order_relaxed);
++    }
++
++    void onDisconnect(const Surface* surface) {
++        std::scoped_lock lock(mLock);
++        if (mSurfaces.erase(surface) > 0) {
++            mSurfaceCount.store(mSurfaces.size(), std::memory_order_relaxed);
++        }
++    }
++
++    void onDequeue(const Surface* surface, int slot, const sp<Fence>& fence) {
++        if (slot < 0 || mSurfaceCount.load(std::memory_order_relaxed) == 0 || !isGedKpiEnabled()) {
++            return;
++        }
++        uint64_t bqId = 0;
++        int32_t frameId = 0;
++        {
++            std::scoped_lock lock(mLock);
++            auto it = mSurfaces.find(surface);
++            if (it == mSurfaces.end() || it->second.bqId == 0) {
++                return;
++            }
++            GedKpiSurfaceState& state = it->second;
++            const size_t idx = static_cast<size_t>(slot);
++            if (idx >= state.slotFrameIds.size()) {
++                state.slotFrameIds.resize(idx + 1, 0);
++            }
++            state.nextFrameId = (state.nextFrameId >= INT32_MAX) ? 1 : (state.nextFrameId + 1);
++            frameId = state.nextFrameId;
++            state.slotFrameIds[idx] = frameId;
++            bqId = state.bqId;
++        }
++        ensureInitialized();
++        if (mFd < 0) {
++            return;
++        }
++        const int dupFenceFd = (fence != nullptr && fence->isValid()) ? fence->dup() : -1;
++        GedBridgeInGpuTimestamp in{
++                .pid = static_cast<int32_t>(getpid()),
++                .ullWnd = bqId,
++                .i32FrameID = frameId,
++                .fence_fd = dupFenceFd,
++                .QedBuffer_length = kGedDequeueMarker,
++                .isSF = mProcessRole,
++        };
++        GedBridgeOutGpuTimestamp out{};
++        (void)sendGedTimestampIoctl(mFd, &in, &out);
++        if (dupFenceFd >= 0) {
++            close(dupFenceFd);
++        }
++    }
++
++    void onQueue(const Surface* surface, int slot, const sp<Fence>& fence, int numPendingBuffers) {
++        if (slot < 0 || mSurfaceCount.load(std::memory_order_relaxed) == 0 || !isGedKpiEnabled()) {
++            return;
++        }
++        uint64_t bqId = 0;
++        int32_t frameId = 0;
++        {
++            std::scoped_lock lock(mLock);
++            auto it = mSurfaces.find(surface);
++            if (it == mSurfaces.end() || it->second.bqId == 0) {
++                return;
++            }
++            GedKpiSurfaceState& state = it->second;
++            const size_t idx = static_cast<size_t>(slot);
++            if (idx >= state.slotFrameIds.size() || state.slotFrameIds[idx] == 0) {
++                return;
++            }
++            frameId = state.slotFrameIds[idx];
++            state.slotFrameIds[idx] = 0;
++            bqId = state.bqId;
++        }
++        ensureInitialized();
++        if (mFd < 0) {
++            return;
++        }
++        const int32_t pid = static_cast<int32_t>(getpid());
++        const int32_t qedLen = (numPendingBuffers >= 0) ? numPendingBuffers : 0;
++        const int dupFenceFd = (fence != nullptr && fence->isValid()) ? fence->dup() : -1;
++        GedBridgeInGpuTimestamp queueIn{
++                .pid = pid,
++                .ullWnd = bqId,
++                .i32FrameID = frameId,
++                .fence_fd = dupFenceFd,
++                .QedBuffer_length = qedLen,
++                .isSF = mProcessRole,
++        };
++        GedBridgeOutGpuTimestamp out{};
++        (void)sendGedTimestampIoctl(mFd, &queueIn, &out);
++        if (dupFenceFd >= 0) {
++            close(dupFenceFd);
++        }
++        GedBridgeInGpuTimestamp acquireIn{
++                .pid = pid,
++                .ullWnd = bqId,
++                .i32FrameID = frameId,
++                .fence_fd = -1,
++                .QedBuffer_length = kGedAcquireMarker,
++                .isSF = mProcessRole,
++        };
++        (void)sendGedTimestampIoctl(mFd, &acquireIn, &out);
++    }
++
++private:
++    void ensureInitialized() {
++        std::call_once(mInitOnce, [this]() {
++            int fd = open("/proc/ged", O_RDONLY | O_CLOEXEC);
++            if (fd < 0) {
++                return;
++            }
++            GedBridgeInGpuTimestamp probeIn{
++                    .pid = 0,
++                    .ullWnd = 0,
++                    .i32FrameID = 0,
++                    .fence_fd = -1,
++                    .QedBuffer_length = kGedAcquireMarker,
++                    .isSF = 0,
++            };
++            GedBridgeOutGpuTimestamp probeOut{};
++            if (!sendGedTimestampIoctl(fd, &probeIn, &probeOut) ||
++                probeOut.is_ged_kpi_enabled != 1) {
++                close(fd);
++                return;
++            }
++            mProcessRole = detectGedProcessRole();
++            mFd = fd;
++        });
++    }
++
++    std::mutex mLock;
++    std::unordered_map<const Surface*, GedKpiSurfaceState> mSurfaces GUARDED_BY(mLock);
++    std::atomic<size_t> mSurfaceCount{0};
++    std::once_flag mInitOnce;
++    int mFd = -1;
++    int32_t mProcessRole = 0;
++};
++#endif
++
+ } // namespace
+ 
+ Surface::ProducerDeathListenerProxy::ProducerDeathListenerProxy(
+@@ -194,6 +485,9 @@ Surface::Surface(const sp<IGraphicBufferProducer>& bufferProducer, bool controll
+ }
+ 
+ Surface::~Surface() {
++#if defined(__ANDROID__) && (defined(__aarch64__) || defined(__arm__)) && !defined(NO_BINDER)
++    GedKpiTracker::get().onDisconnect(this);
++#endif
+     if (mConnectedToCpu) {
+         Surface::disconnect(NATIVE_WINDOW_API_CPU);
+     }
+@@ -860,6 +1154,10 @@ int Surface::dequeueBuffer(sp<GraphicBuffer>* buffer, int* fenceFd) {
+ 
+     mDequeuedSlots.insert(buf);
+ 
++#if defined(__ANDROID__) && (defined(__aarch64__) || defined(__arm__)) && !defined(NO_BINDER)
++    GedKpiTracker::get().onDequeue(this, buf, fence);
++#endif
++
+     return OK;
+ }
+ 
+@@ -1471,6 +1769,10 @@ void Surface::onBufferQueuedLocked(int slot, const sp<Fence>& fence,
+ 
+     mQueueBufferCondition.broadcast();
+ 
++#if defined(__ANDROID__) && (defined(__aarch64__) || defined(__arm__)) && !defined(NO_BINDER)
++    GedKpiTracker::get().onQueue(this, slot, fence, static_cast<int>(output.numPendingBuffers));
++#endif
++
+     if (CC_UNLIKELY(atrace_is_tag_enabled(ATRACE_TAG_GRAPHICS))) {
+         static gui::FenceMonitor gpuCompletionThread("GPU completion");
+         gpuCompletionThread.queueFence(fence);
+@@ -2374,13 +2676,26 @@ int Surface::connect(int api, const sp<SurfaceListener>& listener, bool reportBu
+ #endif // !defined(NO_BINDER)
+ 
+         status_t idErr = NO_ERROR;
++#if defined(__ANDROID__) && (defined(__aarch64__) || defined(__arm__)) && !defined(NO_BINDER)
++        uint64_t gedBqId = 0;
++#endif
+         {
+             std::scoped_lock _dl(mDebugMutex);
+             mDebugName = mGraphicBufferProducer->getConsumerName();
+             mGraphicBufferProducer->getUniqueId(&mId);
++#if defined(__ANDROID__) && (defined(__aarch64__) || defined(__arm__)) && !defined(NO_BINDER)
++            gedBqId = mId;
++#endif
+         }
+         SURF_LOGE_IF(idErr != NO_ERROR, "Unable to get ID from IGBP: %d", idErr);
+         mIsConnected = true;
++#if defined(__ANDROID__) && (defined(__aarch64__) || defined(__arm__)) && !defined(NO_BINDER)
++        if (api == NATIVE_WINDOW_API_EGL && gedBqId != 0) {
++            GedKpiTracker::get().onConnect(this, gedBqId);
++        } else {
++            GedKpiTracker::get().onDisconnect(this);
++        }
++#endif
+     }
+     if (!err && api == NATIVE_WINDOW_API_CPU) {
+         mConnectedToCpu = true;
+@@ -2439,6 +2754,9 @@ int Surface::disconnect(int api, IGraphicBufferProducer::DisconnectMode mode) {
+     mDebugName = mDebugName + "-DISCONNECTED";
+     mId = 0;
+     mIsConnected = false;
++#if defined(__ANDROID__) && (defined(__aarch64__) || defined(__arm__)) && !defined(NO_BINDER)
++    GedKpiTracker::get().onDisconnect(this);
++#endif
+ 
+ #if !defined(NO_BINDER)
+     if (mSurfaceDeathListener != nullptr) {
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,1191 @@
+From fadea32192f103c536144671cf1dc2177aab63ea Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Sun, 13 Dec 2026 13:36:12 +0900
+Subject: [PATCH] mindone: enable 50MP RAW16 and RAW+JPEG capture in Aperture
+
+Query SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION for RAW_SENSOR,
+wire RAW and RAW+JPEG modes into MindOneMaxResCapturer with zero-copy
+DngCreator streaming and in-place MindOneDngFixup before IS_PENDING=0,
+request STATISTICS_LENS_SHADING_MAP_MODE_ON on RAW stills, and fall back
+cleanly to 12.5MP RAW if 50MP RAW session configuration fails.
+---
+ .../org/lineageos/aperture/CameraActivity.kt  |  69 ++-
+ .../org/lineageos/aperture/MindOneDngFixup.kt |   9 +
+ .../aperture/MindOneMaxResCapturer.kt         | 459 ++++++++++++++++--
+ .../org/lineageos/aperture/models/Camera.kt   |  47 +-
+ .../aperture/viewmodels/CameraViewModel.kt    |  96 +++-
+ 5 files changed, 571 insertions(+), 109 deletions(-)
+
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+index e468b9d..7154df2 100644
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -1074,12 +1074,13 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                 combine(
+                     viewModel.cameraConfiguration,
+                     viewModel.photoMaxResolutionPreference,
++                    viewModel.maxResRawDisabled,
+                     maxResRebindNonce,
+-                ) { cameraConfiguration, prefEnabled, nonce ->
++                ) { cameraConfiguration, prefEnabled, rawDisabled, nonce ->
+                     Triple(
+                         cameraConfiguration,
+                         prefEnabled &&
+-                            viewModel.isMaxResolutionSupported(cameraConfiguration),
++                            viewModel.isMaxResolutionSupported(cameraConfiguration, rawDisabled),
+                         nonce,
+                     )
+                 }.distinctUntilChanged { old, new ->
+@@ -1089,19 +1090,22 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                         val oldPhoto = old.first as? CameraConfiguration.Photo
+                         val newPhoto = new.first as? CameraConfiguration.Photo
+                         if (old.second && new.second && oldPhoto != null && newPhoto != null &&
+-                            oldPhoto.camera.maxResolutionPhotoSize != null &&
+-                            newPhoto.camera.maxResolutionPhotoSize != null
++                            viewModel.maxResolutionSizeFor(oldPhoto) != null &&
++                            viewModel.maxResolutionSizeFor(newPhoto) != null
+                         ) {
+                             oldPhoto.camera.cameraId == newPhoto.camera.cameraId &&
++                                oldPhoto.photoOutputFormat == newPhoto.photoOutputFormat &&
+                                 oldPhoto.camera.maxResolutionPhotoSize ==
+-                                newPhoto.camera.maxResolutionPhotoSize
++                                newPhoto.camera.maxResolutionPhotoSize &&
++                                oldPhoto.camera.maxResolutionRawSize ==
++                                newPhoto.camera.maxResolutionRawSize
+                         } else {
+                             old == new
+                         }
+                     }
+                 }.collectLatest { (cameraConfiguration, useMaxRes, _) ->
+                     val photoConfig = cameraConfiguration as? CameraConfiguration.Photo
+-                    val maxResSize = photoConfig?.camera?.maxResolutionPhotoSize
++                    val maxResSize = photoConfig?.let { viewModel.maxResolutionSizeFor(it) }
+                     if (useMaxRes && photoConfig != null && maxResSize != null) {
+                         bindMaxResSession(photoConfig, maxResSize)
+                     } else {
+@@ -1997,6 +2001,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         applyMaxResViewFinderTransform(maxResViewFinder.width, maxResViewFinder.height)
+ 
+         val evIndex = viewModel.currentExposureCompensationIndex
++        val outputMode = when (photoConfig.photoOutputFormat) {
++            PhotoOutputFormat.RAW -> MindOneMaxResCapturer.OutputMode.RAW
++            PhotoOutputFormat.RAW_JPEG -> MindOneMaxResCapturer.OutputMode.RAW_JPEG
++            else -> MindOneMaxResCapturer.OutputMode.JPEG
++        }
+         try {
+             maxResSession.open(
+                 context = this@CameraActivity,
+@@ -2025,15 +2034,21 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                         }
+                     }
+                 },
++                outputMode = outputMode,
++                rawSize = photoConfig.camera.maxResolutionRawSize,
+             )
+         } catch (e: CancellationException) {
+             throw e
+         } catch (t: Throwable) {
+-            Log.e(LOG_TAG, "Failed to open persistent 50MP session", t)
++            Log.e(LOG_TAG, "Failed to open persistent 50MP session ($outputMode)", t)
+             maxResSession.close()
+             gridView.customSurfaceView = null
+             maxResViewFinder.isVisible = false
+-            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
++            if (outputMode != MindOneMaxResCapturer.OutputMode.JPEG &&
++                !viewModel.maxResRawDisabled.value
++            ) {
++                viewModel.disableMaxResRawForSession()
++            } else if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+                 viewModel.cameraState.value == CameraState.IDLE
+             ) {
+                 bindCameraUseCases(photoConfig)
+@@ -2065,13 +2080,22 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+ 
+     private fun captureMaxResPhoto(request: MindOneMaxResCapturer.Request) {
+         lifecycleScope.launch {
+-            if (maxResSession.isActiveFor(request.cameraId)) {
++            if (maxResSession.isActiveFor(request.cameraId, request.outputMode)) {
+                 try {
+-                    val jpegBytes = maxResSession.captureBytes(
+-                        request = request,
+-                        onCaptureStarted = { viewModel.onMaxResCaptureStarted() },
+-                    )
+-                    viewModel.saveMaxResJpegAsync(request, jpegBytes)
++                    if (request.outputMode == MindOneMaxResCapturer.OutputMode.JPEG) {
++                        val jpegBytes = maxResSession.captureBytes(
++                            request = request,
++                            onCaptureStarted = { viewModel.onMaxResCaptureStarted() },
++                        )
++                        viewModel.saveMaxResJpegAsync(request, jpegBytes)
++                    } else {
++                        val result = maxResSession.captureAndSaveRaw(
++                            context = this@CameraActivity,
++                            request = request,
++                            onCaptureStarted = { viewModel.onMaxResCaptureStarted() },
++                        )
++                        viewModel.onMaxResPhotoSaved(result)
++                    }
+                 } catch (e: CancellationException) {
+                     viewModel.onMaxResPhotoFailed(e)
+                     throw e
+@@ -2087,6 +2111,21 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                 return@launch
+             }
+ 
++            if (request.outputMode != MindOneMaxResCapturer.OutputMode.JPEG) {
++                viewModel.onMaxResPhotoFailed(
++                    IllegalStateException("50MP RAW session not active for ${request.outputMode}")
++                )
++                if (!maxResSession.isOpening) {
++                    Toast.makeText(
++                        this@CameraActivity,
++                        R.string.error_other_recoverable_error,
++                        Toast.LENGTH_SHORT,
++                    ).show()
++                    recoverMaxResSession(request.cameraId)
++                }
++                return@launch
++            }
++
+             if (maxResSession.isActive || maxResViewFinder.isVisible) {
+                 previewBlurView.freezeBitmap(maxResViewFinder.bitmap)
+                 maxResSession.close()
+@@ -2120,7 +2159,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                 if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                     viewModel.currentCameraConfiguration?.let { config ->
+                         val photoCfg = config as? CameraConfiguration.Photo
+-                        val maxSize = photoCfg?.camera?.maxResolutionPhotoSize
++                        val maxSize = photoCfg?.let { viewModel.maxResolutionSizeFor(it) }
+                         if (viewModel.photoMaxResolution.value && photoCfg != null && maxSize != null) {
+                             bindMaxResSession(photoCfg, maxSize)
+                         } else {
+diff --git a/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt b/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt
+index 1b04f1a..83641e5 100644
+--- a/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt
++++ b/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt
+@@ -65,6 +65,15 @@ object MindOneDngFixup {
+         }
+     }
+ 
++    fun patchFileDescriptor(fd: FileDescriptor, label: String): Boolean {
++        return try {
++            patchFd(fd, label)
++        } catch (t: Throwable) {
++            Log.w(LOG_TAG, "Failed to patch DNG $label", t)
++            false
++        }
++    }
++
+     fun publishDngToMediaStore(context: Context, tempFile: File, timestamp: Long): Uri? {
+         val resolver = context.contentResolver
+         var insertedUri: Uri? = null
+diff --git a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+index 51d0da7..5a12028 100644
+--- a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
++++ b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+@@ -19,11 +19,13 @@ import android.hardware.camera2.CameraMetadata
+ import android.hardware.camera2.CaptureFailure
+ import android.hardware.camera2.CaptureRequest
+ import android.hardware.camera2.CaptureResult
++import android.hardware.camera2.DngCreator
+ import android.hardware.camera2.TotalCaptureResult
+ import android.hardware.camera2.params.MeteringRectangle
+ import android.hardware.camera2.params.OutputConfiguration
+ import android.hardware.camera2.params.SessionConfiguration
+ import android.location.Location
++import android.media.Image
+ import android.media.ImageReader
+ import android.net.Uri
+ import android.os.Build
+@@ -38,6 +40,7 @@ import androidx.exifinterface.media.ExifInterface
+ import kotlinx.coroutines.CompletableDeferred
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.ExperimentalCoroutinesApi
+ import kotlinx.coroutines.NonCancellable
+ import kotlinx.coroutines.SupervisorJob
+ import kotlinx.coroutines.launch
+@@ -48,6 +51,7 @@ import kotlinx.coroutines.withTimeoutOrNull
+ import org.lineageos.aperture.models.FlashMode
+ import java.io.ByteArrayOutputStream
+ import java.io.File
++import java.io.FileOutputStream
+ import java.text.SimpleDateFormat
+ import java.util.Locale
+ import java.util.concurrent.Executor
+@@ -68,13 +72,21 @@ object MindOneMaxResCapturer {
+     private const val AE_PRECAPTURE_TIMEOUT_MS = 2500L
+     private const val AE_PRECAPTURE_MIN_SKIP_FRAMES = 2L
+     private const val CAPTURE_TIMEOUT_MS = 8000L
++    private const val RAW_CAPTURE_TIMEOUT_MS = 12000L
+     private const val CLOSE_TIMEOUT_MS = 1500L
++    private const val RAW_CLOSE_TIMEOUT_MS = 5000L
+     private const val TAP_FOCUS_RESET_MS = 4000L
+     private const val JPEG_QUALITY: Byte = 95
+     private const val FILENAME_FORMAT = "yyyy-MM-dd-HH-mm-ss-SSS"
+     private val STORAGE_DESTINATION = "${Environment.DIRECTORY_DCIM}/Camera"
+     private val closeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+ 
++    enum class OutputMode {
++        JPEG,
++        RAW,
++        RAW_JPEG,
++    }
++
+     private suspend fun closeResourcesBounded(
+         session: CameraCaptureSession?,
+         device: CameraDevice?,
+@@ -84,6 +96,8 @@ object MindOneMaxResCapturer {
+         devClosed: CompletableDeferred<Unit>?,
+         t: HandlerThread?,
+         jt: HandlerThread? = null,
++        rReader: ImageReader? = null,
++        rt: HandlerThread? = null,
+     ) = withContext(NonCancellable) {
+         val job = closeScope.launch {
+             try {
+@@ -98,7 +112,12 @@ object MindOneMaxResCapturer {
+             } finally {
+                 runCatching { pReader?.close() }
+                 runCatching { jReader?.close() }
++                runCatching { rReader?.close() }
+                 runCatching { pSurface?.release() }
++                if (rt != null) {
++                    rt.quitSafely()
++                    runCatching { rt.join(500L) }
++                }
+                 if (jt != null) {
+                     jt.quitSafely()
+                     runCatching { jt.join(500L) }
+@@ -125,23 +144,30 @@ object MindOneMaxResCapturer {
+         val evIndex: Int,
+         val location: Location?,
+         val inSingleCaptureMode: Boolean,
++        val outputMode: OutputMode = OutputMode.JPEG,
++        val rawSize: Size? = null,
+     )
+ 
+     data class Result(
+         val savedUri: Uri?,
+         val photoOutputStream: ByteArrayOutputStream?,
++        val rawUri: Uri? = null,
+     )
+ 
+     class Session {
+         private class ActiveSession(
+             val cameraId: String,
++            val characteristics: CameraCharacteristics,
++            val outputMode: OutputMode,
+             val device: CameraDevice,
+             val session: CameraCaptureSession,
+-            val jpegReader: ImageReader,
++            val jpegReader: ImageReader?,
++            val rawReader: ImageReader?,
+             val previewSurface: Surface,
+             val thread: HandlerThread,
+             val handler: Handler,
+-            val jpegThread: HandlerThread,
++            val jpegThread: HandlerThread?,
++            val rawThread: HandlerThread?,
+             val closedDeferred: CompletableDeferred<Unit>,
+         )
+ 
+@@ -151,6 +177,8 @@ object MindOneMaxResCapturer {
+         @Volatile
+         private var active: ActiveSession? = null
+         @Volatile
++        private var opening = false
++        @Volatile
+         private var hasFlash = false
+         @Volatile
+         private var supportsOis = false
+@@ -184,6 +212,9 @@ object MindOneMaxResCapturer {
+         @Volatile
+         private var precaptureFlashMode = FlashMode.OFF
+         private val pendingJpeg = AtomicReference<CompletableDeferred<ByteArray>?>(null)
++        private val pendingRaw = AtomicReference<CompletableDeferred<Image>?>(null)
++        private val pendingCaptureResult =
++            AtomicReference<CompletableDeferred<TotalCaptureResult>?>(null)
+         private val afSettled = AtomicReference<CompletableDeferred<Unit>?>(null)
+         private val aePrecaptureSettled = AtomicReference<CompletableDeferred<Unit>?>(null)
+         private val firstFrameDelivered = AtomicBoolean(false)
+@@ -251,10 +282,36 @@ object MindOneMaxResCapturer {
+             }
+         }
+ 
++        @OptIn(ExperimentalCoroutinesApi::class)
++        private fun releasePendingRaw(
++            deferred: CompletableDeferred<Image>?,
++            err: Throwable? = null,
++        ) {
++            if (deferred == null) return
++            val failed = if (err != null) {
++                deferred.completeExceptionally(err)
++            } else {
++                deferred.cancel()
++                deferred.isCancelled
++            }
++            if (!failed && deferred.isCompleted && !deferred.isCancelled) {
++                runCatching { deferred.getCompleted().close() }
++            }
++        }
++
+         val isActive: Boolean
+             get() = active != null
+ 
+-        fun isActiveFor(cameraId: String): Boolean = active?.cameraId == cameraId
++        val isOpening: Boolean
++            get() = opening
++
++        fun isActiveFor(
++            cameraId: String,
++            outputMode: OutputMode = OutputMode.JPEG,
++        ): Boolean {
++            val snap = active
++            return snap != null && snap.cameraId == cameraId && snap.outputMode == outputMode
++        }
+ 
+         @SuppressLint("MissingPermission")
+         suspend fun open(
+@@ -266,7 +323,11 @@ object MindOneMaxResCapturer {
+             evIndex: Int,
+             onFirstFrame: () -> Unit,
+             onDisconnected: () -> Unit,
++            outputMode: OutputMode = OutputMode.JPEG,
++            rawSize: Size? = null,
+         ) = sessionMutex.withLock {
++            opening = true
++            try {
+             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                 throw IllegalStateException("Maximum resolution capture requires Android 12+")
+             }
+@@ -302,10 +363,24 @@ object MindOneMaxResCapturer {
+             firstFrameDelivered.set(false)
+             onFirstFrameCallback = onFirstFrame
+ 
++            val needJpeg = outputMode != OutputMode.RAW
++            val needRaw = outputMode != OutputMode.JPEG
++            val effectiveRawSize = rawSize ?: maxResSize
++
+             val newThread = HandlerThread("ApertureMaxResSession").apply { start() }
+             val newHandler = Handler(newThread.looper)
+-            val newJpegThread = HandlerThread("ApertureMaxResJpeg").apply { start() }
+-            val newJpegHandler = Handler(newJpegThread.looper)
++            val newJpegThread = if (needJpeg) {
++                HandlerThread("ApertureMaxResJpeg").apply { start() }
++            } else {
++                null
++            }
++            val newJpegHandler = newJpegThread?.let { Handler(it.looper) }
++            val newRawThread = if (needRaw) {
++                HandlerThread("ApertureMaxResRaw").apply { start() }
++            } else {
++                null
++            }
++            val newRawHandler = newRawThread?.let { Handler(it.looper) }
+             val executor = Executor { command -> newHandler.post(command) }
+ 
+             val devClosed = CompletableDeferred<Unit>()
+@@ -317,6 +392,7 @@ object MindOneMaxResCapturer {
+             val openedSessionRef = AtomicReference<CameraCaptureSession?>(null)
+             var pSurface: Surface? = null
+             var jReader: ImageReader? = null
++            var rReader: ImageReader? = null
+ 
+             try {
+                 cameraManager.openCamera(
+@@ -354,6 +430,8 @@ object MindOneMaxResCapturer {
+                                 aePrecaptureMinFrame.set(0L)
+                                 cur.handler.removeCallbacks(resetFocusRunnable)
+                                 pendingJpeg.getAndSet(null)?.completeExceptionally(err)
++                                releasePendingRaw(pendingRaw.getAndSet(null), err)
++                                pendingCaptureResult.getAndSet(null)?.completeExceptionally(err)
+                                 afSettled.getAndSet(null)?.cancel()
+                                 aePrecaptureSettled.getAndSet(null)?.complete(Unit)
+                                 closeScope.launch {
+@@ -366,6 +444,8 @@ object MindOneMaxResCapturer {
+                                         devClosed = cur.closedDeferred,
+                                         t = cur.thread,
+                                         jt = cur.jpegThread,
++                                        rReader = cur.rawReader,
++                                        rt = cur.rawThread,
+                                     )
+                                 }
+                                 if (disconnectedNotified.compareAndSet(false, true)) {
+@@ -395,6 +475,8 @@ object MindOneMaxResCapturer {
+                                 aePrecaptureMinFrame.set(0L)
+                                 cur.handler.removeCallbacks(resetFocusRunnable)
+                                 pendingJpeg.getAndSet(null)?.completeExceptionally(err)
++                                releasePendingRaw(pendingRaw.getAndSet(null), err)
++                                pendingCaptureResult.getAndSet(null)?.completeExceptionally(err)
+                                 afSettled.getAndSet(null)?.cancel()
+                                 aePrecaptureSettled.getAndSet(null)?.complete(Unit)
+                                 closeScope.launch {
+@@ -407,6 +489,8 @@ object MindOneMaxResCapturer {
+                                         devClosed = cur.closedDeferred,
+                                         t = cur.thread,
+                                         jt = cur.jpegThread,
++                                        rReader = cur.rawReader,
++                                        rt = cur.rawThread,
+                                     )
+                                 }
+                                 if (disconnectedNotified.compareAndSet(false, true)) {
+@@ -426,37 +510,71 @@ object MindOneMaxResCapturer {
+                 surfaceTexture.setDefaultBufferSize(PREVIEW_WIDTH, PREVIEW_HEIGHT)
+                 pSurface = Surface(surfaceTexture)
+ 
+-                jReader = ImageReader.newInstance(
+-                    maxResSize.width,
+-                    maxResSize.height,
+-                    ImageFormat.JPEG,
+-                    2,
+-                )
+-                jReader.setOnImageAvailableListener({ reader ->
+-                    val image = runCatching { reader.acquireNextImage() }.getOrNull()
+-                        ?: return@setOnImageAvailableListener
+-                    try {
+-                        val buffer = image.planes[0].buffer
+-                        val bytes = ByteArray(buffer.remaining())
+-                        buffer.get(bytes)
+-                        pendingJpeg.getAndSet(null)?.complete(bytes)
+-                    } catch (t: Throwable) {
+-                        pendingJpeg.getAndSet(null)?.completeExceptionally(t)
+-                    } finally {
+-                        image.close()
++                val outputs = mutableListOf(
++                    OutputConfiguration(pSurface).apply {
++                        addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_DEFAULT)
+                     }
+-                }, newJpegHandler)
++                )
+ 
+-                val previewConfig = OutputConfiguration(pSurface).apply {
+-                    addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_DEFAULT)
++                if (needJpeg) {
++                    val createdJpeg = ImageReader.newInstance(
++                        maxResSize.width,
++                        maxResSize.height,
++                        ImageFormat.JPEG,
++                        2,
++                    )
++                    jReader = createdJpeg
++                    createdJpeg.setOnImageAvailableListener({ reader ->
++                        val image = runCatching { reader.acquireNextImage() }.getOrNull()
++                            ?: return@setOnImageAvailableListener
++                        try {
++                            val buffer = image.planes[0].buffer
++                            val bytes = ByteArray(buffer.remaining())
++                            buffer.get(bytes)
++                            pendingJpeg.getAndSet(null)?.complete(bytes)
++                        } catch (t: Throwable) {
++                            pendingJpeg.getAndSet(null)?.completeExceptionally(t)
++                        } finally {
++                            image.close()
++                        }
++                    }, newJpegHandler)
++                    outputs.add(
++                        OutputConfiguration(createdJpeg.surface).apply {
++                            addSensorPixelModeUsed(
++                                CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION
++                            )
++                        }
++                    )
+                 }
+-                val jpegConfig = OutputConfiguration(jReader.surface).apply {
+-                    addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
++
++                if (needRaw) {
++                    val createdRaw = ImageReader.newInstance(
++                        effectiveRawSize.width,
++                        effectiveRawSize.height,
++                        ImageFormat.RAW_SENSOR,
++                        2,
++                    )
++                    rReader = createdRaw
++                    createdRaw.setOnImageAvailableListener({ reader ->
++                        val image = runCatching { reader.acquireNextImage() }.getOrNull()
++                            ?: return@setOnImageAvailableListener
++                        val deferred = pendingRaw.getAndSet(null)
++                        if (deferred == null || !deferred.complete(image)) {
++                            runCatching { image.close() }
++                        }
++                    }, newRawHandler)
++                    outputs.add(
++                        OutputConfiguration(createdRaw.surface).apply {
++                            addSensorPixelModeUsed(
++                                CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION
++                            )
++                        }
++                    )
+                 }
+ 
+                 val sessionConfig = SessionConfiguration(
+                     SessionConfiguration.SESSION_REGULAR,
+-                    listOf(previewConfig, jpegConfig),
++                    outputs,
+                     executor,
+                     object : CameraCaptureSession.StateCallback() {
+                         override fun onConfigured(session: CameraCaptureSession) {
+@@ -482,13 +600,17 @@ object MindOneMaxResCapturer {
+ 
+                 val snap = ActiveSession(
+                     cameraId = cameraId,
++                    characteristics = characteristics,
++                    outputMode = outputMode,
+                     device = device,
+                     session = session,
+                     jpegReader = jReader,
++                    rawReader = rReader,
+                     previewSurface = pSurface,
+                     thread = newThread,
+                     handler = newHandler,
+                     jpegThread = newJpegThread,
++                    rawThread = newRawThread,
+                     closedDeferred = devClosed,
+                 )
+                 active = snap
+@@ -516,10 +638,15 @@ object MindOneMaxResCapturer {
+                         devClosed = devClosed,
+                         t = newThread,
+                         jt = newJpegThread,
++                        rReader = rReader,
++                        rt = newRawThread,
+                     )
+                 }
+                 throw t
+             }
++            } finally {
++                opening = false
++            }
+         }
+ 
+         fun updatePreview(flashMode: FlashMode, evIndex: Int) {
+@@ -603,12 +730,86 @@ object MindOneMaxResCapturer {
+         suspend fun captureBytes(
+             request: Request,
+             onCaptureStarted: () -> Unit,
+-        ): ByteArray = captureMutex.withLock {
++        ): ByteArray = executeCapture(
++            request = request,
++            wantJpeg = true,
++            wantRaw = false,
++            onCaptureStarted = onCaptureStarted,
++            onRawReady = null,
++        ).first ?: throw IllegalStateException("Missing 50MP JPEG output")
++
++        suspend fun captureAndSaveRaw(
++            context: Context,
++            request: Request,
++            onCaptureStarted: () -> Unit,
++        ): Result {
++            val wantJpeg = request.outputMode == OutputMode.RAW_JPEG
++            val timestamp = System.currentTimeMillis()
++            val (jpegBytes, rawResult) = executeCapture(
++                request = request,
++                wantJpeg = wantJpeg,
++                wantRaw = true,
++                onCaptureStarted = onCaptureStarted,
++                onRawReady = { characteristics, totalResult, rawImage, _, exifOrientation ->
++                    val rawUri = try {
++                        saveRawDng(
++                            context = context,
++                            characteristics = characteristics,
++                            totalResult = totalResult,
++                            rawImage = rawImage,
++                            request = request,
++                            exifOrientation = exifOrientation,
++                            timestamp = timestamp,
++                        )
++                    } finally {
++                        runCatching { rawImage.close() }
++                    }
++                    Result(
++                        savedUri = rawUri,
++                        photoOutputStream = null,
++                        rawUri = rawUri,
++                    )
++                },
++            )
++            val savedRaw = rawResult ?: throw IllegalStateException("Missing 50MP RAW output")
++            val jpegUri = jpegBytes?.let { bytes ->
++                withContext(Dispatchers.IO + NonCancellable) {
++                    saveJpeg(context, request, bytes, timestamp).savedUri
++                }
++            }
++            return Result(
++                savedUri = jpegUri ?: savedRaw.rawUri,
++                photoOutputStream = null,
++                rawUri = savedRaw.rawUri,
++            )
++        }
++
++        private suspend fun executeCapture(
++            request: Request,
++            wantJpeg: Boolean,
++            wantRaw: Boolean,
++            onCaptureStarted: () -> Unit,
++            onRawReady: (
++                (CameraCharacteristics, TotalCaptureResult, Image, ByteArray?, Int) -> Result
++            )?,
++        ): Pair<ByteArray?, Result?> = captureMutex.withLock {
+             withContext(Dispatchers.IO) {
+                 val snap = active
+                 if (snap == null || snap.cameraId != request.cameraId) {
+                     throw IllegalStateException("Persistent 50MP session not open for ${request.cameraId}")
+                 }
++                val jpegReader = if (wantJpeg) {
++                    snap.jpegReader
++                        ?: throw IllegalStateException("50MP JPEG surface not configured")
++                } else {
++                    null
++                }
++                val rawReader = if (wantRaw) {
++                    snap.rawReader
++                        ?: throw IllegalStateException("50MP RAW surface not configured")
++                } else {
++                    null
++                }
+ 
+                 isCapturing = true
+                 snap.handler.removeCallbacks(resetFocusRunnable)
+@@ -618,6 +819,9 @@ object MindOneMaxResCapturer {
+                 var stoppedRepeating = false
+                 val repeatingResumed = AtomicBoolean(false)
+                 var jpegDeferred: CompletableDeferred<ByteArray>? = null
++                var rawDeferred: CompletableDeferred<Image>? = null
++                var resultDeferred: CompletableDeferred<TotalCaptureResult>? = null
++                var acquiredRaw: Image? = null
+                 var activeAfDeferred: CompletableDeferred<Unit>? = null
+                 var activeAeDeferred: CompletableDeferred<Unit>? = null
+ 
+@@ -780,20 +984,35 @@ object MindOneMaxResCapturer {
+                         )
+                     }
+ 
+-                    val pending = CompletableDeferred<ByteArray>()
+-                    jpegDeferred = pending
+-                    pendingJpeg.getAndSet(pending)?.cancel()
++                    if (wantJpeg) {
++                        val pending = CompletableDeferred<ByteArray>()
++                        jpegDeferred = pending
++                        pendingJpeg.getAndSet(pending)?.cancel()
++                    }
++                    if (wantRaw) {
++                        val pendingR = CompletableDeferred<Image>()
++                        rawDeferred = pendingR
++                        releasePendingRaw(pendingRaw.getAndSet(pendingR))
++                        val pendingRes = CompletableDeferred<TotalCaptureResult>()
++                        resultDeferred = pendingRes
++                        pendingCaptureResult.getAndSet(pendingRes)?.cancel()
++                    }
+ 
+                     val jpegOrientation = if (request.isFront) {
+                         (request.sensorOrientation - request.deviceRotationDegrees + 360) % 360
+                     } else {
+                         (request.sensorOrientation + request.deviceRotationDegrees) % 360
+                     }
++                    val exifOrientation = degreesToExifOrientation(
++                        degrees = jpegOrientation,
++                        mirror = request.isFront && request.mirrorFront,
++                    )
+ 
+                     val stillRequest = snap.device.createCaptureRequest(
+                         CameraDevice.TEMPLATE_STILL_CAPTURE
+                     ).apply {
+-                        addTarget(snap.jpegReader.surface)
++                        jpegReader?.let { addTarget(it.surface) }
++                        rawReader?.let { addTarget(it.surface) }
+                         set(
+                             CaptureRequest.SENSOR_PIXEL_MODE,
+                             CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION,
+@@ -814,11 +1033,19 @@ object MindOneMaxResCapturer {
+                             }
+                         }
+                         set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
+-                        set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY)
+-                        set(CaptureRequest.JPEG_THUMBNAIL_SIZE, Size(0, 0))
+-                        set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
+-                        if (!request.inSingleCaptureMode && request.location != null) {
+-                            set(CaptureRequest.JPEG_GPS_LOCATION, request.location)
++                        if (wantJpeg) {
++                            set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY)
++                            set(CaptureRequest.JPEG_THUMBNAIL_SIZE, Size(0, 0))
++                            set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
++                            if (!request.inSingleCaptureMode && request.location != null) {
++                                set(CaptureRequest.JPEG_GPS_LOCATION, request.location)
++                            }
++                        }
++                        if (wantRaw) {
++                            set(
++                                CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
++                                CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON,
++                            )
+                         }
+                         if (supportsOis) {
+                             set(
+@@ -861,36 +1088,88 @@ object MindOneMaxResCapturer {
+                                 }
+                             }
+ 
++                            override fun onCaptureCompleted(
++                                session: CameraCaptureSession,
++                                req: CaptureRequest,
++                                result: TotalCaptureResult,
++                            ) {
++                                if (wantRaw) {
++                                    pendingCaptureResult.getAndSet(null)?.complete(result)
++                                }
++                            }
++
+                             override fun onCaptureFailed(
+                                 session: CameraCaptureSession,
+                                 req: CaptureRequest,
+                                 failure: CaptureFailure,
+                             ) {
+-                                pendingJpeg.getAndSet(null)?.completeExceptionally(
+-                                    IllegalStateException(
+-                                        "50MP capture failed: reason ${failure.reason}"
+-                                    )
++                                val err = IllegalStateException(
++                                    "50MP capture failed: reason ${failure.reason}"
+                                 )
++                                pendingJpeg.getAndSet(null)?.completeExceptionally(err)
++                                releasePendingRaw(pendingRaw.getAndSet(null), err)
++                                pendingCaptureResult.getAndSet(null)?.completeExceptionally(err)
+                             }
+                         },
+                         snap.handler,
+                     )
+ 
+-                    val jpegBytes = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { pending.await() }
+-                        ?: throw IllegalStateException("Timed out waiting for 50MP JPEG")
+-                    captureSucceeded = true
+-                    Log.i(
+-                        LOG_TAG,
+-                        "Captured ${request.size.width}x${request.size.height} JPEG (${jpegBytes.size} bytes)",
+-                    )
+-                    jpegBytes
++                    if (wantRaw) {
++                        val rawImg = withTimeoutOrNull(RAW_CAPTURE_TIMEOUT_MS) {
++                            rawDeferred!!.await()
++                        } ?: throw IllegalStateException("Timed out waiting for 50MP RAW")
++                        acquiredRaw = rawImg
++                        val totalResult = withTimeoutOrNull(RAW_CAPTURE_TIMEOUT_MS) {
++                            resultDeferred!!.await()
++                        } ?: throw IllegalStateException("Timed out waiting for 50MP capture result")
++                        val jpegBytes = if (wantJpeg) {
++                            withTimeoutOrNull(RAW_CAPTURE_TIMEOUT_MS) {
++                                jpegDeferred!!.await()
++                            } ?: throw IllegalStateException("Timed out waiting for 50MP JPEG")
++                        } else {
++                            null
++                        }
++                        captureSucceeded = true
++                        Log.i(
++                            LOG_TAG,
++                            "Captured ${rawImg.width}x${rawImg.height} RAW16" +
++                                (jpegBytes?.let { " + JPEG (${it.size} bytes)" } ?: ""),
++                        )
++                        val result = onRawReady!!(
++                            snap.characteristics,
++                            totalResult,
++                            rawImg,
++                            jpegBytes,
++                            exifOrientation,
++                        )
++                        Pair(jpegBytes, result)
++                    } else {
++                        val jpegBytes = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) {
++                            jpegDeferred!!.await()
++                        } ?: throw IllegalStateException("Timed out waiting for 50MP JPEG")
++                        captureSucceeded = true
++                        Log.i(
++                            LOG_TAG,
++                            "Captured ${request.size.width}x${request.size.height} JPEG (${jpegBytes.size} bytes)",
++                        )
++                        Pair(jpegBytes, null)
++                    }
+                 } finally {
++                    runCatching { acquiredRaw?.close() }
+                     waitingForAfLock.set(false)
+                     activeAfDeferred?.let { afSettled.compareAndSet(it, null) }
+                     waitingForAePrecapture.set(false)
+                     aePrecaptureStarted.set(false)
+                     activeAeDeferred?.let { aePrecaptureSettled.compareAndSet(it, null) }
+                     jpegDeferred?.let { pendingJpeg.compareAndSet(it, null) }
++                    rawDeferred?.let {
++                        if (pendingRaw.compareAndSet(it, null)) {
++                            releasePendingRaw(it)
++                        } else if (acquiredRaw == null) {
++                            releasePendingRaw(it)
++                        }
++                    }
++                    resultDeferred?.let { pendingCaptureResult.compareAndSet(it, null) }
+                     isCapturing = false
+                     if (active === snap &&
+                         repeatingResumed.compareAndSet(false, true) &&
+@@ -926,11 +1205,18 @@ object MindOneMaxResCapturer {
+             aePrecaptureStarted.set(false)
+             aePrecaptureMinFrame.set(0L)
+             pendingJpeg.getAndSet(null)?.cancel()
++            releasePendingRaw(pendingRaw.getAndSet(null))
++            pendingCaptureResult.getAndSet(null)?.cancel()
+             afSettled.getAndSet(null)?.cancel()
+             aePrecaptureSettled.getAndSet(null)?.complete(Unit)
+             snap?.handler?.removeCallbacks(resetFocusRunnable)
+ 
+-            withTimeoutOrNull(CLOSE_TIMEOUT_MS) {
++            val closeWaitMs = if (snap?.rawReader != null) {
++                RAW_CLOSE_TIMEOUT_MS
++            } else {
++                CLOSE_TIMEOUT_MS
++            }
++            withTimeoutOrNull(closeWaitMs) {
+                 captureMutex.withLock {
+                     isCapturing = false
+                 }
+@@ -946,6 +1232,8 @@ object MindOneMaxResCapturer {
+                     devClosed = snap.closedDeferred,
+                     t = snap.thread,
+                     jt = snap.jpegThread,
++                    rReader = snap.rawReader,
++                    rt = snap.rawThread,
+                 )
+             }
+         }
+@@ -958,6 +1246,8 @@ object MindOneMaxResCapturer {
+             devClosed: CompletableDeferred<Unit>?,
+             t: HandlerThread?,
+             jt: HandlerThread? = null,
++            rReader: ImageReader? = null,
++            rt: HandlerThread? = null,
+         ) = closeResourcesBounded(
+             session = session,
+             device = device,
+@@ -967,6 +1257,8 @@ object MindOneMaxResCapturer {
+             devClosed = devClosed,
+             t = t,
+             jt = jt,
++            rReader = rReader,
++            rt = rt,
+         )
+ 
+         private fun resumeRepeatingAfterCapture(
+@@ -1708,10 +2000,72 @@ object MindOneMaxResCapturer {
+         }
+     }
+ 
++    private fun degreesToExifOrientation(degrees: Int, mirror: Boolean): Int {
++        val base = when (((degrees % 360) + 360) % 360) {
++            90 -> ExifInterface.ORIENTATION_ROTATE_90
++            180 -> ExifInterface.ORIENTATION_ROTATE_180
++            270 -> ExifInterface.ORIENTATION_ROTATE_270
++            else -> ExifInterface.ORIENTATION_NORMAL
++        }
++        return if (mirror) mirrorOrientation(base) else base
++    }
++
++    private fun saveRawDng(
++        context: Context,
++        characteristics: CameraCharacteristics,
++        totalResult: TotalCaptureResult,
++        rawImage: Image,
++        request: Request,
++        exifOrientation: Int,
++        timestamp: Long,
++    ): Uri {
++        val displayName = SimpleDateFormat(FILENAME_FORMAT, Locale.US).format(timestamp)
++        val resolver = context.contentResolver
++        val contentValues = ContentValues().apply {
++            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
++            put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++                put(MediaStore.Images.Media.RELATIVE_PATH, STORAGE_DESTINATION)
++                put(MediaStore.Images.Media.IS_PENDING, 1)
++            }
++            put(MediaStore.Images.Media.DATE_TAKEN, timestamp)
++        }
++
++        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
++            ?: throw IllegalStateException("Failed to create MediaStore DNG entry")
++
++        try {
++            resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
++                val fos = FileOutputStream(pfd.fileDescriptor)
++                DngCreator(characteristics, totalResult).use { dngCreator ->
++                    dngCreator.setOrientation(exifOrientation)
++                    if (!request.inSingleCaptureMode && request.location != null) {
++                        dngCreator.setLocation(request.location)
++                    }
++                    dngCreator.writeImage(fos, rawImage)
++                    fos.flush()
++                }
++                MindOneDngFixup.patchFileDescriptor(pfd.fileDescriptor, displayName)
++            } ?: throw IllegalStateException("Failed to open MediaStore DNG descriptor")
++
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++                val done = ContentValues().apply {
++                    put(MediaStore.Images.Media.IS_PENDING, 0)
++                }
++                resolver.update(uri, done, null, null)
++            }
++        } catch (t: Throwable) {
++            runCatching { resolver.delete(uri, null, null) }
++            throw t
++        }
++        return uri
++    }
++
+     fun saveJpeg(
+         context: Context,
+         request: Request,
+         jpegBytes: ByteArray,
++        timestamp: Long = System.currentTimeMillis(),
+     ): Result {
+         val needsMirror = request.isFront && request.mirrorFront
+         val patchedInPlace = patchExifOrientationInPlace(jpegBytes, mirror = needsMirror)
+@@ -1727,7 +2081,6 @@ object MindOneMaxResCapturer {
+             return Result(savedUri = null, photoOutputStream = stream)
+         }
+ 
+-        val timestamp = System.currentTimeMillis()
+         val displayName = SimpleDateFormat(FILENAME_FORMAT, Locale.US).format(timestamp)
+         val resolver = context.contentResolver
+         val contentValues = ContentValues().apply {
+diff --git a/app/src/main/java/org/lineageos/aperture/models/Camera.kt b/app/src/main/java/org/lineageos/aperture/models/Camera.kt
+index 5e581b6..88fc7cd 100644
+--- a/app/src/main/java/org/lineageos/aperture/models/Camera.kt
++++ b/app/src/main/java/org/lineageos/aperture/models/Camera.kt
+@@ -62,31 +62,36 @@ class Camera private constructor(
+         CameraCharacteristics.SENSOR_ORIENTATION
+     ) ?: 90
+ 
+-    val maxResolutionPhotoSize: Size? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+-        val capabilities = camera2CameraInfo.getCameraCharacteristic(
+-            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
+-        ) ?: IntArray(0)
+-        val hasUltraHighRes = capabilities.contains(
+-            CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR
+-        )
+-        val activeRect = camera2CameraInfo.getCameraCharacteristic(
+-            CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE
+-        )
+-        val activeArea = activeRect?.let { it.width().toLong() * it.height().toLong() } ?: 0L
+-        if (hasUltraHighRes && activeArea > 0L) {
+-            val map = camera2CameraInfo.getCameraCharacteristic(
+-                CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION
++    private fun findMaxResolutionSize(format: Int): Size? =
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++            val capabilities = camera2CameraInfo.getCameraCharacteristic(
++                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
++            ) ?: IntArray(0)
++            val hasUltraHighRes = capabilities.contains(
++                CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR
++            )
++            val activeRect = camera2CameraInfo.getCameraCharacteristic(
++                CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE
+             )
+-            val sizes = (map?.getOutputSizes(ImageFormat.JPEG).orEmpty().toList() +
+-                map?.getHighResolutionOutputSizes(ImageFormat.JPEG).orEmpty().toList())
+-            sizes.filter { it.width.toLong() * it.height.toLong() > activeArea }
+-                .maxByOrNull { it.width.toLong() * it.height.toLong() }
++            val activeArea = activeRect?.let { it.width().toLong() * it.height().toLong() } ?: 0L
++            if (hasUltraHighRes && activeArea > 0L) {
++                val map = camera2CameraInfo.getCameraCharacteristic(
++                    CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION
++                )
++                val sizes = (map?.getOutputSizes(format).orEmpty().toList() +
++                    map?.getHighResolutionOutputSizes(format).orEmpty().toList())
++                sizes.filter { it.width.toLong() * it.height.toLong() > activeArea }
++                    .maxByOrNull { it.width.toLong() * it.height.toLong() }
++            } else {
++                null
++            }
+         } else {
+             null
+         }
+-    } else {
+-        null
+-    }
++
++    val maxResolutionPhotoSize: Size? = findMaxResolutionSize(ImageFormat.JPEG)
++
++    val maxResolutionRawSize: Size? = findMaxResolutionSize(ImageFormat.RAW_SENSOR)
+ 
+     /**
+      * The [CameraFacing] of this camera.
+diff --git a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+index ce69bf7..a592d57 100644
+--- a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
++++ b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+@@ -16,6 +16,7 @@ import android.os.BatteryManager
+ import android.os.Build
+ import android.os.PowerManager
+ import android.util.Log
++import android.util.Size
+ import android.view.OrientationEventListener
+ import androidx.camera.core.AspectRatio
+ import androidx.camera.core.ExperimentalZeroShutterLag
+@@ -42,6 +43,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.SharingStarted
+ import kotlinx.coroutines.flow.asSharedFlow
++import kotlinx.coroutines.flow.asStateFlow
+ import kotlinx.coroutines.flow.callbackFlow
+ import kotlinx.coroutines.flow.collectLatest
+ import kotlinx.coroutines.flow.combine
+@@ -677,11 +679,45 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+             )
+         } ?: 0
+ 
+-    fun isMaxResolutionSupported(cameraConfiguration: CameraConfiguration): Boolean =
+-        cameraConfiguration is CameraConfiguration.Photo &&
+-                cameraConfiguration.camera.maxResolutionPhotoSize != null &&
+-                cameraConfiguration.photoOutputFormat == PhotoOutputFormat.JPEG &&
+-                cameraConfiguration.extensionMode == ExtensionMode.NONE
++    private val _maxResRawDisabled = MutableStateFlow(false)
++    val maxResRawDisabled = _maxResRawDisabled.asStateFlow()
++
++    fun disableMaxResRawForSession() {
++        _maxResRawDisabled.value = true
++    }
++
++    fun maxResolutionSizeFor(cameraConfiguration: CameraConfiguration): Size? {
++        val photoConfig = cameraConfiguration as? CameraConfiguration.Photo ?: return null
++        return when (photoConfig.photoOutputFormat) {
++            PhotoOutputFormat.JPEG -> photoConfig.camera.maxResolutionPhotoSize
++            PhotoOutputFormat.RAW -> photoConfig.camera.maxResolutionRawSize
++            PhotoOutputFormat.RAW_JPEG ->
++                photoConfig.camera.maxResolutionPhotoSize ?: photoConfig.camera.maxResolutionRawSize
++            else -> null
++        }
++    }
++
++    fun isMaxResolutionSupported(
++        cameraConfiguration: CameraConfiguration,
++        rawDisabled: Boolean = _maxResRawDisabled.value,
++    ): Boolean {
++        if (cameraConfiguration !is CameraConfiguration.Photo ||
++            cameraConfiguration.extensionMode != ExtensionMode.NONE
++        ) {
++            return false
++        }
++        return when (cameraConfiguration.photoOutputFormat) {
++            PhotoOutputFormat.JPEG -> cameraConfiguration.camera.maxResolutionPhotoSize != null
++            PhotoOutputFormat.RAW ->
++                !inSingleCaptureMode.value && !rawDisabled &&
++                    cameraConfiguration.camera.maxResolutionRawSize != null
++            PhotoOutputFormat.RAW_JPEG ->
++                !inSingleCaptureMode.value && !rawDisabled &&
++                    cameraConfiguration.camera.maxResolutionPhotoSize != null &&
++                    cameraConfiguration.camera.maxResolutionRawSize != null
++            else -> false
++        }
++    }
+ 
+     val photoMaxResolutionPreference = preferencesRepository.photoMaxResolution
+         .stateIn(
+@@ -690,11 +726,12 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+             initialValue = preferencesRepository.photoMaxResolution.value,
+         )
+ 
+-    @OptIn(ExperimentalCoroutinesApi::class)
+-    val isPhotoMaxResolutionSupported = cameraConfiguration
+-        .mapLatest { cameraConfiguration ->
+-            isMaxResolutionSupported(cameraConfiguration)
+-        }
++    val isPhotoMaxResolutionSupported = combine(
++        cameraConfiguration,
++        maxResRawDisabled,
++    ) { cameraConfiguration, rawDisabled ->
++        isMaxResolutionSupported(cameraConfiguration, rawDisabled)
++    }
+         .stateIn(
+             scope = viewModelScope,
+             started = SharingStarted.Eagerly,
+@@ -704,7 +741,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+     @OptIn(ExperimentalCoroutinesApi::class)
+     val photoMaxResolutionSize = cameraConfiguration
+         .mapLatest { cameraConfiguration ->
+-            (cameraConfiguration as? CameraConfiguration.Photo)?.camera?.maxResolutionPhotoSize
++            maxResolutionSizeFor(cameraConfiguration)
+         }
+         .stateIn(
+             scope = viewModelScope,
+@@ -715,8 +752,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+     val photoMaxResolution = combine(
+         cameraConfiguration,
+         photoMaxResolutionPreference,
+-    ) { cameraConfiguration, enabled ->
+-        enabled && isMaxResolutionSupported(cameraConfiguration)
++        maxResRawDisabled,
++    ) { cameraConfiguration, enabled, rawDisabled ->
++        enabled && isMaxResolutionSupported(cameraConfiguration, rawDisabled)
+     }
+         .stateIn(
+             scope = viewModelScope,
+@@ -963,13 +1001,19 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+                                 IslandItem.PhotoJpegUltraHdr
+                             )
+ 
+-                            PhotoOutputFormat.RAW -> add(
+-                                IslandItem.PhotoRawEnabled(false)
+-                            )
++                            PhotoOutputFormat.RAW -> {
++                                if (photoMaxResolution) {
++                                    add(IslandItem.PhotoMaxResolution)
++                                }
++                                add(IslandItem.PhotoRawEnabled(false))
++                            }
+ 
+-                            PhotoOutputFormat.RAW_JPEG -> add(
+-                                IslandItem.PhotoRawEnabled(true)
+-                            )
++                            PhotoOutputFormat.RAW_JPEG -> {
++                                if (photoMaxResolution) {
++                                    add(IslandItem.PhotoMaxResolution)
++                                }
++                                add(IslandItem.PhotoRawEnabled(true))
++                            }
+                         }
+                     }
+ 
+@@ -1100,8 +1144,13 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+         }
+ 
+         val activeConfig = _cameraConfiguration.value as? CameraConfiguration.Photo
+-        val maxResSize = activeConfig?.camera?.maxResolutionPhotoSize
++        val maxResSize = activeConfig?.let { maxResolutionSizeFor(it) }
+         if (photoMaxResolution.value && activeConfig != null && maxResSize != null) {
++            val outputMode = when (activeConfig.photoOutputFormat) {
++                PhotoOutputFormat.RAW -> MindOneMaxResCapturer.OutputMode.RAW
++                PhotoOutputFormat.RAW_JPEG -> MindOneMaxResCapturer.OutputMode.RAW_JPEG
++                else -> MindOneMaxResCapturer.OutputMode.JPEG
++            }
+             cameraState.value = CameraState.TAKING_PHOTO
+             val evIndex = Int.mapToRange(
+                 activeConfig.camera.exposureCompensationRange,
+@@ -1120,6 +1169,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+                         evIndex = evIndex,
+                         location = location.value.takeUnless { inSingleCaptureMode.value },
+                         inSingleCaptureMode = inSingleCaptureMode.value,
++                        outputMode = outputMode,
++                        rawSize = activeConfig.camera.maxResolutionRawSize,
+                     )
+                 )
+             )
+@@ -1632,6 +1683,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+ 
+     fun onMaxResPhotoSaved(result: MindOneMaxResCapturer.Result) {
+         if (!inSingleCaptureMode.value) {
++            result.rawUri?.let { raw ->
++                if (raw != result.savedUri) {
++                    mediaRepository.broadcastNewPicture(raw)
++                }
++            }
+             result.savedUri?.let {
+                 mediaRepository.broadcastNewPicture(it)
+             }
+-- 
+2.54.0 (Apple Git-157)
+

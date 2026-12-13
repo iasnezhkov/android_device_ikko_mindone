@@ -429,7 +429,7 @@ void test_shipped_config() {
     for (size_t i = 0; i < 9; ++i) {
         CHECK(config.ccm.matrix[i] == (i % 4 == 0 ? 1.0 : 0.0));
     }
-    CHECK(config.ccm.saturation >= 1.09 && config.ccm.saturation <= 1.11);
+    CHECK(config.ccm.saturation >= 1.07 && config.ccm.saturation <= 1.09);
     CHECK(config.ccm.has_iso_desat);
     CHECK(config.ggm.mask == 0x20 && !camcolor::ggm_is_identity(config.ggm));
     CHECK(config.ggm.contrast == 0.0 && config.ggm.curve_points == 12);
@@ -454,6 +454,21 @@ void test_shipped_config() {
     CHECK(config.ggm.curve_y[8] < config.ggm.curve_x[8]);
     CHECK(config.ggm.curve_y[9] < config.ggm.curve_x[9]);
     CHECK(config.ggm.curve_y[10] < config.ggm.curve_x[10]);
+    CHECK(config.ggm_preview.mask == 0x20 && !camcolor::ggm_is_identity(config.ggm_preview));
+    CHECK(config.ggm_preview.curve_points == 12);
+    CHECK(config.ggm_preview.curve_x[0] == 0.0 && config.ggm_preview.curve_y[0] == 0.0);
+    CHECK(config.ggm_preview.curve_x[11] == 1.0 && config.ggm_preview.curve_y[11] == 1.0);
+    for (size_t i = 1; i < config.ggm_preview.curve_points; ++i) {
+        const double dx = config.ggm_preview.curve_x[i] - config.ggm_preview.curve_x[i - 1];
+        const double dy = config.ggm_preview.curve_y[i] - config.ggm_preview.curve_y[i - 1];
+        const double s = dy / dx;
+        CHECK(s >= 0.80 && s <= 1.40);
+    }
+    CHECK(config.ggm_preview.curve_y[2] > config.ggm_preview.curve_x[2]);
+    CHECK(config.ggm_preview.curve_y[7] < config.ggm.curve_y[7]);
+    CHECK(config.ggm_preview.curve_y[8] < config.ggm.curve_y[8]);
+    CHECK(config.ggm_preview.curve_y[9] < config.ggm.curve_y[9]);
+    CHECK(config.ggm_preview.curve_y[10] < config.ggm.curve_y[10]);
     for (size_t i = 0; i < config.ccm.cct_count; ++i) {
         for (int row = 0; row < 3; ++row) {
             const double* m = config.ccm.cct_matrix[i];
@@ -586,11 +601,13 @@ void test_nvram_patch_isp() {
 
     camcolor::NvramPatchStats stats;
     camcolor::nvram_patch_isp(buf, camcolor::kIspNvramSize - 1, &stats);
-    CHECK(!stats.ynr_capture && !stats.cnr_capture && !stats.hfg_capture && !stats.ee_capture &&
+    CHECK(!stats.ynr_capture && !stats.cnr_capture && !stats.cnr_scene && !stats.cnr_50mp &&
+          !stats.abf_capture && !stats.hfg_capture && !stats.ee_capture && !stats.ee_50mp &&
           !stats.ee_preview && !stats.nr3d && !stats.dng_ccm && !stats.noise_profile);
 
     camcolor::nvram_patch_isp(buf, camcolor::kIspNvramSize, &stats);
-    CHECK(!stats.ynr_capture && !stats.cnr_capture && !stats.hfg_capture && !stats.ee_capture &&
+    CHECK(!stats.ynr_capture && !stats.cnr_capture && !stats.cnr_scene && !stats.cnr_50mp &&
+          !stats.abf_capture && !stats.hfg_capture && !stats.ee_capture && !stats.ee_50mp &&
           !stats.ee_preview && !stats.nr3d && !stats.dng_ccm && !stats.noise_profile);
 
     put_u32(0x28394 + 14 * 4, 0x23181109u);
@@ -624,6 +641,38 @@ void test_nvram_patch_isp() {
         put_u32(0x107f54 + iso * 136 + 14 * 4, 0x4b4b4b11u);
     }
 
+    put_u32(0xcf514 + 0 * 4, 0x010f0137u);
+    put_u32(0xcf514 + 4 * 4, 0u);
+    put_u32(0xcf514 + 10 * 4, 0u);
+    put_u32(0xcf514 + 1 * 116 + 0 * 4, 0x010f0136u);
+    put_u32(0xcf514 + 2 * 116 + 10 * 4, 0x25191209u);
+
+    put_u32(0xd0e74 + 0 * 4, 0x010f0103u);
+    put_u32(0xd0e74 + 4 * 4, 0x08101010u);
+    put_u32(0xd0e74 + 10 * 4, 0x06040302u);
+    put_u32(0xd0e74 + 3 * 116 + 10 * 4, 0x08060402u);
+
+    for (size_t iso = 0; iso < 8; ++iso) {
+        const size_t row = 0x17e514 + iso * 40;
+        put_u32(row + 0 * 4, 0x00000601u);
+        put_u32(row + 1 * 4, 0x00000028u);
+        put_u32(row + 2 * 4, 0x014200beu);
+        put_u32(row + 3 * 4, 0xba960100u);
+        put_u32(row + 4 * 4, 0xd2c68a7eu);
+        put_u32(row + 5 * 4, 0xcdb88c84u);
+        put_u32(row + 6 * 4, 0x03f201ffu);
+        put_u32(row + 7 * 4, 0x03dc0038u);
+        put_u32(row + 8 * 4, 0x03e80040u);
+        put_u32(row + 9 * 4, 0x00fafafau);
+    }
+
+    put_u32(0x109d14 + 7 * 4, 0x00320000u);
+    put_u32(0x109d14 + 14 * 4, 0x4b4b4b0cu);
+    put_u32(0x109d14 + 3 * 136 + 7 * 4, 0x002f0000u);
+    put_u32(0x109d14 + 3 * 136 + 14 * 4, 0x424b4a0fu);
+    put_u32(0x109d14 + 4 * 136 + 7 * 4, 0x002d2315u);
+    put_u32(0x109d14 + 4 * 136 + 14 * 4, 0xff000000u);
+
     put_u32(0x13d574, 0x00100f10u);
     put_u32(0x13d574 + 4, 0xc0000000u);
     put_u32(0x13d574 + 8, 0x421083e0u);
@@ -647,8 +696,9 @@ void test_nvram_patch_isp() {
     put_f64(0x4d29b0 + 24, -2.336529e-4);
 
     camcolor::nvram_patch_isp(buf, camcolor::kIspNvramSize, &stats);
-    CHECK(stats.ynr_capture && stats.cnr_capture && stats.hfg_capture && stats.ee_capture &&
-          stats.ee_preview && stats.nr3d && stats.dng_ccm && stats.noise_profile);
+    CHECK(stats.ynr_capture && stats.cnr_capture && stats.cnr_scene && stats.cnr_50mp &&
+          stats.abf_capture && stats.hfg_capture && stats.ee_capture && stats.ee_preview &&
+          stats.ee_50mp && stats.nr3d && stats.dng_ccm && stats.noise_profile);
 
     uint32_t prev_ynr_l0 = 0;
     uint32_t prev_ynr_l3 = 0;
@@ -675,6 +725,28 @@ void test_nvram_patch_isp() {
         CHECK(cur > prev_cnr);
         prev_cnr = cur;
     }
+
+    CHECK((get_u32(0xcf514 + 0 * 4) & 1u) == 1u);
+    CHECK((get_u32(0xcf514 + 1 * 116 + 0 * 4) & 1u) == 1u);
+    CHECK(get_u32(0xcf514 + 4 * 4) == 0x10101010u && get_u32(0xcf514 + 10 * 4) == 0x0b080503u);
+    CHECK(get_u32(0xcf514 + 1 * 116 + 10 * 4) == 0x130d0905u);
+    CHECK(get_u32(0xd0e74 + 4 * 4) == 0x10101010u && get_u32(0xd0e74 + 10 * 4) == 0x0e0a0704u);
+    CHECK(get_u32(0xd0e74 + 3 * 116 + 10 * 4) == 0x1a120d07u);
+    for (size_t iso = 0; iso < 8; ++iso) {
+        const size_t row = 0x17e514 + iso * 40;
+        CHECK(get_u32(row + 0 * 4) == 0x00000601u);
+        CHECK(get_u32(row + 1 * 4) == 0x0000002cu);
+        CHECK(get_u32(row + 3 * 4) == 0xfcec0100u);
+        CHECK(get_u32(row + 5 * 4) == 0xa8986c64u);
+        CHECK(get_u32(row + 6 * 4) == 0x002000ffu);
+        CHECK(get_u32(row + 9 * 4) == 0x00dcdcdcu);
+    }
+    CHECK((get_u32(0x109d14 + 14 * 4) & 0xffffff00u) == 0x4b4b4b00u);
+    CHECK((get_u32(0x109d14 + 14 * 4) & 0xffu) == 14u);
+    CHECK((get_u32(0x109d14 + 3 * 136 + 14 * 4) & 0xffffff00u) == 0x424b4a00u);
+    CHECK((get_u32(0x109d14 + 3 * 136 + 14 * 4) & 0xffu) == 13u);
+    CHECK(get_u32(0x109d14 + 4 * 136 + 7 * 4) == 0x002d2315u);
+    CHECK(get_u32(0x109d14 + 4 * 136 + 14 * 4) == 0xff000000u);
 
     for (size_t iso = 0; iso < 8; ++iso) {
         CHECK(get_u32(0x5d634 + iso * 116 + 0 * 4) == 0u);
@@ -706,8 +778,9 @@ void test_nvram_patch_isp() {
     memcpy(patched_snap, buf, camcolor::kIspNvramSize);
     camcolor::NvramPatchStats stats2;
     camcolor::nvram_patch_isp(buf, camcolor::kIspNvramSize, &stats2);
-    CHECK(!stats2.ynr_capture && !stats2.cnr_capture && !stats2.hfg_capture && !stats2.ee_capture &&
-          !stats2.ee_preview && !stats2.nr3d && !stats2.dng_ccm && !stats2.noise_profile);
+    CHECK(!stats2.ynr_capture && !stats2.cnr_capture && !stats2.cnr_scene && !stats2.cnr_50mp &&
+          !stats2.abf_capture && !stats2.hfg_capture && !stats2.ee_capture && !stats2.ee_preview &&
+          !stats2.ee_50mp && !stats2.nr3d && !stats2.dng_ccm && !stats2.noise_profile);
     CHECK(memcmp(buf, patched_snap, camcolor::kIspNvramSize) == 0);
     free(patched_snap);
 

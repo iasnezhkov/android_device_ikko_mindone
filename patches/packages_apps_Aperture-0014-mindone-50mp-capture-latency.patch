@@ -1,0 +1,516 @@
+From ccf91f2d0d201a873900ed26408dd9eabdff7721 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Sun, 13 Dec 2026 10:18:22 +0900
+Subject: [PATCH] mindone: cut 50MP capture latency and viewfinder blackout
+
+Reduce 50MP JPEG shot-to-shot latency and viewfinder freeze in
+MindOneMaxResCapturer:
+- Track afEverConverged and skip active CONTROL_AF_TRIGGER_START when
+  CAF returns to INACTIVE after prior focus, lowering AF settle timeout
+  from 550ms to 300ms (removes ~240-308ms stall on consecutive shots).
+- Combine AF trigger and AE precapture into a single capture request
+  when both are required, treat CONTROL_AE_STATE_LOCKED as converged for
+  AUTO flash, and reduce AE_PRECAPTURE_MIN_SKIP_FRAMES from 4 to 2.
+- Resume preview repeating immediately in stillRequest.onCaptureStarted
+  (after HAL P1 drain) with an AtomicBoolean guard so finally never
+  double-submits (cuts viewfinder blackout by ~500ms).
+- Set JPEG_THUMBNAIL_SIZE to Size(0, 0) to skip redundant 50MP EXIF
+  thumbnail MDP/JPEG work.
+- Move jpegReader callbacks to a dedicated HandlerThread so 10-20MB
+  copies do not block Camera2 session callbacks.
+---
+ .../aperture/MindOneMaxResCapturer.kt         | 243 +++++++++++-------
+ 1 file changed, 146 insertions(+), 97 deletions(-)
+
+diff --git a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+index b4f86c6..51d0da7 100644
+--- a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
++++ b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+@@ -64,9 +64,9 @@ object MindOneMaxResCapturer {
+     const val PREVIEW_HEIGHT = 960
+     private const val PREVIEW_CONVERGE_TIMEOUT_MS = 450L
+     private const val PREVIEW_MIN_FRAMES = 3
+-    private const val AF_SETTLE_TIMEOUT_MS = 550L
++    private const val AF_SETTLE_TIMEOUT_MS = 300L
+     private const val AE_PRECAPTURE_TIMEOUT_MS = 2500L
+-    private const val AE_PRECAPTURE_MIN_SKIP_FRAMES = 4L
++    private const val AE_PRECAPTURE_MIN_SKIP_FRAMES = 2L
+     private const val CAPTURE_TIMEOUT_MS = 8000L
+     private const val CLOSE_TIMEOUT_MS = 1500L
+     private const val TAP_FOCUS_RESET_MS = 4000L
+@@ -83,6 +83,7 @@ object MindOneMaxResCapturer {
+         pSurface: Surface?,
+         devClosed: CompletableDeferred<Unit>?,
+         t: HandlerThread?,
++        jt: HandlerThread? = null,
+     ) = withContext(NonCancellable) {
+         val job = closeScope.launch {
+             try {
+@@ -98,6 +99,10 @@ object MindOneMaxResCapturer {
+                 runCatching { pReader?.close() }
+                 runCatching { jReader?.close() }
+                 runCatching { pSurface?.release() }
++                if (jt != null) {
++                    jt.quitSafely()
++                    runCatching { jt.join(500L) }
++                }
+                 if (t != null) {
+                     t.quitSafely()
+                     runCatching { t.join(500L) }
+@@ -136,6 +141,7 @@ object MindOneMaxResCapturer {
+             val previewSurface: Surface,
+             val thread: HandlerThread,
+             val handler: Handler,
++            val jpegThread: HandlerThread,
+             val closedDeferred: CompletableDeferred<Unit>,
+         )
+ 
+@@ -169,6 +175,7 @@ object MindOneMaxResCapturer {
+ 
+         private val lastAfState = AtomicInteger(CaptureResult.CONTROL_AF_STATE_INACTIVE)
+         private val lastAeState = AtomicInteger(CaptureResult.CONTROL_AE_STATE_INACTIVE)
++        private val afEverConverged = AtomicBoolean(false)
+         private val waitingForAfLock = AtomicBoolean(false)
+         private val afLockMinFrame = AtomicLong(0L)
+         private val waitingForAePrecapture = AtomicBoolean(false)
+@@ -202,6 +209,11 @@ object MindOneMaxResCapturer {
+                 val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+                     ?: CaptureResult.CONTROL_AF_STATE_INACTIVE
+                 lastAfState.set(afState)
++                if (afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
++                    afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
++                ) {
++                    afEverConverged.set(true)
++                }
+                 val settled = if (waitingForAfLock.get()) {
+                     result.frameNumber >= afLockMinFrame.get() && (
+                         afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+@@ -281,6 +293,7 @@ object MindOneMaxResCapturer {
+             meteringRegion = null
+             lastAfState.set(CaptureResult.CONTROL_AF_STATE_INACTIVE)
+             lastAeState.set(CaptureResult.CONTROL_AE_STATE_INACTIVE)
++            afEverConverged.set(false)
+             waitingForAfLock.set(false)
+             afLockMinFrame.set(0L)
+             waitingForAePrecapture.set(false)
+@@ -291,6 +304,8 @@ object MindOneMaxResCapturer {
+ 
+             val newThread = HandlerThread("ApertureMaxResSession").apply { start() }
+             val newHandler = Handler(newThread.looper)
++            val newJpegThread = HandlerThread("ApertureMaxResJpeg").apply { start() }
++            val newJpegHandler = Handler(newJpegThread.looper)
+             val executor = Executor { command -> newHandler.post(command) }
+ 
+             val devClosed = CompletableDeferred<Unit>()
+@@ -331,6 +346,7 @@ object MindOneMaxResCapturer {
+                                 onFirstFrameCallback = null
+                                 firstFrameDelivered.set(false)
+                                 meteringRegion = null
++                                afEverConverged.set(false)
+                                 waitingForAfLock.set(false)
+                                 afLockMinFrame.set(0L)
+                                 waitingForAePrecapture.set(false)
+@@ -349,6 +365,7 @@ object MindOneMaxResCapturer {
+                                         pSurface = cur.previewSurface,
+                                         devClosed = cur.closedDeferred,
+                                         t = cur.thread,
++                                        jt = cur.jpegThread,
+                                     )
+                                 }
+                                 if (disconnectedNotified.compareAndSet(false, true)) {
+@@ -370,6 +387,7 @@ object MindOneMaxResCapturer {
+                                 onFirstFrameCallback = null
+                                 firstFrameDelivered.set(false)
+                                 meteringRegion = null
++                                afEverConverged.set(false)
+                                 waitingForAfLock.set(false)
+                                 afLockMinFrame.set(0L)
+                                 waitingForAePrecapture.set(false)
+@@ -388,6 +406,7 @@ object MindOneMaxResCapturer {
+                                         pSurface = cur.previewSurface,
+                                         devClosed = cur.closedDeferred,
+                                         t = cur.thread,
++                                        jt = cur.jpegThread,
+                                     )
+                                 }
+                                 if (disconnectedNotified.compareAndSet(false, true)) {
+@@ -414,7 +433,8 @@ object MindOneMaxResCapturer {
+                     2,
+                 )
+                 jReader.setOnImageAvailableListener({ reader ->
+-                    val image = reader.acquireNextImage() ?: return@setOnImageAvailableListener
++                    val image = runCatching { reader.acquireNextImage() }.getOrNull()
++                        ?: return@setOnImageAvailableListener
+                     try {
+                         val buffer = image.planes[0].buffer
+                         val bytes = ByteArray(buffer.remaining())
+@@ -425,7 +445,7 @@ object MindOneMaxResCapturer {
+                     } finally {
+                         image.close()
+                     }
+-                }, newHandler)
++                }, newJpegHandler)
+ 
+                 val previewConfig = OutputConfiguration(pSurface).apply {
+                     addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_DEFAULT)
+@@ -468,6 +488,7 @@ object MindOneMaxResCapturer {
+                     previewSurface = pSurface,
+                     thread = newThread,
+                     handler = newHandler,
++                    jpegThread = newJpegThread,
+                     closedDeferred = devClosed,
+                 )
+                 active = snap
+@@ -494,6 +515,7 @@ object MindOneMaxResCapturer {
+                         pSurface = pSurface,
+                         devClosed = devClosed,
+                         t = newThread,
++                        jt = newJpegThread,
+                     )
+                 }
+                 throw t
+@@ -593,6 +615,8 @@ object MindOneMaxResCapturer {
+                 var triggeredAfForCapture = false
+                 var triggeredAePrecapture = false
+                 var captureSucceeded = false
++                var stoppedRepeating = false
++                val repeatingResumed = AtomicBoolean(false)
+                 var jpegDeferred: CompletableDeferred<ByteArray>? = null
+                 var activeAfDeferred: CompletableDeferred<Unit>? = null
+                 var activeAeDeferred: CompletableDeferred<Unit>? = null
+@@ -625,95 +649,66 @@ object MindOneMaxResCapturer {
+                         }
+                         afSettled.compareAndSet(settle, null)
+                         activeAfDeferred = null
+-                    } else if (curAf != CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED &&
+-                        curAf != CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+-                    ) {
+-                        triggeredAfForCapture = true
+-                        val settle = CompletableDeferred<Unit>()
+-                        activeAfDeferred = settle
+-                        afLockMinFrame.set(Long.MAX_VALUE)
+-                        waitingForAfLock.set(true)
+-                        afSettled.set(settle)
+-                        val submitted = if (active === snap) {
+-                            runCatching {
+-                                val triggerReq = buildPreviewRequestBuilder(snap).apply {
+-                                    set(
+-                                        CaptureRequest.CONTROL_AF_TRIGGER,
+-                                        CaptureRequest.CONTROL_AF_TRIGGER_START,
+-                                    )
+-                                }.build()
+-                                snap.session.capture(
+-                                    triggerReq,
+-                                    object : CameraCaptureSession.CaptureCallback() {
+-                                        override fun onCaptureStarted(
+-                                            session: CameraCaptureSession,
+-                                            req: CaptureRequest,
+-                                            timestamp: Long,
+-                                            frameNumber: Long,
+-                                        ) {
+-                                            afLockMinFrame.set(frameNumber)
+-                                        }
+-
+-                                        override fun onCaptureCompleted(
+-                                            session: CameraCaptureSession,
+-                                            req: CaptureRequest,
+-                                            result: TotalCaptureResult,
+-                                        ) {
+-                                            repeatingCallback.onCaptureCompleted(session, req, result)
+-                                        }
+-
+-                                        override fun onCaptureFailed(
+-                                            session: CameraCaptureSession,
+-                                            req: CaptureRequest,
+-                                            failure: CaptureFailure,
+-                                        ) {
+-                                            waitingForAfLock.set(false)
+-                                            afSettled.getAndSet(null)?.complete(Unit)
+-                                        }
+-                                    },
+-                                    snap.handler,
+-                                )
+-                            }.isSuccess
+-                        } else {
+-                            false
+-                        }
+-                        if (submitted) {
+-                            withTimeoutOrNull(AF_SETTLE_TIMEOUT_MS) { settle.await() }
+-                        }
+-                        waitingForAfLock.set(false)
+-                        afSettled.compareAndSet(settle, null)
+-                        activeAfDeferred = null
+                     }
+ 
+                     if (active !== snap) {
+                         throw IllegalStateException("Persistent 50MP session closed during AF settle")
+                     }
+ 
++                    val postScanAf = lastAfState.get()
++                    val needsAfTrigger =
++                        postScanAf == CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED ||
++                            postScanAf == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED ||
++                            (postScanAf == CaptureResult.CONTROL_AF_STATE_INACTIVE &&
++                                !afEverConverged.get())
+                     val needsAePrecapture = shouldRunAePrecapture(
+                         hasFlash = hasFlash,
+                         flashMode = request.flashMode,
+                         lastAeState = lastAeState.get(),
+                         previewParamsChanged = previewParamsChanged,
+                     )
+-                    if (needsAePrecapture) {
+-                        triggeredAePrecapture = true
+-                        val precaptureDone = CompletableDeferred<Unit>()
+-                        activeAeDeferred = precaptureDone
+-                        precaptureFlashMode = request.flashMode
+-                        aePrecaptureMinFrame.set(Long.MAX_VALUE)
+-                        aePrecaptureStarted.set(false)
+-                        waitingForAePrecapture.set(true)
+-                        aePrecaptureSettled.set(precaptureDone)
++
++                    if (needsAfTrigger || needsAePrecapture) {
++                        var afDeferred: CompletableDeferred<Unit>? = null
++                        var aeDeferred: CompletableDeferred<Unit>? = null
++                        if (needsAfTrigger) {
++                            triggeredAfForCapture = true
++                            val settle = CompletableDeferred<Unit>()
++                            afDeferred = settle
++                            activeAfDeferred = settle
++                            afLockMinFrame.set(Long.MAX_VALUE)
++                            waitingForAfLock.set(true)
++                            afSettled.set(settle)
++                        }
++                        if (needsAePrecapture) {
++                            triggeredAePrecapture = true
++                            val precaptureDone = CompletableDeferred<Unit>()
++                            aeDeferred = precaptureDone
++                            activeAeDeferred = precaptureDone
++                            precaptureFlashMode = request.flashMode
++                            aePrecaptureMinFrame.set(Long.MAX_VALUE)
++                            aePrecaptureStarted.set(false)
++                            waitingForAePrecapture.set(true)
++                            aePrecaptureSettled.set(precaptureDone)
++                        }
+                         val submitted = if (active === snap) {
+                             runCatching {
+-                                val precaptureReq = buildPreviewRequestBuilder(snap).apply {
+-                                    set(
+-                                        CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+-                                        CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START,
+-                                    )
++                                val triggerReq = buildPreviewRequestBuilder(snap).apply {
++                                    if (needsAfTrigger) {
++                                        set(
++                                            CaptureRequest.CONTROL_AF_TRIGGER,
++                                            CaptureRequest.CONTROL_AF_TRIGGER_START,
++                                        )
++                                    }
++                                    if (needsAePrecapture) {
++                                        set(
++                                            CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
++                                            CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START,
++                                        )
++                                    }
+                                 }.build()
+                                 snap.session.capture(
+-                                    precaptureReq,
++                                    triggerReq,
+                                     object : CameraCaptureSession.CaptureCallback() {
+                                         override fun onCaptureStarted(
+                                             session: CameraCaptureSession,
+@@ -721,7 +716,12 @@ object MindOneMaxResCapturer {
+                                             timestamp: Long,
+                                             frameNumber: Long,
+                                         ) {
+-                                            aePrecaptureMinFrame.set(frameNumber)
++                                            if (needsAfTrigger) {
++                                                afLockMinFrame.set(frameNumber)
++                                            }
++                                            if (needsAePrecapture) {
++                                                aePrecaptureMinFrame.set(frameNumber)
++                                            }
+                                         }
+ 
+                                         override fun onCaptureCompleted(
+@@ -737,8 +737,14 @@ object MindOneMaxResCapturer {
+                                             req: CaptureRequest,
+                                             failure: CaptureFailure,
+                                         ) {
+-                                            waitingForAePrecapture.set(false)
+-                                            aePrecaptureSettled.getAndSet(null)?.complete(Unit)
++                                            if (needsAfTrigger) {
++                                                waitingForAfLock.set(false)
++                                                afSettled.getAndSet(null)?.complete(Unit)
++                                            }
++                                            if (needsAePrecapture) {
++                                                waitingForAePrecapture.set(false)
++                                                aePrecaptureSettled.getAndSet(null)?.complete(Unit)
++                                            }
+                                         }
+                                     },
+                                     snap.handler,
+@@ -748,17 +754,29 @@ object MindOneMaxResCapturer {
+                             false
+                         }
+                         if (submitted) {
+-                            withTimeoutOrNull(AE_PRECAPTURE_TIMEOUT_MS) { precaptureDone.await() }
++                            if (afDeferred != null) {
++                                withTimeoutOrNull(AF_SETTLE_TIMEOUT_MS) { afDeferred.await() }
++                            }
++                            if (aeDeferred != null) {
++                                withTimeoutOrNull(AE_PRECAPTURE_TIMEOUT_MS) { aeDeferred.await() }
++                            }
++                        }
++                        if (afDeferred != null) {
++                            waitingForAfLock.set(false)
++                            afSettled.compareAndSet(afDeferred, null)
++                            activeAfDeferred = null
++                        }
++                        if (aeDeferred != null) {
++                            waitingForAePrecapture.set(false)
++                            aePrecaptureStarted.set(false)
++                            aePrecaptureSettled.compareAndSet(aeDeferred, null)
++                            activeAeDeferred = null
+                         }
+-                        waitingForAePrecapture.set(false)
+-                        aePrecaptureStarted.set(false)
+-                        aePrecaptureSettled.compareAndSet(precaptureDone, null)
+-                        activeAeDeferred = null
+                     }
+ 
+                     if (active !== snap) {
+                         throw IllegalStateException(
+-                            "Persistent 50MP session closed during AE precapture"
++                            "Persistent 50MP session closed during AF/AE precapture"
+                         )
+                     }
+ 
+@@ -797,6 +815,7 @@ object MindOneMaxResCapturer {
+                         }
+                         set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
+                         set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY)
++                        set(CaptureRequest.JPEG_THUMBNAIL_SIZE, Size(0, 0))
+                         set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
+                         if (!request.inSingleCaptureMode && request.location != null) {
+                             set(CaptureRequest.JPEG_GPS_LOCATION, request.location)
+@@ -819,6 +838,9 @@ object MindOneMaxResCapturer {
+                         )
+                     }.build()
+ 
++                    val cancelAfAfterCapture = triggeredAfForCapture
++                    val cancelAeAfterCapture = triggeredAePrecapture
++                    stoppedRepeating = true
+                     snap.session.stopRepeating()
+                     snap.session.capture(
+                         stillRequest,
+@@ -830,6 +852,13 @@ object MindOneMaxResCapturer {
+                                 frameNumber: Long,
+                             ) {
+                                 onCaptureStarted()
++                                if (active === snap && repeatingResumed.compareAndSet(false, true)) {
++                                    resumeRepeatingAfterCapture(
++                                        snap = snap,
++                                        cancelAf = cancelAfAfterCapture,
++                                        cancelAe = cancelAeAfterCapture,
++                                    )
++                                }
+                             }
+ 
+                             override fun onCaptureFailed(
+@@ -864,17 +893,15 @@ object MindOneMaxResCapturer {
+                     jpegDeferred?.let { pendingJpeg.compareAndSet(it, null) }
+                     isCapturing = false
+                     if (active === snap &&
+-                        (captureSucceeded || triggeredAfForCapture || triggeredAePrecapture)
++                        repeatingResumed.compareAndSet(false, true) &&
++                        (captureSucceeded || stoppedRepeating || triggeredAfForCapture ||
++                            triggeredAePrecapture)
+                     ) {
+-                        if (triggeredAfForCapture || triggeredAePrecapture) {
+-                            cancelTriggersAndResumeRepeating(
+-                                snap = snap,
+-                                cancelAf = triggeredAfForCapture,
+-                                cancelAe = triggeredAePrecapture,
+-                            )
+-                        } else {
+-                            submitRepeating(snap)
+-                        }
++                        resumeRepeatingAfterCapture(
++                            snap = snap,
++                            cancelAf = triggeredAfForCapture,
++                            cancelAe = triggeredAePrecapture,
++                        )
+                     }
+                 }
+             }
+@@ -892,6 +919,7 @@ object MindOneMaxResCapturer {
+             onFirstFrameCallback = null
+             firstFrameDelivered.set(false)
+             meteringRegion = null
++            afEverConverged.set(false)
+             waitingForAfLock.set(false)
+             afLockMinFrame.set(0L)
+             waitingForAePrecapture.set(false)
+@@ -917,6 +945,7 @@ object MindOneMaxResCapturer {
+                     pSurface = snap.previewSurface,
+                     devClosed = snap.closedDeferred,
+                     t = snap.thread,
++                    jt = snap.jpegThread,
+                 )
+             }
+         }
+@@ -928,6 +957,7 @@ object MindOneMaxResCapturer {
+             pSurface: Surface?,
+             devClosed: CompletableDeferred<Unit>?,
+             t: HandlerThread?,
++            jt: HandlerThread? = null,
+         ) = closeResourcesBounded(
+             session = session,
+             device = device,
+@@ -936,8 +966,25 @@ object MindOneMaxResCapturer {
+             pSurface = pSurface,
+             devClosed = devClosed,
+             t = t,
++            jt = jt,
+         )
+ 
++        private fun resumeRepeatingAfterCapture(
++            snap: ActiveSession,
++            cancelAf: Boolean,
++            cancelAe: Boolean,
++        ) {
++            if (cancelAf || cancelAe) {
++                cancelTriggersAndResumeRepeating(
++                    snap = snap,
++                    cancelAf = cancelAf,
++                    cancelAe = cancelAe,
++                )
++            } else {
++                submitRepeating(snap)
++            }
++        }
++
+         private fun cancelTriggersAndResumeRepeating(
+             snap: ActiveSession,
+             cancelAf: Boolean,
+@@ -1319,6 +1366,7 @@ object MindOneMaxResCapturer {
+                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, request.evIndex)
+                 applyFlash(this, request.flashMode, hasFlash)
+                 set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY)
++                set(CaptureRequest.JPEG_THUMBNAIL_SIZE, Size(0, 0))
+                 set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
+                 if (!request.inSingleCaptureMode && request.location != null) {
+                     set(CaptureRequest.JPEG_GPS_LOCATION, request.location)
+@@ -1409,7 +1457,8 @@ object MindOneMaxResCapturer {
+         return when (flashMode) {
+             FlashMode.ON -> true
+             FlashMode.AUTO -> previewParamsChanged ||
+-                lastAeState != CaptureResult.CONTROL_AE_STATE_CONVERGED
++                (lastAeState != CaptureResult.CONTROL_AE_STATE_CONVERGED &&
++                    lastAeState != CaptureResult.CONTROL_AE_STATE_LOCKED)
+             else -> false
+         }
+     }
+-- 
+2.54.0 (Apple Git-157)
+

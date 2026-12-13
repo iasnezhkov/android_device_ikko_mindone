@@ -71,6 +71,7 @@ struct Config {
     int ae_street;
     CcmParams ccm;
     GgmParams ggm;
+    GgmParams ggm_preview;
     HsbcParams hsbc;
     ColorParams color;
 };
@@ -78,9 +79,13 @@ struct Config {
 struct NvramPatchStats {
     bool ynr_capture;
     bool cnr_capture;
+    bool cnr_scene;
+    bool cnr_50mp;
+    bool abf_capture;
     bool hfg_capture;
     bool ee_capture;
     bool ee_preview;
+    bool ee_50mp;
     bool nr3d;
     bool dng_ccm;
     bool noise_profile;

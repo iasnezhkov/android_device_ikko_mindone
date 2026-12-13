@@ -6,8 +6,10 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <set>
+#include <vector>
 
 namespace mindone::camera {
 
@@ -40,6 +42,19 @@ inline bool validOutputStreamBuffer(const std::set<int32_t>& configuredStreams, 
     if (configuredStreams.find(streamId) == configuredStreams.end()) return false;
     if (bufferId == 0 && emptyHandle) return false;
     return true;
+}
+
+inline bool maxResRaw16Recoverable(const std::vector<int32_t>& configs, int32_t rawFormat,
+                                   int32_t outputFlag, int32_t activeWidth, int32_t activeHeight,
+                                   int64_t minFrame, int64_t stall) {
+    if (minFrame <= 0 || stall < 0 || activeWidth <= 0 || activeHeight <= 0) return false;
+    for (size_t i = 0; i + 3 < configs.size(); i += 4) {
+        if (configs[i] == rawFormat && configs[i + 1] == activeWidth &&
+            configs[i + 2] == activeHeight && configs[i + 3] == outputFlag) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }

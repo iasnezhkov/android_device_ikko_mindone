@@ -306,12 +306,13 @@ void load_file_locked(const char* path) {
     }
     g_config.config = parsed;
     __android_log_print(ANDROID_LOG_INFO, kTag,
-                        "%s loaded: ccm mask %#x %s (cct=%zu), ggm mask %#x %s, color %s, "
-                        "hsbc %s, nvram %d, ae.street %d, log %d",
+                        "%s loaded: ccm mask %#x %s (cct=%zu), ggm mask %#x %s (preview %s), "
+                        "color %s, hsbc %s, nvram %d, ae.street %d, log %d",
                         path, parsed.ccm.mask,
                         camcolor::ccm_is_identity(parsed.ccm) ? "identity" : "active",
                         parsed.ccm.cct_count, parsed.ggm.mask,
                         camcolor::ggm_is_identity(parsed.ggm) ? "identity" : "active",
+                        camcolor::ggm_is_identity(parsed.ggm_preview) ? "identity" : "active",
                         camcolor::color_is_identity(parsed.color) ? "identity" : "active",
                         camcolor::hsbc_is_identity(parsed.hsbc) ? "identity" : "active",
                         parsed.nvram_patch ? 1 : 0, parsed.ae_street, parsed.log ? 1 : 0);
@@ -534,13 +535,22 @@ void hook_refine_ggm(void* self, unsigned char index, const void* info, void* da
     }
     camcolor::Config config;
     current_config(&config);
-    if (index >= 32 || (config.ggm.mask & (1u << index)) == 0 || camcolor::ggm_is_identity(config.ggm)) {
+    if (index >= 32 || (config.ggm.mask & (1u << index)) == 0) {
         return;
     }
-    camcolor::ggm_apply(config.ggm, regs);
+    const bool has_info = info != nullptr;
+    const uint32_t profile = has_info ? profile_of(info) : 0u;
+    const camcolor::GgmParams& active_ggm =
+            (has_info && profile == 0u && !camcolor::ggm_is_identity(config.ggm_preview))
+                    ? config.ggm_preview
+                    : config.ggm;
+    if (camcolor::ggm_is_identity(active_ggm)) {
+        return;
+    }
+    camcolor::ggm_apply(active_ggm, regs);
     memcpy(data, regs, sizeof(regs));
     if (config.log && should_log(&g_log_ggm)) {
-        log_ggm(index, info != nullptr ? profile_of(info) : 0, before, regs);
+        log_ggm(index, profile, before, regs);
     }
 }
 
@@ -731,12 +741,13 @@ CAMCOLOR_EXPORT unsigned int GetCameraDefaultPara(
                                           &stats);
                 __android_log_print(
                         ANDROID_LOG_INFO, kTag,
-                        "nvram patch sensor %#x: ynr=%d cnr=%d hfg=%d ee_cap=%d ee_pre=%d nr3d=%d "
-                        "dng=%d noise=%d",
+                        "nvram patch sensor %#x: ynr=%d cnr=%d cnr_scene=%d cnr_50mp=%d abf=%d "
+                        "hfg=%d ee_cap=%d ee_pre=%d ee_50mp=%d nr3d=%d dng=%d noise=%d",
                         sensor_id, stats.ynr_capture ? 1 : 0, stats.cnr_capture ? 1 : 0,
+                        stats.cnr_scene ? 1 : 0, stats.cnr_50mp ? 1 : 0, stats.abf_capture ? 1 : 0,
                         stats.hfg_capture ? 1 : 0, stats.ee_capture ? 1 : 0,
-                        stats.ee_preview ? 1 : 0, stats.nr3d ? 1 : 0, stats.dng_ccm ? 1 : 0,
-                        stats.noise_profile ? 1 : 0);
+                        stats.ee_preview ? 1 : 0, stats.ee_50mp ? 1 : 0, stats.nr3d ? 1 : 0,
+                        stats.dng_ccm ? 1 : 0, stats.noise_profile ? 1 : 0);
             }
             if (a3 != nullptr) {
                 camcolor::Awb3aPatchStats stats;
