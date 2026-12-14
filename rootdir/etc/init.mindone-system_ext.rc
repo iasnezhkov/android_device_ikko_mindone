@@ -1,0 +1,54 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+on init
+    mkdir /dev/cpuset/audio-app
+    copy /dev/cpuset/mems /dev/cpuset/audio-app/mems
+    write /dev/cpuset/audio-app/cpus 1-6
+    chown system system /dev/cpuset/audio-app
+    chown system system /dev/cpuset/audio-app/tasks
+    chown system system /dev/cpuset/audio-app/cgroup.procs
+    chmod 0664 /dev/cpuset/audio-app/tasks
+    chmod 0664 /dev/cpuset/audio-app/cgroup.procs
+
+service audioserver /system/bin/audioserver
+    override
+    class core
+    user audioserver
+    group audio camera drmrpc media mediadrm net_bt net_bt_admin net_bw_acct wakelock
+    capabilities BLOCK_SUSPEND SYS_NICE WAKE_ALARM
+    rlimit rtprio 10 10
+    ioprio rt 4
+    task_profiles ProcessCapacityHigh HighPerformance AudioHalCpuset
+    onrestart restart vendor.audio-hal
+    onrestart restart vendor.audio-hal-aidl
+    onrestart restart vendor.audio-effect-hal-aidl
+    onrestart restart vendor.audio-hal-4-0-msd
+    onrestart restart audio_proxy_service
+
+service netd1shot /system/bin/netd oneshot
+    override
+    disabled
+    class main
+    capabilities BPF CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER IPC_LOCK KILL NET_ADMIN NET_BIND_SERVICE NET_RAW SETUID SETGID
+    user root
+    group root net_admin
+    rlimit memlock 1073741824 1073741824
+    updatable
+    oneshot
+    reboot_on_failure reboot,netd1shot-fail
+
+service netd /system/bin/netd
+    override
+    disabled
+    class main
+    capabilities BPF CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER IPC_LOCK KILL NET_ADMIN NET_BIND_SERVICE NET_RAW SETUID SETGID
+    user root
+    group root net_admin
+    rlimit memlock 1073741824 1073741824
+    socket dnsproxyd stream 0660 root inet
+    socket mdns stream 0660 root system
+    socket fwmarkd stream 0660 root inet
+    updatable
+    onrestart restart zygote
+    onrestart restart zygote_secondary

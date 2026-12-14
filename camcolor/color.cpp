@@ -1277,12 +1277,12 @@ void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats) {
             uint32_t w30;
         };
         constexpr YnrIsoFix kYnrFixes[8] = {
-                {0x09060402u, 0x07050302u, 0x05030201u, 0x02010100u, 0x08050402u, 0x06040301u,
-                 0x04030201u, 0x02010100u, 0x0d090602u, 0x0c080602u},
-                {0x0c080603u, 0x0a070503u, 0x08050302u, 0x02020101u, 0x0b070503u, 0x09060402u,
-                 0x07050301u, 0x02020101u, 0x0d090602u, 0x0c080602u},
-                {0x0f0b0804u, 0x0d090603u, 0x0a070503u, 0x03020101u, 0x0d090704u, 0x0b080503u,
-                 0x09060402u, 0x03020101u, 0x110c0804u, 0x0f0b0704u},
+                {0x07050301u, 0x05040201u, 0x04020101u, 0x01010000u, 0x06040301u, 0x05030201u,
+                 0x03020101u, 0x01010000u, 0x0d090602u, 0x0c080602u},
+                {0x0a070502u, 0x08060402u, 0x06040201u, 0x02010100u, 0x09060402u, 0x07050302u,
+                 0x06040201u, 0x02010100u, 0x0d090602u, 0x0c080602u},
+                {0x0e0a0703u, 0x0c080503u, 0x09060402u, 0x03020101u, 0x0c080603u, 0x0a070402u,
+                 0x08050302u, 0x03020101u, 0x110c0804u, 0x0f0b0704u},
                 {0x18110c06u, 0x130d0905u, 0x0e0a0704u, 0x07050302u, 0x150f0a05u, 0x110c0804u,
                  0x0c080603u, 0x06040302u, 0x18110c06u, 0x150f0a05u},
                 {0x281c130au, 0x1d140e07u, 0x140e0a05u, 0x0c080603u, 0x24191109u, 0x1a120d06u,
@@ -1524,10 +1524,10 @@ void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats) {
             uint32_t clip;
         };
         constexpr Ee50mpFix kEe50mpFixes[4] = {
-                {0x0030067fu, 0x00782822u, 0x00a0600bu, 0x008c96fau, 0x002000feu, 14u},
-                {0x002c0675u, 0x00702820u, 0x0098600bu, 0x008496fau, 0x002000feu, 14u},
-                {0x00280850u, 0x00682820u, 0x0090600bu, 0x007c96fau, 0x002000feu, 14u},
-                {0x00240848u, 0x0060281eu, 0x00806009u, 0x007096fbu, 0x002000feu, 13u},
+                {0x001c064bu, 0x00402811u, 0x004c6003u, 0x003c96fbu, 0x002000ffu, 8u},
+                {0x001a0645u, 0x003c2810u, 0x00486003u, 0x003896fbu, 0x002000ffu, 8u},
+                {0x00180830u, 0x00382810u, 0x00446003u, 0x003496fbu, 0x002000ffu, 7u},
+                {0x0016082cu, 0x0034280fu, 0x003e6003u, 0x003096fcu, 0x002000ffu, 7u},
         };
         for (size_t iso = 0; iso < 4; ++iso) {
             uint8_t* row = ee_50mp + iso * kEeStride;

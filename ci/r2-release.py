@@ -501,18 +501,30 @@ def cmd_list(args, client):
     print(f"TOTAL: {len(groups)} tags, {total_bytes / (1024 * 1024):.1f} MiB")
 
 
-def compute_prune_plan(groups, keep_latest, keep_tags, protected_tags):
+def tag_flavor(tag):
+    low = tag.lower()
+    if low.startswith("crdroid"):
+        return "crdroid"
+    if low.startswith("lineage"):
+        return "lineage"
+    return "other"
+
+
+def compute_prune_plan(groups, keep_latest, keep_tags, protected_tags, per_flavor=False):
     protected = set(keep_tags) | set(protected_tags)
     ordered = sorted(groups.items(), key=lambda kv: kv[1]["latest"], reverse=True)
     kept = set()
     to_delete = []
-    non_protected_kept = 0
+    non_protected_kept = {}
     for tag, info in ordered:
         if tag in protected:
             kept.add(tag)
-        elif non_protected_kept < keep_latest:
+            continue
+        bucket = tag_flavor(tag) if per_flavor else "all"
+        count = non_protected_kept.get(bucket, 0)
+        if count < keep_latest:
             kept.add(tag)
-            non_protected_kept += 1
+            non_protected_kept[bucket] = count + 1
         else:
             to_delete.append((tag, info))
     return kept, to_delete
@@ -525,7 +537,13 @@ def cmd_prune(args, client):
     for feed in args.feed or []:
         if feed:
             feed_tags |= extract_protected_tags(Path(feed), args.prefix)
-    kept, to_delete = compute_prune_plan(groups, args.keep_latest, args.keep_tag or [], feed_tags)
+    kept, to_delete = compute_prune_plan(
+        groups,
+        args.keep_latest,
+        args.keep_tag or [],
+        feed_tags,
+        per_flavor=args.per_flavor,
+    )
     print(f"Protected/kept tags ({len(kept)}): {', '.join(sorted(kept)) or '(none)'}")
     if not to_delete:
         print("Nothing to prune.")
@@ -600,6 +618,7 @@ def build_parser():
     pr.add_argument("--keep-latest", type=int, default=2)
     pr.add_argument("--keep-tag", action="append", default=[])
     pr.add_argument("--feed", action="append", default=[])
+    pr.add_argument("--per-flavor", action="store_true", help="Apply --keep-latest independently per ROM flavor prefix (lineage / crdroid / other)")
     pr.add_argument("--yes", action="store_true")
 
     dt = sub.add_parser("delete-tag", help="Delete one specific release tag prefix from R2")

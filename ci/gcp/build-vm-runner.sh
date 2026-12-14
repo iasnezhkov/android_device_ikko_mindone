@@ -15,12 +15,48 @@ ASSETS_BUCKET="$(meta assets_bucket)"
 RELEASE_TAG="$(meta release_tag "lineage-24.0-$(date -u +%Y%m%d)-gcp")"
 ROM_FLAVOR="$(meta rom_flavor "lineage")"
 case "$ROM_FLAVOR" in
-  lineage|crdroid) ;;
+  lineage|crdroid|both) ;;
   *) echo "FATAL: unsupported rom_flavor $ROM_FLAVOR" >&2; exit 1 ;;
 esac
-CCACHE_OBJ="ccache/los24-mindone.tar.zst"
-if [ "$ROM_FLAVOR" = "crdroid" ]; then
+CCACHE_MODE="$(meta ccache_mode "")"
+if [ -z "$CCACHE_MODE" ]; then
+  if [ "$ROM_FLAVOR" = "both" ]; then
+    CCACHE_MODE="shared"
+  else
+    CCACHE_MODE="per_flavor"
+  fi
+fi
+case "$CCACHE_MODE" in
+  shared|per_flavor) ;;
+  *) echo "FATAL: unsupported ccache_mode $CCACHE_MODE" >&2; exit 1 ;;
+esac
+if [ "$CCACHE_MODE" = "shared" ]; then
+  CCACHE_OBJ="ccache/android17-mindone.tar.zst"
+  CCACHE_SEED_FALLBACKS=("ccache/los24-mindone.tar.zst" "ccache/crdroid13-mindone.tar.zst")
+elif [ "$ROM_FLAVOR" = "crdroid" ]; then
   CCACHE_OBJ="ccache/crdroid13-mindone.tar.zst"
+  CCACHE_SEED_FALLBACKS=("ccache/android17-mindone.tar.zst" "ccache/los24-mindone.tar.zst")
+else
+  CCACHE_OBJ="ccache/los24-mindone.tar.zst"
+  CCACHE_SEED_FALLBACKS=("ccache/android17-mindone.tar.zst" "ccache/crdroid13-mindone.tar.zst")
+fi
+RELEASE_TAG_LINEAGE="$(meta release_tag_lineage "")"
+RELEASE_TAG_CRDROID="$(meta release_tag_crdroid "")"
+if [ "$ROM_FLAVOR" = "both" ]; then
+  if [ -z "$RELEASE_TAG_LINEAGE" ]; then
+    case "$RELEASE_TAG" in
+      lineage-*) RELEASE_TAG_LINEAGE="$RELEASE_TAG" ;;
+      crdroid-13.2-*) RELEASE_TAG_LINEAGE="lineage-24.0-${RELEASE_TAG#crdroid-13.2-}" ;;
+      *) RELEASE_TAG_LINEAGE="lineage-24.0-${RELEASE_TAG}" ;;
+    esac
+  fi
+  if [ -z "$RELEASE_TAG_CRDROID" ]; then
+    case "$RELEASE_TAG" in
+      crdroid-*) RELEASE_TAG_CRDROID="$RELEASE_TAG" ;;
+      lineage-24.0-*) RELEASE_TAG_CRDROID="crdroid-13.2-${RELEASE_TAG#lineage-24.0-}" ;;
+      *) RELEASE_TAG_CRDROID="crdroid-13.2-${RELEASE_TAG}" ;;
+    esac
+  fi
 fi
 RUN_ID="$(meta run_id "")"
 MONTH_PREFIX="$(meta month_prefix "$(date -u +%Y%m)")"
@@ -50,12 +86,19 @@ fi
 KEY_SECRET="$(meta key_secret "mindone-community-keys")"
 VENDOR_TARBALL="$(meta vendor_tarball "blobs/proprietary_vendor_ikko_mindone.tar.zst")"
 TOOLS_TARBALL="$(meta tools_tarball "scripts/mindone-release-tools.tar.zst")"
-DEFAULT_UPDATER_URI="https://mindone.nonbiri.dev/updater/{device}/{type}/{incr}"
+DEFAULT_UPDATER_URI_LINEAGE="https://mindone.nonbiri.dev/updater/{device}/{type}/{incr}"
+DEFAULT_UPDATER_URI_CRDROID="https://mindone.nonbiri.dev/updater/crdroid/{device}/{incr}"
+UPDATER_URI_OVERRIDE="$(meta updater_uri "")"
+UPDATER_URI_LINEAGE="$(meta updater_uri_lineage "${UPDATER_URI_OVERRIDE:-$DEFAULT_UPDATER_URI_LINEAGE}")"
+UPDATER_URI_CRDROID="$(meta updater_uri_crdroid "${UPDATER_URI_OVERRIDE:-$DEFAULT_UPDATER_URI_CRDROID}")"
 if [ "$ROM_FLAVOR" = "crdroid" ]; then
-  DEFAULT_UPDATER_URI="https://mindone.nonbiri.dev/updater/crdroid/{device}/{incr}"
+  UPDATER_URI="$UPDATER_URI_CRDROID"
+else
+  UPDATER_URI="$UPDATER_URI_LINEAGE"
 fi
-UPDATER_URI="$(meta updater_uri "$DEFAULT_UPDATER_URI")"
 PACKAGE_BASE_URL="$(meta package_base_url "https://github.com/iasnezhkov/android_device_ikko_mindone/releases/download/${RELEASE_TAG}")"
+PACKAGE_BASE_URL_LINEAGE="$(meta package_base_url_lineage "")"
+PACKAGE_BASE_URL_CRDROID="$(meta package_base_url_crdroid "")"
 USE_CCACHE="$(meta use_ccache "1")"
 
 BUILD_ROOT="/mnt/build"
@@ -95,6 +138,7 @@ if [ "${MINDONE_AS_BUILDER:-0}" != "1" ]; then
     fi
     sudo systemctl poweroff --no-block || sudo poweroff -f || true
   }
+  trap 'exit 143' TERM INT
   trap cleanup EXIT
 
   export DEBIAN_FRONTEND=noninteractive
@@ -683,10 +727,59 @@ if [ "$BUILD_MODE" = "kernel_only" ] || [ "$BUILD_MODE" = "kernel_and_rom" ]; th
   fi
 fi
 
-if [ "${#UPDATER_URI}" -gt 91 ]; then
-  echo "FATAL: UPDATER_URI exceeds Android PROP_VALUE_MAX (91 bytes): ${#UPDATER_URI} (${UPDATER_URI})" >&2
-  exit 1
+flavor_release_tag() {
+  local fl="$1"
+  if [ "$ROM_FLAVOR" = "both" ]; then
+    if [ "$fl" = "crdroid" ]; then
+      printf '%s\n' "$RELEASE_TAG_CRDROID"
+    else
+      printf '%s\n' "$RELEASE_TAG_LINEAGE"
+    fi
+  else
+    printf '%s\n' "$RELEASE_TAG"
+  fi
+}
+
+flavor_updater_uri() {
+  local fl="$1"
+  if [ "$fl" = "crdroid" ]; then
+    printf '%s\n' "$UPDATER_URI_CRDROID"
+  else
+    printf '%s\n' "$UPDATER_URI_LINEAGE"
+  fi
+}
+
+flavor_package_base_url() {
+  local fl="$1"
+  local tag="$2"
+  if [ "$ROM_FLAVOR" = "both" ]; then
+    if [ "$fl" = "crdroid" ] && [ -n "$PACKAGE_BASE_URL_CRDROID" ]; then
+      printf '%s\n' "$PACKAGE_BASE_URL_CRDROID"
+      return
+    fi
+    if [ "$fl" = "lineage" ] && [ -n "$PACKAGE_BASE_URL_LINEAGE" ]; then
+      printf '%s\n' "$PACKAGE_BASE_URL_LINEAGE"
+      return
+    fi
+    printf '%s\n' "https://github.com/iasnezhkov/android_device_ikko_mindone/releases/download/${tag}"
+  else
+    printf '%s\n' "$PACKAGE_BASE_URL"
+  fi
+}
+
+if [ "$ROM_FLAVOR" = "both" ]; then
+  BUILD_FLAVORS=(lineage crdroid)
+else
+  BUILD_FLAVORS=("$ROM_FLAVOR")
 fi
+
+for fl in "${BUILD_FLAVORS[@]}"; do
+  fl_uri="$(flavor_updater_uri "$fl")"
+  if [ "${#fl_uri}" -gt 91 ]; then
+    echo "FATAL: UPDATER_URI for ${fl} exceeds Android PROP_VALUE_MAX (91 bytes): ${#fl_uri} (${fl_uri})" >&2
+    exit 1
+  fi
+done
 
 gcloud storage ls "gs://${ASSETS_BUCKET}/${VENDOR_TARBALL}" >/dev/null
 gcloud storage cp "gs://${ASSETS_BUCKET}/${TOOLS_TARBALL}" "$BUILD_ROOT/tools.tar.zst"
@@ -696,107 +789,52 @@ fi
 gcloud secrets versions access latest --secret="$KEY_SECRET" --project="$PROJECT_ID" --out-file="$SHM_KEYS/keys.tgz"
 tar -tzf "$SHM_KEYS/keys.tgz" | grep -q 'releasekey\.x509\.pem'
 shred -u "$SHM_KEYS/keys.tgz"
-echo "Pre-flight GCS and Secret Manager checks passed as builder (HOME=$HOME)"
+echo "Pre-flight GCS and Secret Manager checks passed as builder (HOME=$HOME flavors=${BUILD_FLAVORS[*]})"
 
 if [ "$USE_CCACHE" = "1" ]; then
   export USE_CCACHE=1
   export CCACHE_EXEC=/usr/bin/ccache
   export CCACHE_DIR="$BUILD_ROOT/ccache"
   export CCACHE_COMPRESS=1
-  if gcloud storage ls "gs://${ASSETS_BUCKET}/${CCACHE_OBJ}" >/dev/null 2>&1; then
+  CCACHE_RESTORE_OBJ=""
+  for cand in "$CCACHE_OBJ" "${CCACHE_SEED_FALLBACKS[@]}"; do
+    if gcloud storage ls "gs://${ASSETS_BUCKET}/${cand}" >/dev/null 2>&1; then
+      CCACHE_RESTORE_OBJ="$cand"
+      break
+    fi
+  done
+  if [ -n "$CCACHE_RESTORE_OBJ" ]; then
+    echo "Restoring ccache from gs://${ASSETS_BUCKET}/${CCACHE_RESTORE_OBJ} (save target: ${CCACHE_OBJ})"
     (
       set -euo pipefail
-      gcloud storage cat "gs://${ASSETS_BUCKET}/${CCACHE_OBJ}" \
+      gcloud storage cat "gs://${ASSETS_BUCKET}/${CCACHE_RESTORE_OBJ}" \
         | tar -I 'zstd -d -T0' -xf - -C "$BUILD_ROOT/ccache"
     ) &
     CCACHE_RESTORE_PID=$!
   fi
 fi
 
-T_SYNC_START="$(date +%s)"
-cd "$BUILD_ROOT/los"
-if [ "$ROM_FLAVOR" = "crdroid" ]; then
-  repo init -u https://github.com/crdroidandroid/android.git -b 17.0 --git-lfs --depth=1 </dev/null
-else
-  repo init -u https://github.com/LineageOS/android.git -b lineage-24.0 --git-lfs --depth=1 </dev/null
-fi
+tar -I 'zstd -d -T0' -xf "$BUILD_ROOT/tools.tar.zst" -C "$BUILD_ROOT/tools"
+rm -f "$BUILD_ROOT/tools.tar.zst"
 
-mkdir -p .repo/local_manifests
-cat >.repo/local_manifests/mindone.xml <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<manifest>
-  <remote name="mindone-gh" fetch="https://github.com/" />
-  <project name="iasnezhkov/android_device_ikko_mindone" path="device/ikko/mindone" remote="mindone-gh" revision="${DEVICE_BRANCH}" />
-  <project name="LineageOS/android_hardware_mediatek" path="hardware/mediatek" remote="github" revision="lineage-24.0" />
-  <project name="LineageOS/android_device_mediatek_sepolicy_vndr" path="device/mediatek/sepolicy_vndr" remote="github" revision="lineage-24.0" />
-</manifest>
-EOF
-
-repo_sync_with_retry 16
-T_SYNC_END="$(date +%s)"
-T_SYNC_SEC=$((T_SYNC_END - T_SYNC_START))
-
-if [ -n "$CCACHE_RESTORE_PID" ]; then
-  if ! wait "$CCACHE_RESTORE_PID"; then
-    echo "WARN: background ccache restore failed; clearing ccache directory" >&2
-    rm -rf "$BUILD_ROOT/ccache"/*
-  fi
-  CCACHE_RESTORE_PID=""
-fi
-if [ "$USE_CCACHE" = "1" ]; then
-  ccache -M 40G
-fi
-
-if [ -n "$DEVICE_SHA" ] && [ "$(git -C device/ikko/mindone rev-parse HEAD)" != "$DEVICE_SHA" ]; then
-  git -C device/ikko/mindone fetch --depth=1 mindone-gh "$DEVICE_SHA"
-  git -C device/ikko/mindone checkout --detach "$DEVICE_SHA"
-fi
-RESOLVED_DEVICE_SHA="$(git -C device/ikko/mindone rev-parse HEAD)"
-echo "Device tree commit: ${RESOLVED_DEVICE_SHA}"
-
-mkdir -p vendor/ikko/mindone
-gcloud storage cat "gs://${ASSETS_BUCKET}/${VENDOR_TARBALL}" | tar -I 'zstd -d -T0' -xf - -C vendor/ikko/mindone
-if [ -f vendor/ikko/mindone/proprietary-firmware.txt ] || [ -d vendor/ikko/mindone/radio ]; then
+VENDOR_STAGE="$BUILD_ROOT/vendor-blobs"
+rm -rf "$VENDOR_STAGE"
+mkdir -p "$VENDOR_STAGE"
+gcloud storage cat "gs://${ASSETS_BUCKET}/${VENDOR_TARBALL}" | tar -I 'zstd -d -T0' -xf - -C "$VENDOR_STAGE"
+if [ -f "$VENDOR_STAGE/proprietary-firmware.txt" ] || [ -d "$VENDOR_STAGE/radio" ]; then
   echo "FATAL: vendor tarball contains forbidden firmware definitions or radio images" >&2
   exit 1
 fi
 if grep -qE 'add-radio-file|\b(dpm|gz|lk|mcupm|md1img|pi_img|scp|spmfw|sspm|tee)\b' \
-  vendor/ikko/mindone/Android.mk vendor/ikko/mindone/BoardConfigVendor.mk 2>/dev/null; then
+  "$VENDOR_STAGE/Android.mk" "$VENDOR_STAGE/BoardConfigVendor.mk" 2>/dev/null; then
   echo "FATAL: vendor makefiles reference forbidden stock firmware partitions" >&2
   exit 1
 fi
-if [ -f device/ikko/mindone/camera_metastore_fixup.py ]; then
-  if [ ! -f vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so ]; then
-    echo "FATAL: missing vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so for camera_metastore_fixup.py" >&2
-    exit 1
-  fi
-  python3 device/ikko/mindone/camera_metastore_fixup.py vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so
-  echo "Verified libmtkcam_metastore.so v2 fixup"
-fi
-if [ -f device/ikko/mindone/volte_ua_fixup.py ]; then
-  if [ ! -f vendor/ikko/mindone/donor-x6853/ims/vendor/bin/volte_ua ]; then
-    echo "FATAL: missing vendor/ikko/mindone/donor-x6853/ims/vendor/bin/volte_ua for volte_ua_fixup.py" >&2
-    exit 1
-  fi
-  python3 device/ikko/mindone/volte_ua_fixup.py vendor/ikko/mindone/donor-x6853/ims/vendor/bin/volte_ua
-  echo "Verified volte_ua T311 fixup"
-fi
 
-tar -I 'zstd -d -T0' -xf "$BUILD_ROOT/tools.tar.zst" -C "$BUILD_ROOT/tools"
-rm -f "$BUILD_ROOT/tools.tar.zst"
-if [ -d "$BUILD_ROOT/tools/lineage-extra" ]; then
-  mkdir -p vendor/extra
-  cp -a "$BUILD_ROOT/tools/lineage-extra/." vendor/extra/
-fi
-
-if [ -x device/ikko/mindone/apply-patches.sh ]; then
-  bash device/ikko/mindone/apply-patches.sh apply --root "$BUILD_ROOT/los" --flavor "$ROM_FLAVOR"
-  bash device/ikko/mindone/apply-patches.sh check --root "$BUILD_ROOT/los" --flavor "$ROM_FLAVOR"
-fi
-
+KERNEL_CACHED_STAGE="$BUILD_ROOT/kernel-staged"
 KERNEL_STAGE="$BUILD_ROOT/kernel-stage"
-rm -rf "$KERNEL_STAGE" device/ikko/mindone/kernel
-mkdir -p "$KERNEL_STAGE" device/ikko/mindone/kernel
+rm -rf "$KERNEL_CACHED_STAGE" "$KERNEL_STAGE"
+mkdir -p "$KERNEL_CACHED_STAGE" "$KERNEL_STAGE"
 if [ -n "$BUILT_KERNEL_TARBALL" ] && [ -f "$BUILT_KERNEL_TARBALL" ]; then
   tar -I 'zstd -d -T0' -xf "$BUILT_KERNEL_TARBALL" -C "$KERNEL_STAGE"
 else
@@ -825,186 +863,293 @@ else
   rm -f "$KERNEL_DL"
 fi
 if [ -f "$KERNEL_STAGE/Image.gz" ]; then
-  cp -a "$KERNEL_STAGE/." device/ikko/mindone/kernel/
+  cp -a "$KERNEL_STAGE/." "$KERNEL_CACHED_STAGE/"
 else
   SUB_KIT="$(find "$KERNEL_STAGE" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
   [ -n "$SUB_KIT" ] && [ -f "$SUB_KIT/Image.gz" ] || { echo "FATAL: Image.gz not found in kernel archive" >&2; exit 1; }
-  cp -a "$SUB_KIT/." device/ikko/mindone/kernel/
+  cp -a "$SUB_KIT/." "$KERNEL_CACHED_STAGE/"
 fi
 rm -rf "$KERNEL_STAGE"
-if [ ! -f device/ikko/mindone/kernel/modules.load.system ] && [ -f device/ikko/mindone/kernel/system_dlkm.modules.load ]; then
-  cp -f device/ikko/mindone/kernel/system_dlkm.modules.load device/ikko/mindone/kernel/modules.load.system
+if [ ! -f "$KERNEL_CACHED_STAGE/modules.load.system" ] && [ -f "$KERNEL_CACHED_STAGE/system_dlkm.modules.load" ]; then
+  cp -f "$KERNEL_CACHED_STAGE/system_dlkm.modules.load" "$KERNEL_CACHED_STAGE/modules.load.system"
 fi
-if [ -f device/ikko/mindone/kernel/vendor_dlkm.modules.load ]; then
-  cp -f device/ikko/mindone/kernel/vendor_dlkm.modules.load device/ikko/mindone/kernel/modules.load
+if [ -f "$KERNEL_CACHED_STAGE/vendor_dlkm.modules.load" ]; then
+  cp -f "$KERNEL_CACHED_STAGE/vendor_dlkm.modules.load" "$KERNEL_CACHED_STAGE/modules.load"
 fi
-if [ -z "$RESOLVED_KERNEL_SHA" ] && [ -f device/ikko/mindone/kernel/build-manifest.json ]; then
-  RESOLVED_KERNEL_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("source_commit",""))' device/ikko/mindone/kernel/build-manifest.json 2>/dev/null || true)"
+if [ -z "$RESOLVED_KERNEL_SHA" ] && [ -f "$KERNEL_CACHED_STAGE/build-manifest.json" ]; then
+  RESOLVED_KERNEL_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("source_commit",""))' "$KERNEL_CACHED_STAGE/build-manifest.json" 2>/dev/null || true)"
 fi
 for req in Image.gz dtb/mindone.dtb dtbo.img modules.load modules.load.ramdisk modules.load.recovery modules.load.system; do
-  if [ ! -f "device/ikko/mindone/kernel/${req}" ]; then
-    echo "FATAL: missing prebuilt kernel input device/ikko/mindone/kernel/${req}" >&2
+  if [ ! -f "${KERNEL_CACHED_STAGE}/${req}" ]; then
+    echo "FATAL: missing prebuilt kernel input ${KERNEL_CACHED_STAGE}/${req}" >&2
     exit 1
   fi
 done
 
-export BUILD_USERNAME="lineage"
-export BUILD_HOSTNAME="nonbiri"
-export MINDONE_COMMUNITY_BUILD="true"
-export MINDONE_PERSONAL_BUILD="false"
-export MINDONE_UPDATER_URI="$UPDATER_URI"
-export SKIP_KERNEL_BUILD="1"
-unset WITH_ADB_INSECURE
+TOTAL_FLAVORS="${#BUILD_FLAVORS[@]}"
+FLAVOR_IDX=0
+for CUR_FLAVOR in "${BUILD_FLAVORS[@]}"; do
+  FLAVOR_IDX=$((FLAVOR_IDX + 1))
+  CUR_RELEASE_TAG="$(flavor_release_tag "$CUR_FLAVOR")"
+  CUR_UPDATER_URI="$(flavor_updater_uri "$CUR_FLAVOR")"
+  CUR_PACKAGE_BASE_URL="$(flavor_package_base_url "$CUR_FLAVOR" "$CUR_RELEASE_TAG")"
+  echo "=== Building flavor ${FLAVOR_IDX}/${TOTAL_FLAVORS}: ${CUR_FLAVOR} (tag=${CUR_RELEASE_TAG}) ==="
 
-set +u
-source build/envsetup.sh
-source vendor/lineage/vars/aosp_target_release
-export LINEAGE_BUILD="mindone"
-lunch "lineage_mindone-${aosp_target_release}-${BUILD_VARIANT}"
-set -u
+  cd "$BUILD_ROOT/los"
+  if [ "$FLAVOR_IDX" -gt 1 ]; then
+    rm -rf out "$BUILD_ROOT/out-release" vendor/ikko/mindone vendor/extra device/ikko/mindone/kernel
+    mkdir -p "$BUILD_ROOT/out-release"
+    repo forall -c 'git reset --hard -q HEAD && git clean -fdx -q' </dev/null || true
+  fi
 
-touch "$BUILD_ROOT/.mka_started"
-T_MKA_START="$(date +%s)"
-mka -j"$(nproc)" target-files-package otatools signapk
-T_MKA_END="$(date +%s)"
-T_MKA_SEC=$((T_MKA_END - T_MKA_START))
+  T_FL_SYNC_START="$(date +%s)"
+  if [ "$CUR_FLAVOR" = "crdroid" ]; then
+    repo init -u https://github.com/crdroidandroid/android.git -b 17.0 --git-lfs --depth=1 </dev/null
+  else
+    repo init -u https://github.com/LineageOS/android.git -b lineage-24.0 --git-lfs --depth=1 </dev/null
+  fi
 
-if [ "$USE_CCACHE" = "1" ]; then
-  ccache -s || true
-  (
-    set -euo pipefail
-    ccache_tmp="gs://${ASSETS_BUCKET}/${CCACHE_OBJ}.tmp.${RUN_ID:-$$}"
-    if tar -I 'zstd -T0 -1' -cf - -C "$BUILD_ROOT/ccache" . | gcloud storage cp - "$ccache_tmp"; then
-      if gcloud storage mv "$ccache_tmp" "gs://${ASSETS_BUCKET}/${CCACHE_OBJ}"; then
-        touch "$BUILD_ROOT/.ccache_saved"
-      fi
+  mkdir -p .repo/local_manifests
+  cat >.repo/local_manifests/mindone.xml <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remote name="mindone-gh" fetch="https://github.com/" />
+  <project name="iasnezhkov/android_device_ikko_mindone" path="device/ikko/mindone" remote="mindone-gh" revision="${DEVICE_BRANCH}" />
+  <project name="LineageOS/android_hardware_mediatek" path="hardware/mediatek" remote="github" revision="lineage-24.0" />
+  <project name="LineageOS/android_device_mediatek_sepolicy_vndr" path="device/mediatek/sepolicy_vndr" remote="github" revision="lineage-24.0" />
+</manifest>
+EOF
+
+  repo_sync_with_retry 16
+  T_FL_SYNC_END="$(date +%s)"
+  T_SYNC_SEC=$((T_SYNC_SEC + T_FL_SYNC_END - T_FL_SYNC_START))
+
+  if [ -n "$CCACHE_RESTORE_PID" ]; then
+    if ! wait "$CCACHE_RESTORE_PID"; then
+      echo "WARN: background ccache restore failed; clearing ccache directory" >&2
+      rm -rf "$BUILD_ROOT/ccache"/*
+    fi
+    CCACHE_RESTORE_PID=""
+  fi
+  if [ "$USE_CCACHE" = "1" ]; then
+    if [ "$CCACHE_MODE" = "shared" ]; then
+      ccache -M 50G
     else
-      gcloud storage rm "$ccache_tmp" >/dev/null 2>&1 || true
+      ccache -M 40G
+    fi
+  fi
+
+  if [ -n "$DEVICE_SHA" ] && [ "$(git -C device/ikko/mindone rev-parse HEAD)" != "$DEVICE_SHA" ]; then
+    git -C device/ikko/mindone fetch --depth=1 mindone-gh "$DEVICE_SHA"
+    git -C device/ikko/mindone checkout --detach "$DEVICE_SHA"
+  fi
+  RESOLVED_DEVICE_SHA="$(git -C device/ikko/mindone rev-parse HEAD)"
+  echo "Device tree commit: ${RESOLVED_DEVICE_SHA}"
+
+  rm -rf vendor/ikko/mindone
+  mkdir -p vendor/ikko/mindone
+  cp -a "$VENDOR_STAGE/." vendor/ikko/mindone/
+  if [ -f device/ikko/mindone/camera_metastore_fixup.py ]; then
+    if [ ! -f vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so ]; then
+      echo "FATAL: missing vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so for camera_metastore_fixup.py" >&2
       exit 1
     fi
-  ) &
-  CCACHE_SAVE_PID=$!
-fi
-
-T_SIGN_START="$(date +%s)"
-export PATH="$PWD/prebuilts/jdk/jdk21/linux-x86/bin:$PWD/out/host/linux-x86/bin:$PATH"
-
-gcloud secrets versions access latest --secret="$KEY_SECRET" --project="$PROJECT_ID" --out-file="$SHM_KEYS/keys.tgz"
-tar -xzf "$SHM_KEYS/keys.tgz" -C "$SHM_KEYS"
-shred -u "$SHM_KEYS/keys.tgz"
-chmod 600 "$SHM_KEYS"/*
-
-UNSIGNED_TF="$(ls -1t out/target/product/mindone/obj/PACKAGING/target_files_intermediates/*-target_files*.zip 2>/dev/null | head -n 1 || true)"
-if [ -z "$UNSIGNED_TF" ]; then
-  TF_DIR="$(ls -1dt out/target/product/mindone/obj/PACKAGING/target_files_intermediates/*-target_files 2>/dev/null | head -n 1 || true)"
-  [ -d "$TF_DIR" ] || { echo "FATAL: target_files output not found" >&2; exit 1; }
-  UNSIGNED_TF="$BUILD_ROOT/out-release/unsigned-target_files.zip"
-  (cd "$TF_DIR" && zip -0 -r -q -y -X "$UNSIGNED_TF" .)
-fi
-SIGNED_TF="$BUILD_ROOT/out-release/signed-target_files.zip"
-if [ "$ROM_FLAVOR" = "crdroid" ]; then
-  CR_VER="$(grep -m1 '^CR_VERSION[[:space:]]*:=' vendor/lineage/config/version.mk 2>/dev/null | sed 's/.*:=[[:space:]]*//' | tr -d '[:space:]' || true)"
-  [ -n "$CR_VER" ] || CR_VER="13.2"
-  SIGNED_OTA="$BUILD_ROOT/out-release/crDroidAndroid-17.0-$(date -u +%Y%m%d)-mindone-v${CR_VER}.zip"
-else
-  SIGNED_OTA="$BUILD_ROOT/out-release/lineage-24.0-$(date -u +%Y%m%d)-UNOFFICIAL-mindone.zip"
-fi
-
-out/host/linux-x86/bin/sign_target_files_apks -o -d "$SHM_KEYS" "$UNSIGNED_TF" "$SIGNED_TF"
-
-if [ -f "$BUILD_ROOT/tools/tf-service-check.py" ]; then
-  python3 "$BUILD_ROOT/tools/tf-service-check.py" "$SIGNED_TF"
-fi
-if [ -f "$BUILD_ROOT/tools/tf-elf-class-check.py" ]; then
-  python3 "$BUILD_ROOT/tools/tf-elf-class-check.py" "$SIGNED_TF"
-fi
-if [ -f "$BUILD_ROOT/tools/tf-needed-check.py" ]; then
-  python3 "$BUILD_ROOT/tools/tf-needed-check.py" "$SIGNED_TF"
-fi
-if [ -f "$BUILD_ROOT/tools/tf-elf-align-check.py" ]; then
-  ELF_ALIGN_PREBUILTS=(--prebuilt-path vendor/lib64/libutils-v32.so)
-  for plist in device/ikko/mindone/proprietary-files.txt device/ikko/mindone/proprietary-files-donor-*.txt; do
-    case "$plist" in
-      *.retire.txt) continue ;;
-    esac
-    if [ -f "$plist" ]; then
-      ELF_ALIGN_PREBUILTS+=(--prebuilts "$plist")
+    python3 device/ikko/mindone/camera_metastore_fixup.py vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so
+    echo "Verified libmtkcam_metastore.so v2 fixup"
+  fi
+  if [ -f device/ikko/mindone/volte_ua_fixup.py ]; then
+    if [ ! -f vendor/ikko/mindone/donor-x6853/ims/vendor/bin/volte_ua ]; then
+      echo "FATAL: missing vendor/ikko/mindone/donor-x6853/ims/vendor/bin/volte_ua for volte_ua_fixup.py" >&2
+      exit 1
     fi
-  done
-  python3 "$BUILD_ROOT/tools/tf-elf-align-check.py" "$SIGNED_TF" "${ELF_ALIGN_PREBUILTS[@]}" --quiet
-fi
-if [ -f "$BUILD_ROOT/tools/tf-community-check.py" ]; then
-  python3 "$BUILD_ROOT/tools/tf-community-check.py" "$SIGNED_TF" --updater-uri "$UPDATER_URI"
-fi
+    python3 device/ikko/mindone/volte_ua_fixup.py vendor/ikko/mindone/donor-x6853/ims/vendor/bin/volte_ua
+    echo "Verified volte_ua T311 fixup"
+  fi
+  if [ -f device/ikko/mindone/camera_4cell_threshold_fixup.py ]; then
+    if [ ! -f vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_3rdparty.mtk.so ]; then
+      echo "FATAL: missing vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_3rdparty.mtk.so for camera_4cell_threshold_fixup.py" >&2
+      exit 1
+    fi
+    python3 device/ikko/mindone/camera_4cell_threshold_fixup.py vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_3rdparty.mtk.so
+    echo "Verified libmtkcam_3rdparty.mtk.so 4Cell ISO 400 fixup"
+  fi
 
-out/host/linux-x86/bin/add_img_to_target_files -a --path out/host/linux-x86 "$SIGNED_TF"
-if [ -f "$BUILD_ROOT/tools/tf-community-check.py" ]; then
-  python3 "$BUILD_ROOT/tools/tf-community-check.py" "$SIGNED_TF" --updater-uri "$UPDATER_URI"
-fi
-out/host/linux-x86/bin/check_target_files_vintf --path out/host/linux-x86 "$SIGNED_TF"
+  if [ -d "$BUILD_ROOT/tools/lineage-extra" ]; then
+    rm -rf vendor/extra
+    mkdir -p vendor/extra
+    cp -a "$BUILD_ROOT/tools/lineage-extra/." vendor/extra/
+  fi
 
-out/host/linux-x86/bin/ota_from_target_files \
-  --path out/host/linux-x86 \
-  -k "$SHM_KEYS/releasekey" \
-  "$SIGNED_TF" "$SIGNED_OTA"
+  if [ -x device/ikko/mindone/apply-patches.sh ]; then
+    bash device/ikko/mindone/apply-patches.sh apply --root "$BUILD_ROOT/los" --flavor "$CUR_FLAVOR"
+    bash device/ikko/mindone/apply-patches.sh check --root "$BUILD_ROOT/los" --flavor "$CUR_FLAVOR"
+  fi
 
-COPY_PARTS_ZIP=""
-if [ -f "$BUILD_ROOT/tools/copy-partitions-gen.py" ]; then
-  COPY_PARTS_UNSIGNED="$BUILD_ROOT/out-release/copy-partitions-mindone-unsigned.zip"
-  COPY_PARTS_ZIP="$BUILD_ROOT/out-release/copy-partitions-mindone.zip"
-  python3 "$BUILD_ROOT/tools/copy-partitions-gen.py" "$COPY_PARTS_UNSIGNED"
-  java -Djava.library.path="$PWD/out/host/linux-x86/lib64" \
-    -jar out/host/linux-x86/framework/signapk.jar -w \
-    "$SHM_KEYS/releasekey.x509.pem" "$SHM_KEYS/releasekey.pk8" \
-    "$COPY_PARTS_UNSIGNED" "$COPY_PARTS_ZIP"
-  rm -f "$COPY_PARTS_UNSIGNED"
-fi
+  rm -rf device/ikko/mindone/kernel
+  mkdir -p device/ikko/mindone/kernel
+  cp -a "$KERNEL_CACHED_STAGE/." device/ikko/mindone/kernel/
 
-cp -f "$SHM_KEYS/releasekey.x509.pem" "$BUILD_ROOT/out-release/releasekey.x509.pem"
-find "$SHM_KEYS" -type f -exec shred -u {} +
-
-BUNDLE_DIR="$BUILD_ROOT/out-release/bundle"
-mkdir -p "$BUNDLE_DIR"
-if [ -f "$BUILD_ROOT/tools/gitlab-release-prep.py" ]; then
-  PREP_ARGS=(
-    --target-files "$SIGNED_TF"
-    --ota-zip "$SIGNED_OTA"
-    --release-key-cert "$BUILD_ROOT/out-release/releasekey.x509.pem"
-    --release-tag "$RELEASE_TAG"
-    --updater-uri "$UPDATER_URI"
-    --package-base-url "$PACKAGE_BASE_URL"
-    --out-dir "$BUNDLE_DIR"
+  touch "$BUILD_ROOT/.mka_started"
+  T_FL_MKA_START="$(date +%s)"
+  (
+    export BUILD_USERNAME="lineage"
+    export BUILD_HOSTNAME="nonbiri"
+    export MINDONE_COMMUNITY_BUILD="true"
+    export MINDONE_PERSONAL_BUILD="false"
+    export MINDONE_UPDATER_URI="$CUR_UPDATER_URI"
+    export SKIP_KERNEL_BUILD="1"
+    unset WITH_ADB_INSECURE
+    set +u
+    source build/envsetup.sh
+    source vendor/lineage/vars/aosp_target_release
+    export LINEAGE_BUILD="mindone"
+    lunch "lineage_mindone-${aosp_target_release}-${BUILD_VARIANT}"
+    set -u
+    mka -j"$(nproc)" target-files-package otatools signapk
   )
-  if python3 "$BUILD_ROOT/tools/gitlab-release-prep.py" --help 2>&1 | grep -Fq -- '--rom-flavor'; then
-    PREP_ARGS+=(--rom-flavor "$ROM_FLAVOR")
-  fi
-  [ -n "$RESOLVED_DEVICE_SHA" ] && PREP_ARGS+=(--device-sha "$RESOLVED_DEVICE_SHA")
-  [ -n "$RESOLVED_KERNEL_SHA" ] && PREP_ARGS+=(--kernel-sha "$RESOLVED_KERNEL_SHA")
-  EXISTING_FEED="device/ikko/mindone/updater/lineageos.json"
-  if [ "$ROM_FLAVOR" = "crdroid" ]; then
-    EXISTING_FEED="device/ikko/mindone/updater/crdroid.json"
-  fi
-  [ -f "$EXISTING_FEED" ] && PREP_ARGS+=(--existing-feed "$EXISTING_FEED")
-  [ -n "$COPY_PARTS_ZIP" ] && PREP_ARGS+=(--copy-partitions "$COPY_PARTS_ZIP")
-  [ -f "$BUILD_ROOT/tools/mindone-install.py" ] && PREP_ARGS+=(--installer "$BUILD_ROOT/tools/mindone-install.py")
-  python3 "$BUILD_ROOT/tools/gitlab-release-prep.py" "${PREP_ARGS[@]}"
-else
-  cp -f "$SIGNED_OTA" "$BUNDLE_DIR/"
-  (cd "$BUNDLE_DIR" && sha256sum * > SHA256SUMS)
-fi
+  T_FL_MKA_END="$(date +%s)"
+  T_MKA_SEC=$((T_MKA_SEC + T_FL_MKA_END - T_FL_MKA_START))
 
-(cd "$BUNDLE_DIR" && sha256sum -c SHA256SUMS)
-T_SIGN_END="$(date +%s)"
-T_SIGN_OTA_SEC=$((T_SIGN_END - T_SIGN_START))
+  if [ "$USE_CCACHE" = "1" ] && [ "$FLAVOR_IDX" -eq "$TOTAL_FLAVORS" ]; then
+    ccache -s || true
+    (
+      set -euo pipefail
+      ccache_tmp="gs://${ASSETS_BUCKET}/${CCACHE_OBJ}.tmp.${RUN_ID:-$$}"
+      if tar -I 'zstd -T0 -1' -cf - -C "$BUILD_ROOT/ccache" . | gcloud storage cp - "$ccache_tmp"; then
+        if gcloud storage mv "$ccache_tmp" "gs://${ASSETS_BUCKET}/${CCACHE_OBJ}"; then
+          touch "$BUILD_ROOT/.ccache_saved"
+        fi
+      else
+        gcloud storage rm "$ccache_tmp" >/dev/null 2>&1 || true
+        exit 1
+      fi
+    ) &
+    CCACHE_SAVE_PID=$!
+  fi
 
-T_UP_START="$(date +%s)"
-gcloud storage cp -r "$BUNDLE_DIR/"* "gs://${ASSETS_BUCKET}/releases/${RELEASE_TAG}/"
+  T_FL_SIGN_START="$(date +%s)"
+  SIGN_PATH="$PWD/prebuilts/jdk/jdk21/linux-x86/bin:$PWD/out/host/linux-x86/bin:$PATH"
+
+  gcloud secrets versions access latest --secret="$KEY_SECRET" --project="$PROJECT_ID" --out-file="$SHM_KEYS/keys.tgz"
+  tar -xzf "$SHM_KEYS/keys.tgz" -C "$SHM_KEYS"
+  shred -u "$SHM_KEYS/keys.tgz"
+  chmod 600 "$SHM_KEYS"/*
+
+  UNSIGNED_TF="$(ls -1t out/target/product/mindone/obj/PACKAGING/target_files_intermediates/*-target_files*.zip 2>/dev/null | head -n 1 || true)"
+  if [ -z "$UNSIGNED_TF" ]; then
+    TF_DIR="$(ls -1dt out/target/product/mindone/obj/PACKAGING/target_files_intermediates/*-target_files 2>/dev/null | head -n 1 || true)"
+    [ -d "$TF_DIR" ] || { echo "FATAL: target_files output not found" >&2; exit 1; }
+    UNSIGNED_TF="$BUILD_ROOT/out-release/unsigned-target_files.zip"
+    (cd "$TF_DIR" && zip -0 -r -q -y -X "$UNSIGNED_TF" .)
+  fi
+  SIGNED_TF="$BUILD_ROOT/out-release/signed-target_files.zip"
+  if [ "$CUR_FLAVOR" = "crdroid" ]; then
+    CR_VER="$(grep -m1 '^CR_VERSION[[:space:]]*:=' vendor/lineage/config/version.mk 2>/dev/null | sed 's/.*:=[[:space:]]*//' | tr -d '[:space:]' || true)"
+    [ -n "$CR_VER" ] || CR_VER="13.2"
+    SIGNED_OTA="$BUILD_ROOT/out-release/crDroidAndroid-17.0-$(date -u +%Y%m%d)-mindone-v${CR_VER}.zip"
+  else
+    SIGNED_OTA="$BUILD_ROOT/out-release/lineage-24.0-$(date -u +%Y%m%d)-UNOFFICIAL-mindone.zip"
+  fi
+
+  PATH="$SIGN_PATH" out/host/linux-x86/bin/sign_target_files_apks -o -d "$SHM_KEYS" "$UNSIGNED_TF" "$SIGNED_TF"
+
+  if [ -f "$BUILD_ROOT/tools/tf-service-check.py" ]; then
+    python3 "$BUILD_ROOT/tools/tf-service-check.py" "$SIGNED_TF"
+  fi
+  if [ -f "$BUILD_ROOT/tools/tf-elf-class-check.py" ]; then
+    python3 "$BUILD_ROOT/tools/tf-elf-class-check.py" "$SIGNED_TF"
+  fi
+  if [ -f "$BUILD_ROOT/tools/tf-needed-check.py" ]; then
+    python3 "$BUILD_ROOT/tools/tf-needed-check.py" "$SIGNED_TF"
+  fi
+  if [ -f "$BUILD_ROOT/tools/tf-elf-align-check.py" ]; then
+    ELF_ALIGN_PREBUILTS=(--prebuilt-path vendor/lib64/libutils-v32.so)
+    for plist in device/ikko/mindone/proprietary-files.txt device/ikko/mindone/proprietary-files-donor-*.txt; do
+      case "$plist" in
+        *.retire.txt) continue ;;
+      esac
+      if [ -f "$plist" ]; then
+        ELF_ALIGN_PREBUILTS+=(--prebuilts "$plist")
+      fi
+    done
+    python3 "$BUILD_ROOT/tools/tf-elf-align-check.py" "$SIGNED_TF" "${ELF_ALIGN_PREBUILTS[@]}" --quiet
+  fi
+  if [ -f "$BUILD_ROOT/tools/tf-community-check.py" ]; then
+    python3 "$BUILD_ROOT/tools/tf-community-check.py" "$SIGNED_TF" --updater-uri "$CUR_UPDATER_URI"
+  fi
+
+  PATH="$SIGN_PATH" out/host/linux-x86/bin/add_img_to_target_files -a --path out/host/linux-x86 "$SIGNED_TF"
+  if [ -f "$BUILD_ROOT/tools/tf-community-check.py" ]; then
+    python3 "$BUILD_ROOT/tools/tf-community-check.py" "$SIGNED_TF" --updater-uri "$CUR_UPDATER_URI"
+  fi
+  PATH="$SIGN_PATH" out/host/linux-x86/bin/check_target_files_vintf --path out/host/linux-x86 "$SIGNED_TF"
+
+  PATH="$SIGN_PATH" out/host/linux-x86/bin/ota_from_target_files \
+    --path out/host/linux-x86 \
+    -k "$SHM_KEYS/releasekey" \
+    "$SIGNED_TF" "$SIGNED_OTA"
+
+  COPY_PARTS_ZIP=""
+  if [ -f "$BUILD_ROOT/tools/copy-partitions-gen.py" ]; then
+    COPY_PARTS_UNSIGNED="$BUILD_ROOT/out-release/copy-partitions-mindone-unsigned.zip"
+    COPY_PARTS_ZIP="$BUILD_ROOT/out-release/copy-partitions-mindone.zip"
+    python3 "$BUILD_ROOT/tools/copy-partitions-gen.py" "$COPY_PARTS_UNSIGNED"
+    PATH="$SIGN_PATH" java -Djava.library.path="$PWD/out/host/linux-x86/lib64" \
+      -jar out/host/linux-x86/framework/signapk.jar -w \
+      "$SHM_KEYS/releasekey.x509.pem" "$SHM_KEYS/releasekey.pk8" \
+      "$COPY_PARTS_UNSIGNED" "$COPY_PARTS_ZIP"
+    rm -f "$COPY_PARTS_UNSIGNED"
+  fi
+
+  cp -f "$SHM_KEYS/releasekey.x509.pem" "$BUILD_ROOT/out-release/releasekey.x509.pem"
+  find "$SHM_KEYS" -type f -exec shred -u {} +
+
+  BUNDLE_DIR="$BUILD_ROOT/out-release/bundle"
+  mkdir -p "$BUNDLE_DIR"
+  if [ -f "$BUILD_ROOT/tools/gitlab-release-prep.py" ]; then
+    PREP_ARGS=(
+      --target-files "$SIGNED_TF"
+      --ota-zip "$SIGNED_OTA"
+      --release-key-cert "$BUILD_ROOT/out-release/releasekey.x509.pem"
+      --release-tag "$CUR_RELEASE_TAG"
+      --updater-uri "$CUR_UPDATER_URI"
+      --package-base-url "$CUR_PACKAGE_BASE_URL"
+      --out-dir "$BUNDLE_DIR"
+    )
+    if python3 "$BUILD_ROOT/tools/gitlab-release-prep.py" --help 2>&1 | grep -Fq -- '--rom-flavor'; then
+      PREP_ARGS+=(--rom-flavor "$CUR_FLAVOR")
+    fi
+    [ -n "$RESOLVED_DEVICE_SHA" ] && PREP_ARGS+=(--device-sha "$RESOLVED_DEVICE_SHA")
+    [ -n "$RESOLVED_KERNEL_SHA" ] && PREP_ARGS+=(--kernel-sha "$RESOLVED_KERNEL_SHA")
+    EXISTING_FEED="device/ikko/mindone/updater/lineageos.json"
+    if [ "$CUR_FLAVOR" = "crdroid" ]; then
+      EXISTING_FEED="device/ikko/mindone/updater/crdroid.json"
+    fi
+    [ -f "$EXISTING_FEED" ] && PREP_ARGS+=(--existing-feed "$EXISTING_FEED")
+    [ -n "$COPY_PARTS_ZIP" ] && PREP_ARGS+=(--copy-partitions "$COPY_PARTS_ZIP")
+    [ -f "$BUILD_ROOT/tools/mindone-install.py" ] && PREP_ARGS+=(--installer "$BUILD_ROOT/tools/mindone-install.py")
+    python3 "$BUILD_ROOT/tools/gitlab-release-prep.py" "${PREP_ARGS[@]}"
+  else
+    cp -f "$SIGNED_OTA" "$BUNDLE_DIR/"
+    (cd "$BUNDLE_DIR" && sha256sum * > SHA256SUMS)
+  fi
+
+  (cd "$BUNDLE_DIR" && sha256sum -c SHA256SUMS)
+  T_FL_SIGN_END="$(date +%s)"
+  T_SIGN_OTA_SEC=$((T_SIGN_OTA_SEC + T_FL_SIGN_END - T_FL_SIGN_START))
+
+  T_FL_UP_START="$(date +%s)"
+  gcloud storage cp -r "$BUNDLE_DIR/"* "gs://${ASSETS_BUCKET}/releases/${CUR_RELEASE_TAG}/"
+  T_FL_UP_END="$(date +%s)"
+  T_UPLOAD_SEC=$((T_UPLOAD_SEC + T_FL_UP_END - T_FL_UP_START))
+  echo "SUCCESS: release uploaded to gs://${ASSETS_BUCKET}/releases/${CUR_RELEASE_TAG}/ (flavor=${CUR_FLAVOR})"
+done
+
 if [ -n "$CCACHE_SAVE_PID" ]; then
   wait "$CCACHE_SAVE_PID" || echo "WARN: background ccache upload failed" >&2
   CCACHE_SAVE_PID=""
 fi
 T_UP_END="$(date +%s)"
-T_UPLOAD_SEC=$((T_UP_END - T_UP_START))
 
-echo "[timing] mode=${BUILD_MODE} kernel=${T_KERNEL_SEC}s sync=${T_SYNC_SEC}s mka=${T_MKA_SEC}s sign_ota=${T_SIGN_OTA_SEC}s upload=${T_UPLOAD_SEC}s total=$((T_UP_END - T_START))s"
-echo "SUCCESS: release uploaded to gs://${ASSETS_BUCKET}/releases/${RELEASE_TAG}/"
+echo "[timing] mode=${BUILD_MODE} flavors=${ROM_FLAVOR} kernel=${T_KERNEL_SEC}s sync=${T_SYNC_SEC}s mka=${T_MKA_SEC}s sign_ota=${T_SIGN_OTA_SEC}s upload=${T_UPLOAD_SEC}s total=$((T_UP_END - T_START))s"
+echo "SUCCESS: all requested releases uploaded (${BUILD_FLAVORS[*]})"

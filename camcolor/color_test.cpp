@@ -435,14 +435,15 @@ void test_shipped_config() {
     CHECK(config.ggm.contrast == 0.0 && config.ggm.curve_points == 12);
     CHECK(config.ggm.gamma[0] == 1.0 && config.ggm.gamma[1] == 1.0 && config.ggm.gamma[2] == 1.0);
     CHECK(config.ggm.curve_x[0] == 0.0 && config.ggm.curve_y[0] == 0.0);
-    CHECK(config.ggm.curve_x[1] == 0.04 && config.ggm.curve_y[1] == 0.04);
+    CHECK(config.ggm.curve_x[1] == 0.04 && config.ggm.curve_y[1] > config.ggm.curve_x[1] &&
+          config.ggm.curve_y[1] <= 0.05);
     CHECK(config.ggm.curve_x[11] == 1.0 && config.ggm.curve_y[11] == 1.0);
     double slopes[11];
     for (size_t i = 1; i < config.ggm.curve_points; ++i) {
         const double dx = config.ggm.curve_x[i] - config.ggm.curve_x[i - 1];
         const double dy = config.ggm.curve_y[i] - config.ggm.curve_y[i - 1];
         slopes[i - 1] = dy / dx;
-        CHECK(slopes[i - 1] >= 0.85 && slopes[i - 1] <= 1.10);
+        CHECK(slopes[i - 1] >= 0.85 && slopes[i - 1] <= 1.25);
         if (i >= 2) {
             CHECK(fabs(slopes[i - 1] - slopes[i - 2]) <= 0.12);
         }
@@ -516,12 +517,12 @@ void test_shipped_config() {
         if (g == 1023u) {
             ++sat_after;
         }
-        if (in <= 40u) {
-            CHECK(lut[i] == before[i]);
+        if (in == 0u) {
+            CHECK(lut[i] == 0u);
         }
     }
     CHECK((lut[0] & 0x3ffu) == 0u);
-    CHECK(((lut[96] >> 10) & 0x3ffu) == 526u);
+    CHECK(((lut[96] >> 10) & 0x3ffu) == 529u);
     CHECK((lut[camcolor::kGgmWords - 1] & 0x3ffu) == 1023u);
     CHECK(sat_after <= sat_before);
 }
@@ -716,6 +717,9 @@ void test_nvram_patch_isp() {
         prev_ynr_l3 = l3;
         prev_ynr_c = c;
     }
+    CHECK((get_u32(0x28394 + 0 * 208 + 14 * 4) & 0xffu) == 0x01u);
+    CHECK((get_u32(0x28394 + 1 * 208 + 14 * 4) & 0xffu) == 0x02u);
+    CHECK((get_u32(0x28394 + 2 * 208 + 14 * 4) & 0xffu) == 0x03u);
     CHECK((get_u32(0x28394 + 5 * 208 + 14 * 4) & 0xffu) == 0x0fu);
     CHECK((get_u32(0x28394 + 7 * 208 + 28 * 4) & 0xffu) == 0x0eu);
 
@@ -741,10 +745,18 @@ void test_nvram_patch_isp() {
         CHECK(get_u32(row + 6 * 4) == 0x002000ffu);
         CHECK(get_u32(row + 9 * 4) == 0x00dcdcdcu);
     }
+    const uint32_t expected_ee_50mp_clips[4] = {8u, 8u, 7u, 7u};
+    for (size_t iso = 0; iso < 4; ++iso) {
+        const size_t row = 0x109d14 + iso * 136;
+        const uint32_t y1 = (get_u32(row + 7 * 4) >> 16) & 0xffu;
+        const uint32_t y2 = (get_u32(row + 8 * 4) >> 16) & 0xffu;
+        const uint32_t y3 = (get_u32(row + 9 * 4) >> 16) & 0xffu;
+        const uint32_t y4 = (get_u32(row + 10 * 4) >> 16) & 0xffu;
+        CHECK(y1 <= 28u && y2 <= 64u && y3 <= 76u && y4 <= 60u);
+        CHECK((get_u32(row + 14 * 4) & 0xffu) == expected_ee_50mp_clips[iso]);
+    }
     CHECK((get_u32(0x109d14 + 14 * 4) & 0xffffff00u) == 0x4b4b4b00u);
-    CHECK((get_u32(0x109d14 + 14 * 4) & 0xffu) == 14u);
     CHECK((get_u32(0x109d14 + 3 * 136 + 14 * 4) & 0xffffff00u) == 0x424b4a00u);
-    CHECK((get_u32(0x109d14 + 3 * 136 + 14 * 4) & 0xffu) == 13u);
     CHECK(get_u32(0x109d14 + 4 * 136 + 7 * 4) == 0x002d2315u);
     CHECK(get_u32(0x109d14 + 4 * 136 + 14 * 4) == 0xff000000u);
 

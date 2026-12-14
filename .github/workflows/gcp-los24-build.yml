@@ -6,17 +6,23 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Release tag (e.g. lineage-24.0-20261213-2, crdroid-13.2-20261214, or k618-37 in kernel_only mode)
+        description: Release tag (e.g. lineage-24.0-20261214, crdroid-13.2-20261214, date stem 20261214 for both, or k618-37)
         required: true
         type: string
+      release_tag_secondary:
+        description: Optional crDroid tag when rom_flavor=both (empty auto-derives crdroid-13.2-<date> from release_tag)
+        required: false
+        default: ""
+        type: string
       rom_flavor:
-        description: ROM flavor built from this unified device tree (lineage = LineageOS 24; crdroid = crDroid 13.2)
+        description: ROM flavor built from this unified device tree (lineage, crdroid, or both sequentially on one VM)
         required: true
         default: lineage
         type: choice
         options:
           - lineage
           - crdroid
+          - both
       build_mode:
         description: Build mode (rom_only uses GCS kernel; kernel_and_rom builds Kleaf 6.18 + ROM on one VM; kernel_only builds Kleaf 6.18 into GCS)
         required: true
@@ -27,7 +33,7 @@ on:
           - kernel_and_rom
           - kernel_only
       build_variant:
-        description: LineageOS build variant (userdebug matches official LineageOS; user locks adb root)
+        description: Build variant (userdebug matches official LineageOS; user locks adb root)
         required: true
         default: userdebug
         type: choice
@@ -43,13 +49,32 @@ on:
           - c2d-standard-32
           - c3-standard-22
       provisioning_model:
-        description: GCE provisioning model (SPOT ~$0.75-1.20/ROM or ~$0.07/kernel vs STANDARD ~$2.50/ROM)
+        description: GCE provisioning model (AUTO uses live Capacity Advisor for SPOT vs STANDARD and best zone)
         required: true
-        default: SPOT
+        default: AUTO
         type: choice
         options:
+          - AUTO
           - SPOT
           - STANDARD
+      urgency:
+        description: Spot risk tolerance when provisioning_model=AUTO (urgent prefers STANDARD unless risk is very low)
+        required: true
+        default: normal
+        type: choice
+        options:
+          - normal
+          - urgent
+          - budget
+      ccache_mode:
+        description: ccache archive strategy (auto = shared for both, per_flavor with cross-flavor seed fallback for single)
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - shared
+          - per_flavor
       scratch_disk:
         description: Auto-deleted build scratch volume (local-ssd-750 NVMe RAID-0 recommended)
         required: true
@@ -80,7 +105,7 @@ on:
         default: true
         type: boolean
       create_draft_release:
-        description: Download verified ROM release bundle, attest SLSA provenance, and create a Draft GitHub Release
+        description: Download verified ROM release bundle(s), attest SLSA provenance, and create Draft GitHub Release(s)
         required: true
         default: true
         type: boolean
@@ -90,17 +115,17 @@ on:
         default: "100"
         type: string
       package_base_url:
-        description: Optional OTA package base URL override (empty uses R2_PUBLIC_BASE_URL/releases/<tag> when R2 mirroring is enabled, else GitHub Releases)
+        description: Optional OTA package base URL override (single-flavor only; empty uses R2_PUBLIC_BASE_URL/releases/<tag> when R2 mirroring is enabled)
         required: false
         default: ""
         type: string
       mirror_to_r2:
-        description: Mirror verified ROM release bundle to Cloudflare R2 and prune expired R2 prefixes
+        description: Mirror verified ROM release bundle(s) to Cloudflare R2 and prune expired R2 prefixes per flavor
         required: true
         default: true
         type: boolean
       r2_keep_latest:
-        description: Number of newest R2 release tags to keep in addition to tags referenced by active updater feeds
+        description: Number of newest R2 release tags to keep per ROM flavor in addition to tags referenced by active updater feeds
         required: true
         default: "2"
         type: string
@@ -118,22 +143,31 @@ jobs:
   build-rom:
     runs-on: ubuntu-24.04
     environment: community-release
-    timeout-minutes: 260
+    timeout-minutes: 330
     permissions:
       contents: read
       id-token: write
+    outputs:
+      selected_zone: ${{ steps.advisor.outputs.selected_zone }}
+      selected_provisioning: ${{ steps.advisor.outputs.selected_provisioning }}
+      release_tag_lineage: ${{ steps.validate.outputs.release_tag_lineage }}
+      release_tag_crdroid: ${{ steps.validate.outputs.release_tag_crdroid }}
     env:
       GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
-      GCP_ZONE: us-central1-a
+      GCP_REGION: us-central1
+      GCP_DEFAULT_ZONE: us-central1-a
       GCP_ASSETS_BUCKET: ${{ vars.GCP_ASSETS_BUCKET }}
       GCP_BUILDER_SA: ${{ vars.GCP_BUILDER_SA }}
       VM_NAME: mindone-los-builder-${{ github.run_id }}
       RELEASE_TAG: ${{ inputs.release_tag }}
+      RELEASE_TAG_SECONDARY: ${{ inputs.release_tag_secondary }}
       ROM_FLAVOR: ${{ inputs.rom_flavor }}
       BUILD_MODE: ${{ inputs.build_mode }}
       BUILD_VARIANT: ${{ inputs.build_variant }}
       MACHINE_TYPE: ${{ inputs.machine_type }}
       PROVISIONING_MODEL: ${{ inputs.provisioning_model }}
+      URGENCY: ${{ inputs.urgency }}
+      CCACHE_MODE: ${{ inputs.ccache_mode }}
       SCRATCH_DISK: ${{ inputs.scratch_disk }}
       KERNEL_RELEASE_TAG: ${{ inputs.kernel_release_tag }}
       KERNEL_SOURCE_GCS: ${{ inputs.kernel_source_gcs }}
@@ -147,6 +181,7 @@ jobs:
       R2_BUCKET: ${{ vars.R2_BUCKET }}
       R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
       RUNNER_SCRIPT: ci/gcp/build-vm-runner.sh
+      ADVISOR_SCRIPT: ci/gcp/spot-advisor.py
 
     steps:
       - name: Checkout repository
@@ -154,10 +189,14 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Validate inputs and repository variables
+      - name: Validate inputs and resolve flavor release tags
+        id: validate
         run: |
           set -euo pipefail
           echo "$RELEASE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          if [ -n "$RELEASE_TAG_SECONDARY" ]; then
+            echo "$RELEASE_TAG_SECONDARY" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          fi
           if [ -n "$KERNEL_RELEASE_TAG" ]; then
             echo "$KERNEL_RELEASE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
           fi
@@ -180,6 +219,38 @@ jobs:
             fi
           done
           test -f "$RUNNER_SCRIPT"
+
+          TAG_LINEAGE=""
+          TAG_CRDROID=""
+          if [ "$ROM_FLAVOR" = "both" ]; then
+            case "$RELEASE_TAG" in
+              lineage-*) TAG_LINEAGE="$RELEASE_TAG" ;;
+              crdroid-13.2-*) TAG_LINEAGE="lineage-24.0-${RELEASE_TAG#crdroid-13.2-}" ;;
+              *) TAG_LINEAGE="lineage-24.0-${RELEASE_TAG}" ;;
+            esac
+            if [ -n "$RELEASE_TAG_SECONDARY" ]; then
+              TAG_CRDROID="$RELEASE_TAG_SECONDARY"
+            else
+              case "$RELEASE_TAG" in
+                crdroid-*) TAG_CRDROID="$RELEASE_TAG" ;;
+                lineage-24.0-*) TAG_CRDROID="crdroid-13.2-${RELEASE_TAG#lineage-24.0-}" ;;
+                *) TAG_CRDROID="crdroid-13.2-${RELEASE_TAG}" ;;
+              esac
+            fi
+            echo "$TAG_LINEAGE" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+            echo "$TAG_CRDROID" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+            if [ "$TAG_LINEAGE" = "$TAG_CRDROID" ]; then
+              echo "FATAL: lineage and crdroid release tags must differ in both mode" >&2
+              exit 1
+            fi
+          elif [ "$ROM_FLAVOR" = "crdroid" ]; then
+            TAG_CRDROID="$RELEASE_TAG"
+          else
+            TAG_LINEAGE="$RELEASE_TAG"
+          fi
+          echo "Resolved tags: lineage=${TAG_LINEAGE:-none} crdroid=${TAG_CRDROID:-none}"
+          echo "release_tag_lineage=${TAG_LINEAGE}" >> "$GITHUB_OUTPUT"
+          echo "release_tag_crdroid=${TAG_CRDROID}" >> "$GITHUB_OUTPUT"
 
       - name: Authenticate to Google Cloud via OIDC
         uses: google-github-actions/auth@v3
@@ -210,13 +281,64 @@ jobs:
             exit 1
           fi
 
+      - name: Resolve optimal zone and provisioning model (Capacity Advisor)
+        id: advisor
+        run: |
+          set -euo pipefail
+          SEL_ZONE="$GCP_DEFAULT_ZONE"
+          SEL_PROV="$PROVISIONING_MODEL"
+          if [ "$SEL_PROV" = "AUTO" ] || [ "$SEL_PROV" = "SPOT" ]; then
+            if [ -f "$ADVISOR_SCRIPT" ]; then
+              ADV_MODE="$BUILD_MODE"
+              if [ "$ROM_FLAVOR" = "both" ] && [ "$BUILD_MODE" != "kernel_only" ]; then
+                ADV_MODE="both"
+              fi
+              if ADV_JSON="$(python3 "$ADVISOR_SCRIPT" \
+                --project "$GCP_PROJECT_ID" \
+                --assets-bucket "$GCP_ASSETS_BUCKET" \
+                --region "$GCP_REGION" \
+                --machine-type "$MACHINE_TYPE" \
+                --build-mode "$ADV_MODE" \
+                --rom-flavor "$ROM_FLAVOR" \
+                --urgency "$URGENCY" \
+                --json 2>&1)"; then
+                echo "$ADV_JSON"
+                ADV_ZONE="$(printf '%s' "$ADV_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("best_zone",""))')"
+                ADV_REC="$(printf '%s' "$ADV_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("recommendation",""))')"
+                if echo "$ADV_ZONE" | grep -Eq "^${GCP_REGION}-[a-z]$"; then
+                  SEL_ZONE="$ADV_ZONE"
+                fi
+                if [ "$PROVISIONING_MODEL" = "AUTO" ] && [ -n "$ADV_REC" ]; then
+                  SEL_PROV="$ADV_REC"
+                fi
+              else
+                echo "WARN: spot-advisor failed; using fallback zone=${SEL_ZONE}" >&2
+                echo "$ADV_JSON" >&2 || true
+              fi
+            fi
+          fi
+          if [ "$SEL_PROV" = "AUTO" ]; then
+            if [ "$ROM_FLAVOR" = "both" ] || [ "$URGENCY" = "urgent" ]; then
+              SEL_PROV="STANDARD"
+            else
+              SEL_PROV="SPOT"
+            fi
+          fi
+          echo "Selected provisioning=${SEL_PROV} zone=${SEL_ZONE}"
+          echo "selected_zone=${SEL_ZONE}" >> "$GITHUB_OUTPUT"
+          echo "selected_provisioning=${SEL_PROV}" >> "$GITHUB_OUTPUT"
+
       - name: Launch ephemeral GCP builder VM (auto-delete)
         env:
           MONTH_PREFIX: ${{ steps.preflight.outputs.month_prefix }}
+          SELECTED_ZONE: ${{ steps.advisor.outputs.selected_zone }}
+          SELECTED_PROV: ${{ steps.advisor.outputs.selected_provisioning }}
+          TAG_LINEAGE: ${{ steps.validate.outputs.release_tag_lineage }}
+          TAG_CRDROID: ${{ steps.validate.outputs.release_tag_crdroid }}
         run: |
           set -euo pipefail
           EXTRA_FLAGS=(
-            "--provisioning-model=${PROVISIONING_MODEL}"
+            "--provisioning-model=${SELECTED_PROV}"
             "--instance-termination-action=DELETE"
           )
           EFFECTIVE_MACHINE="$MACHINE_TYPE"
@@ -252,6 +374,24 @@ jobs:
             EFFECTIVE_KERNEL_TAG="$RELEASE_TAG"
           fi
           META="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},rom_flavor=${ROM_FLAVOR},run_id=${GITHUB_RUN_ID},month_prefix=${MONTH_PREFIX},build_mode=${BUILD_MODE},build_variant=${BUILD_VARIANT},device_sha=${GITHUB_SHA},promote_kernel_latest=${PROMOTE_KERNEL_LATEST}"
+          if [ "$CCACHE_MODE" != "auto" ]; then
+            META="${META},ccache_mode=${CCACHE_MODE}"
+          fi
+          if [ "$ROM_FLAVOR" = "both" ]; then
+            META="${META},release_tag_lineage=${TAG_LINEAGE},release_tag_crdroid=${TAG_CRDROID}"
+            if [ "$MIRROR_TO_R2" = "true" ] && [ -n "$R2_PUBLIC_BASE_URL" ]; then
+              META="${META},package_base_url_lineage=${R2_PUBLIC_BASE_URL%/}/releases/${TAG_LINEAGE},package_base_url_crdroid=${R2_PUBLIC_BASE_URL%/}/releases/${TAG_CRDROID}"
+            fi
+          else
+            EFFECTIVE_BASE_URL="$PACKAGE_BASE_URL"
+            if [ -z "$EFFECTIVE_BASE_URL" ] && [ "$MIRROR_TO_R2" = "true" ] && [ -n "$R2_PUBLIC_BASE_URL" ]; then
+              EFFECTIVE_BASE_URL="${R2_PUBLIC_BASE_URL%/}/releases/${RELEASE_TAG}"
+            fi
+            if [ -n "$EFFECTIVE_BASE_URL" ]; then
+              echo "$EFFECTIVE_BASE_URL" | grep -Eq '^https://[A-Za-z0-9._~:/?#@!$*+;=()-]+$'
+              META="${META},package_base_url=${EFFECTIVE_BASE_URL}"
+            fi
+          fi
           if [ -n "$EFFECTIVE_KERNEL_TAG" ]; then
             META="${META},kernel_release_tag=${EFFECTIVE_KERNEL_TAG}"
           fi
@@ -261,21 +401,15 @@ jobs:
           if [ -n "$KERNEL_REF" ]; then
             META="${META},kernel_ref=${KERNEL_REF}"
           fi
-          EFFECTIVE_BASE_URL="$PACKAGE_BASE_URL"
-          if [ -z "$EFFECTIVE_BASE_URL" ] && [ "$MIRROR_TO_R2" = "true" ] && [ -n "$R2_PUBLIC_BASE_URL" ]; then
-            EFFECTIVE_BASE_URL="${R2_PUBLIC_BASE_URL%/}/releases/${RELEASE_TAG}"
-          fi
-          if [ -n "$EFFECTIVE_BASE_URL" ]; then
-            echo "$EFFECTIVE_BASE_URL" | grep -Eq '^https://[A-Za-z0-9._~:/?#@!$*+;=()-]+$'
-            META="${META},package_base_url=${EFFECTIVE_BASE_URL}"
-          fi
           MAX_DUR="4h"
           if [ "$BUILD_MODE" = "kernel_only" ]; then
             MAX_DUR="1h"
+          elif [ "$ROM_FLAVOR" = "both" ]; then
+            MAX_DUR="5h"
           fi
           gcloud compute instances create "$VM_NAME" \
             --project="$GCP_PROJECT_ID" \
-            --zone="$GCP_ZONE" \
+            --zone="$SELECTED_ZONE" \
             --machine-type="$EFFECTIVE_MACHINE" \
             --image-family=ubuntu-2404-lts-amd64 \
             --image-project=ubuntu-os-cloud \
@@ -291,6 +425,7 @@ jobs:
       - name: Wait for ephemeral build VM to complete and self-terminate
         env:
           MONTH_PREFIX: ${{ steps.preflight.outputs.month_prefix }}
+          SELECTED_ZONE: ${{ steps.advisor.outputs.selected_zone }}
         run: |
           set -euo pipefail
           LOG_STEM="${RELEASE_TAG}-${GITHUB_RUN_ID}"
@@ -300,13 +435,15 @@ jobs:
           if [ "$BUILD_MODE" = "kernel_only" ]; then
             POLL_INTERVAL=20
             MAX_POLLS=185
+          elif [ "$ROM_FLAVOR" = "both" ]; then
+            MAX_POLLS=310
           fi
           for i in $(seq 1 "$MAX_POLLS"); do
             if gcloud storage ls "$EXIT_OBJ" >/dev/null 2>&1; then
               echo "[poll $i] Builder wrote exitcode to GCS; proceeding to VM cleanup"
               break
             fi
-            STATUS="$(gcloud compute instances describe "$VM_NAME" --project="$GCP_PROJECT_ID" --zone="$GCP_ZONE" --format='value(status)' 2>/dev/null || echo GONE)"
+            STATUS="$(gcloud compute instances describe "$VM_NAME" --project="$GCP_PROJECT_ID" --zone="$SELECTED_ZONE" --format='value(status)' 2>/dev/null || echo GONE)"
             echo "[poll $i] VM status: $STATUS"
             if [ "$STATUS" = "TERMINATED" ] || [ "$STATUS" = "GONE" ]; then
               break
@@ -324,10 +461,13 @@ jobs:
 
       - name: Guarantee VM deletion
         if: always()
+        env:
+          SELECTED_ZONE: ${{ steps.advisor.outputs.selected_zone }}
         run: |
+          DEL_ZONE="${SELECTED_ZONE:-$GCP_DEFAULT_ZONE}"
           gcloud compute instances delete "$VM_NAME" \
             --project="$GCP_PROJECT_ID" \
-            --zone="$GCP_ZONE" \
+            --zone="$DEL_ZONE" \
             --quiet || true
 
   publish-draft:
@@ -335,19 +475,21 @@ jobs:
     if: inputs.create_draft_release == true && inputs.build_mode != 'kernel_only'
     runs-on: ubuntu-24.04
     environment: community-release
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: write
       id-token: write
       attestations: write
     env:
       GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
-      GCP_ZONE: us-central1-a
+      GCP_ZONE: ${{ needs.build-rom.outputs.selected_zone }}
       GCP_ASSETS_BUCKET: ${{ vars.GCP_ASSETS_BUCKET }}
       RELEASE_TAG: ${{ inputs.release_tag }}
+      TAG_LINEAGE: ${{ needs.build-rom.outputs.release_tag_lineage }}
+      TAG_CRDROID: ${{ needs.build-rom.outputs.release_tag_crdroid }}
       ROM_FLAVOR: ${{ inputs.rom_flavor }}
       MACHINE_TYPE: ${{ inputs.machine_type }}
-      PROVISIONING_MODEL: ${{ inputs.provisioning_model }}
+      PROVISIONING_MODEL: ${{ needs.build-rom.outputs.selected_provisioning }}
       R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
       R2_BUCKET: ${{ vars.R2_BUCKET }}
       R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
@@ -368,23 +510,35 @@ jobs:
       - name: Set up gcloud CLI
         uses: google-github-actions/setup-gcloud@v3
 
-      - name: Download and verify staged release bundle
+      - name: Download and verify staged release bundle(s)
         run: |
           set -euo pipefail
-          BUNDLE="$RUNNER_TEMP/release-bundle"
-          rm -rf "$BUNDLE"
-          mkdir -p "$BUNDLE"
-          gcloud storage cp -r "gs://${GCP_ASSETS_BUCKET}/releases/${RELEASE_TAG}/*" "$BUNDLE/"
-          cd "$BUNDLE"
-          test -f SHA256SUMS
-          test -f release-manifest.json
-          sha256sum -c SHA256SUMS
-          python3 -B - "$BUNDLE" <<'PY'
+          ROOT="$RUNNER_TEMP/release-bundles"
+          FEEDS="$RUNNER_TEMP/updater-feeds"
+          rm -rf "$ROOT" "$FEEDS"
+          mkdir -p "$ROOT" "$FEEDS"
+          PAIRS=()
+          [ -n "$TAG_LINEAGE" ] && PAIRS+=("lineage:${TAG_LINEAGE}")
+          [ -n "$TAG_CRDROID" ] && PAIRS+=("crdroid:${TAG_CRDROID}")
+          for pair in "${PAIRS[@]}"; do
+            FL="${pair%%:*}"
+            TAG="${pair#*:}"
+            BUNDLE="$ROOT/$TAG"
+            mkdir -p "$BUNDLE"
+            gcloud storage cp -r "gs://${GCP_ASSETS_BUCKET}/releases/${TAG}/*" "$BUNDLE/"
+            (
+              cd "$BUNDLE"
+              test -f SHA256SUMS
+              test -f release-manifest.json
+              sha256sum -c SHA256SUMS
+            )
+            python3 -B - "$BUNDLE" "$FL" <<'PY'
           import json
           import sys
           from pathlib import Path
 
           reldir = Path(sys.argv[1])
+          expected_flavor = sys.argv[2]
           manifest = json.loads((reldir / "release-manifest.json").read_text(encoding="utf-8"))
           expected_ab = [
               "boot", "dtbo", "odm_dlkm", "product", "system", "system_dlkm",
@@ -393,20 +547,27 @@ jobs:
           ]
           assert manifest.get("schema") == "mindone-community-release-v1"
           assert sorted(manifest.get("ab_partitions", [])) == expected_ab
-          print(f"Verified release-manifest.json: {len(manifest.get('artifacts', []))} artifacts, 13 community partitions")
+          if manifest.get("rom_flavor"):
+              assert manifest["rom_flavor"] == expected_flavor, manifest["rom_flavor"]
+          print(f"Verified {reldir.name} ({expected_flavor}): {len(manifest.get('artifacts', []))} artifacts, 13 community partitions")
           PY
+            if [ -d "$BUNDLE/updater" ]; then
+              mkdir -p "$FEEDS/$TAG"
+              cp -a "$BUNDLE/updater/." "$FEEDS/$TAG/"
+            fi
+          done
 
       - name: Generate SLSA build provenance attestations
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
-            ${{ runner.temp }}/release-bundle/*.zip
-            ${{ runner.temp }}/release-bundle/*.img
-            ${{ runner.temp }}/release-bundle/mindone-install.py
-            ${{ runner.temp }}/release-bundle/release-manifest.json
-            ${{ runner.temp }}/release-bundle/SHA256SUMS
+            ${{ runner.temp }}/release-bundles/*/*.zip
+            ${{ runner.temp }}/release-bundles/*/*.img
+            ${{ runner.temp }}/release-bundles/*/mindone-install.py
+            ${{ runner.temp }}/release-bundles/*/release-manifest.json
+            ${{ runner.temp }}/release-bundles/*/SHA256SUMS
 
-      - name: Mirror verified release bundle to Cloudflare R2 and prune old tags
+      - name: Mirror verified release bundle(s) to Cloudflare R2 and prune old tags per flavor
         if: inputs.mirror_to_r2 == true
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -417,11 +578,16 @@ jobs:
             echo "Skipping R2 mirror: R2_ACCOUNT_ID/R2_BUCKET/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY not configured"
             exit 0
           fi
-          python3 ci/r2-release.py upload \
-            --release-dir "$RUNNER_TEMP/release-bundle" \
-            --release-tag "$RELEASE_TAG" \
-            --public-base-url "$R2_PUBLIC_BASE_URL" \
-            --skip-existing
+          KEEP_ARGS=()
+          for TAG in "$TAG_LINEAGE" "$TAG_CRDROID"; do
+            [ -n "$TAG" ] || continue
+            python3 ci/r2-release.py upload \
+              --release-dir "$RUNNER_TEMP/release-bundles/$TAG" \
+              --release-tag "$TAG" \
+              --public-base-url "$R2_PUBLIC_BASE_URL" \
+              --skip-existing
+            KEEP_ARGS+=(--keep-tag "$TAG")
+          done
           FEED_ARGS=()
           for fname in lineageos.json crdroid.json; do
             if [ -f "updater/${fname}" ]; then
@@ -432,74 +598,93 @@ jobs:
           done
           python3 ci/r2-release.py prune \
             --keep-latest "$R2_KEEP_LATEST" \
-            --keep-tag "$RELEASE_TAG" \
+            --per-flavor \
+            "${KEEP_ARGS[@]}" \
             "${FEED_ARGS[@]}" \
             --yes
 
-      - name: Upload updater feed artifact
+      - name: Upload updater feed artifact(s)
         uses: actions/upload-artifact@v7
         with:
           name: updater-feed-${{ inputs.release_tag }}
-          path: ${{ runner.temp }}/release-bundle/updater/
+          path: ${{ runner.temp }}/updater-feeds/
           if-no-files-found: ignore
 
-      - name: Create or update Draft GitHub Release
+      - name: Create or update Draft GitHub Release(s)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          BUNDLE="$RUNNER_TEMP/release-bundle"
-          NOTES_FILE="$RUNNER_TEMP/draft-notes.md"
-          ROM_TITLE="LineageOS 24"
-          if [ "$ROM_FLAVOR" = "crdroid" ]; then
-            ROM_TITLE="crDroid 13.2"
-          fi
-          if [ -f "$BUNDLE/RELEASE-NOTES.md" ]; then
-            cp "$BUNDLE/RELEASE-NOTES.md" "$NOTES_FILE"
-          else
-            printf '# %s (%s) for iKKO MindOne\n\n' "$ROM_TITLE" "$RELEASE_TAG" > "$NOTES_FILE"
-          fi
-          printf '\n## Build provenance\n\n' >> "$NOTES_FILE"
-          printf -- '- Built on ephemeral Google Compute Engine VM (`%s`, `%s`, `%s`) via GitHub Actions run `%s`\n' \
-            "$MACHINE_TYPE" "$PROVISIONING_MODEL" "$GCP_ZONE" "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" >> "$NOTES_FILE"
-          printf -- '- Source commit: `%s`\n' "$GITHUB_SHA" >> "$NOTES_FILE"
-          printf -- '- Verify provenance: `gh attestation verify <asset> --repo %s`\n' "$GITHUB_REPOSITORY" >> "$NOTES_FILE"
-
-          PREV_TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
-          if [ -n "$PREV_TAG" ]; then
-            printf '\n## Changes since `%s`\n\n' "$PREV_TAG" >> "$NOTES_FILE"
-            git log --no-merges --pretty=format:'- %s (`%h`)' "${PREV_TAG}..HEAD" >> "$NOTES_FILE"
-            printf '\n' >> "$NOTES_FILE"
-          fi
-
-          ASSETS=()
-          for f in "$BUNDLE"/*.zip "$BUNDLE"/*.img "$BUNDLE"/mindone-install.py "$BUNDLE"/release-manifest.json "$BUNDLE"/SHA256SUMS; do
-            [ -f "$f" ] && ASSETS+=("$f")
-          done
-
-          PRERELEASE_FLAG=()
-          if echo "$RELEASE_TAG" | grep -qiE '(rc|alpha|beta)'; then
-            PRERELEASE_FLAG+=(--prerelease)
-          fi
-
-          for attempt in 1 2 3; do
-            if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              if gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber --repo "$GITHUB_REPOSITORY" && \
-                 gh release edit "$RELEASE_TAG" --draft --notes-file "$NOTES_FILE" "${PRERELEASE_FLAG[@]}" --repo "$GITHUB_REPOSITORY"; then
-                exit 0
-              fi
+          PAIRS=()
+          [ -n "$TAG_LINEAGE" ] && PAIRS+=("lineage:${TAG_LINEAGE}")
+          [ -n "$TAG_CRDROID" ] && PAIRS+=("crdroid:${TAG_CRDROID}")
+          for pair in "${PAIRS[@]}"; do
+            FL="${pair%%:*}"
+            TAG="${pair#*:}"
+            BUNDLE="$RUNNER_TEMP/release-bundles/$TAG"
+            NOTES_FILE="$RUNNER_TEMP/draft-notes-${TAG}.md"
+            if [ "$FL" = "crdroid" ]; then
+              ROM_TITLE="crDroid 13.2"
+              TAG_GLOB="crdroid-*"
+              LATEST_FLAGS=(--latest=false)
             else
-              if gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
-                --draft \
-                --target "$GITHUB_SHA" \
-                --title "${ROM_TITLE} (${RELEASE_TAG}) for iKKO MindOne" \
-                --notes-file "$NOTES_FILE" \
-                "${PRERELEASE_FLAG[@]}" \
-                --repo "$GITHUB_REPOSITORY"; then
-                exit 0
-              fi
+              ROM_TITLE="LineageOS 24"
+              TAG_GLOB="lineage-*"
+              LATEST_FLAGS=()
             fi
-            echo "Draft release attempt $attempt failed, retrying..." >&2
-            sleep $((attempt * 5))
+            if [ -f "$BUNDLE/RELEASE-NOTES.md" ]; then
+              cp "$BUNDLE/RELEASE-NOTES.md" "$NOTES_FILE"
+            else
+              printf '# %s (%s) for iKKO MindOne\n\n' "$ROM_TITLE" "$TAG" > "$NOTES_FILE"
+            fi
+            printf '\n## Build provenance\n\n' >> "$NOTES_FILE"
+            printf -- '- Built on ephemeral Google Compute Engine VM (`%s`, `%s`, `%s`) via GitHub Actions run `%s`\n' \
+              "$MACHINE_TYPE" "$PROVISIONING_MODEL" "$GCP_ZONE" "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" >> "$NOTES_FILE"
+            printf -- '- Source commit: `%s`\n' "$GITHUB_SHA" >> "$NOTES_FILE"
+            printf -- '- Verify provenance: `gh attestation verify <asset> --repo %s`\n' "$GITHUB_REPOSITORY" >> "$NOTES_FILE"
+
+            PREV_TAG="$(git describe --tags --abbrev=0 --match "$TAG_GLOB" 2>/dev/null || true)"
+            if [ -n "$PREV_TAG" ] && [ "$PREV_TAG" != "$TAG" ]; then
+              printf '\n## Changes since `%s`\n\n' "$PREV_TAG" >> "$NOTES_FILE"
+              git log --no-merges --pretty=format:'- %s (`%h`)' "${PREV_TAG}..HEAD" >> "$NOTES_FILE"
+              printf '\n' >> "$NOTES_FILE"
+            fi
+
+            ASSETS=()
+            for f in "$BUNDLE"/*.zip "$BUNDLE"/*.img "$BUNDLE"/mindone-install.py "$BUNDLE"/release-manifest.json "$BUNDLE"/SHA256SUMS; do
+              [ -f "$f" ] && ASSETS+=("$f")
+            done
+
+            PRERELEASE_FLAG=()
+            if echo "$TAG" | grep -qiE '(rc|alpha|beta)'; then
+              PRERELEASE_FLAG+=(--prerelease)
+            fi
+
+            PUBLISHED=0
+            for attempt in 1 2 3; do
+              if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                if gh release upload "$TAG" "${ASSETS[@]}" --clobber --repo "$GITHUB_REPOSITORY" && \
+                   gh release edit "$TAG" --draft --notes-file "$NOTES_FILE" "${LATEST_FLAGS[@]}" "${PRERELEASE_FLAG[@]}" --repo "$GITHUB_REPOSITORY"; then
+                  PUBLISHED=1
+                  break
+                fi
+              else
+                if gh release create "$TAG" "${ASSETS[@]}" \
+                  --draft \
+                  --target "$GITHUB_SHA" \
+                  --title "${ROM_TITLE} (${TAG}) for iKKO MindOne" \
+                  --notes-file "$NOTES_FILE" \
+                  "${LATEST_FLAGS[@]}" \
+                  "${PRERELEASE_FLAG[@]}" \
+                  --repo "$GITHUB_REPOSITORY"; then
+                  PUBLISHED=1
+                  break
+                fi
+              fi
+              echo "Draft release attempt $attempt for ${TAG} failed, retrying..." >&2
+              sleep $((attempt * 5))
+            done
+            if [ "$PUBLISHED" != "1" ]; then
+              exit 1
+            fi
           done
-          exit 1

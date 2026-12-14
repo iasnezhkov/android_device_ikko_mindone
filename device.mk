@@ -264,6 +264,7 @@ PRODUCT_PACKAGES += \
     ueventd.mt6789.rc \
     init.connsys_drv.rc \
     init.gauge_learned.rc \
+    init.mindone-system_ext.rc \
     gauge-learned.sh \
     mindone-fast-insmod.sh
 
