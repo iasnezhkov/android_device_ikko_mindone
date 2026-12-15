@@ -13,7 +13,7 @@ rust_library_rlib {
     vendor: true,
     edition: "2021",
     srcs: ["src/lib.rs"],
-    rustlibs: ["libnix", "librustix", "librustutils"],
+    rustlibs: ["liblibc", "libnix", "librustix", "librustutils"],
 }
 
 rust_test_host {

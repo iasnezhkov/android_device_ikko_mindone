@@ -1,0 +1,72 @@
+From c4442fd3affc784f31e863bec94c4446880b82af Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Wed, 16 Dec 2026 10:30:00 +0900
+Subject: [PATCH] dng_sdk: serialize dng_xmp_sdk::InitializeSDK and
+ TerminateSDK
+
+dng_xmp_sdk::InitializeSDK and TerminateSDK guard the one-time XMP
+Toolkit setup with a plain bool, gInitializedXMP, and nothing serializes
+the read-modify-write around it. libdng_sdk.so is linked into
+multithreaded clients: a gallery that decodes several DNG files at once,
+or an app that opens one DNG while another thread tears another down.
+Two threads then enter SXMPMeta::Initialize or SXMPMeta::Terminate at
+the same time, the toolkit's globals are built or freed twice, and the
+process takes a SIGABRT inside libdng_sdk.so, a UBSan report on an
+already destroyed object, or a quiet use after free.
+
+Give the pair one mutex and hold it for the whole body, so the flag
+test, the toolkit call and the flag update all happen under one lock.
+The mutex is a function-local pointer to a heap object that is never
+deleted: it is built on first use, so the fix does not depend on static
+initialization order across translation units, and it is never
+destroyed, so a TerminateSDK call made from another static destructor
+cannot lock a mutex that __cxa_atexit has already run the destructor
+for. dng_xmp_sdk::MakeMeta is the only in-tree caller that reaches
+InitializeSDK indirectly and it does not hold the lock, so there is no
+recursion to deadlock on.
+---
+ source/dng_xmp_sdk.cpp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/source/dng_xmp_sdk.cpp b/source/dng_xmp_sdk.cpp
+index f4f765f..2079ae0 100644
+--- a/source/dng_xmp_sdk.cpp
++++ b/source/dng_xmp_sdk.cpp
+@@ -37,6 +37,7 @@
+ #endif
+ 
+ #include <new>
++#include <mutex>
+ #include <string>
+ 
+ #define TXMP_STRING_TYPE std::string
+@@ -234,11 +235,18 @@ dng_xmp_sdk::~dng_xmp_sdk ()
+ 
+ static bool gInitializedXMP = false;
+ 
++static std::mutex &GetXMPInitMutex ()
++	{
++	static std::mutex *sXMPInitMutex = new std::mutex ();
++	return *sXMPInitMutex;
++	}
++
+ /*****************************************************************************/
+ 
+ void dng_xmp_sdk::InitializeSDK (dng_xmp_namespace * extraNamespaces,
+ 								 const char *software)
+ 	{
++	std::lock_guard<std::mutex> lock (GetXMPInitMutex ());
+ 	
+ 	if (!gInitializedXMP)
+ 		{
+@@ -510,6 +518,7 @@ void dng_xmp_sdk::InitializeSDK (dng_xmp_namespace * extraNamespaces,
+ 
+ void dng_xmp_sdk::TerminateSDK ()
+ 	{
++	std::lock_guard<std::mutex> lock (GetXMPInitMutex ());
+ 	
+ 	if (gInitializedXMP)
+ 		{
+-- 
+2.54.0 (Apple Git-157)
+

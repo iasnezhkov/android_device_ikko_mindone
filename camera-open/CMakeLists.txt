@@ -10,6 +10,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(MINDONE_ENABLE_SANITIZERS "Enable ASan and UBSan" OFF)
 option(MINDONE_COMPILE_SHADERS "Compile GLSL compute shaders to SPIR-V if glslc is available" ON)
+option(MINDONE_CAMERA_OPEN_BUILD_TESTS "Build host unit and integration tests" ON)
 
 set(MINDONE_WARN_FLAGS -Wall -Wextra -Werror)
 if(MINDONE_ENABLE_SANITIZERS)
@@ -17,7 +18,10 @@ if(MINDONE_ENABLE_SANITIZERS)
     add_link_options(-fsanitize=address,undefined)
 endif()
 
+find_package(Threads REQUIRED)
+
 add_library(mindone_isp_core STATIC
+    core/src/TileWorkerPool.cpp
     core/src/SensorProfile.cpp
     core/src/Imx766Profile.cpp
     core/src/RawUnpacker.cpp
@@ -27,10 +31,13 @@ add_library(mindone_isp_core STATIC
     core/src/BurstAlignMerge.cpp
     core/src/WronskiMfsr.cpp
     core/src/UltraHdrGainmap.cpp
+    core/src/YuvEncoder.cpp
+    core/src/JpegEncoder.cpp
     core/src/VideoEisPipeline.cpp
     core/src/MrawContainer.cpp
 )
 target_include_directories(mindone_isp_core PUBLIC core/include)
+target_link_libraries(mindone_isp_core PUBLIC Threads::Threads)
 target_compile_options(mindone_isp_core PRIVATE ${MINDONE_WARN_FLAGS})
 
 add_library(mindone_isp_gpu STATIC
@@ -44,6 +51,8 @@ add_library(mindone_open_camera_hal STATIC
     hal/src/V4l2CaptureBackend.cpp
     hal/src/MtkIsp6sLegacyBackend.cpp
     hal/src/StaticMetadataBuilder.cpp
+    hal/src/OisController.cpp
+    hal/src/HallFlipMonitor.cpp
     hal/src/CameraSessionCore.cpp
     hal/src/CameraProviderAidl.cpp
 )
@@ -62,6 +71,9 @@ target_compile_options(mindone_sim PRIVATE ${MINDONE_WARN_FLAGS})
 add_executable(mindone-cam-cli tools/mindone_cam_cli.cpp)
 target_link_libraries(mindone-cam-cli PRIVATE mindone_open_camera_hal mindone_isp_gpu mindone_isp_core)
 target_compile_options(mindone-cam-cli PRIVATE ${MINDONE_WARN_FLAGS})
+if(ANDROID)
+    target_link_libraries(mindone-cam-cli PRIVATE android)
+endif()
 
 if(MINDONE_COMPILE_SHADERS)
     file(GLOB NDK_SHADER_DIRS
@@ -76,6 +88,7 @@ if(MINDONE_COMPILE_SHADERS)
         set(MINDONE_SHADERS
             black_lsc
             demosaic_ahd
+            ltm_blur
             ccm_tonemap
             rl_deconv
             hdr_align_merge
@@ -88,17 +101,18 @@ if(MINDONE_COMPILE_SHADERS)
             if(SPIRV_VAL_EXECUTABLE)
                 add_custom_command(
                     OUTPUT "${OUT_SPV}"
-                    COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O "${SRC_SH}" -o "${OUT_SPV}"
+                    COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.1 -O "${SRC_SH}" -o "${OUT_SPV}"
+                    COMMAND "${SPIRV_VAL_EXECUTABLE}" --target-env vulkan1.1 "${OUT_SPV}"
                     COMMAND "${SPIRV_VAL_EXECUTABLE}" --target-env vulkan1.3 "${OUT_SPV}"
                     DEPENDS "${SRC_SH}"
-                    COMMENT "Compiling and validating Vulkan 1.3 shader ${SH}.comp"
+                    COMMENT "Compiling and validating Vulkan 1.1/1.3 shader ${SH}.comp"
                 )
             else()
                 add_custom_command(
                     OUTPUT "${OUT_SPV}"
-                    COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O "${SRC_SH}" -o "${OUT_SPV}"
+                    COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.1 -O "${SRC_SH}" -o "${OUT_SPV}"
                     DEPENDS "${SRC_SH}"
-                    COMMENT "Compiling Vulkan 1.3 shader ${SH}.comp"
+                    COMMENT "Compiling Vulkan 1.1 shader ${SH}.comp"
                 )
             endif()
             list(APPEND SPV_OUTPUTS "${OUT_SPV}")
@@ -107,26 +121,38 @@ if(MINDONE_COMPILE_SHADERS)
     endif()
 endif()
 
-enable_testing()
+if(MINDONE_CAMERA_OPEN_BUILD_TESTS)
+    enable_testing()
 
-add_executable(test_isp_core tests/test_isp_core.cpp)
-target_link_libraries(test_isp_core PRIVATE mindone_isp_core)
-target_compile_options(test_isp_core PRIVATE ${MINDONE_WARN_FLAGS})
-add_test(NAME test_isp_core COMMAND test_isp_core)
+    add_executable(test_isp_core tests/test_isp_core.cpp)
+    target_link_libraries(test_isp_core PRIVATE mindone_isp_core)
+    target_compile_options(test_isp_core PRIVATE ${MINDONE_WARN_FLAGS})
+    add_test(NAME test_isp_core COMMAND test_isp_core)
 
-add_executable(test_hal_and_3a tests/test_hal_and_3a.cpp)
-target_link_libraries(test_hal_and_3a PRIVATE mindone_open_camera_hal)
-target_compile_options(test_hal_and_3a PRIVATE ${MINDONE_WARN_FLAGS})
-add_test(NAME test_hal_and_3a COMMAND test_hal_and_3a)
+    add_executable(test_hal_and_3a tests/test_hal_and_3a.cpp)
+    target_link_libraries(test_hal_and_3a PRIVATE mindone_open_camera_hal)
+    target_compile_options(test_hal_and_3a PRIVATE ${MINDONE_WARN_FLAGS})
+    add_test(NAME test_hal_and_3a COMMAND test_hal_and_3a)
 
-add_executable(test_comp_photo tests/test_comp_photo.cpp)
-target_link_libraries(test_comp_photo PRIVATE mindone_open_camera_hal mindone_isp_gpu mindone_isp_core)
-target_compile_options(test_comp_photo PRIVATE ${MINDONE_WARN_FLAGS})
-target_compile_definitions(test_comp_photo PRIVATE
-    MINDONE_SHADER_BUILD_DIR="${CMAKE_BINARY_DIR}/shaders"
-    MINDONE_PROFILES_DIR="${CMAKE_SOURCE_DIR}/profiles"
-)
-add_test(NAME test_comp_photo COMMAND test_comp_photo)
+    add_executable(test_comp_photo tests/test_comp_photo.cpp)
+    target_link_libraries(test_comp_photo PRIVATE mindone_open_camera_hal mindone_isp_gpu mindone_isp_core)
+    target_compile_options(test_comp_photo PRIVATE ${MINDONE_WARN_FLAGS})
+    target_compile_definitions(test_comp_photo PRIVATE
+        MINDONE_SHADER_BUILD_DIR="${CMAKE_BINARY_DIR}/shaders"
+        MINDONE_PROFILES_DIR="${CMAKE_SOURCE_DIR}/profiles"
+    )
+    add_test(NAME test_comp_photo COMMAND test_comp_photo)
 
-add_test(NAME test_provider_self_check COMMAND mindone_open_camera_provider)
-add_test(NAME test_cli_probe COMMAND mindone-cam-cli probe --json --shader-dir "${CMAKE_BINARY_DIR}/shaders")
+    add_executable(test_its_cts_contract tests/test_its_cts_contract.cpp)
+    target_link_libraries(test_its_cts_contract PRIVATE mindone_open_camera_hal mindone_isp_gpu mindone_isp_core)
+    target_compile_options(test_its_cts_contract PRIVATE ${MINDONE_WARN_FLAGS})
+    add_test(NAME test_its_cts_contract COMMAND test_its_cts_contract)
+
+    add_executable(test_v4l2_and_provider tests/test_v4l2_and_provider.cpp)
+    target_link_libraries(test_v4l2_and_provider PRIVATE mindone_open_camera_hal mindone_isp_gpu mindone_isp_core)
+    target_compile_options(test_v4l2_and_provider PRIVATE ${MINDONE_WARN_FLAGS})
+    add_test(NAME test_v4l2_and_provider COMMAND test_v4l2_and_provider)
+
+    add_test(NAME test_provider_self_check COMMAND mindone_open_camera_provider)
+    add_test(NAME test_cli_probe COMMAND mindone-cam-cli probe --json --shader-dir "${CMAKE_BINARY_DIR}/shaders")
+endif()

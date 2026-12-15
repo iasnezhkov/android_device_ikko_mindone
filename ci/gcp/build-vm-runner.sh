@@ -973,6 +973,14 @@ EOF
     python3 device/ikko/mindone/camera_4cell_threshold_fixup.py vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_3rdparty.mtk.so
     echo "Verified libmtkcam_3rdparty.mtk.so 4Cell ISO 400 fixup"
   fi
+  if [ -f device/ikko/mindone/camera_af_assist_fixup.py ]; then
+    if [ ! -f vendor/ikko/mindone/proprietary/vendor/lib64/lib3a.af.assist.so ]; then
+      echo "FATAL: missing vendor/ikko/mindone/proprietary/vendor/lib64/lib3a.af.assist.so for camera_af_assist_fixup.py" >&2
+      exit 1
+    fi
+    python3 device/ikko/mindone/camera_af_assist_fixup.py vendor/ikko/mindone/proprietary/vendor/lib64/lib3a.af.assist.so
+    echo "Verified lib3a.af.assist.so PDAF ROI bounds fixup"
+  fi
 
   if [ -d "$BUILD_ROOT/tools/lineage-extra" ]; then
     rm -rf vendor/extra

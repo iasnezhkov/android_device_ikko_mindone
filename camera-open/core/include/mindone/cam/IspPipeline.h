@@ -62,6 +62,8 @@ struct LinearIspConfig {
     float highlight_sat_threshold = 0.88f;
     float quad_snr_low = 6.0f;
     float quad_snr_high = 18.0f;
+    uint32_t num_threads = 0;
+    bool force_scalar = false;
     LscTable custom_lsc;
     Lut3D lut;
 };

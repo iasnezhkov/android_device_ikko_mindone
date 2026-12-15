@@ -1,0 +1,19 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+cc_library_shared {
+    name: "vendor.mediatek.hardware.power@2.0",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["power_v2_0_shim.cpp"],
+    local_include_dirs: ["."],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    shared_libs: [
+        "libhidlbase",
+        "libutils",
+    ],
+}

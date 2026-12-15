@@ -74,7 +74,36 @@ TARGET_USES_VULKAN := true
 BOARD_KERNEL_SEPARATED_DTBO := true
 
 DEVICE_MANIFEST_FILE += $(DEVICE_PATH)/manifest.xml
+
+MINDONE_OPEN_HWC ?= false
+MINDONE_OPEN_GRALLOC ?= vendor
+MINDONE_OPEN_GPU ?= mali_ddk
+MINDONE_OPEN_CAMERA ?= vendor
+
+ifeq ($(MINDONE_OPEN_GRALLOC),minigbm)
+ifneq ($(MINDONE_OPEN_GPU),panfrost)
+$(error MINDONE_OPEN_GRALLOC=minigbm requires MINDONE_OPEN_GPU=panfrost. minigbm hands out \
+plain gbm/dma-buf handles, while libGLES_mali.so and every libmtkcam* consumer read the \
+MediaTek private_handle_t through libgralloc_extra and ged_ge_get, so mixing them corrupts \
+every buffer the GPU or the stock camera touches. Switch the GPU to panfrost in the same \
+build, or keep MINDONE_OPEN_GRALLOC=vendor)
+endif
+ifneq ($(MINDONE_OPEN_CAMERA),open)
+$(error MINDONE_OPEN_GRALLOC=minigbm requires MINDONE_OPEN_CAMERA=open. The nineteen libmtkcam* \
+consumers rewritten by extract-files.py read the MediaTek private_handle_t through \
+libgralloc_extra and ged_ge_get, so the stock camera stack cannot read a plain gbm/dma-buf \
+handle. Switch the camera to the open stack in the same build, or keep \
+MINDONE_OPEN_GRALLOC=vendor)
+endif
+endif
+
+ifneq ($(MINDONE_OPEN_HWC),true)
 DEVICE_MANIFEST_FILE += $(DEVICE_PATH)/configs/vintf/manifest_donor_graphics_aux.xml
+endif
+
+ifeq ($(MINDONE_OPEN_HWC),true)
+BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/open-hwc
+endif
 DEVICE_FRAMEWORK_COMPATIBILITY_MATRIX_FILE := hardware/mediatek/vintf/mediatek_framework_compatibility_matrix.xml
 
 ifneq ($(wildcard $(DEVICE_PATH)-kernels/6.18/vendor_boot.modules.load),)
@@ -162,6 +191,11 @@ TARGET_COPY_OUT_ODM_DLKM := odm_dlkm
 TARGET_PRODUCT_PROP += $(DEVICE_PATH)/product.prop
 TARGET_SYSTEM_EXT_PROP += $(DEVICE_PATH)/system_ext.prop
 TARGET_VENDOR_PROP += $(DEVICE_PATH)/vendor.prop
+ifeq ($(MINDONE_OPEN_HWC),true)
+TARGET_VENDOR_PROP += $(DEVICE_PATH)/vendor-open-hwc.prop
+else
+TARGET_VENDOR_PROP += $(DEVICE_PATH)/vendor-mtk-hwc.prop
+endif
 
 BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT := true
 TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/rootdir/etc/fstab.mt8781

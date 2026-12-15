@@ -82,11 +82,13 @@ camera 0, using hash-checked fixups. The AIDL camera service loads the
 HIDL backend in-process; there is no optional camera-proxy extraction path or instance rename.
 
 The stock camera stack (the only one tuned for this IMX766 module) was built against the stock
-`libdpframework`, `libaiselector`, `libgralloc_extra` and `libged`, which the donor graphics
-group replaces under the same names. Extraction therefore also ships those four stock libraries
-as `libdpfw_cam`, `libaisel_cam`, `libgrextra_cam` and `libged_cam` and points the stock camera
-libraries at them; the camera's gralloc helper comes from the donor so it can use the AIDL
-allocator. Every other process keeps the donor graphics libraries.
+`libdpframework`, `libaiselector` and `libgralloc_extra`, which the donor graphics group replaces
+under the same names. Extraction therefore also ships those three stock libraries as
+`libdpfw_cam`, `libaisel_cam` and `libgrextra_cam` and points the stock camera libraries at them;
+the camera's gralloc helper comes from the donor so it can use the AIDL allocator. Every other
+process keeps the donor graphics libraries. `libged` is no longer extracted from either side:
+`libged/` builds it from source as open C against the GED ABI the stock and donor libraries
+share, so every consumer links the same in-tree `libged.so` and the `libged_cam` copy is retired.
 
 The Samsung graphics list installs its pinned `libtinyxml2.so` as
 `libtinyxml2-mtk.so` and fixes its SONAME. `extract-files.py` rewrites the donor

@@ -3,70 +3,84 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "mindone/cam/gpu/VulkanIspPipeline.h"
 #include "mindone/cam/hal/CameraProviderAidl.h"
 #include "mindone/cam/hal/CameraSessionCore.h"
+#include "mindone/cam/hal/HallFlipMonitor.h"
+#include "mindone/cam/hal/OisController.h"
+#include "mindone/cam/hal/V4l2CaptureBackend.h"
 
-#include <atomic>
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
 
-#if defined(__ANDROID__) && defined(MINDONE_AOSP_AIDL_BUILD)
+#if defined(MINDONE_ANDROID_SOONG_BUILD)
 #define LOG_TAG "mindone.camera.open"
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
 #include <log/log.h>
 #endif
 
-namespace {
-
-volatile std::sig_atomic_t g_reload_requested = 0;
-
-void handleReloadSignal(int) {
-    g_reload_requested = 1;
-}
-
-}
-
 int main() {
     std::signal(SIGPIPE, SIG_IGN);
-    struct sigaction sa{};
-    sa.sa_handler = handleReloadSignal;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESTART;
-    (void)sigaction(SIGUSR1, &sa, nullptr);
-    auto core = std::make_shared<mindone::cam::hal::CameraProviderCore>();
 
-#if defined(__ANDROID__) && defined(MINDONE_AOSP_AIDL_BUILD)
+    auto backend = std::make_shared<mindone::cam::hal::V4l2CaptureBackend>();
+    auto core = std::make_shared<mindone::cam::hal::CameraProviderCore>(
+        mindone::cam::SensorRegistry::createDefault(), backend);
+
+    auto vk_isp = std::make_shared<mindone::cam::gpu::VulkanIspPipeline>();
+    (void)vk_isp->initialize();
+    core->setIspPipeline(vk_isp);
+
+    auto ois = std::make_shared<mindone::cam::hal::OisController>();
+    if (ois->isAvailable()) {
+        core->setOisDriver(ois);
+    }
+
+#if defined(MINDONE_ANDROID_SOONG_BUILD)
+    bool hall_attached = core->attachHallFlipMonitor(
+        mindone::cam::hal::HallFlipMonitor::kDefaultHallSysfsPath,
+        mindone::cam::hal::HallFlipMonitor::kDefaultInputDir);
+    ALOGI("MindOne Open Camera Provider: hall_flip=%s ois=%s vulkan=%s",
+          hall_attached ? "active" : "absent", ois->isAvailable() ? "ready" : "absent",
+          vk_isp->deviceInfo().using_cpu_fallback ? "cpu_fallback" : "gpu");
+
     ABinderProcess_setThreadPoolMaxThreadCount(16);
     ABinderProcess_startThreadPool();
     auto provider = mindone::cam::hal::createOpenCameraProviderAidl(core);
     binder_status_t status = AServiceManager_addService(
         provider->asBinder().get(), "android.hardware.camera.provider.ICameraProvider/internal/0");
     LOG_ALWAYS_FATAL_IF(status != STATUS_OK, "Open AIDL provider registration failed: %d", status);
-    ALOGI("MindOne Open Camera Provider registered (%zu logical cameras)",
+    ALOGI("MindOne Open Camera Provider AIDL V3 registered (%zu logical cameras)",
           core->getCameraIdList().size());
     ABinderProcess_joinThreadPool();
     return EXIT_FAILURE;
 #else
-    auto ids = core->getCameraIdList();
+    mindone::cam::hal::OpenCameraProviderService service(core);
+    auto ids = service.getCameraIdList();
     std::cout << "mindone-open-camera-hal host self-check: " << ids.size()
               << " logical camera(s)\n";
-    for (const auto& id : ids) {
+    for (const auto& name : ids) {
         mindone::cam::hal::StaticCameraCharacteristics chars;
-        auto st = core->getCharacteristics(id, &chars);
+        auto st = service.getCharacteristics(name, &chars);
         std::string reason;
         if (!st.ok() || !mindone::cam::hal::StaticMetadataBuilder::validate(chars, &reason)) {
-            std::cerr << "Camera " << id << " validation failed: " << reason << "\n";
+            std::cerr << "Camera " << name << " validation failed: " << reason << "\n";
             return EXIT_FAILURE;
         }
-        std::cout << "  camera[" << id << "] sensor=" << chars.sensor_id
+        mindone::cam::hal::ProviderDeviceCost cost;
+        if (!service.getResourceCost(name, &cost).ok()) {
+            std::cerr << "Camera " << name << " resource cost failed\n";
+            return EXIT_FAILURE;
+        }
+        std::cout << "  camera[" << name << "] sensor=" << chars.sensor_id
                   << " facing=" << (chars.facing_front ? "front" : "rear")
                   << " orient=" << chars.sensor_orientation
                   << " active=" << chars.active_array_width << "x" << chars.active_array_height
                   << " default=" << chars.default_pixel_array_width << "x"
-                  << chars.default_pixel_array_height << "\n";
+                  << chars.default_pixel_array_height
+                  << " conflicts=" << cost.conflicting_devices.size() << "\n";
     }
     return EXIT_SUCCESS;
 #endif

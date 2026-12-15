@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 The LineageOS Project
 // SPDX-License-Identifier: Apache-2.0
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+pub mod calib;
+pub mod learned;
 pub mod proto;
 pub mod sample;
 pub mod shadow;

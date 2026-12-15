@@ -1,0 +1,1840 @@
+/*
+ * SPDX-FileCopyrightText: 2026 The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "mindone/cam/Imx766Profile.h"
+#include "mindone/cam/JpegEncoder.h"
+#include "mindone/cam/RawUnpacker.h"
+#include "mindone/cam/gpu/VulkanIspPipeline.h"
+#include "mindone/cam/hal/CameraProviderAidl.h"
+#include "mindone/cam/hal/CameraSessionCore.h"
+#include "mindone/cam/hal/HallFlipMonitor.h"
+#include "mindone/cam/hal/OisController.h"
+#include "mindone/cam/hal/V4l2CaptureBackend.h"
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+using namespace mindone::cam;
+using namespace mindone::cam::gpu;
+using namespace mindone::cam::hal;
+
+int g_checks = 0;
+
+void failAt(const char* expr, int line) {
+    std::cerr << "CHECK failed at line " << line << ": " << expr << "\n";
+    std::abort();
+}
+
+#define CHECK(expr)                    \
+    do {                               \
+        if (!(expr)) {                 \
+            failAt(#expr, __LINE__);   \
+        }                              \
+        ++g_checks;                    \
+    } while (0)
+
+struct TempDir {
+    std::filesystem::path dir;
+    explicit TempDir(const std::string& tag) {
+        std::error_code ec;
+        auto base = std::filesystem::temp_directory_path(ec);
+        if (ec || base.empty()) {
+            base = std::filesystem::current_path(ec);
+        }
+        dir = base / ("mindone_stage2_" + tag + "_" + std::to_string(static_cast<long>(::getpid())));
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+void writeFile(const std::filesystem::path& p, const std::string& data) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f.write(data.data(), static_cast<std::streamsize>(data.size()));
+    f.flush();
+}
+
+void writeRaw10Pattern(uint8_t* dst, size_t dst_cap, uint32_t width, uint32_t height,
+                       uint32_t stride, uint32_t frame_seed) {
+    std::vector<uint16_t> pixels(static_cast<size_t>(width) * height);
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            uint16_t v = static_cast<uint16_t>(
+                128U + ((x * 5U + y * 3U + frame_seed * 11U) & 0x2FFU));
+            pixels[static_cast<size_t>(y) * width + x] = std::min<uint16_t>(v, 1023U);
+        }
+    }
+    std::vector<uint8_t> packed;
+    CHECK(packMipiRaw10(pixels.data(), width, height, &packed).ok());
+    const uint32_t row_bytes = (width / 4U) * 5U;
+    std::memset(dst, 0, dst_cap);
+    for (uint32_t y = 0; y < height; ++y) {
+        size_t dst_off = static_cast<size_t>(y) * stride;
+        if (dst_off + row_bytes <= dst_cap) {
+            std::memcpy(dst + dst_off, packed.data() + static_cast<size_t>(y) * row_bytes,
+                        row_bytes);
+        }
+    }
+}
+
+class MockMindOneKernelDriver : public V4l2FdOps {
+  public:
+    enum class NodeKind {
+        Media,
+        Sensor,
+        Seninf,
+        CamsvRaw,
+        CamsvPdaf,
+        CamARaw,
+        Vcm,
+        Flash,
+    };
+
+    struct LinkRecord {
+        struct media_link_desc desc{};
+    };
+
+    struct VideoNodeState {
+        uint32_t width = 4096;
+        uint32_t height = 3072;
+        uint32_t bpl = 5120;
+        uint32_t sizeimage = 5120U * 3072U;
+        uint32_t pixelformat = V4L2_PIX_FMT_SRGGB10P;
+        uint32_t memory = V4L2_MEMORY_MMAP;
+        bool streaming = false;
+        uint32_t sequence = 0;
+        std::vector<std::vector<uint8_t>> mmap_storage;
+        std::vector<int> dmabuf_fds;
+        std::deque<uint32_t> queued;
+    };
+
+    MockMindOneKernelDriver() {
+        auto addEnt = [&](uint32_t id, const char* name, uint32_t type, uint16_t pads,
+                          uint16_t links, uint32_t major, uint32_t minor, const std::string& path) {
+            struct media_entity_desc e{};
+            e.id = id;
+            std::strncpy(e.name, name, sizeof(e.name) - 1U);
+            e.type = type;
+            e.pads = pads;
+            e.links = links;
+            e.dev.major = major;
+            e.dev.minor = minor;
+            entities_.push_back(e);
+            dev_map_[(static_cast<uint64_t>(major) << 32ULL) | minor] = path;
+        };
+
+        addEnt(1, "mindone-imx766 4-0010", MEDIA_ENT_F_CAM_SENSOR, 1, 1, 81, 10, "/dev/v4l-subdev0");
+        addEnt(2, "mtk-seninf-isp6s", MEDIA_ENT_F_VID_IF_BRIDGE, 4, 3, 81, 12, "/dev/v4l-subdev2");
+        addEnt(3, "mtk-camsv-raw", MEDIA_ENT_F_IO_V4L, 1, 0, 81, 0, "/dev/video0");
+        addEnt(4, "mtk-camsv-pdaf", MEDIA_ENT_F_IO_V4L, 1, 0, 81, 1, "/dev/video1");
+        addEnt(5, "mtk-cam-raw-a", MEDIA_ENT_F_IO_V4L, 1, 0, 81, 2, "/dev/video2");
+        addEnt(6, "dw9800w-vcm 4-000c", MEDIA_ENT_F_LENS, 0, 0, 81, 11, "/dev/v4l-subdev1");
+        addEnt(7, "mindone-flash-gpio", MEDIA_ENT_F_FLASH, 0, 0, 81, 13, "/dev/v4l-subdev3");
+
+        auto addLink = [&](uint32_t src_e, uint16_t src_p, uint32_t dst_e, uint16_t dst_p,
+                           uint32_t flags) {
+            LinkRecord lr;
+            lr.desc.source.entity = src_e;
+            lr.desc.source.index = src_p;
+            lr.desc.source.flags = MEDIA_PAD_FL_SOURCE;
+            lr.desc.sink.entity = dst_e;
+            lr.desc.sink.index = dst_p;
+            lr.desc.sink.flags = MEDIA_PAD_FL_SINK;
+            lr.desc.flags = flags;
+            links_.push_back(lr);
+        };
+        addLink(1, 0, 2, 0, MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
+        addLink(2, 1, 3, 0, MEDIA_LNK_FL_ENABLED);
+        addLink(2, 2, 4, 0, MEDIA_LNK_FL_ENABLED);
+        addLink(2, 3, 5, 0, 0);
+
+        cama_state_.width = 8192;
+        cama_state_.height = 6144;
+        cama_state_.bpl = 10240;
+        cama_state_.sizeimage = 10240U * 6144U;
+        pdaf_state_.width = 2560;
+        pdaf_state_.height = 768;
+        pdaf_state_.bpl = 2560;
+        pdaf_state_.sizeimage = 2560U * 768U;
+        pdaf_state_.pixelformat = V4L2_META_FMT_MTK_PDAF;
+    }
+
+    int open(const char* path, int) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        last_errno_ = 0;
+        NodeKind kind;
+        if (std::strcmp(path, "/dev/media0") == 0) {
+            kind = NodeKind::Media;
+        } else if (std::strcmp(path, "/dev/v4l-subdev0") == 0) {
+            kind = NodeKind::Sensor;
+        } else if (std::strcmp(path, "/dev/v4l-subdev2") == 0) {
+            kind = NodeKind::Seninf;
+        } else if (std::strcmp(path, "/dev/video0") == 0) {
+            kind = NodeKind::CamsvRaw;
+        } else if (std::strcmp(path, "/dev/video1") == 0) {
+            kind = NodeKind::CamsvPdaf;
+        } else if (std::strcmp(path, "/dev/video2") == 0) {
+            kind = NodeKind::CamARaw;
+        } else if (std::strcmp(path, "/dev/v4l-subdev1") == 0) {
+            kind = NodeKind::Vcm;
+        } else if (std::strcmp(path, "/dev/v4l-subdev3") == 0) {
+            kind = NodeKind::Flash;
+        } else {
+            last_errno_ = ENOENT;
+            return -1;
+        }
+        int fd = next_fd_++;
+        open_fds_[fd] = kind;
+        return fd;
+    }
+
+    int close(int fd) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        last_errno_ = 0;
+        auto it = open_fds_.find(fd);
+        if (it == open_fds_.end()) {
+            last_errno_ = EBADF;
+            return -1;
+        }
+        open_fds_.erase(it);
+        return 0;
+    }
+
+    int ioctl(int fd, unsigned long request, void* arg) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        last_errno_ = 0;
+        if (request == DMA_BUF_IOCTL_SYNC && dmabuf_backing_.find(fd) != dmabuf_backing_.end()) {
+            auto* sync = static_cast<struct dma_buf_sync*>(arg);
+            if (!sync) {
+                last_errno_ = EINVAL;
+                return -1;
+            }
+            dmabuf_sync_log_.push_back({fd, sync->flags});
+            return 0;
+        }
+        auto it = open_fds_.find(fd);
+        if (it == open_fds_.end()) {
+            last_errno_ = EBADF;
+            return -1;
+        }
+        switch (it->second) {
+            case NodeKind::Media:
+                return handleMediaIoctl(request, arg);
+            case NodeKind::Sensor:
+                return handleSensorIoctl(request, arg);
+            case NodeKind::Seninf:
+                return handleSeninfIoctl(request, arg);
+            case NodeKind::CamsvRaw:
+                return handleVideoIoctl(&raw_state_, false, false, request, arg);
+            case NodeKind::CamARaw:
+                return handleVideoIoctl(&cama_state_, false, true, request, arg);
+            case NodeKind::CamsvPdaf:
+                return handleVideoIoctl(&pdaf_state_, true, false, request, arg);
+            case NodeKind::Vcm:
+                return handleVcmIoctl(request, arg);
+            case NodeKind::Flash:
+                return handleFlashIoctl(request, arg);
+        }
+        last_errno_ = ENOTTY;
+        return -1;
+    }
+
+    int poll(struct pollfd* fds, unsigned long nfds, int) override {
+        {
+            std::unique_lock<std::mutex> block_lock(poll_gate_mu_);
+            if (block_video_poll_) {
+                poll_waiting_ = true;
+                poll_gate_cv_.notify_all();
+                poll_gate_cv_.wait(block_lock, [this]() { return !block_video_poll_; });
+                poll_waiting_ = false;
+            }
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        last_errno_ = 0;
+        if (inject_poll_timeout_) {
+            inject_poll_timeout_ = false;
+            return 0;
+        }
+        if (inject_poll_err_) {
+            inject_poll_err_ = false;
+            if (nfds > 0U) {
+                fds[0].revents = POLLERR | POLLHUP;
+            }
+            return 1;
+        }
+        int ready = 0;
+        for (unsigned long i = 0; i < nfds; ++i) {
+            fds[i].revents = 0;
+            auto it = open_fds_.find(fds[i].fd);
+            if (it == open_fds_.end()) {
+                fds[i].revents = POLLNVAL;
+                ready++;
+                continue;
+            }
+            if ((fds[i].events & POLLPRI) != 0 && frame_sync_subscribed_ &&
+                it->second == NodeKind::Sensor) {
+                fds[i].revents |= POLLPRI;
+                pending_frame_sync_ = true;
+                ready++;
+            }
+            if ((fds[i].events & POLLIN) != 0) {
+                if (it->second == NodeKind::CamsvRaw && raw_state_.streaming &&
+                    !raw_state_.queued.empty()) {
+                    fds[i].revents |= POLLIN;
+                    ready++;
+                } else if (it->second == NodeKind::CamARaw && cama_state_.streaming &&
+                           !cama_state_.queued.empty()) {
+                    fds[i].revents |= POLLIN;
+                    ready++;
+                } else if (it->second == NodeKind::CamsvPdaf && pdaf_state_.streaming &&
+                           !pdaf_state_.queued.empty()) {
+                    pdaf_poll_count_++;
+                    if (inject_pdaf_poll_err_) {
+                        inject_pdaf_poll_err_ = false;
+                        fds[i].revents |= (POLLERR | POLLHUP);
+                    } else {
+                        fds[i].revents |= POLLIN;
+                    }
+                    ready++;
+                }
+            }
+        }
+        return ready;
+    }
+
+    void* mmap(void*, size_t length, int, int, int fd, off_t offset) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        last_errno_ = 0;
+        auto it = open_fds_.find(fd);
+        if (it == open_fds_.end()) {
+            last_errno_ = EBADF;
+            return MAP_FAILED;
+        }
+        VideoNodeState* st = videoStateForKind(it->second);
+        if (!st) {
+            last_errno_ = EINVAL;
+            return MAP_FAILED;
+        }
+        uint32_t idx = static_cast<uint32_t>(offset / 0x1000000LL);
+        if (idx >= st->mmap_storage.size() || st->mmap_storage[idx].size() < length) {
+            last_errno_ = EINVAL;
+            return MAP_FAILED;
+        }
+        void* ptr = st->mmap_storage[idx].data();
+        active_mmaps_[ptr] = length;
+        total_mmap_calls_++;
+        return ptr;
+    }
+
+    int munmap(void* addr, size_t) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        last_errno_ = 0;
+        auto it = active_mmaps_.find(addr);
+        if (it == active_mmaps_.end()) {
+            last_errno_ = EINVAL;
+            return -1;
+        }
+        active_mmaps_.erase(it);
+        return 0;
+    }
+
+    int lastErrno() const override {
+        std::lock_guard<std::mutex> lock(mu_);
+        return last_errno_;
+    }
+
+    std::string resolveDevNode(uint32_t major, uint32_t minor) const override {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = dev_map_.find((static_cast<uint64_t>(major) << 32ULL) | minor);
+        return it == dev_map_.end() ? std::string{} : it->second;
+    }
+
+    int64_t boottimeMinusMonotonicNs() const override {
+        std::lock_guard<std::mutex> lock(mu_);
+        return boottime_delta_ns_;
+    }
+
+    void pauseVideoPoll(bool pause) {
+        {
+            std::lock_guard<std::mutex> lock(poll_gate_mu_);
+            block_video_poll_ = pause;
+        }
+        poll_gate_cv_.notify_all();
+    }
+
+    bool waitUntilPollBlocked(int timeout_ms) {
+        std::unique_lock<std::mutex> lock(poll_gate_mu_);
+        return poll_gate_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                                      [this]() { return poll_waiting_; });
+    }
+
+    void registerExternalDmaBuf(int dmabuf_fd, uint8_t* backing, size_t len) {
+        std::lock_guard<std::mutex> lock(mu_);
+        dmabuf_backing_[dmabuf_fd] = {backing, len};
+    }
+
+    size_t openFdCount() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return open_fds_.size();
+    }
+
+    size_t activeMmapCount() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return active_mmaps_.size();
+    }
+
+    uint32_t totalMmapCalls() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return total_mmap_calls_;
+    }
+
+    bool linkEnabled(uint32_t src_e, uint16_t src_p, uint32_t dst_e) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (const auto& lk : links_) {
+            if (lk.desc.source.entity == src_e && lk.desc.source.index == src_p &&
+                lk.desc.sink.entity == dst_e) {
+                return (lk.desc.flags & MEDIA_LNK_FL_ENABLED) != 0U;
+            }
+        }
+        return false;
+    }
+
+    void setVideoSequence(uint32_t seq) {
+        std::lock_guard<std::mutex> lock(mu_);
+        raw_state_.sequence = seq;
+    }
+
+    bool selection_returns_enotty_ = false;
+    bool inject_poll_timeout_ = false;
+    bool inject_poll_err_ = false;
+    bool inject_pdaf_poll_err_ = false;
+    bool inject_dqbuf_epipe_ = false;
+    bool inject_buf_flag_error_ = false;
+    bool fail_s_fmt_video_ = false;
+    int fail_querybuf_on_index_ = -1;
+    int fail_qbuf_on_index_ = -1;
+    uint32_t buf_timestamp_flags_ = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+    int64_t boottime_delta_ns_ = 0LL;
+
+    uint32_t setup_link_calls_ = 0;
+    uint32_t sensor_s_fmt_calls_ = 0;
+    uint32_t sensor_g_fmt_calls_ = 0;
+    uint32_t sensor_s_sel_calls_ = 0;
+    uint32_t sensor_s_fi_calls_ = 0;
+    uint32_t seninf_s_fmt_calls_ = 0;
+    uint32_t qbuf_calls_ = 0;
+    uint32_t dqbuf_calls_ = 0;
+    uint32_t pdaf_dqbuf_calls_ = 0;
+    uint32_t pdaf_poll_count_ = 0;
+    uint32_t dqevent_calls_ = 0;
+    uint32_t reqbufs_zero_calls_ = 0;
+    uint32_t last_sensor_w_ = 0;
+    uint32_t last_sensor_h_ = 0;
+    uint32_t last_sensor_code_ = MEDIA_BUS_FMT_SRGGB10_1X10;
+    bool sensor_hflip_ = false;
+    bool sensor_vflip_ = false;
+    struct v4l2_rect last_crop_{};
+    int32_t last_vblank_ = -1;
+    int32_t last_exposure_ = -1;
+    int32_t last_gain_64_ = -1;
+    int32_t last_focus_code_ = -1;
+    int32_t last_flash_mode_ = -1;
+    int32_t last_flash_source_ = -1;
+    int32_t last_flash_timeout_us_ = -1;
+    uint32_t flash_strobe_triggers_ = 0;
+    bool link_order_conflict_seen_ = false;
+    bool dmabuf_qbuf_verified_ = false;
+    bool frame_sync_subscribed_ = false;
+    std::vector<std::pair<int, uint64_t>> dmabuf_sync_log_;
+
+  private:
+    VideoNodeState* videoStateForKind(NodeKind k) {
+        if (k == NodeKind::CamsvRaw) return &raw_state_;
+        if (k == NodeKind::CamARaw) return &cama_state_;
+        if (k == NodeKind::CamsvPdaf) return &pdaf_state_;
+        return nullptr;
+    }
+
+    int handleMediaIoctl(unsigned long request, void* arg) {
+        if (request == MEDIA_IOC_DEVICE_INFO) {
+            auto* info = static_cast<struct media_device_info*>(arg);
+            std::memset(info, 0, sizeof(*info));
+            std::strncpy(info->driver, "mtk-isp6s-v4l2", sizeof(info->driver) - 1U);
+            std::strncpy(info->model, "mtk-isp6s-mindone", sizeof(info->model) - 1U);
+            return 0;
+        }
+        if (request == MEDIA_IOC_ENUM_ENTITIES) {
+            auto* ent = static_cast<struct media_entity_desc*>(arg);
+            bool next = (ent->id & MEDIA_ENT_ID_FLAG_NEXT) != 0U;
+            uint32_t base_id = ent->id & ~MEDIA_ENT_ID_FLAG_NEXT;
+            for (const auto& e : entities_) {
+                if ((next && e.id > base_id) || (!next && e.id == base_id)) {
+                    *ent = e;
+                    return 0;
+                }
+            }
+            last_errno_ = EINVAL;
+            return -1;
+        }
+        if (request == MEDIA_IOC_ENUM_LINKS) {
+            auto* le = static_cast<struct media_links_enum*>(arg);
+            size_t lidx = 0;
+            for (const auto& lk : links_) {
+                if (lk.desc.source.entity == le->entity && le->links) {
+                    le->links[lidx++] = lk.desc;
+                }
+            }
+            if (le->pads) {
+                for (const auto& e : entities_) {
+                    if (e.id == le->entity) {
+                        for (uint16_t p = 0; p < e.pads; ++p) {
+                            le->pads[p].entity = e.id;
+                            le->pads[p].index = p;
+                            le->pads[p].flags = (p == 0 && e.id != 1U) ? MEDIA_PAD_FL_SINK
+                                                                       : MEDIA_PAD_FL_SOURCE;
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        if (request == MEDIA_IOC_SETUP_LINK) {
+            auto* req = static_cast<struct media_link_desc*>(arg);
+            for (auto& lk : links_) {
+                if (lk.desc.source.entity == req->source.entity &&
+                    lk.desc.source.index == req->source.index &&
+                    lk.desc.sink.entity == req->sink.entity &&
+                    lk.desc.sink.index == req->sink.index) {
+                    if ((lk.desc.flags & MEDIA_LNK_FL_IMMUTABLE) != 0U) {
+                        last_errno_ = EINVAL;
+                        return -1;
+                    }
+                    bool enabling_cama =
+                        (lk.desc.sink.entity == 5U) && ((req->flags & MEDIA_LNK_FL_ENABLED) != 0U);
+                    bool enabling_raw =
+                        (lk.desc.sink.entity == 3U) && ((req->flags & MEDIA_LNK_FL_ENABLED) != 0U);
+                    if (enabling_cama && rawLinkEnabledUnlocked()) {
+                        link_order_conflict_seen_ = true;
+                        last_errno_ = EBUSY;
+                        return -1;
+                    }
+                    if (enabling_raw && camaLinkEnabledUnlocked()) {
+                        link_order_conflict_seen_ = true;
+                        last_errno_ = EBUSY;
+                        return -1;
+                    }
+                    lk.desc.flags = req->flags;
+                    setup_link_calls_++;
+                    return 0;
+                }
+            }
+            last_errno_ = EINVAL;
+            return -1;
+        }
+        last_errno_ = ENOTTY;
+        return -1;
+    }
+
+    bool rawLinkEnabledUnlocked() const {
+        for (const auto& lk : links_) {
+            if (lk.desc.sink.entity == 3U) return (lk.desc.flags & MEDIA_LNK_FL_ENABLED) != 0U;
+        }
+        return false;
+    }
+
+    bool camaLinkEnabledUnlocked() const {
+        for (const auto& lk : links_) {
+            if (lk.desc.sink.entity == 5U) return (lk.desc.flags & MEDIA_LNK_FL_ENABLED) != 0U;
+        }
+        return false;
+    }
+
+    uint32_t flipCodeUnlocked() const {
+        static constexpr uint32_t kCodes[4] = {
+            MEDIA_BUS_FMT_SRGGB10_1X10,
+            MEDIA_BUS_FMT_SGRBG10_1X10,
+            MEDIA_BUS_FMT_SGBRG10_1X10,
+            MEDIA_BUS_FMT_SBGGR10_1X10,
+        };
+        const unsigned idx = (sensor_hflip_ ? 1U : 0U) | (sensor_vflip_ ? 2U : 0U);
+        return kCodes[idx];
+    }
+
+    int handleSensorIoctl(unsigned long request, void* arg) {
+        if (request == VIDIOC_SUBDEV_S_FMT) {
+            auto* fmt = static_cast<struct v4l2_subdev_format*>(arg);
+            sensor_s_fmt_calls_++;
+            last_sensor_w_ = fmt->format.width;
+            last_sensor_h_ = fmt->format.height;
+            last_sensor_code_ = flipCodeUnlocked();
+            fmt->format.code = last_sensor_code_;
+            return 0;
+        }
+        if (request == VIDIOC_SUBDEV_G_FMT) {
+            auto* fmt = static_cast<struct v4l2_subdev_format*>(arg);
+            sensor_g_fmt_calls_++;
+            fmt->format.width = last_sensor_w_;
+            fmt->format.height = last_sensor_h_;
+            fmt->format.code = last_sensor_code_;
+            return 0;
+        }
+        if (request == VIDIOC_SUBDEV_S_SELECTION) {
+            if (selection_returns_enotty_) {
+                last_errno_ = ENOTTY;
+                return -1;
+            }
+            auto* sel = static_cast<struct v4l2_subdev_selection*>(arg);
+            sensor_s_sel_calls_++;
+            last_crop_ = sel->r;
+            return 0;
+        }
+        if (request == VIDIOC_SUBDEV_S_FRAME_INTERVAL) {
+            sensor_s_fi_calls_++;
+            return 0;
+        }
+        if (request == VIDIOC_S_EXT_CTRLS) {
+            auto* ext = static_cast<struct v4l2_ext_controls*>(arg);
+            for (uint32_t i = 0; i < ext->count; ++i) {
+                switch (ext->controls[i].id) {
+                    case V4L2_CID_VBLANK:
+                        last_vblank_ = ext->controls[i].value;
+                        break;
+                    case V4L2_CID_EXPOSURE:
+                        last_exposure_ = ext->controls[i].value;
+                        break;
+                    case V4L2_CID_ANALOGUE_GAIN:
+                        last_gain_64_ = ext->controls[i].value;
+                        break;
+                    case V4L2_CID_HFLIP:
+                        sensor_hflip_ = (ext->controls[i].value != 0);
+                        last_sensor_code_ = flipCodeUnlocked();
+                        break;
+                    case V4L2_CID_VFLIP:
+                        sensor_vflip_ = (ext->controls[i].value != 0);
+                        last_sensor_code_ = flipCodeUnlocked();
+                        break;
+                    default:
+                        break;
+                }
+            }
+            return 0;
+        }
+        if (request == VIDIOC_G_EXT_CTRLS) {
+            auto* ext = static_cast<struct v4l2_ext_controls*>(arg);
+            for (uint32_t i = 0; i < ext->count; ++i) {
+                if (ext->controls[i].id == V4L2_CID_HBLANK) {
+                    ext->controls[i].value = 19328;
+                }
+            }
+            return 0;
+        }
+        if (request == VIDIOC_SUBSCRIBE_EVENT) {
+            auto* sub = static_cast<struct v4l2_event_subscription*>(arg);
+            if (sub->type == V4L2_EVENT_FRAME_SYNC) {
+                frame_sync_subscribed_ = true;
+                return 0;
+            }
+            last_errno_ = EINVAL;
+            return -1;
+        }
+        if (request == VIDIOC_UNSUBSCRIBE_EVENT) {
+            frame_sync_subscribed_ = false;
+            pending_frame_sync_ = false;
+            return 0;
+        }
+        if (request == VIDIOC_DQEVENT) {
+            if (!pending_frame_sync_) {
+                last_errno_ = ENOENT;
+                return -1;
+            }
+            auto* ev = static_cast<struct v4l2_event*>(arg);
+            std::memset(ev, 0, sizeof(*ev));
+            ev->type = V4L2_EVENT_FRAME_SYNC;
+            ev->u.frame_sync.frame_sequence = ++frame_sync_seq_;
+            ev->sequence = frame_sync_seq_;
+            ev->timestamp.tv_sec = 10;
+            ev->timestamp.tv_nsec = static_cast<long>(frame_sync_seq_ * 33333333ULL);
+            pending_frame_sync_ = false;
+            dqevent_calls_++;
+            return 0;
+        }
+        last_errno_ = ENOTTY;
+        return -1;
+    }
+
+    int handleSeninfIoctl(unsigned long request, void* arg) {
+        if (request == VIDIOC_SUBDEV_S_FMT) {
+            (void)arg;
+            seninf_s_fmt_calls_++;
+            return 0;
+        }
+        last_errno_ = ENOTTY;
+        return -1;
+    }
+
+    int handleVcmIoctl(unsigned long request, void* arg) {
+        if (request == VIDIOC_S_EXT_CTRLS) {
+            auto* ext = static_cast<struct v4l2_ext_controls*>(arg);
+            for (uint32_t i = 0; i < ext->count; ++i) {
+                if (ext->controls[i].id == V4L2_CID_FOCUS_ABSOLUTE) {
+                    last_focus_code_ = ext->controls[i].value;
+                }
+            }
+            return 0;
+        }
+        last_errno_ = ENOTTY;
+        return -1;
+    }
+
+    int handleFlashIoctl(unsigned long request, void* arg) {
+        if (request == VIDIOC_S_EXT_CTRLS) {
+            auto* ext = static_cast<struct v4l2_ext_controls*>(arg);
+            for (uint32_t i = 0; i < ext->count; ++i) {
+                switch (ext->controls[i].id) {
+                    case V4L2_CID_FLASH_LED_MODE:
+                        last_flash_mode_ = ext->controls[i].value;
+                        break;
+                    case V4L2_CID_FLASH_STROBE_SOURCE:
+                        last_flash_source_ = ext->controls[i].value;
+                        break;
+                    case V4L2_CID_FLASH_TIMEOUT:
+                        last_flash_timeout_us_ = ext->controls[i].value;
+                        break;
+                    case V4L2_CID_FLASH_STROBE:
+                        flash_strobe_triggers_++;
+                        break;
+                    default:
+                        break;
+                }
+            }
+            return 0;
+        }
+        last_errno_ = ENOTTY;
+        return -1;
+    }
+
+    int handleVideoIoctl(VideoNodeState* st, bool is_meta, bool is_cama, unsigned long request,
+                         void* arg) {
+        if (request == VIDIOC_S_FMT) {
+            auto* fmt = static_cast<struct v4l2_format*>(arg);
+            if (is_meta) {
+                if (fmt->type != V4L2_BUF_TYPE_META_CAPTURE) {
+                    last_errno_ = EINVAL;
+                    return -1;
+                }
+                fmt->fmt.meta.dataformat = V4L2_META_FMT_MTK_PDAF;
+                uint32_t sz = fmt->fmt.meta.buffersize ? fmt->fmt.meta.buffersize : 1280U * 288U;
+                st->sizeimage = sz;
+                fmt->fmt.meta.buffersize = sz;
+                return 0;
+            }
+            if (fmt->type != V4L2_BUF_TYPE_VIDEO_CAPTURE) {
+                last_errno_ = EINVAL;
+                return -1;
+            }
+            if (fail_s_fmt_video_) {
+                fail_s_fmt_video_ = false;
+                last_errno_ = EIO;
+                return -1;
+            }
+            uint32_t w = (fmt->fmt.pix.width + 3U) & ~3U;
+            uint32_t h = (fmt->fmt.pix.height + 1U) & ~1U;
+            uint32_t bpl = (((w / 4U) * 5U) + 15U) & ~15U;
+            st->width = w;
+            st->height = h;
+            st->bpl = bpl;
+            st->sizeimage = bpl * h;
+            st->pixelformat = V4L2_PIX_FMT_SRGGB10P;
+            fmt->fmt.pix.width = w;
+            fmt->fmt.pix.height = h;
+            fmt->fmt.pix.bytesperline = bpl;
+            fmt->fmt.pix.sizeimage = st->sizeimage;
+            fmt->fmt.pix.pixelformat = V4L2_PIX_FMT_SRGGB10P;
+            return 0;
+        }
+        if (request == VIDIOC_REQBUFS) {
+            auto* req = static_cast<struct v4l2_requestbuffers*>(arg);
+            st->queued.clear();
+            st->mmap_storage.clear();
+            st->dmabuf_fds.clear();
+            if (req->count == 0U) {
+                if (!is_meta) {
+                    reqbufs_zero_calls_++;
+                }
+                return 0;
+            }
+            if (req->count < 3U) {
+                req->count = 3U;
+            }
+            st->memory = req->memory;
+            if (req->memory == V4L2_MEMORY_MMAP) {
+                st->mmap_storage.resize(req->count);
+                for (auto& buf : st->mmap_storage) {
+                    buf.assign(st->sizeimage, 0U);
+                }
+            } else if (req->memory == V4L2_MEMORY_DMABUF) {
+                st->dmabuf_fds.assign(req->count, -1);
+            } else {
+                last_errno_ = EINVAL;
+                return -1;
+            }
+            return 0;
+        }
+        if (request == VIDIOC_QUERYBUF) {
+            auto* b = static_cast<struct v4l2_buffer*>(arg);
+            if (!is_meta && fail_querybuf_on_index_ >= 0 &&
+                static_cast<int>(b->index) == fail_querybuf_on_index_) {
+                fail_querybuf_on_index_ = -1;
+                last_errno_ = EINVAL;
+                return -1;
+            }
+            if (b->index >= st->mmap_storage.size()) {
+                last_errno_ = EINVAL;
+                return -1;
+            }
+            b->length = static_cast<uint32_t>(st->mmap_storage[b->index].size());
+            b->m.offset = b->index * 0x1000000U;
+            return 0;
+        }
+        if (request == VIDIOC_QBUF) {
+            auto* b = static_cast<struct v4l2_buffer*>(arg);
+            if (!is_meta && fail_qbuf_on_index_ >= 0 &&
+                static_cast<int>(b->index) == fail_qbuf_on_index_) {
+                fail_qbuf_on_index_ = -1;
+                last_errno_ = EINVAL;
+                return -1;
+            }
+            if (st->memory == V4L2_MEMORY_DMABUF) {
+                if (b->index >= st->dmabuf_fds.size() || b->m.fd < 0) {
+                    last_errno_ = EINVAL;
+                    return -1;
+                }
+                st->dmabuf_fds[b->index] = b->m.fd;
+                dmabuf_qbuf_verified_ = true;
+            } else if (b->index >= st->mmap_storage.size()) {
+                last_errno_ = EINVAL;
+                return -1;
+            }
+            st->queued.push_back(b->index);
+            qbuf_calls_++;
+            return 0;
+        }
+        if (request == VIDIOC_STREAMON) {
+            if (is_cama && raw_state_.streaming) {
+                last_errno_ = EBUSY;
+                return -1;
+            }
+            if (!is_cama && !is_meta && cama_state_.streaming) {
+                last_errno_ = EBUSY;
+                return -1;
+            }
+            if (st->queued.size() < 2U) {
+                last_errno_ = EINVAL;
+                return -1;
+            }
+            st->streaming = true;
+            return 0;
+        }
+        if (request == VIDIOC_STREAMOFF) {
+            st->streaming = false;
+            st->queued.clear();
+            return 0;
+        }
+        if (request == VIDIOC_DQBUF) {
+            if (!is_meta && inject_dqbuf_epipe_) {
+                inject_dqbuf_epipe_ = false;
+                last_errno_ = EPIPE;
+                return -1;
+            }
+            if (!st->streaming || st->queued.empty()) {
+                last_errno_ = EAGAIN;
+                return -1;
+            }
+            auto* b = static_cast<struct v4l2_buffer*>(arg);
+            uint32_t idx = st->queued.front();
+            st->queued.pop_front();
+            const uint32_t hw_seq = st->sequence;
+            st->sequence++;
+            b->index = idx;
+            b->sequence = hw_seq;
+            b->bytesused = st->sizeimage;
+            b->flags = buf_timestamp_flags_;
+            b->timestamp.tv_sec = 10;
+            b->timestamp.tv_usec = static_cast<suseconds_t>(st->sequence * 33333U);
+            if (!is_meta && inject_buf_flag_error_) {
+                inject_buf_flag_error_ = false;
+                b->flags |= V4L2_BUF_FLAG_ERROR;
+                dqbuf_calls_++;
+                return 0;
+            }
+
+            if (is_meta) {
+                auto& buf = st->mmap_storage[idx];
+                for (size_t i = 0; i < buf.size(); ++i) {
+                    buf[i] = static_cast<uint8_t>((i * 7U + st->sequence) & 0xFFU);
+                }
+                pdaf_dqbuf_calls_++;
+            } else if (st->memory == V4L2_MEMORY_MMAP) {
+                auto& buf = st->mmap_storage[idx];
+                writeRaw10Pattern(buf.data(), buf.size(), st->width, st->height, st->bpl,
+                                  st->sequence);
+            } else if (st->memory == V4L2_MEMORY_DMABUF) {
+                int dmabuf_fd = st->dmabuf_fds[idx];
+                auto bit = dmabuf_backing_.find(dmabuf_fd);
+                if (bit != dmabuf_backing_.end()) {
+                    writeRaw10Pattern(bit->second.first, bit->second.second, st->width, st->height,
+                                      st->bpl, st->sequence);
+                }
+            }
+            dqbuf_calls_++;
+            return 0;
+        }
+        last_errno_ = ENOTTY;
+        return -1;
+    }
+
+    mutable std::mutex mu_;
+    int next_fd_ = 100;
+    int last_errno_ = 0;
+    std::vector<struct media_entity_desc> entities_;
+    std::vector<LinkRecord> links_;
+    std::unordered_map<uint64_t, std::string> dev_map_;
+    std::unordered_map<int, NodeKind> open_fds_;
+    std::unordered_map<void*, size_t> active_mmaps_;
+    std::unordered_map<int, std::pair<uint8_t*, size_t>> dmabuf_backing_;
+    VideoNodeState raw_state_;
+    VideoNodeState cama_state_;
+    VideoNodeState pdaf_state_;
+    uint32_t total_mmap_calls_ = 0;
+    uint32_t frame_sync_seq_ = 0;
+    bool pending_frame_sync_ = false;
+    std::mutex poll_gate_mu_;
+    std::condition_variable poll_gate_cv_;
+    bool block_video_poll_ = false;
+    bool poll_waiting_ = false;
+};
+
+void testV4l2MediaController12MpAnd50MpMmap() {
+    auto profile = createImx766MindOneProfile();
+    auto mock = std::make_shared<MockMindOneKernelDriver>();
+
+    V4l2DevicePaths paths;
+    paths.buffer_count = 4;
+    paths.memory_mode = V4l2MemoryMode::Mmap;
+    paths.subscribe_frame_sync = true;
+
+    {
+        V4l2CaptureBackend backend(paths, mock);
+        CHECK(backend.open(profile).ok());
+
+        V4l2MediaTopology topo = backend.mediaTopology();
+        CHECK(topo.media_model == "mtk-isp6s-mindone");
+        CHECK(topo.sensor_entity_id == 1U);
+        CHECK(topo.seninf_entity_id == 2U);
+        CHECK(topo.raw_entity_id == 3U);
+        CHECK(topo.pdaf_entity_id == 4U);
+        CHECK(topo.cama_entity_id == 5U);
+        CHECK(topo.vcm_entity_id == 6U);
+        CHECK(topo.flash_entity_id == 7U);
+
+        SensorMode mode12 = profile.modes[0];
+        mode12.width = 64;
+        mode12.height = 48;
+        mode12.pdaf_width_bytes = 64;
+        mode12.pdaf_height_lines = 16;
+        CHECK(backend.configureMode(mode12).ok());
+        CHECK(!mock->link_order_conflict_seen_);
+        CHECK(mock->linkEnabled(2, 1, 3));
+        CHECK(mock->linkEnabled(2, 2, 4));
+        CHECK(!mock->linkEnabled(2, 3, 5));
+        CHECK(mock->sensor_s_fmt_calls_ == 1U);
+        CHECK(mock->sensor_s_sel_calls_ == 1U);
+        CHECK(mock->sensor_s_fi_calls_ == 1U);
+        CHECK(mock->seninf_s_fmt_calls_ >= 2U);
+        CHECK(mock->last_sensor_w_ == 64U && mock->last_sensor_h_ == 48U);
+        CHECK(mock->last_sensor_code_ == MEDIA_BUS_FMT_SRGGB10_1X10);
+        CHECK(mock->frame_sync_subscribed_);
+        CHECK(backend.negotiatedFormat().fourcc == V4L2_PIX_FMT_SRGGB10P);
+        CHECK(backend.negotiatedFormat().pdaf_enabled);
+        CHECK(!backend.negotiatedFormat().uses_cam_a_bypass);
+
+        CHECK(backend.startStreaming().ok());
+        CapturedFrame f1;
+        CHECK(backend.dequeueFrame(&f1).ok());
+        CHECK(f1.raw.valid() && f1.raw.width == 64U && f1.raw.height == 48U);
+        CHECK(f1.raw.pixels[0] == 139U);
+        CHECK(f1.pdaf.valid());
+        CHECK(mock->dqevent_calls_ >= 1U);
+        CHECK(backend.lastFrameSyncSequence() >= 1U);
+        CHECK(f1.sof_boottime_ns == 10000000000ULL + 33333333ULL);
+
+        CHECK(backend.applyExposure(15000000ULL, 4.5f, 33333333ULL).ok());
+        CHECK(mock->last_exposure_ > 30);
+        CHECK(mock->last_gain_64_ == 288);
+        CHECK(mock->last_vblank_ >= 0);
+
+        CHECK(backend.moveTo(412U).ok());
+        CHECK(mock->last_focus_code_ == 412);
+        CHECK(backend.currentCode() == 412U);
+
+        CHECK(backend.setTorch(true).ok());
+        CHECK(mock->last_flash_mode_ == V4L2_FLASH_LED_MODE_TORCH);
+        CHECK(backend.setTorch(false).ok());
+        CHECK(mock->last_flash_mode_ == V4L2_FLASH_LED_MODE_NONE);
+        CHECK(backend.armStrobe(250U).ok());
+        CHECK(mock->last_flash_mode_ == V4L2_FLASH_LED_MODE_FLASH);
+        CHECK(mock->last_flash_source_ == V4L2_FLASH_STROBE_SOURCE_EXTERNAL);
+        CHECK(mock->last_flash_timeout_us_ == 250000);
+        CHECK(mock->flash_strobe_triggers_ == 1U);
+
+        SensorMode mode50 = profile.modes[4];
+        mode50.width = 128;
+        mode50.height = 96;
+        mode50.is_quad_bayer = true;
+        mode50.has_pdaf = false;
+        CHECK(backend.configureMode(mode50).ok());
+        CHECK(!mock->link_order_conflict_seen_);
+        CHECK(!mock->linkEnabled(2, 1, 3));
+        CHECK(!mock->linkEnabled(2, 2, 4));
+        CHECK(mock->linkEnabled(2, 3, 5));
+        CHECK(backend.negotiatedFormat().uses_cam_a_bypass);
+        CHECK(!backend.negotiatedFormat().pdaf_enabled);
+
+        CHECK(backend.startStreaming().ok());
+        CapturedFrame f50;
+        CHECK(backend.dequeueFrame(&f50).ok());
+        CHECK(f50.raw.valid() && f50.raw.width == 128U && f50.raw.height == 96U &&
+              f50.raw.is_quad_bayer);
+        CHECK(backend.stopStreaming().ok());
+        backend.close();
+    }
+
+    CHECK(mock->openFdCount() == 0U);
+    CHECK(mock->activeMmapCount() == 0U);
+}
+
+void testV4l2DmaBufZeroCopyAndFlushRestart() {
+    auto profile = createImx766MindOneProfile();
+    auto mock = std::make_shared<MockMindOneKernelDriver>();
+
+    SensorMode mode = profile.modes[0];
+    mode.width = 64;
+    mode.height = 48;
+    mode.has_pdaf = false;
+    V4l2NegotiatedFormat expected = V4l2CaptureBackend::computeFormatForMode(mode);
+
+    std::vector<std::vector<uint8_t>> dmabuf_mem(4, std::vector<uint8_t>(expected.image_size, 0U));
+    std::vector<V4l2DmaBufSlot> slots;
+    for (uint32_t i = 0; i < 4U; ++i) {
+        int fake_fd = 500 + static_cast<int>(i);
+        mock->registerExternalDmaBuf(fake_fd, dmabuf_mem[i].data(), dmabuf_mem[i].size());
+        slots.push_back({fake_fd, dmabuf_mem[i].data(), dmabuf_mem[i].size()});
+    }
+
+    V4l2DevicePaths paths;
+    paths.memory_mode = V4l2MemoryMode::DmaBuf;
+    paths.dmabuf_slots = slots;
+
+    {
+        V4l2CaptureBackend backend(paths, mock);
+        CHECK(backend.open(profile).ok());
+        CHECK(backend.configureMode(mode).ok());
+        CHECK(backend.negotiatedFormat().memory_mode == V4l2MemoryMode::DmaBuf);
+        CHECK(mock->dmabuf_qbuf_verified_);
+        CHECK(mock->totalMmapCalls() == 0U);
+
+        CHECK(backend.startStreaming().ok());
+        CapturedFrame f1;
+        CHECK(backend.dequeueFrame(&f1).ok());
+        CHECK(f1.raw.valid() && f1.raw.pixels[0] == 139U);
+
+        CHECK(backend.stopStreaming().ok());
+        CHECK(!backend.isStreaming());
+        CHECK(backend.startStreaming().ok());
+        CapturedFrame f2;
+        CHECK(backend.dequeueFrame(&f2).ok());
+        CHECK(f2.raw.valid() && f2.raw.pixels[0] == 150U);
+
+        backend.close();
+    }
+
+    CHECK(mock->openFdCount() == 0U);
+    CHECK(mock->activeMmapCount() == 0U);
+}
+
+void testV4l2PollErrorsAndRecovery() {
+    auto profile = createImx766MindOneProfile();
+    auto mock = std::make_shared<MockMindOneKernelDriver>();
+    mock->selection_returns_enotty_ = true;
+
+    SensorMode mode = profile.modes[0];
+    mode.width = 64;
+    mode.height = 48;
+    mode.has_pdaf = false;
+
+    {
+        V4l2CaptureBackend backend(V4l2DevicePaths{}, mock);
+        CHECK(backend.open(profile).ok());
+        CHECK(backend.configureMode(mode).ok());
+        CHECK(backend.startStreaming().ok());
+
+        mock->inject_poll_timeout_ = true;
+        CapturedFrame f;
+        Status st_to = backend.dequeueFrame(&f);
+        CHECK(!st_to.ok() && st_to.code == ErrorCode::IoError);
+
+        uint32_t qbuf_before = mock->qbuf_calls_;
+        mock->inject_buf_flag_error_ = true;
+        Status st_bflag = backend.dequeueFrame(&f);
+        CHECK(!st_bflag.ok() && st_bflag.code == ErrorCode::IoError);
+        CHECK(mock->qbuf_calls_ == qbuf_before + 1U);
+
+        mock->inject_dqbuf_epipe_ = true;
+        Status st_epipe = backend.dequeueFrame(&f);
+        CHECK(!st_epipe.ok() && st_epipe.code == ErrorCode::HardwareError);
+
+        mock->inject_poll_err_ = true;
+        Status st_perr = backend.dequeueFrame(&f);
+        CHECK(!st_perr.ok() && st_perr.code == ErrorCode::HardwareError);
+
+        CHECK(backend.dequeueFrame(&f).ok());
+        CHECK(f.raw.valid());
+
+        backend.close();
+    }
+
+    CHECK(mock->openFdCount() == 0U);
+    CHECK(mock->activeMmapCount() == 0U);
+}
+
+void testOisControllerModesStatusAndTelemetry() {
+    TempDir tmp("ois");
+    writeFile(tmp.dir / "mode", "off\n");
+    writeFile(tmp.dir / "status",
+              "powered=1 ready=1 sensor_idx=0 chip_id=0x5a30 target=off active=off reg0a=0x0000 reg26=0x0000 boot_ms=120 err=0\n");
+    writeFile(tmp.dir / "telemetry",
+              "id=0x5a30 x=12 y=-9 gx=3 gy=-2 fx=0x00010001 fy=0x00020002 tick=42\n");
+
+    OisController ctrl(tmp.dir.string());
+    CHECK(ctrl.isAvailable());
+
+    OisStatusSnapshot snap;
+    CHECK(ctrl.readStatus(&snap).ok() && snap.powered && snap.ready && snap.chip_id == 0x5a30U);
+
+    OisRawTelemetry tel;
+    CHECK(ctrl.readTelemetry(&tel, 1000000ULL).ok() && tel.online && tel.px == 12 && tel.py == -9 &&
+          tel.tick == 42U);
+
+    std::string mode_rd;
+    CHECK(ctrl.setAndroidOisMode(1U, false).ok());
+    CHECK(ctrl.readModeString(&mode_rd).ok() && mode_rd == "ois");
+    CHECK(OisController::toAndroidOisMode(ctrl.currentMode()) == 1U);
+
+    CHECK(ctrl.setAndroidOisMode(0U, false).ok());
+    CHECK(ctrl.readModeString(&mode_rd).ok() && mode_rd == "center");
+    CHECK(OisController::toAndroidOisMode(ctrl.currentMode()) == 0U);
+
+    CHECK(ctrl.setModeString("lock").ok());
+    CHECK(ctrl.readModeString(&mode_rd).ok() && mode_rd == "lock");
+}
+
+void testEndToEndProviderFlipOisMultistreamHdrPlusEis() {
+    TempDir tmp("provider_e2e");
+    auto hall_path = tmp.dir / "hall_position";
+    writeFile(hall_path, "1\n");
+
+    auto ois_dir = tmp.dir / "ois";
+    std::error_code ec;
+    std::filesystem::create_directories(ois_dir, ec);
+    writeFile(ois_dir / "mode", "off\n");
+    writeFile(ois_dir / "status",
+              "powered=1 ready=1 sensor_idx=0 chip_id=0x5a30 target=ois active=ois reg0a=0x0001 reg26=0x0000 boot_ms=550 err=0\n");
+    writeFile(ois_dir / "telemetry",
+              "id=0x5a30 r00=0x0001 r0a=0x0001 r19=0x0000 r26=0x0000 x=140 y=-95 gx=12 gy=-8 fx=0x00010001 fy=0x00020002 tick=1001\n");
+
+    SensorProfile profile = createImx766MindOneProfile();
+    for (auto& m : profile.modes) {
+        m.width = 96;
+        m.height = 64;
+        m.is_quad_bayer = false;
+        m.has_pdaf = true;
+        m.pdaf_width_bytes = 64;
+        m.pdaf_height_lines = 16;
+    }
+    SensorRegistry reg;
+    reg.registerProfile(profile);
+
+    auto mock_kernel = std::make_shared<MockMindOneKernelDriver>();
+    auto backend = std::make_shared<V4l2CaptureBackend>(V4l2DevicePaths{}, mock_kernel);
+    auto vk_isp = std::make_shared<VulkanIspPipeline>();
+    CHECK(vk_isp->initialize().ok());
+    auto ois = std::make_shared<OisController>(ois_dir.string());
+
+    auto core = std::make_shared<CameraProviderCore>(reg, backend);
+    core->setIspPipeline(vk_isp);
+    core->setOisDriver(ois);
+
+    int pipe_fds[2] = {-1, -1};
+    CHECK(::pipe(pipe_fds) == 0);
+
+    OpenCameraProviderService service(core);
+    std::mutex cb_mu;
+    std::condition_variable cb_cv;
+    std::vector<std::pair<std::string, bool>> status_events;
+    service.setStatusCallback([&](const std::string& aidl_name, bool present) {
+        std::lock_guard<std::mutex> lock(cb_mu);
+        status_events.push_back({aidl_name, present});
+        cb_cv.notify_all();
+    });
+
+    CHECK(core->attachHallFlipMonitorWithFd(pipe_fds[0], hall_path.string()));
+    CHECK(core->activeHallCameraId() == "0");
+    {
+        std::unique_lock<std::mutex> lock(cb_mu);
+        bool init_seen = cb_cv.wait_for(lock, std::chrono::seconds(2), [&]() {
+            return status_events.size() >= 1U;
+        });
+        CHECK(init_seen);
+        CHECK(status_events[0].first == "device@1.1/internal/1" && !status_events[0].second);
+    }
+    CHECK(service.isCameraPresent("device@1.1/internal/0"));
+    CHECK(!service.isCameraPresent("device@1.1/internal/1"));
+
+    auto aidl_ids = service.getCameraIdList();
+    CHECK(aidl_ids.size() == 2U);
+    CHECK(aidl_ids[0] == "device@1.1/internal/0");
+    CHECK(aidl_ids[1] == "device@1.1/internal/1");
+
+    ProviderDeviceCost cost0;
+    CHECK(service.getResourceCost("device@1.1/internal/0", &cost0).ok());
+    CHECK(cost0.resource_cost == 100 && cost0.conflicting_devices.size() == 1U &&
+          cost0.conflicting_devices[0] == "device@1.1/internal/1");
+
+    std::shared_ptr<CameraSessionCore> front_denied;
+    Status st_front_absent = service.openSession("device@1.1/internal/1", &front_denied);
+    CHECK(!st_front_absent.ok() && st_front_absent.code == ErrorCode::Disconnected);
+
+    std::shared_ptr<CameraSessionCore> rear_sess;
+    CHECK(service.openSession("device@1.1/internal/0", &rear_sess).ok());
+    CHECK(rear_sess != nullptr);
+
+    std::shared_ptr<CameraSessionCore> dup_sess;
+    Status st_busy = service.openSession("device@1.1/internal/0", &dup_sess);
+    CHECK(!st_busy.ok() && st_busy.code == ErrorCode::Busy);
+
+    std::vector<StreamConfig> multi_streams = {
+        {1, 96, 64, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},
+        {2, 96, 64, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, false},
+        {3, 96, 64, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
+        {4, 96, 64, StreamFormat::JpegR, StreamUseCase::StillCapture, false, false},
+        {5, 96, 64, StreamFormat::Raw16, StreamUseCase::StillCapture, false, false},
+    };
+    CHECK(service.isStreamCombinationSupported("device@1.1/internal/0", multi_streams));
+    CHECK(rear_sess->configureStreams(multi_streams).ok());
+
+    auto def_vid = service.buildDefaultRequest(RequestTemplateKind::VideoRecord);
+    CHECK(def_vid.enable_video_eis && def_vid.android_ois_mode == 1);
+    auto def_still = service.buildDefaultRequest(RequestTemplateKind::StillCapture);
+    CHECK(def_still.is_still_capture && def_still.enable_hdr_plus && def_still.hdr_burst_frames == 4U);
+    auto def_manual = service.buildDefaultRequest(RequestTemplateKind::Manual);
+    CHECK(def_manual.ae_off && def_manual.android_ois_mode == 0);
+
+    uint64_t prev_ts = 0;
+    for (uint32_t f = 1; f <= 4; ++f) {
+        rear_sess->pushGyroSample({10000000000ULL + f * 33333333ULL, {0.03f, -0.02f, 0.01f}});
+        CaptureRequest req = def_vid;
+        req.frame_number = f;
+        req.output_stream_ids = {1, 2};
+        CaptureResult res;
+        CHECK(rear_sess->processCaptureRequest(req, &res).ok());
+        CHECK(res.used_video_eis);
+        CHECK(res.reported_ois_mode == 1U);
+        CHECK(res.sensor_timestamp_ns > prev_ts);
+        CHECK(res.outputs.size() == 2U);
+        CHECK(res.outputs[0].nv12.valid() && res.outputs[0].preview_or_still.valid());
+        CHECK(res.outputs[1].nv12.valid() && res.outputs[1].preview_or_still.valid());
+        prev_ts = res.sensor_timestamp_ns;
+    }
+    std::string ois_mode;
+    CHECK(ois->readModeString(&ois_mode).ok() && ois_mode == "ois");
+    CHECK(mock_kernel->last_exposure_ > 0);
+    CHECK(mock_kernel->last_focus_code_ >= 0);
+
+    CaptureRequest ois_off_req;
+    ois_off_req.frame_number = 5;
+    ois_off_req.android_ois_mode = 0;
+    ois_off_req.output_stream_ids = {1};
+    CaptureResult ois_off_res;
+    CHECK(rear_sess->processCaptureRequest(ois_off_req, &ois_off_res).ok());
+    CHECK(ois_off_res.reported_ois_mode == 0U);
+    CHECK(ois->readModeString(&ois_mode).ok() && ois_mode == "center");
+
+    CaptureRequest hdr_req = def_still;
+    hdr_req.frame_number = 6;
+    hdr_req.enable_video_eis = true;
+    hdr_req.output_stream_ids = {1, 2, 3, 4, 5};
+    CaptureResult hdr_res;
+    CHECK(rear_sess->processCaptureRequest(hdr_req, &hdr_res).ok());
+    CHECK(hdr_res.used_hdr_plus_burst);
+    CHECK(hdr_res.hdr_frames_merged == 4U);
+    CHECK(hdr_res.used_video_eis);
+    CHECK(hdr_res.outputs.size() == 5U);
+    CHECK(hdr_res.outputs[0].nv12.valid());
+    CHECK(hdr_res.outputs[1].nv12.valid());
+    ParsedJpegInfo jpeg_info;
+    CHECK(inspectJpegContainer(hdr_res.outputs[2].jpeg_bytes, &jpeg_info).ok() && jpeg_info.valid &&
+          jpeg_info.has_exif_app1);
+    ParsedJpegInfo uhdr_info;
+    CHECK(inspectJpegContainer(hdr_res.outputs[3].jpeg_bytes, &uhdr_info).ok() && uhdr_info.valid &&
+          uhdr_info.has_mpf_app2 && uhdr_info.gainmap_valid);
+    CHECK(hdr_res.outputs[4].raw_copy.valid());
+    for (const auto& out_f : hdr_res.outputs) {
+        CHECK(out_f.timestamp_ns == hdr_res.sensor_timestamp_ns);
+    }
+
+    CHECK(rear_sess->flush().ok());
+    CHECK(rear_sess->state() == SessionState::Configured);
+    CaptureRequest post_flush_req;
+    post_flush_req.frame_number = 7;
+    post_flush_req.output_stream_ids = {1};
+    CaptureResult post_flush_res;
+    CHECK(rear_sess->processCaptureRequest(post_flush_req, &post_flush_res).ok());
+    CHECK(post_flush_res.outputs.size() == 1U && post_flush_res.outputs[0].nv12.valid());
+
+    size_t events_before_flip = 0;
+    {
+        std::lock_guard<std::mutex> lock(cb_mu);
+        events_before_flip = status_events.size();
+    }
+    writeFile(hall_path, "0\n");
+    EvdevEvent64 ev{};
+    ev.type = HallFlipMonitor::kEvKey;
+    ev.code = HallFlipMonitor::kKeyF3;
+    ev.value = 1;
+    CHECK(::write(pipe_fds[1], &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev)));
+
+    {
+        std::unique_lock<std::mutex> lock(cb_mu);
+        bool flipped = cb_cv.wait_for(lock, std::chrono::seconds(2), [&]() {
+            return status_events.size() >= events_before_flip + 2U;
+        });
+        CHECK(flipped);
+        CHECK(status_events[events_before_flip].first == "device@1.1/internal/0" &&
+              !status_events[events_before_flip].second);
+        CHECK(status_events[events_before_flip + 1U].first == "device@1.1/internal/1" &&
+              status_events[events_before_flip + 1U].second);
+    }
+
+    CHECK(rear_sess->state() == SessionState::Closed);
+    CHECK(!service.isCameraPresent("device@1.1/internal/0"));
+    CHECK(service.isCameraPresent("device@1.1/internal/1"));
+
+    std::shared_ptr<CameraSessionCore> front_sess;
+    CHECK(service.openSession("device@1.1/internal/1", &front_sess).ok());
+    CHECK(front_sess->characteristics().facing_front);
+    CHECK(front_sess->characteristics().sensor_orientation == 270);
+    CHECK(front_sess->configureStreams({multi_streams[0]}).ok());
+    CaptureRequest front_req;
+    front_req.frame_number = 1;
+    front_req.output_stream_ids = {1};
+    CaptureResult front_res;
+    CHECK(front_sess->processCaptureRequest(front_req, &front_res).ok());
+    CHECK(front_res.outputs.size() == 1U && front_res.outputs[0].nv12.valid());
+
+    service.closeSession("device@1.1/internal/1");
+    CHECK(front_sess->state() == SessionState::Closed);
+    CHECK(ois->readModeString(&ois_mode).ok() && ois_mode == "off");
+
+    core->detachHallFlipMonitor();
+    ::close(pipe_fds[1]);
+    front_sess.reset();
+    rear_sess.reset();
+
+    CHECK(mock_kernel->openFdCount() == 0U);
+    CHECK(mock_kernel->activeMmapCount() == 0U);
+}
+
+void testV4l2AuditRegressions() {
+    auto profile = createImx766MindOneProfile();
+    SensorMode mode = profile.modes[0];
+    mode.width = 64;
+    mode.height = 48;
+    mode.pdaf_width_bytes = 64;
+    mode.pdaf_height_lines = 16;
+
+    {
+        auto mock = std::make_shared<MockMindOneKernelDriver>();
+        mock->boottime_delta_ns_ = 123456000000LL;
+        mock->buf_timestamp_flags_ = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+        V4l2DevicePaths paths;
+        paths.subscribe_frame_sync = false;
+
+        V4l2CaptureBackend backend(paths, mock);
+        CHECK(backend.open(profile).ok());
+        CHECK(backend.configureMode(mode).ok());
+        CHECK(backend.startStreaming().ok());
+
+        CapturedFrame f1;
+        CapturedFrame f2;
+        CapturedFrame f3;
+        CHECK(backend.dequeueFrame(&f1).ok());
+        CHECK(backend.dequeueFrame(&f2).ok());
+        CHECK(backend.dequeueFrame(&f3).ok());
+        CHECK(f1.sequence == 1ULL && f2.sequence == 2ULL && f3.sequence == 3ULL);
+        CHECK(f1.sof_boottime_ns == 10000000000ULL + 33333000ULL + 123456000000ULL);
+
+        mock->buf_timestamp_flags_ = V4L2_BUF_FLAG_TIMESTAMP_UNKNOWN;
+        CapturedFrame f4;
+        CHECK(backend.dequeueFrame(&f4).ok());
+        CHECK(f4.sequence == 4ULL);
+        CHECK(f4.sof_boottime_ns == 10000000000ULL + 4ULL * 33333000ULL);
+        CHECK(V4l2CaptureBackend::monotonicToBoottimeNs(
+                  5000ULL, V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC, 9000LL) == 14000ULL);
+        CHECK(V4l2CaptureBackend::monotonicToBoottimeNs(
+                  5000ULL, V4L2_BUF_FLAG_TIMESTAMP_UNKNOWN, 9000LL) == 5000ULL);
+
+        CHECK(backend.applyExposure(20000000ULL, 4.0f, 33333333ULL).ok());
+        CHECK(backend.moveTo(512U).ok());
+        CapturedFrame f5;
+        CHECK(backend.dequeueFrame(&f5).ok());
+        CHECK(f5.exposure_ns == 20000000ULL && std::abs(f5.analog_gain - 4.0f) < 1e-4f &&
+              f5.vcm_code == 512U);
+
+        CHECK(backend.applyExposure(10000000ULL, 1.0f, 33333333ULL).ok());
+        CHECK(backend.moveTo(240U).ok());
+        CapturedFrame f6;
+        CHECK(backend.dequeueFrame(&f6).ok());
+        CHECK(f6.exposure_ns == 10000000ULL && std::abs(f6.analog_gain - 1.0f) < 1e-4f &&
+              f6.vcm_code == 240U);
+
+        CHECK(backend.stopStreaming().ok());
+        backend.close();
+        CHECK(mock->openFdCount() == 0U && mock->activeMmapCount() == 0U);
+    }
+
+    {
+        auto mock = std::make_shared<MockMindOneKernelDriver>();
+        V4l2DevicePaths paths;
+        paths.subscribe_frame_sync = false;
+        V4l2CaptureBackend backend(paths, mock);
+        CHECK(backend.open(profile).ok());
+
+        struct FlipCase {
+            bool hflip;
+            bool vflip;
+            uint32_t expected_mbus;
+            CfaPattern expected_cfa;
+        };
+        const FlipCase cases[4] = {
+            {false, false, MEDIA_BUS_FMT_SRGGB10_1X10, CfaPattern::Rggb},
+            {true, false, MEDIA_BUS_FMT_SGRBG10_1X10, CfaPattern::Grbg},
+            {false, true, MEDIA_BUS_FMT_SGBRG10_1X10, CfaPattern::Gbrg},
+            {true, true, MEDIA_BUS_FMT_SBGGR10_1X10, CfaPattern::Bggr},
+        };
+        for (const auto& fc : cases) {
+            uint32_t gfmt_before = mock->sensor_g_fmt_calls_;
+            CHECK(backend.setFlipOrientation(fc.hflip, fc.vflip).ok());
+            CHECK(mock->sensor_g_fmt_calls_ > gfmt_before);
+            CHECK(backend.negotiatedFormat().mbus_code == fc.expected_mbus);
+            CHECK(backend.configureMode(mode).ok());
+            CHECK(backend.negotiatedFormat().mbus_code == fc.expected_mbus);
+            CHECK(backend.startStreaming().ok());
+            CapturedFrame f;
+            CHECK(backend.dequeueFrame(&f).ok());
+            CHECK(f.raw.cfa == fc.expected_cfa);
+            CHECK(backend.stopStreaming().ok());
+        }
+
+        CHECK(backend.setFlipOrientation(true, true).ok());
+        CHECK(backend.negotiatedFormat().mbus_code == MEDIA_BUS_FMT_SBGGR10_1X10);
+        backend.close();
+
+        auto shared_backend = std::make_shared<V4l2CaptureBackend>(paths, mock);
+        LogicalCameraInfo rear{"0", profile.sensor_id, false, 90, true};
+        CameraSessionCore sess(profile, rear, shared_backend);
+        CHECK(sess.open().ok());
+        CHECK(!mock->sensor_hflip_ && !mock->sensor_vflip_);
+        CHECK(shared_backend->negotiatedFormat().mbus_code == MEDIA_BUS_FMT_SRGGB10_1X10);
+        sess.close();
+        CHECK(mock->openFdCount() == 0U && mock->activeMmapCount() == 0U);
+    }
+
+    {
+        auto mock = std::make_shared<MockMindOneKernelDriver>();
+        mock->fail_querybuf_on_index_ = 1;
+        V4l2CaptureBackend backend(V4l2DevicePaths{}, mock);
+        CHECK(backend.open(profile).ok());
+        uint32_t req0_before = mock->reqbufs_zero_calls_;
+        CHECK(!backend.configureMode(mode).ok());
+        CHECK(mock->reqbufs_zero_calls_ > req0_before);
+        CHECK(mock->activeMmapCount() == 0U);
+
+        CHECK(backend.configureMode(mode).ok());
+        mock->fail_s_fmt_video_ = true;
+        CHECK(!backend.configureMode(mode).ok());
+        Status st_start = backend.startStreaming();
+        CHECK(!st_start.ok() && st_start.code == ErrorCode::InvalidState);
+        backend.close();
+        CHECK(mock->openFdCount() == 0U && mock->activeMmapCount() == 0U);
+    }
+
+    {
+        auto mock = std::make_shared<MockMindOneKernelDriver>();
+        SensorMode dm_mode = mode;
+        dm_mode.has_pdaf = false;
+        V4l2NegotiatedFormat expected = V4l2CaptureBackend::computeFormatForMode(dm_mode);
+        std::vector<std::vector<uint8_t>> mem(4, std::vector<uint8_t>(expected.image_size, 0U));
+        std::vector<V4l2DmaBufSlot> slots;
+        for (uint32_t i = 0; i < 4U; ++i) {
+            int fake_fd = 600 + static_cast<int>(i);
+            mock->registerExternalDmaBuf(fake_fd, mem[i].data(), mem[i].size());
+            slots.push_back({fake_fd, mem[i].data(), mem[i].size()});
+        }
+        V4l2DevicePaths paths;
+        paths.memory_mode = V4l2MemoryMode::DmaBuf;
+        paths.dmabuf_slots = slots;
+
+        mock->fail_qbuf_on_index_ = 1;
+        V4l2CaptureBackend backend(paths, mock);
+        CHECK(backend.open(profile).ok());
+        uint32_t req0_before = mock->reqbufs_zero_calls_;
+        CHECK(!backend.configureMode(dm_mode).ok());
+        CHECK(mock->reqbufs_zero_calls_ > req0_before);
+
+        CHECK(backend.configureMode(dm_mode).ok());
+        CHECK(backend.startStreaming().ok());
+        mock->dmabuf_sync_log_.clear();
+        CapturedFrame f;
+        CHECK(backend.dequeueFrame(&f).ok());
+        CHECK(mock->dmabuf_sync_log_.size() == 2U);
+        CHECK(mock->dmabuf_sync_log_[0].first == 600);
+        CHECK(mock->dmabuf_sync_log_[0].second == (DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ));
+        CHECK(mock->dmabuf_sync_log_[1].first == 600);
+        CHECK(mock->dmabuf_sync_log_[1].second == (DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ));
+        backend.close();
+        CHECK(mock->openFdCount() == 0U);
+    }
+
+    {
+        auto mock = std::make_shared<MockMindOneKernelDriver>();
+        V4l2DevicePaths paths;
+        paths.subscribe_frame_sync = false;
+        V4l2CaptureBackend backend(paths, mock);
+        CHECK(backend.open(profile).ok());
+        CHECK(backend.configureMode(mode).ok());
+        CHECK(backend.startStreaming().ok());
+
+        mock->setVideoSequence(2U);
+        CapturedFrame f_sync;
+        CHECK(backend.dequeueFrame(&f_sync).ok());
+        CHECK(f_sync.sequence == 3ULL);
+        CHECK(f_sync.pdaf.valid());
+        CHECK(mock->pdaf_dqbuf_calls_ == 3U);
+
+        mock->inject_pdaf_poll_err_ = true;
+        uint32_t polls_before = mock->pdaf_poll_count_;
+        CapturedFrame f_err;
+        CHECK(backend.dequeueFrame(&f_err).ok());
+        CHECK(mock->pdaf_poll_count_ == polls_before + 1U);
+        CHECK(!f_err.pdaf.valid());
+
+        uint32_t polls_after_disable = mock->pdaf_poll_count_;
+        CapturedFrame f_after;
+        CHECK(backend.dequeueFrame(&f_after).ok());
+        CHECK(mock->pdaf_poll_count_ == polls_after_disable);
+        CHECK(f_after.raw.valid());
+
+        backend.close();
+        CHECK(mock->openFdCount() == 0U && mock->activeMmapCount() == 0U);
+    }
+}
+
+void testOfflineTorchAndAsyncProviderCallbacks() {
+    TempDir tmp("async_cb_torch");
+    auto hall_path = tmp.dir / "hall_position";
+    writeFile(hall_path, "1\n");
+
+    auto mock = std::make_shared<MockMindOneKernelDriver>();
+    auto backend = std::make_shared<V4l2CaptureBackend>(V4l2DevicePaths{}, mock);
+    auto core = std::make_shared<CameraProviderCore>(SensorRegistry::createDefault(), backend);
+
+    int pipe_fds[2] = {-1, -1};
+    CHECK(::pipe(pipe_fds) == 0);
+    CHECK(core->attachHallFlipMonitorWithFd(pipe_fds[0], hall_path.string()));
+
+    {
+        OpenCameraProviderService service(core);
+
+        CHECK(service.getTorchStrengthLevel("device@1.1/internal/0") == 0);
+        Status bad_zero = service.turnOnTorchWithStrengthLevel("device@1.1/internal/0", 0);
+        CHECK(!bad_zero.ok() && bad_zero.code == ErrorCode::InvalidArgument);
+        Status bad_neg = service.turnOnTorchWithStrengthLevel("device@1.1/internal/0", -1);
+        CHECK(!bad_neg.ok() && bad_neg.code == ErrorCode::InvalidArgument);
+        Status bad_hi = service.turnOnTorchWithStrengthLevel("device@1.1/internal/0", 2);
+        CHECK(!bad_hi.ok() && bad_hi.code == ErrorCode::InvalidArgument);
+
+        std::mutex cb_mu;
+        std::condition_variable cb_cv;
+        std::vector<std::pair<std::string, bool>> status_events;
+        std::vector<std::pair<std::string, TorchModeState>> torch_events;
+        std::thread::id caller_tid = std::this_thread::get_id();
+        std::thread::id status_cb_tid;
+        std::thread::id torch_cb_tid;
+
+        {
+            std::lock_guard<std::mutex> hold_lock(cb_mu);
+            service.setStatusCallback([&](const std::string& aidl_name, bool present) {
+                std::lock_guard<std::mutex> inner_lock(cb_mu);
+                status_cb_tid = std::this_thread::get_id();
+                status_events.push_back({aidl_name, present});
+                cb_cv.notify_all();
+            });
+            service.setTorchStatusCallback([&](const std::string& aidl_name, TorchModeState st) {
+                std::lock_guard<std::mutex> inner_lock(cb_mu);
+                torch_cb_tid = std::this_thread::get_id();
+                torch_events.push_back({aidl_name, st});
+                cb_cv.notify_all();
+            });
+        }
+
+        {
+            std::unique_lock<std::mutex> lock(cb_mu);
+            bool got_init = cb_cv.wait_for(lock, std::chrono::seconds(2),
+                                           [&]() { return !status_events.empty(); });
+            CHECK(got_init);
+            CHECK(status_cb_tid != caller_tid);
+            CHECK(status_events[0].first == "device@1.1/internal/1" && !status_events[0].second);
+        }
+
+        CHECK(service.setTorchMode("device@1.1/internal/0", true).ok());
+        CHECK(mock->last_flash_mode_ == V4L2_FLASH_LED_MODE_TORCH);
+        CHECK(mock->openFdCount() == 0U);
+        CHECK(service.getTorchStrengthLevel("device@1.1/internal/0") == 1);
+
+        CHECK(service.setTorchMode("device@1.1/internal/0", false).ok());
+        CHECK(mock->last_flash_mode_ == V4L2_FLASH_LED_MODE_NONE);
+        CHECK(mock->openFdCount() == 0U);
+        CHECK(service.getTorchStrengthLevel("device@1.1/internal/0") == 0);
+
+        CHECK(service.turnOnTorchWithStrengthLevel("device@1.1/internal/0", 1).ok());
+        CHECK(service.getTorchStrengthLevel("device@1.1/internal/0") == 1);
+
+        std::shared_ptr<CameraSessionCore> sess;
+        CHECK(service.openSession("device@1.1/internal/0", &sess).ok());
+        CHECK(service.getTorchStrengthLevel("device@1.1/internal/0") == 0);
+        Status busy_torch = service.setTorchMode("device@1.1/internal/0", true);
+        CHECK(!busy_torch.ok() && busy_torch.code == ErrorCode::Busy);
+
+        service.closeSession("device@1.1/internal/0");
+        sess.reset();
+
+        {
+            std::unique_lock<std::mutex> lock(cb_mu);
+            bool got_torch = cb_cv.wait_for(lock, std::chrono::seconds(2), [&]() {
+                return torch_events.size() >= 5U;
+            });
+            CHECK(got_torch);
+            CHECK(torch_cb_tid != caller_tid);
+            CHECK(torch_events[0].second == TorchModeState::AvailableOn);
+            CHECK(torch_events[1].second == TorchModeState::AvailableOff);
+            CHECK(torch_events[2].second == TorchModeState::AvailableOn);
+            CHECK(torch_events[3].second == TorchModeState::NotAvailable);
+            CHECK(torch_events[4].second == TorchModeState::AvailableOff);
+        }
+    }
+
+    writeFile(hall_path, "0\n");
+    EvdevEvent64 ev{};
+    ev.type = HallFlipMonitor::kEvKey;
+    ev.code = HallFlipMonitor::kKeyF3;
+    ev.value = 1;
+    CHECK(::write(pipe_fds[1], &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    core->detachHallFlipMonitor();
+    ::close(pipe_fds[1]);
+    CHECK(mock->openFdCount() == 0U);
+}
+
+void testAsyncSessionNonBlockingFlushErrorsAndFences() {
+    SensorProfile profile = createImx766MindOneProfile();
+    for (auto& m : profile.modes) {
+        m.width = 64;
+        m.height = 48;
+        m.is_quad_bayer = false;
+        m.has_pdaf = false;
+    }
+
+    auto mock = std::make_shared<MockMindOneKernelDriver>();
+    V4l2DevicePaths paths;
+    paths.subscribe_frame_sync = false;
+    auto backend = std::make_shared<V4l2CaptureBackend>(paths, mock);
+    LogicalCameraInfo rear{"0", profile.sensor_id, false, 90, true};
+    auto core_sess = std::make_shared<CameraSessionCore>(profile, rear, backend);
+    CHECK(core_sess->open().ok());
+    std::vector<StreamConfig> streams = {
+        {1, 64, 48, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},
+        {2, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, false},
+    };
+    CHECK(core_sess->configureStreams(streams).ok());
+
+    std::mutex ev_mu;
+    std::condition_variable ev_cv;
+    std::vector<AsyncNotifyEvent> notifies;
+    std::vector<AsyncCaptureResultEvent> results;
+    std::atomic<int> fail_fence_fd{-1};
+
+    AsyncCaptureSession async_sess(
+        core_sess,
+        [&](const AsyncNotifyEvent& ev) {
+            std::lock_guard<std::mutex> lock(ev_mu);
+            notifies.push_back(ev);
+            ev_cv.notify_all();
+        },
+        [&](AsyncCaptureResultEvent res) {
+            std::lock_guard<std::mutex> lock(ev_mu);
+            results.push_back(std::move(res));
+            ev_cv.notify_all();
+        },
+        [&](int fd, int) -> int { return fd == fail_fence_fd.load() ? -1 : 0; });
+
+    mock->pauseVideoPoll(true);
+    for (uint32_t fn = 10; fn <= 12; ++fn) {
+        AsyncCaptureJob job;
+        job.request.frame_number = fn;
+        job.request.output_stream_ids = {1};
+        job.buffers.push_back({1, static_cast<int64_t>(fn), static_cast<int>(1000 + fn)});
+        CHECK(async_sess.submitRequest(std::move(job)).ok());
+    }
+    CHECK(mock->waitUntilPollBlocked(2000));
+
+    std::thread unblocker([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        mock->pauseVideoPoll(false);
+    });
+    CHECK(async_sess.flush().ok());
+    unblocker.join();
+
+    {
+        std::unique_lock<std::mutex> lock(ev_mu);
+        bool got_all =
+            ev_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return results.size() >= 3U; });
+        CHECK(got_all);
+        bool saw_11_err = false;
+        bool saw_12_err = false;
+        for (const auto& r : results) {
+            CHECK(r.input_stream_id == -1 && r.input_buffer_id == 0);
+            if (r.frame_number == 11U) {
+                CHECK(r.buffers.size() == 1U && !r.buffers[0].ok &&
+                      r.buffers[0].release_fence_fd == 1011);
+                saw_11_err = true;
+            }
+            if (r.frame_number == 12U) {
+                CHECK(r.buffers.size() == 1U && !r.buffers[0].ok &&
+                      r.buffers[0].release_fence_fd == 1012);
+                saw_12_err = true;
+            }
+        }
+        CHECK(saw_11_err && saw_12_err);
+        notifies.clear();
+        results.clear();
+    }
+
+    mock->inject_dqbuf_epipe_ = true;
+    {
+        AsyncCaptureJob job;
+        job.request.frame_number = 20;
+        job.request.output_stream_ids = {1};
+        job.buffers.push_back({1, 200, 2020});
+        CHECK(async_sess.submitRequest(std::move(job)).ok());
+
+        std::unique_lock<std::mutex> lock(ev_mu);
+        bool got =
+            ev_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return results.size() >= 1U; });
+        CHECK(got);
+        CHECK(!notifies.empty() && notifies[0].kind == AsyncNotifyKind::ErrorRequest &&
+              notifies[0].frame_number == 20U);
+        CHECK(results[0].frame_number == 20U && results[0].input_stream_id == -1 &&
+              results[0].input_buffer_id == 0);
+        CHECK(results[0].buffers.size() == 1U && !results[0].buffers[0].ok &&
+              results[0].buffers[0].release_fence_fd == 2020);
+        notifies.clear();
+        results.clear();
+    }
+
+    fail_fence_fd.store(3031);
+    {
+        AsyncCaptureJob job;
+        job.request.frame_number = 22;
+        job.request.output_stream_ids = {1, 2};
+        job.buffers.push_back({1, 221, 3031});
+        job.buffers.push_back({2, 222, 3032});
+        CHECK(async_sess.submitRequest(std::move(job)).ok());
+
+        std::unique_lock<std::mutex> lock(ev_mu);
+        bool got =
+            ev_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return results.size() >= 1U; });
+        CHECK(got);
+        bool saw_shutter = false;
+        bool saw_buf_err = false;
+        for (const auto& n : notifies) {
+            if (n.kind == AsyncNotifyKind::Shutter && n.frame_number == 22U) {
+                saw_shutter = true;
+            }
+            if (n.kind == AsyncNotifyKind::ErrorBuffer && n.frame_number == 22U &&
+                n.error_stream_id == 1) {
+                saw_buf_err = true;
+            }
+        }
+        CHECK(saw_shutter && saw_buf_err);
+        CHECK(results[0].frame_number == 22U && results[0].input_stream_id == -1 &&
+              results[0].input_buffer_id == 0 && results[0].buffers.size() == 2U);
+        CHECK(!results[0].buffers[0].ok && results[0].buffers[0].release_fence_fd == 3031);
+        CHECK(results[0].buffers[1].ok && results[0].buffers[1].release_fence_fd == -1);
+    }
+
+    async_sess.close();
+    CHECK(async_sess.isClosed());
+    CHECK(mock->openFdCount() == 0U && mock->activeMmapCount() == 0U);
+}
+
+}
+
+int main() {
+    testV4l2MediaController12MpAnd50MpMmap();
+    testV4l2DmaBufZeroCopyAndFlushRestart();
+    testV4l2PollErrorsAndRecovery();
+    testOisControllerModesStatusAndTelemetry();
+    testEndToEndProviderFlipOisMultistreamHdrPlusEis();
+    testV4l2AuditRegressions();
+    testOfflineTorchAndAsyncProviderCallbacks();
+    testAsyncSessionNonBlockingFlushErrorsAndFences();
+    std::cout << "test_v4l2_and_provider: ALL PASSED (" << g_checks << " checks)\n";
+    return 0;
+}

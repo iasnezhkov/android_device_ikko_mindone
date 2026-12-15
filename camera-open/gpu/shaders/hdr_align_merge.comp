@@ -24,6 +24,19 @@ layout(std430, set = 0, binding = 4) buffer WeightAccumBuf {
     float weight_acc[];
 };
 
+layout(std430, set = 0, binding = 5) buffer RefPyramidBuf {
+    float ref_pyr[];
+};
+
+layout(std430, set = 0, binding = 6) buffer AltPyramidBuf {
+    float alt_pyr[];
+};
+
+layout(std140, set = 0, binding = 7) uniform DctBasis {
+    vec4 cos_basis[64];
+    vec4 hann_win[4];
+} b;
+
 layout(push_constant) uniform PushParams {
     uint width;
     uint height;
@@ -32,19 +45,75 @@ layout(push_constant) uniform PushParams {
     uint stride;
     uint mode;
     uint pass_parity;
-    float c_sigma2;
+    uint level;
+    float read_noise_c;
+    float shot_noise_c;
     float inv_nframes;
+    uint is_ref_frame;
+    uint num_alts;
+    uint alt_stride;
+    uint pyr_stride;
+    uint alt_base;
+    uint search_rad;
+    uint parity_x_base;
+    uint parity_x_step;
+    uint parity_y_base;
+    uint parity_y_step;
+    uint level_count;
 } pc;
 
-shared float s_ref[16][16];
-shared float s_alt[16][16];
-shared float s_tmp[16][16];
-shared float s_dct_ref[16][16];
-shared float s_dct_alt[16][16];
+const uint kBufFloats = 896u;
+const uint kTmpOff = 256u;
+const uint kPartOff = 576u;
+const uint kTotOff = 832u;
+const int kMaxSearchRad = 8;
 
-const float PI = 3.14159265358979323846;
+shared float s_buf[kBufFloats];
+shared float s_dc[2];
+shared int s_best[2];
 
-float sampleClamped(bool is_alt, float fx, float fy) {
+float cosBasis(uint k, uint n) {
+    uint i = k * 16u + n;
+    return b.cos_basis[i >> 2u][i & 3u];
+}
+
+float hannWin(uint i) {
+    return b.hann_win[i >> 2u][i & 3u];
+}
+
+uint levelOffset(uint lv, out uint lw, out uint lh) {
+    uint w = pc.width;
+    uint h = pc.height;
+    uint off = 0u;
+    for (uint l = 1u; l <= lv; ++l) {
+        uint nw = (w + 1u) / 2u;
+        uint nh = (h + 1u) / 2u;
+        if (l > 1u) {
+            off += w * h;
+        }
+        w = nw;
+        h = nh;
+    }
+    lw = w;
+    lh = h;
+    return off;
+}
+
+float loadRefLevel(uint lv, uint off, uint lw, uint lh, int x, int y) {
+    uint cx = uint(clamp(x, 0, int(lw) - 1));
+    uint cy = uint(clamp(y, 0, int(lh) - 1));
+    uint idx = cy * lw + cx;
+    return (lv == 0u) ? ref_plane[idx] : ref_pyr[off + idx];
+}
+
+float loadAltLevel(uint lv, uint off, uint lw, uint lh, uint ai, int x, int y) {
+    uint cx = uint(clamp(x, 0, int(lw) - 1));
+    uint cy = uint(clamp(y, 0, int(lh) - 1));
+    uint idx = cy * lw + cx;
+    return (lv == 0u) ? alt_plane[ai * pc.alt_stride + idx] : alt_pyr[ai * pc.pyr_stride + off + idx];
+}
+
+float sampleAltBilinear(uint ai, float fx, float fy) {
     float cx = clamp(fx, 0.0, float(pc.width - 1u));
     float cy = clamp(fy, 0.0, float(pc.height - 1u));
     uint x0 = uint(cx);
@@ -53,123 +122,395 @@ float sampleClamped(bool is_alt, float fx, float fy) {
     uint y1 = min(y0 + 1u, pc.height - 1u);
     float tx = cx - float(x0);
     float ty = cy - float(y0);
-    float p00 = is_alt ? alt_plane[y0 * pc.width + x0] : ref_plane[y0 * pc.width + x0];
-    float p10 = is_alt ? alt_plane[y0 * pc.width + x1] : ref_plane[y0 * pc.width + x1];
-    float p01 = is_alt ? alt_plane[y1 * pc.width + x0] : ref_plane[y1 * pc.width + x0];
-    float p11 = is_alt ? alt_plane[y1 * pc.width + x1] : ref_plane[y1 * pc.width + x1];
+    uint base = ai * pc.alt_stride;
+    float p00 = alt_plane[base + y0 * pc.width + x0];
+    float p10 = alt_plane[base + y0 * pc.width + x1];
+    float p01 = alt_plane[base + y1 * pc.width + x0];
+    float p11 = alt_plane[base + y1 * pc.width + x1];
     return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
 }
 
-float dctBasis(uint k, uint n) {
-    float alpha = (k == 0u) ? 0.25 : 0.35355339;
-    return alpha * cos(PI * (float(n) + 0.5) * float(k) / 16.0);
+float winCostSerial(uint ref_off, uint win_off, uint ltile, int win_w, int win_rad, int cand_dx,
+                    int cand_dy, bool use_l2) {
+    float total = 0.0;
+    for (uint row = 0u; row < ltile; ++row) {
+        int sy = int(row) + cand_dy + win_rad;
+        for (uint col = 0u; col < ltile; ++col) {
+            int sx = int(col) + cand_dx + win_rad;
+            float d = s_buf[ref_off + row * ltile + col] - s_buf[win_off + uint(sy * win_w + sx)];
+            total += use_l2 ? (d * d) : abs(d);
+        }
+    }
+    return total / float(ltile * ltile);
+}
+
+float rowCost(uint lv, uint off, uint lw, uint lh, int base_x, int base_y, uint ltile, int win_w,
+              int win_rad, int row, int cand_dx, int cand_dy, bool use_l2) {
+    float total = 0.0;
+    int sy = row + cand_dy + win_rad;
+    for (uint col = 0u; col < ltile; ++col) {
+        int sx = int(col) + cand_dx + win_rad;
+        float d = loadRefLevel(lv, off, lw, lh, base_x + int(col), base_y + row) -
+                  s_buf[uint(sy * win_w + sx)];
+        total += use_l2 ? (d * d) : abs(d);
+    }
+    return total;
 }
 
 void main() {
-    uint gx = gl_WorkGroupID.x;
-    uint gy = gl_WorkGroupID.y;
-    if (gx >= pc.grid_w || gy >= pc.grid_h) {
-        return;
-    }
-
     uint lx = gl_LocalInvocationID.x;
     uint ly = gl_LocalInvocationID.y;
-    uint tx = gx * pc.stride;
-    uint ty = gy * pc.stride;
-    uint tile_idx = gy * pc.grid_w + gx;
+    uint tid = ly * 16u + lx;
 
-    uint sx = min(tx + lx, pc.width - 1u);
-    uint sy = min(ty + ly, pc.height - 1u);
-    s_ref[ly][lx] = ref_plane[sy * pc.width + sx];
-    barrier();
-
-    if (pc.mode == 0u) {
-        if (lx == 0u && ly == 0u) {
-            vec2 base_sh = tile_shifts[tile_idx];
-            float best_cost = 1e30;
-            vec2 best_sh = base_sh;
-            for (int dy = -4; dy <= 4; ++dy) {
-                for (int dx = -4; dx <= 4; ++dx) {
-                    float cost = 0.0;
-                    for (uint r = 0u; r < 16u; r += 2u) {
-                        for (uint c = 0u; c < 16u; c += 2u) {
-                            float av = sampleClamped(true, float(tx + c) + base_sh.x + float(dx),
-                                                     float(ty + r) + base_sh.y + float(dy));
-                            cost += abs(s_ref[r][c] - av);
-                        }
-                    }
-                    if (cost < best_cost) {
-                        best_cost = cost;
-                        best_sh = base_sh + vec2(float(dx), float(dy));
-                    }
-                }
-            }
-            tile_shifts[tile_idx] = best_sh;
+    if (pc.mode == 2u) {
+        uint x = gl_GlobalInvocationID.x;
+        uint y = gl_GlobalInvocationID.y;
+        if (x < pc.width && y < pc.height) {
+            uint idx = y * pc.width + x;
+            merged_acc[idx] = 0.0;
+            weight_acc[idx] = 0.0;
         }
         return;
     }
 
-    uint parity = (gx & 1u) | ((gy & 1u) << 1u);
-    if (pc.pass_parity < 4u && parity != pc.pass_parity) {
+    if (pc.mode == 3u) {
+        uint x = gl_GlobalInvocationID.x;
+        uint y = gl_GlobalInvocationID.y;
+        if (x < pc.width && y < pc.height) {
+            uint idx = y * pc.width + x;
+            merged_acc[idx] = merged_acc[idx] / max(weight_acc[idx], 1e-6);
+        }
         return;
     }
 
-    vec2 sh = tile_shifts[tile_idx];
-    s_alt[ly][lx] = sampleClamped(true, float(tx + lx) + sh.x, float(ty + ly) + sh.y);
+    if (pc.mode == 4u) {
+        uint gx = gl_GlobalInvocationID.x;
+        uint gy = gl_GlobalInvocationID.y;
+        if (gx < pc.grid_w && gy < pc.grid_h) {
+            uint n = max(pc.num_alts, 1u);
+            for (uint a = 0u; a < n; ++a) {
+                tile_shifts[a * pc.grid_w * pc.grid_h + gy * pc.grid_w + gx] = vec2(0.0);
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 5u) {
+        uint dlw;
+        uint dlh;
+        uint doff = levelOffset(pc.level, dlw, dlh);
+        uint slw;
+        uint slh;
+        uint soff = levelOffset(pc.level - 1u, slw, slh);
+        uint x = gl_GlobalInvocationID.x;
+        uint y = gl_GlobalInvocationID.y;
+        if (x >= dlw || y >= dlh) {
+            return;
+        }
+        int sx = int(x * 2u);
+        int sy = int(y * 2u);
+        uint ai = pc.alt_base;
+        bool is_ref = (pc.is_ref_frame != 0u);
+        float acc = 0.0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            float wy = (dy == 0) ? 2.0 : 1.0;
+            for (int dx = -1; dx <= 1; ++dx) {
+                float wx = (dx == 0) ? 2.0 : 1.0;
+                float v = is_ref ? loadRefLevel(pc.level - 1u, soff, slw, slh, sx + dx, sy + dy)
+                                 : loadAltLevel(pc.level - 1u, soff, slw, slh, ai, sx + dx, sy + dy);
+                acc += wx * wy * v;
+            }
+        }
+        float out_v = acc * (1.0 / 16.0);
+        uint didx = doff + y * dlw + x;
+        if (is_ref) {
+            ref_pyr[didx] = out_v;
+        } else {
+            alt_pyr[ai * pc.pyr_stride + didx] = out_v;
+        }
+        return;
+    }
+
+    uint gx;
+    uint gy;
+    if (pc.mode == 1u) {
+        gx = pc.parity_x_base + gl_WorkGroupID.x * pc.parity_x_step;
+        gy = pc.parity_y_base + gl_WorkGroupID.y * pc.parity_y_step;
+    } else {
+        gx = gl_WorkGroupID.x;
+        gy = gl_WorkGroupID.y;
+    }
+    if (gx >= pc.grid_w || gy >= pc.grid_h) {
+        return;
+    }
+
+    uint max_tx = (pc.width > 16u) ? (pc.width - 16u) : 0u;
+    uint max_ty = (pc.height > 16u) ? (pc.height - 16u) : 0u;
+    uint tx = min(gx * pc.stride, max_tx);
+    uint ty = min(gy * pc.stride, max_ty);
+    uint ntiles = pc.grid_w * pc.grid_h;
+    uint tile_idx = gy * pc.grid_w + gx;
+
+    if (pc.mode == 0u) {
+        uint lv = pc.level;
+        uint lw;
+        uint lh;
+        uint off = levelOffset(lv, lw, lh);
+        uint ltile = max(4u, 16u >> min(lv, 2u));
+        ltile = min(ltile, min(lw, lh));
+        bool use_l2 = (lv > 0u);
+        bool coarsest = (lv + 1u == pc.level_count);
+        int sub_pad = (lv == 0u) ? 1 : 0;
+        int lrad = coarsest ? min(int(pc.search_rad), kMaxSearchRad)
+                            : min(int(pc.search_rad), 3);
+        int cap = coarsest ? lrad : 2;
+        if (lv > 0u && int(ltile) >= 8) {
+            cap = min(cap, 7);
+        }
+        int rad = max(min(min(lrad, cap), (24 - int(ltile)) / 2 - sub_pad), 1);
+        int win_rad = rad + sub_pad;
+        int base_x = int(tx) >> lv;
+        int base_y = int(ty) >> lv;
+        uint ai = pc.alt_base;
+
+        vec2 prev = tile_shifts[ai * ntiles + tile_idx];
+        int cur_dx = int(prev.x);
+        int cur_dy = int(prev.y);
+        if (lv + 1u < pc.level_count) {
+            cur_dx *= 2;
+            cur_dy *= 2;
+        }
+
+        int win_w = int(ltile) + 2 * win_rad;
+        int win_n = win_w * win_w;
+        int span = 2 * rad + 1;
+        uint cand_n = uint(span * span);
+
+        if (lv == 0u) {
+            for (int i = int(tid); i < win_n; i += 256) {
+                int wy = i / win_w;
+                int wx = i - wy * win_w;
+                s_buf[uint(i)] = loadAltLevel(lv, off, lw, lh, ai, base_x + cur_dx + wx - win_rad,
+                                              base_y + cur_dy + wy - win_rad);
+            }
+            barrier();
+
+            uint center = uint(rad * span + rad);
+            float best_c = 0.0;
+            float center_c = 0.0;
+            int best_i = -1;
+            for (uint base = 0u; base < cand_n; base += 16u) {
+                uint c = base + lx;
+                float part = 0.0;
+                if (c < cand_n && ly < ltile) {
+                    part = rowCost(lv, off, lw, lh, base_x, base_y, ltile, win_w, win_rad, int(ly),
+                                   int(c) % span - rad, int(c) / span - rad, use_l2);
+                }
+                s_buf[kPartOff + lx * 16u + ly] = part;
+                barrier();
+                if (tid < 16u) {
+                    float total = 0.0;
+                    for (uint k = 0u; k < 16u; ++k) {
+                        total += s_buf[kPartOff + tid * 16u + k];
+                    }
+                    s_buf[kTotOff + tid] = total / float(ltile * ltile);
+                }
+                barrier();
+                if (tid == 0u) {
+                    for (uint k = 0u; k < 16u; ++k) {
+                        uint cc = base + k;
+                        if (cc >= cand_n) {
+                            continue;
+                        }
+                        float t = s_buf[kTotOff + k];
+                        if (cc == center) {
+                            center_c = t;
+                        }
+                        if (best_i < 0 || t < best_c) {
+                            best_c = t;
+                            best_i = int(cc);
+                        }
+                    }
+                }
+                barrier();
+            }
+            if (tid == 0u) {
+                if (center_c <= best_c) {
+                    best_i = int(center);
+                }
+                s_best[0] = best_i % span - rad;
+                s_best[1] = best_i / span - rad;
+            }
+            barrier();
+
+            int bx = s_best[0];
+            int by = s_best[1];
+            float part = 0.0;
+            if (lx < 5u && ly < ltile) {
+                int ddx = (lx == 1u) ? -1 : ((lx == 2u) ? 1 : 0);
+                int ddy = (lx == 3u) ? -1 : ((lx == 4u) ? 1 : 0);
+                part = rowCost(lv, off, lw, lh, base_x, base_y, ltile, win_w, win_rad, int(ly),
+                               bx + ddx, by + ddy, true);
+            }
+            s_buf[kPartOff + lx * 16u + ly] = part;
+            barrier();
+            if (tid < 5u) {
+                float total = 0.0;
+                for (uint k = 0u; k < 16u; ++k) {
+                    total += s_buf[kPartOff + tid * 16u + k];
+                }
+                s_buf[kTotOff + tid] = total / float(ltile * ltile);
+            }
+            barrier();
+            if (tid == 0u) {
+                float c0 = s_buf[kTotOff + 0u];
+                float cxm = s_buf[kTotOff + 1u];
+                float cxp = s_buf[kTotOff + 2u];
+                float cym = s_buf[kTotOff + 3u];
+                float cyp = s_buf[kTotOff + 4u];
+                float den_x = 2.0 * (cxm - 2.0 * c0 + cxp);
+                float sub_x = (den_x > 1e-7) ? clamp((cxm - cxp) / den_x, -0.5, 0.5) : 0.0;
+                float den_y = 2.0 * (cym - 2.0 * c0 + cyp);
+                float sub_y = (den_y > 1e-7) ? clamp((cym - cyp) / den_y, -0.5, 0.5) : 0.0;
+                tile_shifts[ai * ntiles + tile_idx] =
+                    vec2(float(cur_dx + bx) + sub_x, float(cur_dy + by) + sub_y);
+            }
+            return;
+        }
+
+        uint ref_off = 0u;
+        uint win_off = uint(int(ltile) * int(ltile));
+        uint cost_off = win_off + uint(win_n);
+        if (lx < ltile && ly < ltile) {
+            s_buf[ref_off + ly * ltile + lx] =
+                loadRefLevel(lv, off, lw, lh, base_x + int(lx), base_y + int(ly));
+        }
+        for (int i = int(tid); i < win_n; i += 256) {
+            int wy = i / win_w;
+            int wx = i - wy * win_w;
+            s_buf[win_off + uint(i)] = loadAltLevel(lv, off, lw, lh, ai,
+                                                    base_x + cur_dx + wx - win_rad,
+                                                    base_y + cur_dy + wy - win_rad);
+        }
+        barrier();
+
+        for (uint i = tid; i < cand_n; i += 256u) {
+            int ox = int(i) % span - rad;
+            int oy = int(i) / span - rad;
+            s_buf[cost_off + i] = winCostSerial(ref_off, win_off, ltile, win_w, win_rad, ox, oy,
+                                                use_l2);
+        }
+        barrier();
+
+        if (tid == 0u) {
+            uint center = uint(rad * span + rad);
+            uint best_i = center;
+            float best_c = s_buf[cost_off + center];
+            for (uint i = 0u; i < cand_n; ++i) {
+                if (s_buf[cost_off + i] < best_c) {
+                    best_c = s_buf[cost_off + i];
+                    best_i = i;
+                }
+            }
+            s_best[0] = int(best_i) % span - rad;
+            s_best[1] = int(best_i) / span - rad;
+            tile_shifts[ai * ntiles + tile_idx] =
+                vec2(float(cur_dx + s_best[0]), float(cur_dy + s_best[1]));
+        }
+        return;
+    }
+
+    uint px = (gx == pc.grid_w - 1u && gx >= 2u && tx < (gx - 2u) * pc.stride + 16u) ? 2u : (gx & 1u);
+    uint py = (gy == pc.grid_h - 1u && gy >= 2u && ty < (gy - 2u) * pc.stride + 16u) ? 2u : (gy & 1u);
+    if (py * 3u + px != pc.pass_parity) {
+        return;
+    }
+
+    uint sx = min(tx + lx, pc.width - 1u);
+    uint sy = min(ty + ly, pc.height - 1u);
+    float ref_px = ref_plane[sy * pc.width + sx];
+    s_buf[ly * 16u + lx] = ref_px;
     barrier();
 
     float sum_r = 0.0;
-    float sum_a = 0.0;
     for (uint n = 0u; n < 16u; ++n) {
-        float b = dctBasis(lx, n);
-        sum_r += s_ref[ly][n] * b;
-        sum_a += s_alt[ly][n] * b;
+        sum_r += s_buf[ly * 16u + n] * cosBasis(lx, n);
     }
-    s_tmp[ly][lx] = sum_r;
-    s_dct_alt[ly][lx] = sum_a;
+    s_buf[kTmpOff + ly * 16u + lx] = sum_r;
     barrier();
 
     float col_r = 0.0;
-    float col_a = 0.0;
     for (uint n = 0u; n < 16u; ++n) {
-        float b = dctBasis(ly, n);
-        col_r += s_tmp[n][lx] * b;
-        col_a += s_dct_alt[n][lx] * b;
+        col_r += s_buf[kTmpOff + n * 16u + lx] * cosBasis(ly, n);
+    }
+    float dct_ref = col_r;
+    float dct_acc = float(pc.num_alts) * col_r;
+    if (tid == 0u) {
+        s_dc[0] = col_r;
     }
     barrier();
-    s_dct_ref[ly][lx] = col_r;
-    s_dct_alt[ly][lx] = col_a;
-    barrier();
 
-    float cs2 = max(pc.c_sigma2, 1e-7);
-    float dc_d = s_dct_alt[0][0] - s_dct_ref[0][0];
-    float dc_gate = (cs2 * 4.0) / (dc_d * dc_d + cs2 * 4.0);
-    float d = s_dct_alt[ly][lx] - s_dct_ref[ly][lx];
-    float d2 = d * d;
-    float shrink = d2 / (d2 + cs2);
-    float w_alt = (1.0 - shrink) * dc_gate;
-    float merged_freq = (s_dct_ref[ly][lx] + w_alt * d) * pc.inv_nframes;
-    s_tmp[ly][lx] = merged_freq;
+    float dc_ref = s_dc[0];
+    float mean_sig = max(dc_ref * 0.0625, 0.0);
+    float cs2 = max(pc.read_noise_c + pc.shot_noise_c * mean_sig, 1e-7);
+    float hi_guard = (mean_sig > 0.94) ? 0.35 : 1.0;
+
+    for (uint a = 0u; a < pc.num_alts; ++a) {
+        uint ai = pc.alt_base + a;
+        vec2 sh = tile_shifts[ai * ntiles + tile_idx];
+        s_buf[ly * 16u + lx] = sampleAltBilinear(ai, float(tx + lx) + sh.x, float(ty + ly) + sh.y);
+        barrier();
+
+        float sum_a = 0.0;
+        for (uint n = 0u; n < 16u; ++n) {
+            sum_a += s_buf[ly * 16u + n] * cosBasis(lx, n);
+        }
+        s_buf[kTmpOff + ly * 16u + lx] = sum_a;
+        barrier();
+
+        float col_a = 0.0;
+        for (uint n = 0u; n < 16u; ++n) {
+            col_a += s_buf[kTmpOff + n * 16u + lx] * cosBasis(ly, n);
+        }
+        if (tid == 0u) {
+            s_dc[1] = col_a;
+        }
+        barrier();
+
+        float dc_d = s_dc[1] - dc_ref;
+        float dc_gate = (cs2 * 4.0) / (dc_d * dc_d + cs2 * 4.0);
+        float d = col_a - dct_ref;
+        float d2 = d * d;
+        float shrink = d2 / (d2 + cs2);
+        float w_alt = (1.0 - shrink) * dc_gate * hi_guard;
+        dct_acc += w_alt * d;
+    }
+
+    s_buf[ly * 16u + lx] = dct_acc;
     barrier();
 
     float row_i = 0.0;
     for (uint k = 0u; k < 16u; ++k) {
-        row_i += s_tmp[ly][k] * dctBasis(k, lx);
+        row_i += s_buf[ly * 16u + k] * cosBasis(k, lx);
     }
-    s_dct_ref[ly][lx] = row_i;
+    s_buf[kTmpOff + ly * 16u + lx] = row_i;
     barrier();
 
-    float spatial = 0.0;
+    float alt_spatial = 0.0;
     for (uint k = 0u; k < 16u; ++k) {
-        spatial += s_dct_ref[k][lx] * dctBasis(k, ly);
+        alt_spatial += s_buf[kTmpOff + k * 16u + lx] * cosBasis(k, ly);
     }
 
     if (tx + lx < pc.width && ty + ly < pc.height) {
-        float wx = 0.5 - 0.5 * cos(2.0 * PI * (float(lx) + 0.5) / 16.0);
-        float wy = 0.5 - 0.5 * cos(2.0 * PI * (float(ly) + 0.5) / 16.0);
-        float w = wx * wy;
+        float w = hannWin(lx) * hannWin(ly);
         uint dst_idx = (ty + ly) * pc.width + (tx + lx);
-        merged_acc[dst_idx] += max(spatial, 0.0) * w;
-        weight_acc[dst_idx] += w;
+        float contrib = max(alt_spatial, 0.0);
+        float frames = float(pc.num_alts);
+        if (pc.is_ref_frame != 0u) {
+            contrib += max(ref_px, 0.0);
+            frames += 1.0;
+        }
+        merged_acc[dst_idx] += contrib * w * pc.inv_nframes;
+        weight_acc[dst_idx] += frames * w * pc.inv_nframes;
     }
 }

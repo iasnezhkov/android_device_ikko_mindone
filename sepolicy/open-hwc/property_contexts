@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+vendor.hwc.drm. u:object_r:vendor_mindone_open_hwc_prop:s0 prefix
+ro.vendor.debug.gpud.gralloc.fbc.disable u:object_r:vendor_mindone_open_hwc_gralloc_prop:s0 exact string

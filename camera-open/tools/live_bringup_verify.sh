@@ -6,9 +6,9 @@ set -euo pipefail
 usage() {
     cat >&2 <<'EOF'
 usage: live_bringup_verify.sh [--build-dir /tmp/camera-open-build-android] [--out-dir ~/Downloads/mindone-open-bringup] [--live-vcm] [--skip-build]
-  Deploys ARM64 API 35 mindone-cam-cli, unit tests, 6 Vulkan 1.3 .spv shaders, sensor profiles and look LUTs
+  Deploys ARM64 API 35 mindone-cam-cli, unit tests, 7 Vulkan 1.1/1.3 .spv shaders, sensor profiles and look LUTs
   into /data/local/tmp/mindone-cam-open/ on a USB-connected iKKO MindOne (non-destructive, zero /vendor edits),
-  verifies Vulkan 1.3 Mali-G57 MC2 + kernel nodes + Bionic ARM64 unit tests, and saves logs locally.
+  verifies Vulkan 1.1/1.3 Mali-G57 MC2 + kernel nodes + Bionic ARM64 unit tests, and saves logs locally.
 EOF
     exit 2
 }
@@ -64,7 +64,7 @@ mkdir -p "${OUT_DIR}"
 REMOTE="/data/local/tmp/mindone-cam-open"
 adb shell "rm -rf ${REMOTE} && mkdir -p ${REMOTE}/shaders ${REMOTE}/profiles/looks"
 
-for bin in mindone-cam-cli mindone_sim test_isp_core test_hal_and_3a test_comp_photo; do
+for bin in mindone-cam-cli mindone_sim test_isp_core test_hal_and_3a test_comp_photo test_its_cts_contract; do
     if [ -f "${BUILD_DIR}/${bin}" ]; then
         adb push "${BUILD_DIR}/${bin}" "${REMOTE}/${bin}" >/dev/null
     fi
@@ -80,13 +80,13 @@ for f in "${CAM_OPEN_DIR}"/profiles/looks/*; do
 done
 adb shell "chmod 0755 ${REMOTE}/mindone-cam-cli ${REMOTE}/mindone_sim ${REMOTE}/test_* 2>/dev/null || true"
 
-echo "[1/4] Probing hardware + Mali-G57 Vulkan 1.3 SPIR-V on device..."
+echo "[1/4] Probing hardware + Mali-G57 Vulkan 1.1/1.3 SPIR-V on device..."
 adb shell "${REMOTE}/mindone-cam-cli probe --json --shader-dir ${REMOTE}/shaders" | tee "${OUT_DIR}/probe.json"
 
 echo "[2/4] Running ARM64 Bionic unit tests on device..."
-for t in test_isp_core test_hal_and_3a test_comp_photo; do
+for t in test_isp_core test_hal_and_3a test_comp_photo test_its_cts_contract; do
     if adb shell "[ -x ${REMOTE}/${t} ]" >/dev/null 2>&1; then
-        adb shell "${REMOTE}/${t}" | tee "${OUT_DIR}/${t}.log"
+        adb shell "TMPDIR=${REMOTE} MINDONE_SHADER_DIR=${REMOTE}/shaders MINDONE_PROFILES_DIR=${REMOTE}/profiles ${REMOTE}/${t}" | tee "${OUT_DIR}/${t}.log"
     fi
 done
 

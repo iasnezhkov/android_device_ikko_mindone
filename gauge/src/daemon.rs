@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 The LineageOS Project
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::calib::{self, PmicAdcCali};
+use crate::learned::{self, Companion};
 use crate::shadow::{self, Clock, Gm30, Log, Shadow};
 use crate::store::{self, ShadowState};
 use crate::transport::{self, raw::RawNetlink, Transport};
@@ -155,6 +157,56 @@ impl Drop for Waiter {
     }
 }
 
+pub const DATA_ROOT: &str = "/data/vendor/mindone_gauge";
+pub const LEARNED_SAVE_INTERVAL_NS: u64 = 1_800_000_000_000;
+pub const COMPANION_IDLE_PERIOD_S: u64 = 300;
+
+fn shadow_enabled() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(Some(value)) =
+            rustutils::android::system_properties::read("persist.vendor.mindone.gauge.shadow")
+        {
+            return value.trim() == "true";
+        }
+    }
+    false
+}
+
+pub fn calibrate() -> Result<(), Box<dyn std::error::Error>> {
+    let cache = Path::new(calib::CACHE_PATH);
+    let outcome = match calib::read_cache(cache) {
+        Ok(value) => {
+            let mut sink = PmicAdcCali::open(Path::new(calib::DEVICE_PATH))?;
+            calib::apply_value(value, &mut sink)?
+        }
+        Err(skip) => calib::Outcome::Skipped(skip),
+    };
+    eprintln!("mindone_gauged {}", calib::report(outcome));
+    Ok(())
+}
+
+fn companion() -> Companion {
+    Companion::new(
+        Path::new(DATA_ROOT),
+        Path::new(learned::LEGACY_PATH),
+        Path::new(learned::SYSFS_ROOT),
+    )
+}
+
+fn restore_learned(companion: &mut Companion) {
+    eprintln!(
+        "mindone_gauged {}",
+        learned::report_restore(companion.restore())
+    );
+}
+
+fn save_learned(companion: &mut Companion) {
+    if let Some(line) = learned::report_save(companion.save()) {
+        eprintln!("mindone_gauged {line}");
+    }
+}
+
 fn configured_period() -> u64 {
     #[cfg(target_os = "android")]
     {
@@ -186,28 +238,50 @@ fn persist(root: &Path, shadow: &Shadow) {
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let waiter = Waiter::new()?;
     let clock = Boottime;
-    let root = Path::new("/data/vendor/mindone_gauge");
-    let log = Log::new(root, shadow::LOG_LIMIT)?;
-    let mut shadow = Shadow::new(configured_period());
+    let root = Path::new(DATA_ROOT);
+    let telemetry = shadow_enabled();
+    let mut learned_state = companion();
+    restore_learned(&mut learned_state);
+
+    let log = if telemetry {
+        Some(Log::new(root, shadow::LOG_LIMIT)?)
+    } else {
+        None
+    };
+    let period = configured_period();
+    let mut shadow = Shadow::new(period);
     let mut connection = Connection(None);
     let mut saved_ns = clock.now_ns()?;
+    let mut learned_ns = saved_ns;
     loop {
-        let gm = Gm30::read(Path::new("/sys/class/power_supply/battery"));
-        let delay = shadow.poll(&mut connection, &clock, gm)?;
-        if let Some(row) = shadow.rows.back() {
-            if let Err(error) = log.append(row) {
-                eprintln!("mindone_gauged log:{error}");
+        let delay = if telemetry {
+            let gm = Gm30::read(Path::new(learned::SYSFS_ROOT));
+            let delay = shadow.poll(&mut connection, &clock, gm)?;
+            if let (Some(log), Some(row)) = (log.as_ref(), shadow.rows.back()) {
+                if let Err(error) = log.append(row) {
+                    eprintln!("mindone_gauged log:{error}");
+                }
             }
-        }
+            delay
+        } else {
+            Duration::from_secs(COMPANION_IDLE_PERIOD_S)
+        };
         let now = clock.now_ns()?;
-        if now.saturating_sub(saved_ns) >= 600_000_000_000 {
+        if telemetry && now.saturating_sub(saved_ns) >= 600_000_000_000 {
             persist(root, &shadow);
             saved_ns = now;
+        }
+        if now.saturating_sub(learned_ns) >= LEARNED_SAVE_INTERVAL_NS {
+            save_learned(&mut learned_state);
+            learned_ns = now;
         }
         if !waiter.wait(delay)? {
             break;
         }
     }
-    persist(root, &shadow);
+    save_learned(&mut learned_state);
+    if telemetry {
+        persist(root, &shadow);
+    }
     Ok(())
 }

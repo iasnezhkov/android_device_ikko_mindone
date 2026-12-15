@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 /dev/vow                  0660   audioserver   media
+/dev/MT_pmic_adc_cali     0660   system        system
 
 /dev/block/by-name/boot_a    0640    root    system
 /dev/block/by-name/boot_b    0640    root    system

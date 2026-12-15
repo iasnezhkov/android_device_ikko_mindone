@@ -22,6 +22,7 @@ enum class ErrorCode : int32_t {
     Busy = -5,
     InvalidState = -6,
     HardwareError = -7,
+    Disconnected = -8,
 };
 
 struct Status {

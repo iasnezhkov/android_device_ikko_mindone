@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+allow hal_graphics_composer_default dri_device:chr_file rw_file_perms;
+allow hal_graphics_composer_default gpu_device:dir search;
+allow hal_graphics_composer_default gpu_device:chr_file rw_file_perms;
+allow hal_graphics_composer_default sysfs_dt_firmware_android:dir search;
+
+get_prop(hal_graphics_composer_default, vendor_mindone_open_hwc_prop)
+set_prop(vendor_init, vendor_mindone_open_hwc_prop)
+
+get_prop({
+    appdomain
+    hal_graphics_allocator_default
+    surfaceflinger
+}, vendor_mindone_open_hwc_gralloc_prop)
+set_prop(vendor_init, vendor_mindone_open_hwc_gralloc_prop)

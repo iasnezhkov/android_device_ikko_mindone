@@ -3,15 +3,24 @@
 
 on post-fs-data
     mkdir /data/vendor/mindone_gauge 0770 system system
+    chown system system /sys/class/power_supply/battery/learned_aging_bp
+    chown system system /sys/class/power_supply/battery/learned_cycles_x100
+    start vendor.mindone_gauge_calib
 
-service vendor.mindone_gauged /vendor/bin/hw/mindone_gauged
+service vendor.mindone_gauge_calib /vendor/bin/hw/mindone_gauged calibrate
+    class core
+    user system
+    group system
+    oneshot
+    disabled
+
+service vendor.mindone_gauged /vendor/bin/hw/mindone_gauged companion
     class late_start
     user system
     group system
-    disabled
 
 on property:persist.vendor.mindone.gauge.shadow=true
-    start vendor.mindone_gauged
+    restart vendor.mindone_gauged
 
 on property:persist.vendor.mindone.gauge.shadow=false
-    stop vendor.mindone_gauged
+    restart vendor.mindone_gauged

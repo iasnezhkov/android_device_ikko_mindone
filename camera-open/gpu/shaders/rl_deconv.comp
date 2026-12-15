@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #version 450
 
-layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer RgbInBuf {
-    vec4 rgb_in[];
+    uint rgb_in[];
 };
 
 layout(std430, set = 0, binding = 1) readonly buffer EstYInBuf {
@@ -17,24 +17,31 @@ layout(std430, set = 0, binding = 2) writeonly buffer EstYOutBuf {
 };
 
 layout(std430, set = 0, binding = 3) writeonly buffer RgbOutBuf {
-    vec4 rgb_out[];
+    uint rgb_out[];
 };
 
 layout(std430, set = 0, binding = 4) readonly buffer PrevEstYBuf {
     float prev_est[];
 };
 
+layout(std430, set = 0, binding = 5) buffer ObsYInBuf {
+    float obs_y_in[];
+};
+
 layout(push_constant) uniform PushParams {
     uint width;
     uint height;
     uint pass_mode;
-    float psf_sigma;
+    float w0;
+    float w1;
+    float w2;
     float damping;
     float strength;
     float overshoot_limit;
 } pc;
 
-shared float s_tile[20][20];
+shared vec4 s_h[12][8];
+shared float s_sharp[10][34];
 
 float loadEstClamped(int x, int y) {
     int cx = clamp(x, 0, int(pc.width) - 1);
@@ -42,62 +49,129 @@ float loadEstClamped(int x, int y) {
     return est_in[uint(cy) * pc.width + uint(cx)];
 }
 
-float convolve5x5(int lx, int ly, float sigma) {
-    float inv_2s2 = 0.5 / max(sigma * sigma, 0.0625);
-    float acc = 0.0;
-    float wsum = 0.0;
-    for (int dy = -2; dy <= 2; ++dy) {
-        for (int dx = -2; dx <= 2; ++dx) {
-            float w = exp(-float(dx * dx + dy * dy) * inv_2s2);
-            acc += w * s_tile[ly + dy][lx + dx];
-            wsum += w;
-        }
+float loadObsClamped(int x, int y) {
+    int cx = clamp(x, 0, int(pc.width) - 1);
+    int cy = clamp(y, 0, int(pc.height) - 1);
+    return obs_y_in[uint(cy) * pc.width + uint(cx)];
+}
+
+void writeSharpened(uint idx, float cur_y, float orig_y, float amount, float lim,
+                    bool refresh_luma) {
+    vec3 c = unpackUnorm4x8(rgb_in[idx]).rgb;
+    float hi_taper = 1.0 - smoothstep(0.88, 0.99, orig_y);
+    float delta = clamp((cur_y - orig_y) * amount * hi_taper, -lim, lim);
+    vec3 sharp = clamp(c + vec3(delta), 0.0, 1.0);
+    rgb_out[idx] = packUnorm4x8(vec4(sharp, 1.0));
+    if (refresh_luma) {
+        obs_y_in[idx] = dot(sharp, vec3(0.2126, 0.7152, 0.0722));
     }
-    return acc / max(wsum, 1e-6);
 }
 
 void main() {
-    int base_x = int(gl_WorkGroupID.x * 16u) - 2;
-    int base_y = int(gl_WorkGroupID.y * 16u) - 2;
-    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
-    for (uint i = tid; i < 400u; i += 256u) {
-        uint ty = i / 20u;
-        uint tx = i % 20u;
-        s_tile[ty][tx] = loadEstClamped(base_x + int(tx), base_y + int(ty));
-    }
-    barrier();
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint x0 = gl_WorkGroupID.x * 32u + lx * 4u;
+    uint y = gl_WorkGroupID.y * 8u + ly;
 
-    uint x = gl_GlobalInvocationID.x;
-    uint y = gl_GlobalInvocationID.y;
-    if (x >= pc.width || y >= pc.height) {
+    if (pc.pass_mode == 2u) {
+        if (y >= pc.height) {
+            return;
+        }
+        float lim = clamp(pc.overshoot_limit, 0.01, 0.08);
+        for (uint k = 0u; k < 4u; ++k) {
+            uint x = x0 + k;
+            if (x >= pc.width) {
+                break;
+            }
+            uint idx = y * pc.width + x;
+            writeSharpened(idx, est_in[idx], obs_y_in[idx], pc.strength, lim, false);
+        }
         return;
     }
 
-    uint idx = y * pc.width + x;
-    int lx = int(gl_LocalInvocationID.x) + 2;
-    int ly = int(gl_LocalInvocationID.y) + 2;
-
-    if (pc.pass_mode == 0u) {
-        vec3 c = rgb_in[idx].rgb;
-        float obs = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0);
-        float est_blur = max(convolve5x5(lx, ly, pc.psf_sigma), 1e-4);
-        float diff = obs - est_blur;
-        float damp = max(pc.damping, 1e-4);
-        float gate = (diff * diff) / (diff * diff + damp * damp);
-        float ratio = 1.0 + gate * ((obs + 1e-4) / (est_blur + 1e-4) - 1.0);
-        est_out[idx] = clamp(ratio, 0.72, 1.38);
-    } else if (pc.pass_mode == 1u) {
-        float corr = convolve5x5(lx, ly, pc.psf_sigma);
-        float cur_y = prev_est[idx];
-        est_out[idx] = clamp(cur_y * corr, 0.0, 1.0);
-    } else {
-        vec3 c = rgb_in[idx].rgb;
-        float orig_y = dot(c, vec3(0.2126, 0.7152, 0.0722));
-        float rl_y = est_in[idx];
-        float hi_taper = 1.0 - smoothstep(0.88, 0.99, orig_y);
+    if (pc.pass_mode == 5u) {
+        int base_x = int(gl_WorkGroupID.x * 32u) - 1;
+        int base_y = int(gl_WorkGroupID.y * 8u) - 1;
+        for (uint sy = ly; sy < 10u; sy += 8u) {
+            for (uint sx = lx; sx < 34u; sx += 8u) {
+                s_sharp[sy][sx] = loadObsClamped(base_x + int(sx), base_y + int(sy));
+            }
+        }
+        barrier();
+        if (y >= pc.height) {
+            return;
+        }
         float lim = clamp(pc.overshoot_limit, 0.01, 0.08);
-        float delta = clamp((rl_y - orig_y) * pc.strength * hi_taper, -lim, lim);
-        vec3 sharp = clamp(c + vec3(delta), 0.0, 1.0);
-        rgb_out[idx] = vec4(sharp, 1.0);
+        for (uint k = 0u; k < 4u; ++k) {
+            uint x = x0 + k;
+            if (x >= pc.width) {
+                break;
+            }
+            uint sx = lx * 4u + k + 1u;
+            float acc = 0.0;
+            for (uint ky = 0u; ky < 3u; ++ky) {
+                acc += s_sharp[ly + ky][sx - 1u] + s_sharp[ly + ky][sx] + s_sharp[ly + ky][sx + 1u];
+            }
+            float blur = acc * (1.0 / 9.0);
+            float center = s_sharp[ly + 1u][sx];
+            uint idx = y * pc.width + x;
+            vec3 c = unpackUnorm4x8(rgb_in[idx]).rgb;
+            float delta = clamp((center - blur) * pc.strength, -lim, lim);
+            rgb_out[idx] = packUnorm4x8(vec4(clamp(c + vec3(delta), 0.0, 1.0), 1.0));
+        }
+        return;
+    }
+
+    int base_x = int(gl_WorkGroupID.x * 32u) - 2;
+    int base_y = int(gl_WorkGroupID.y * 8u) - 2;
+    for (uint row = ly; row < 12u; row += 8u) {
+        int gy = base_y + int(row);
+        int gx = base_x + int(lx * 4u);
+        float v0 = loadEstClamped(gx, gy);
+        float v1 = loadEstClamped(gx + 1, gy);
+        float v2 = loadEstClamped(gx + 2, gy);
+        float v3 = loadEstClamped(gx + 3, gy);
+        float v4 = loadEstClamped(gx + 4, gy);
+        float v5 = loadEstClamped(gx + 5, gy);
+        float v6 = loadEstClamped(gx + 6, gy);
+        float v7 = loadEstClamped(gx + 7, gy);
+        s_h[row][lx] = vec4(
+            pc.w0 * v2 + pc.w1 * (v1 + v3) + pc.w2 * (v0 + v4),
+            pc.w0 * v3 + pc.w1 * (v2 + v4) + pc.w2 * (v1 + v5),
+            pc.w0 * v4 + pc.w1 * (v3 + v5) + pc.w2 * (v2 + v6),
+            pc.w0 * v5 + pc.w1 * (v4 + v6) + pc.w2 * (v3 + v7));
+    }
+    barrier();
+
+    if (y >= pc.height) {
+        return;
+    }
+
+    vec4 conv = pc.w0 * s_h[ly + 2u][lx] +
+                pc.w1 * (s_h[ly + 1u][lx] + s_h[ly + 3u][lx]) +
+                pc.w2 * (s_h[ly][lx] + s_h[ly + 4u][lx]);
+
+    float lim = clamp(pc.overshoot_limit, 0.01, 0.08);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint x = x0 + k;
+        if (x >= pc.width) {
+            break;
+        }
+        uint idx = y * pc.width + x;
+        float cv = conv[k];
+        if (pc.pass_mode == 0u) {
+            float obs = obs_y_in[idx];
+            float est_blur = max(cv, 1e-4);
+            float diff = obs - est_blur;
+            float damp = max(pc.damping, 1e-4);
+            float gate = (diff * diff) / (diff * diff + damp * damp);
+            float ratio = 1.0 + gate * ((obs + 1e-4) / (est_blur + 1e-4) - 1.0);
+            est_out[idx] = clamp(ratio, 0.72, 1.38);
+        } else if (pc.pass_mode == 1u) {
+            est_out[idx] = clamp(prev_est[idx] * cv, 0.0, 1.0);
+        } else {
+            float rl_y = clamp(prev_est[idx] * cv, 0.0, 1.0);
+            writeSharpened(idx, rl_y, obs_y_in[idx], pc.strength, lim, pc.pass_mode == 4u);
+        }
     }
 }

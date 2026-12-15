@@ -588,7 +588,6 @@ class Power : public mtk::V1_2::IMtkPower {
             }
             return Void();
         }
-        if (!scenarioHint(hint).empty()) return mtkCusPowerHint(hint, data);
         return mtkCusPowerHint(hint, data);
     }
     Return<void> mtkCusPowerHint(int32_t hint, int32_t duration) override {

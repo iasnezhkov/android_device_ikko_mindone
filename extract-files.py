@@ -18,6 +18,7 @@ from audio_param_tuning import (
     tune_speech_vol_audio_param,
 )
 from camera_4cell_threshold_fixup import raise_4cell_iso_threshold
+from camera_af_assist_fixup import clamp_dual_pd_block_bounds
 from camera_lenslist_fixup import name_imx766_in_sub_lens_list
 from camera_metastore_fixup import fix_imx766_stream_table
 from camera_pdbuf_fixup import enable_imx766_sub_pdaf_buf
@@ -87,6 +88,10 @@ def fixup_camera_pdbuf(ctx, file, file_path, *args, **kwargs):
 
 def fixup_camera_4cell_threshold(ctx, file, file_path, *args, **kwargs):
     raise_4cell_iso_threshold(file_path)
+
+
+def fixup_camera_af_assist(ctx, file, file_path, *args, **kwargs):
+    clamp_dual_pd_block_bounds(file_path)
 
 
 def fixup_camera_video_aspect(ctx, file, file_path, *args, **kwargs):
@@ -207,6 +212,21 @@ blob_fixups: blob_fixups_user_type = {
         'vendor/lib64/libcamera.custom.pd_buf_mgr.so',
     ): blob_fixup()
         .call(fixup_camera_pdbuf, need_tmp_dir=False),
+    (
+        'vendor/lib64/lib3a.af.assist.so',
+    ): blob_fixup()
+        .call(fixup_camera_af_assist, need_tmp_dir=False),
+    (
+        'vendor/lib64/libcameracustom.eis.so',
+    ): blob_fixup()
+        .remove_needed('vendor.mediatek.hardware.power@1.1.so'),
+    (
+        'vendor/lib64/libcam.hal3a.v3.platform.so',
+        'vendor/lib64/libcam.halisp.common.so',
+        'vendor/lib64/libcam.halisp.so',
+        'vendor/lib64/libcam.isptuning.so',
+    ): blob_fixup()
+        .remove_needed('vendor.mediatek.hardware.power@2.0.so'),
 
     (
         'vendor/bin/mnld',
@@ -250,8 +270,6 @@ blob_fixups: blob_fixups_user_type = {
         .binary_regex_replace(b'ro\\.vendor\\.mtk_pq_support', b'vendor.dp.cam_pq_support')
         .replace_needed('libaiselector.so', 'libaisel_cam.so')
         .replace_needed('libgralloc_extra.so', 'libgrextra_cam.so'),
-    'vendor/lib64/libgrextra_cam.so': blob_fixup()
-        .replace_needed('libged.so', 'libged_cam.so'),
     (
         'vendor/lib64/lib3a.flash.so',
         'vendor/lib64/lib3a.ae.stat.so',
@@ -263,8 +281,6 @@ blob_fixups: blob_fixups_user_type = {
         'vendor/lib64/libcam.utils.sensorprovider.so',
     ): blob_fixup()
         .replace_needed('libsensorndkbridge.so', 'android.hardware.sensors@1.0-convert-shared.so'),
-    'vendor/lib64/librt_extamp_intf.so': blob_fixup()
-        .replace_needed('libtinyxml2.so', 'libtinyxml2-mtk.so'),
     (
         'vendor/lib64/libmnl_mtk.so'
     ): blob_fixup()
@@ -278,10 +294,6 @@ blob_fixups: blob_fixups_user_type = {
     'system_ext/lib64/libsink-mtk.so': blob_fixup()
         .fix_soname()
         .add_needed('libaudioclient_shim.so'),
-    (
-        'vendor/lib64/libspeech_enh_lib.so',
-    ): blob_fixup()
-        .fix_soname(),
     (
         'vendor/bin/hw/android.hardware.security.keymint-service.trustkernel'
     ): blob_fixup()
@@ -343,7 +355,6 @@ blob_fixups: blob_fixups_user_type = {
         .fix_soname()
         .replace_needed('libkeymaster_portable.so', 'libkeymaster_portable_mtk.so'),
     (
-        'vendor/bin/hw/mtkfusionrild',
         'vendor/lib64/libmtkcam_stdutils.so',
         'vendor/lib64/hw/android.hardware.camera.provider@2.6-impl-mediatek.so',
     ): blob_fixup()
@@ -591,9 +602,28 @@ DONOR_FIXUPS['vendor/firmware/WIFI_RAM_CODE_soc2_2_1d_1.bin'] = blob_fixup().cal
     fixup_wifi_suspend_action_filter, need_tmp_dir=False
 )
 
+OPEN_HWC_DROPPED_DONOR_PATHS = {
+    'vendor/bin/hw/android.hardware.graphics.composer@3.4-service',
+    'vendor/etc/gralloc/dpu.xml',
+    'vendor/etc/init/android.hardware.graphics.composer@3.4-service.rc',
+    'vendor/etc/vintf/manifest/manifest_hwcomposer.xml',
+    'vendor/lib64/hw/hwcomposer.mtk_common.so',
+    'vendor/lib64/hw/libsimplehwc.so',
+    'vendor/lib64/libcomposer_ext.so',
+    'vendor/bin/hw/vendor.mediatek.hardware.mmagent-service',
+    'vendor/bin/hw/vendor.mediatek.hardware.mms-service',
+    'vendor/etc/init/vendor.mediatek.hardware.mmagent-service.rc',
+    'vendor/etc/init/vendor.mediatek.hardware.mms-service.rc',
+    'vendor/lib64/mt6789/libmmagent.so',
+    'vendor/lib64/libmmagent.so',
+}
+
+open_hwc = os.environ.get('MINDONE_OPEN_HWC', '').strip().lower() == 'true'
+
 donor_paths = set()
 donor_entries = {}
 donor_lines = {}
+donor_dropped = set()
 retired_paths = set()
 donors = []
 DONORS = {
@@ -630,6 +660,11 @@ for donor, group in donor_groups:
         paths = installed_paths(file)
         for value in paths | {file.src}:
             checked_path(value)
+        if open_hwc and (paths & OPEN_HWC_DROPPED_DONOR_PATHS):
+            if not paths <= OPEN_HWC_DROPPED_DONOR_PATHS:
+                raise ValueError(f'Partial MINDONE_OPEN_HWC donor drop: {sorted(paths)}')
+            donor_dropped.update(paths)
+            continue
         if group_paths & paths:
             raise ValueError(f'Duplicate donor group path: {file.dst}')
         group_paths.update(paths)
@@ -732,6 +767,10 @@ include_firmware = (
     os.environ.get('MINDONE_COMMUNITY_BUILD', '').lower() != 'true'
     and os.environ.get('MINDONE_NO_FIRMWARE', '') != '1'
 )
+if open_hwc and donors and donor_dropped != OPEN_HWC_DROPPED_DONOR_PATHS:
+    raise ValueError('MINDONE_OPEN_HWC=true did not drop every donor composer path: '
+                     f'{sorted(OPEN_HWC_DROPPED_DONOR_PATHS - donor_dropped)}')
+
 module_type = MindoneModule if donors else ExtractUtilsModule
 module = module_type(
     'mindone',

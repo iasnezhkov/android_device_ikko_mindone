@@ -24,8 +24,8 @@ layout(std430, set = 0, binding = 4) readonly buffer Lut3DBuf {
     vec4 lut_table[];
 };
 
-layout(std430, set = 0, binding = 5) writeonly buffer SdrLinearOut {
-    vec4 sdr_out[];
+layout(std430, set = 0, binding = 5) buffer SdrPackedOut {
+    uint sdr_out[];
 };
 
 layout(std430, set = 0, binding = 6) writeonly buffer HdrGainOut {
@@ -36,6 +36,14 @@ layout(std430, set = 0, binding = 8) readonly buffer SrgbMidLumIn {
     float srgb_mid_lum[];
 };
 
+layout(std430, set = 0, binding = 9) buffer ObsYOut {
+    float obs_y_out[];
+};
+
+layout(std430, set = 0, binding = 10) buffer FinalRgbaBuf {
+    uint final_rgba8[];
+};
+
 layout(std140, set = 0, binding = 7) uniform ToneParams {
     vec4 ccm_row0;
     vec4 ccm_row1;
@@ -44,45 +52,122 @@ layout(std140, set = 0, binding = 7) uniform ToneParams {
     vec4 tone_params;
     vec4 contrast_params;
     uvec4 dims;
+    uvec4 blur_dims;
 } u;
 
-vec3 sampleLutTrilinear(vec3 rgb, uint sz) {
+layout(push_constant) uniform PushParams {
+    uint pass_mode;
+} pc;
+
+shared float s_cb[400];
+shared float s_cr[400];
+
+const vec3 kBt709 = vec3(0.2126, 0.7152, 0.0722);
+const vec3 kBt601 = vec3(0.299, 0.587, 0.114);
+
+void computeBlurCoords(uint x, uint y, uint dw_in, uint dh_in, float ds, out uint i00, out uint i10,
+                       out uint i01, out uint i11, out float tx, out float ty) {
+    uint dw = max(dw_in, 1u);
+    uint dh = max(dh_in, 1u);
+    float fx = clamp((float(x) + 0.5) / ds - 0.5, 0.0, float(dw - 1u));
+    float fy = clamp((float(y) + 0.5) / ds - 0.5, 0.0, float(dh - 1u));
+    uint x0 = uint(fx);
+    uint y0 = uint(fy);
+    uint x1 = min(x0 + 1u, dw - 1u);
+    uint y1 = min(y0 + 1u, dh - 1u);
+    tx = fx - float(x0);
+    ty = fy - float(y0);
+    i00 = y0 * dw + x0;
+    i10 = y0 * dw + x1;
+    i01 = y1 * dw + x0;
+    i11 = y1 * dw + x1;
+}
+
+vec3 sampleLutTetrahedral(vec3 rgb, uint sz) {
     float max_i = float(sz - 1u);
     vec3 p = clamp(rgb, 0.0, 1.0) * max_i;
-    uvec3 p0 = uvec3(floor(p));
+    uvec3 p0 = uvec3(p);
     uvec3 p1 = min(p0 + uvec3(1u), uvec3(sz - 1u));
     vec3 d = p - vec3(p0);
 
     uint s2 = sz * sz;
-    vec3 c000 = lut_table[p0.z * s2 + p0.y * sz + p0.x].rgb;
-    vec3 c100 = lut_table[p0.z * s2 + p0.y * sz + p1.x].rgb;
-    vec3 c010 = lut_table[p0.z * s2 + p1.y * sz + p0.x].rgb;
-    vec3 c110 = lut_table[p0.z * s2 + p1.y * sz + p1.x].rgb;
-    vec3 c001 = lut_table[p1.z * s2 + p0.y * sz + p0.x].rgb;
-    vec3 c101 = lut_table[p1.z * s2 + p0.y * sz + p1.x].rgb;
-    vec3 c011 = lut_table[p1.z * s2 + p1.y * sz + p0.x].rgb;
-    vec3 c111 = lut_table[p1.z * s2 + p1.y * sz + p1.x].rgb;
+    uint base = p0.z * s2 + p0.y * sz + p0.x;
+    uint dr = p1.x - p0.x;
+    uint dg = (p1.y - p0.y) * sz;
+    uint db = (p1.z - p0.z) * s2;
 
-    vec3 c00 = mix(c000, c100, d.x);
-    vec3 c10 = mix(c010, c110, d.x);
-    vec3 c01 = mix(c001, c101, d.x);
-    vec3 c11 = mix(c011, c111, d.x);
-    return mix(mix(c00, c10, d.y), mix(c01, c11, d.y), d.z);
-}
+    vec3 c000 = lut_table[base].rgb;
+    vec3 c111 = lut_table[base + dr + dg + db].rgb;
+    uint ia;
+    uint ib;
+    float w0;
+    float wa;
+    float wb;
+    float w3;
 
-void main() {
-    uint x = gl_GlobalInvocationID.x;
-    uint y = gl_GlobalInvocationID.y;
-    if (x >= u.dims.x || y >= u.dims.y) {
-        return;
+    if (d.x >= d.y) {
+        if (d.y >= d.z) {
+            w0 = 1.0 - d.x;
+            wa = d.x - d.y;
+            wb = d.y - d.z;
+            w3 = d.z;
+            ia = base + dr;
+            ib = ia + dg;
+        } else if (d.x >= d.z) {
+            w0 = 1.0 - d.x;
+            wa = d.x - d.z;
+            wb = d.z - d.y;
+            w3 = d.y;
+            ia = base + dr;
+            ib = ia + db;
+        } else {
+            w0 = 1.0 - d.z;
+            wa = d.z - d.x;
+            wb = d.x - d.y;
+            w3 = d.y;
+            ia = base + db;
+            ib = ia + dr;
+        }
+    } else if (d.z >= d.y) {
+        w0 = 1.0 - d.z;
+        wa = d.z - d.y;
+        wb = d.y - d.x;
+        w3 = d.x;
+        ia = base + db;
+        ib = ia + dg;
+    } else if (d.z >= d.x) {
+        w0 = 1.0 - d.y;
+        wa = d.y - d.z;
+        wb = d.z - d.x;
+        w3 = d.x;
+        ia = base + dg;
+        ib = ia + db;
+    } else {
+        w0 = 1.0 - d.y;
+        wa = d.y - d.x;
+        wb = d.x - d.z;
+        w3 = d.z;
+        ia = base + dg;
+        ib = ia + dr;
     }
 
+    return c000 * w0 + lut_table[ia].rgb * wa + lut_table[ib].rgb * wb + c111 * w3;
+}
+
+vec3 srgbOetfVec3(vec3 lin) {
+    vec3 c = clamp(lin, 0.0, 1.0);
+    vec3 lo = 12.92 * c;
+    vec3 hi = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - vec3(0.055);
+    return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
+}
+
+void tonemapPass(uint x, uint y) {
     uint idx = y * u.dims.x + x;
     vec3 cin = cam_rgb[idx].rgb;
     vec3 c = max(vec3(dot(u.ccm_row0.rgb, cin), dot(u.ccm_row1.rgb, cin), dot(u.ccm_row2.rgb, cin)),
                  vec3(0.0));
 
-    float y_lin = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float y_lin = dot(c, kBt709);
     float eff_sat = u.color_params.x * u.color_params.y;
     vec3 sat_c = max(vec3(y_lin) + (c - vec3(y_lin)) * eff_sat, vec3(0.0));
 
@@ -95,40 +180,60 @@ void main() {
         sat_c = mix(sat_c, vec3(neutral), sm);
     }
 
-    float y_post = dot(sat_c, vec3(0.2126, 0.7152, 0.0722));
-    float y_clamped = clamp(y_post, 0.0, 1.0);
-    float srgb_l = (y_clamped <= 0.0031308) ? (12.92 * y_clamped)
-                                            : (1.055 * pow(max(y_clamped, 1e-6), 1.0 / 2.4) - 0.055);
+    float y_post = dot(sat_c, kBt709);
     float mag_excess = min(sat_c.r, sat_c.b) - sat_c.g;
     float despill_thresh = (u.color_params.z > 0.1) ? u.color_params.z : (190.0 / 255.0);
-    if (srgb_l > despill_thresh && mag_excess > 0.0) {
-        vec3 sc = clamp(sat_c, 0.0, 1.0);
-        vec3 slo = 12.92 * sc;
-        vec3 shi = 1.055 * pow(max(sc, vec3(1e-6)), vec3(1.0 / 2.4)) - vec3(0.055);
-        vec3 srgb_c = mix(shi, slo, lessThanEqual(sc, vec3(0.0031308)));
-        float smax = max(srgb_c.r, max(srgb_c.g, max(srgb_c.b, 1e-4)));
-        float smin = min(srgb_c.r, min(srgb_c.g, srgb_c.b));
-        float srgb_chroma = (smax - smin) / smax;
-        float luma_hi = max(0.83, despill_thresh + 0.02);
-        float luma_w = smoothstep(despill_thresh, luma_hi, srgb_l);
-        float neutral_w = 1.0 - smoothstep(0.22, 0.38, srgb_chroma);
-        sat_c = mix(sat_c, vec3(y_post), luma_w * neutral_w * 0.92);
+    if (mag_excess > 0.0) {
+        float y_clamped = clamp(y_post, 0.0, 1.0);
+        float srgb_l = (y_clamped <= 0.0031308)
+                           ? (12.92 * y_clamped)
+                           : (1.055 * pow(max(y_clamped, 1e-6), 1.0 / 2.4) - 0.055);
+        if (srgb_l > despill_thresh) {
+            vec3 srgb_c = srgbOetfVec3(sat_c);
+            float smax = max(srgb_c.r, max(srgb_c.g, max(srgb_c.b, 1e-4)));
+            float smin = min(srgb_c.r, min(srgb_c.g, srgb_c.b));
+            float srgb_chroma = (smax - smin) / smax;
+            float luma_hi = max(0.83, despill_thresh + 0.02);
+            float luma_w = smoothstep(despill_thresh, luma_hi, srgb_l);
+            float neutral_w = 1.0 - smoothstep(0.22, 0.38, srgb_chroma);
+            sat_c = mix(sat_c, vec3(y_post), luma_w * neutral_w * 0.92);
+        }
     }
 
-    float hdr_y = max(dot(sat_c, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+    float hdr_y = max(dot(sat_c, kBt709), 1e-6);
     vec3 out_rgb = sat_c;
 
     if (u.dims.z != 0u) {
-        float bl_raw = max(base_lum[idx], 1e-4);
+        float bl_val;
+        if (u.blur_dims.z > 1u) {
+            uint b00;
+            uint b10;
+            uint b01;
+            uint b11;
+            float btx;
+            float bty;
+            computeBlurCoords(x, y, u.blur_dims.x, u.blur_dims.y, float(max(u.blur_dims.z, 1u)),
+                              b00, b10, b01, b11, btx, bty);
+            bl_val = mix(mix(base_lum[b00], base_lum[b10], btx),
+                         mix(base_lum[b01], base_lum[b11], btx), bty);
+        } else {
+            bl_val = base_lum[idx];
+        }
+        float bl_raw = max(bl_val, 1e-4);
         float ae_gain = (u.tone_params.z > 0.1) ? u.tone_params.z : 1.0;
         float shadow_lift = u.tone_params.x;
         float knee = 0.62;
         float w_span = max(u.tone_params.y * 2.2 - knee, 0.45);
         float alpha = (1.0 - knee) / w_span;
-        float x = hdr_y * ae_gain * (1.0 + shadow_lift * 0.85 * exp(-bl_raw * ae_gain * 7.5));
-        float mapped = x;
-        if (x > knee) {
-            float t = (x - knee) / w_span;
+        float bl_s = bl_raw * ae_gain;
+        float shadow_boost = 1.0 + shadow_lift * 0.85 * exp(-bl_s * 7.5);
+        if (u.tone_params.w > 0.0) {
+            shadow_boost += u.tone_params.w * smoothstep(0.008, 0.032, bl_s) * exp(-bl_s * 4.0);
+        }
+        float xs = hdr_y * ae_gain * shadow_boost;
+        float mapped = xs;
+        if (xs > knee) {
+            float t = (xs - knee) / w_span;
             mapped = knee + (1.0 - knee) * (t / (t + alpha));
         }
         float detail = clamp(hdr_y / bl_raw, 0.70, 1.40);
@@ -142,33 +247,127 @@ void main() {
         out_rgb = clamp(scaled, 0.0, 1.0);
     }
 
-    float final_sdr_y = dot(out_rgb, vec3(0.2126, 0.7152, 0.0722));
-    float log2_gain = clamp(log2((hdr_y + 0.015625) / (final_sdr_y + 0.015625)), -2.0, 4.0);
+    float final_sdr_y = dot(out_rgb, kBt709);
+    hdr_gain_log2[idx] = clamp(log2((hdr_y + 0.015625) / (final_sdr_y + 0.015625)), -2.0, 4.0);
 
-    vec3 lin_c = clamp(out_rgb, 0.0, 1.0);
-    vec3 oetf_lo = 12.92 * lin_c;
-    vec3 oetf_hi = 1.055 * pow(max(lin_c, vec3(1e-6)), vec3(1.0 / 2.4)) - vec3(0.055);
-    out_rgb = mix(oetf_hi, oetf_lo, lessThanEqual(lin_c, vec3(0.0031308)));
+    out_rgb = srgbOetfVec3(out_rgb);
+    if (u.contrast_params.w <= 0.0 && u.dims.w >= 2u) {
+        out_rgb = clamp(sampleLutTetrahedral(out_rgb, u.dims.w), 0.0, 1.0);
+    }
+    out_rgb = clamp(out_rgb, 0.0, 1.0);
+    uint packed = packUnorm4x8(vec4(out_rgb, 1.0));
+    if ((u.blur_dims.w & 2u) != 0u && (u.blur_dims.w & 1u) == 0u) {
+        final_rgba8[idx] = packed;
+    } else {
+        sdr_out[idx] = packed;
+    }
+    obs_y_out[idx] = max(dot(out_rgb, kBt709), 0.0);
+}
 
-    float sdr_y = dot(out_rgb, vec3(0.2126, 0.7152, 0.0722));
+void localContrastPass(uint x, uint y) {
+    uint idx = y * u.dims.x + x;
+    vec3 out_rgb = unpackUnorm4x8(sdr_out[idx]).rgb;
+    float l = obs_y_out[idx];
+
+    uint m00;
+    uint m10;
+    uint m01;
+    uint m11;
+    float mtx;
+    float mty;
+    computeBlurCoords(x, y, (u.dims.x + 1u) / 2u, (u.dims.y + 1u) / 2u, 2.0, m00, m10, m01, m11,
+                      mtx, mty);
     float fl = fine_lum[idx];
-    float ml = srgb_mid_lum[idx];
-    float d_fine = sdr_y - fl;
+    float ml = mix(mix(srgb_mid_lum[m00], srgb_mid_lum[m10], mtx),
+                   mix(srgb_mid_lum[m01], srgb_mid_lum[m11], mtx), mty);
+
+    float var = max(u.ccm_row0.w + u.ccm_row1.w * max(l * l, 0.005), 1e-9);
+    float nf = max(sqrt(var) * 2.5, 0.012);
+    float d_fine = l - fl;
     float d_mid = fl - ml;
-    float nf = max(u.contrast_params.z, 0.012);
     float gate_f = smoothstep(nf, nf * 3.0, abs(d_fine));
     float gate_m = smoothstep(nf * 0.8, nf * 2.4, abs(d_mid));
-    float hi_taper = 1.0 - smoothstep(0.86, 0.98, sdr_y);
-    float sh_taper = smoothstep(0.05, 0.16, sdr_y);
+    float hi_taper = 1.0 - smoothstep(0.86, 0.98, l);
+    float sh_taper = smoothstep(0.05, 0.16, l);
     float delta = clamp((d_fine * u.contrast_params.x * gate_f +
                          d_mid * u.contrast_params.y * gate_m) * hi_taper * sh_taper,
                         -u.contrast_params.w, u.contrast_params.w);
     out_rgb = clamp(out_rgb + vec3(delta), 0.0, 1.0);
 
     if (u.dims.w >= 2u) {
-        out_rgb = sampleLutTrilinear(out_rgb, u.dims.w);
+        out_rgb = clamp(sampleLutTetrahedral(out_rgb, u.dims.w), 0.0, 1.0);
     }
 
-    sdr_out[idx] = vec4(out_rgb, 1.0);
-    hdr_gain_log2[idx] = log2_gain;
+    uint packed = packUnorm4x8(vec4(out_rgb, 1.0));
+    if (u.ccm_row2.w > 0.0) {
+        final_rgba8[idx] = packed;
+    } else {
+        sdr_out[idx] = packed;
+        obs_y_out[idx] = max(dot(out_rgb, kBt709), 0.0);
+    }
+}
+
+vec3 chromaSourceRgb(int px, int py) {
+    int cx = clamp(px, 0, int(u.dims.x) - 1);
+    int cy = clamp(py, 0, int(u.dims.y) - 1);
+    return unpackUnorm4x8(final_rgba8[uint(cy) * u.dims.x + uint(cx)]).rgb;
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+
+    if (pc.pass_mode == 2u) {
+        int base_x = int(gl_WorkGroupID.x * 16u) - 2;
+        int base_y = int(gl_WorkGroupID.y * 16u) - 2;
+        for (uint sy = ly; sy < 20u; sy += 16u) {
+            for (uint sx = lx; sx < 20u; sx += 16u) {
+                vec3 rgb = chromaSourceRgb(base_x + int(sx), base_y + int(sy));
+                float yv = dot(rgb, kBt601);
+                s_cb[sy * 20u + sx] = (rgb.b - yv) * 0.564;
+                s_cr[sy * 20u + sx] = (rgb.r - yv) * 0.713;
+            }
+        }
+        barrier();
+        if (x >= u.dims.x || y >= u.dims.y) {
+            return;
+        }
+        float acc_cb = 0.0;
+        float acc_cr = 0.0;
+        for (uint ky = 0u; ky < 5u; ++ky) {
+            uint row = (ly + ky) * 20u;
+            for (uint kx = 0u; kx < 5u; ++kx) {
+                acc_cb += s_cb[row + lx + kx];
+                acc_cr += s_cr[row + lx + kx];
+            }
+        }
+        float cb_b = acc_cb * (1.0 / 25.0);
+        float cr_b = acc_cr * (1.0 / 25.0);
+        float cb_c = s_cb[(ly + 2u) * 20u + lx + 2u];
+        float cr_c = s_cr[(ly + 2u) * 20u + lx + 2u];
+        uint idx = y * u.dims.x + x;
+        vec3 src = unpackUnorm4x8(final_rgba8[idx]).rgb;
+        float yv = dot(src, kBt601);
+        float k = clamp(u.ccm_row2.w, 0.0, 1.0);
+        float inv_k = 1.0 - k;
+        float cb = cb_c * inv_k + cb_b * k;
+        float cr = cr_c * inv_k + cr_b * k;
+        vec3 out_rgb = clamp(vec3(yv + 1.402 * cr, yv - 0.344136 * cb - 0.714136 * cr,
+                                  yv + 1.772 * cb),
+                             0.0, 1.0);
+        sdr_out[idx] = packUnorm4x8(vec4(out_rgb, 1.0));
+        obs_y_out[idx] = max(dot(out_rgb, kBt709), 0.0);
+        return;
+    }
+
+    if (x >= u.dims.x || y >= u.dims.y) {
+        return;
+    }
+    if (pc.pass_mode == 1u) {
+        localContrastPass(x, y);
+        return;
+    }
+    tonemapPass(x, y);
 }

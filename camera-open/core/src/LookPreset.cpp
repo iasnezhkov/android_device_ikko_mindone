@@ -50,13 +50,14 @@ Lut3D buildLookLut(const LookPreset& look, uint32_t dim) {
                     out_b = m;
                 } else if (look.name == "iphone_like") {
                     float y = 0.2126f * fr + 0.7152f * fg + 0.0722f * fb;
-                    float mid_w = 4.0f * y * (1.0f - y);
-                    out_r = std::clamp(sCurve(fr, 0.14f) + 0.005f * mid_w, 0.0f, 1.0f);
-                    out_g = std::clamp(sCurve(fg, 0.14f) + 0.002f * mid_w, 0.0f, 1.0f);
-                    out_b = std::clamp(sCurve(fb, 0.14f) - 0.004f * mid_w, 0.0f, 1.0f);
-                    if (fb > fr && fb > fg) {
-                        float sky = std::clamp((fb - std::max(fr, fg)) * 1.4f, 0.0f, 1.0f);
-                        out_b = std::clamp(out_b + 0.016f * sky * (1.0f - out_b), 0.0f, 1.0f);
+                    float mid_w = 4.0f * y * (1.0f - y) * (1.0f - 0.35f * y);
+                    out_r = std::clamp(sCurve(fr, 0.14f) + 0.0105f * mid_w, 0.0f, 1.0f);
+                    out_g = std::clamp(sCurve(fg, 0.14f) + 0.0028f * mid_w, 0.0f, 1.0f);
+                    out_b = std::clamp(sCurve(fb, 0.14f) - 0.0110f * mid_w, 0.0f, 1.0f);
+                    float blue_dom = fb - std::max(fr, fg);
+                    if (blue_dom > 0.12f && y > 0.30f) {
+                        float sky = std::clamp((blue_dom - 0.12f) * 2.0f, 0.0f, 1.0f);
+                        out_b = std::clamp(out_b + 0.012f * sky * (1.0f - out_b), 0.0f, 1.0f);
                     }
                 } else if (look.name == "vivid") {
                     float y = 0.2126f * fr + 0.7152f * fg + 0.0722f * fb;
@@ -232,7 +233,8 @@ Status loadLookPresetJsonFile(const std::string& json_path, LookPreset* out_pres
 
     if (!p.lut_file.empty()) {
         fs::path cube_path = fs::path(json_path).parent_path() / p.lut_file;
-        if (fs::exists(cube_path)) {
+        std::error_code ec;
+        if (fs::exists(cube_path, ec) && !ec) {
             Lut3D loaded;
             if (Lut3D::loadCubeFile(cube_path.string(), &loaded).ok()) {
                 p.lut = std::move(loaded);

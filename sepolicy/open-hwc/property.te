@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+vendor_internal_prop(vendor_mindone_open_hwc_prop)
+vendor_restricted_prop(vendor_mindone_open_hwc_gralloc_prop)

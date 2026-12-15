@@ -75,8 +75,9 @@ case "$MODE" in
             [ -n "$GLSLC" ] || { echo "glslc not found" >&2; exit 1; }
             BASE="$(basename "$ARG" .comp)"
             SPV_FILE="/tmp/${BASE}.spv"
-            "$GLSLC" --target-env=vulkan1.3 -O "$ARG" -o "$SPV_FILE"
+            "$GLSLC" --target-env=vulkan1.1 -O "$ARG" -o "$SPV_FILE"
             if [ -n "$SVAL" ]; then
+                "$SVAL" --target-env vulkan1.1 "$SPV_FILE"
                 "$SVAL" --target-env vulkan1.3 "$SPV_FILE"
             fi
         fi

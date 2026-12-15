@@ -160,7 +160,7 @@ index e468b9d..7154df2 100644
                              bindMaxResSession(photoCfg, maxSize)
                          } else {
 diff --git a/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt b/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt
-index 1b04f1a..83641e5 100644
+index 0c874ed..8bf9e9f 100644
 --- a/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt
 +++ b/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt
 @@ -65,6 +65,15 @@ object MindOneDngFixup {

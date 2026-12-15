@@ -59,7 +59,7 @@ uint cfaColorFromChannel(uint ch) {
     return 1u;
 }
 
-float sampleLsc(float nx, float ny, uint ch) {
+float sampleLscCell(float nx, float ny, uint ch, inout ivec2 cell, inout vec4 corners) {
     if (pc.lsc_w < 2u || pc.lsc_h < 2u) {
         return 1.0;
     }
@@ -67,17 +67,34 @@ float sampleLsc(float nx, float ny, uint ch) {
     float fy = clamp(ny, 0.0, 1.0) * float(pc.lsc_h - 1u);
     uint x0 = uint(fx);
     uint y0 = uint(fy);
-    uint x1 = min(x0 + 1u, pc.lsc_w - 1u);
-    uint y1 = min(y0 + 1u, pc.lsc_h - 1u);
+    if (cell.x != int(x0) || cell.y != int(y0)) {
+        uint x1 = min(x0 + 1u, pc.lsc_w - 1u);
+        uint y1 = min(y0 + 1u, pc.lsc_h - 1u);
+        corners = vec4(lsc_gains[(y0 * pc.lsc_w + x0) * 4u + ch],
+                       lsc_gains[(y0 * pc.lsc_w + x1) * 4u + ch],
+                       lsc_gains[(y1 * pc.lsc_w + x0) * 4u + ch],
+                       lsc_gains[(y1 * pc.lsc_w + x1) * 4u + ch]);
+        cell = ivec2(int(x0), int(y0));
+    }
     float tx = fx - float(x0);
     float ty = fy - float(y0);
-    float g00 = lsc_gains[(y0 * pc.lsc_w + x0) * 4u + ch];
-    float g10 = lsc_gains[(y0 * pc.lsc_w + x1) * 4u + ch];
-    float g01 = lsc_gains[(y1 * pc.lsc_w + x0) * 4u + ch];
-    float g11 = lsc_gains[(y1 * pc.lsc_w + x1) * 4u + ch];
-    float top = mix(g00, g10, tx);
-    float bot = mix(g01, g11, tx);
+    float top = mix(corners.x, corners.y, tx);
+    float bot = mix(corners.z, corners.w, tx);
     return clamp(mix(top, bot, ty), 1.0, pc.white_sat.w);
+}
+
+float lscGainAt(uint px, uint py, uint ch, inout ivec2 cell, inout vec4 corners) {
+    if (pc.enable_lsc == 0u) {
+        return 1.0;
+    }
+    float nx = (pc.full_w > 1u) ? float(pc.crop_x + px) / float(pc.full_w - 1u) : 0.0;
+    float ny = (pc.full_h > 1u) ? float(pc.crop_y + py) / float(pc.full_h - 1u) : 0.0;
+    return sampleLscCell(nx, ny, ch, cell, corners);
+}
+
+float normalizedWith(uint px, uint py, float bl, float inv_denom, float wb, float gain) {
+    float v = max(readRawPixel(px, py) - bl, 0.0) * inv_denom * gain;
+    return min(v * wb * pc.wb_ev.w, 3.0);
 }
 
 void main() {
@@ -101,35 +118,36 @@ void main() {
     uint cy = (pc.is_quad_bayer != 0u) ? (y >> 1u) : y;
     uint ch = cfaChannelAt(pc.cfa_pattern, cx, cy);
     float bl = pc.black_level[ch];
-    float denom = max(wl - bl, 1.0);
+    float inv_denom = 1.0 / max(wl - bl, 1.0);
 
-    float raw_val = readRawPixel(x, y);
+    uint color = cfaColorFromChannel(ch);
+    float wb = (color == 0u) ? pc.wb_ev.x : ((color == 2u) ? pc.wb_ev.z : pc.wb_ev.y);
+
+    ivec2 lsc_cell = ivec2(-1, -1);
+    vec4 lsc_corners = vec4(1.0);
+    float v = normalizedWith(x, y, bl, inv_denom, wb,
+                             lscGainAt(x, y, ch, lsc_cell, lsc_corners));
     if (pc.enable_dpc != 0u) {
         uint step_px = (pc.is_quad_bayer != 0u) ? 4u : 2u;
         if (x >= step_px && x + step_px < pc.width && y >= step_px && y + step_px < pc.height) {
-            float n0 = readRawPixel(x - step_px, y);
-            float n1 = readRawPixel(x + step_px, y);
-            float n2 = readRawPixel(x, y - step_px);
-            float n3 = readRawPixel(x, y + step_px);
+            float n0 = normalizedWith(x - step_px, y, bl, inv_denom, wb,
+                                      lscGainAt(x - step_px, y, ch, lsc_cell, lsc_corners));
+            float n1 = normalizedWith(x + step_px, y, bl, inv_denom, wb,
+                                      lscGainAt(x + step_px, y, ch, lsc_cell, lsc_corners));
+            float n2 = normalizedWith(x, y - step_px, bl, inv_denom, wb,
+                                      lscGainAt(x, y - step_px, ch, lsc_cell, lsc_corners));
+            float n3 = normalizedWith(x, y + step_px, bl, inv_denom, wb,
+                                      lscGainAt(x, y + step_px, ch, lsc_cell, lsc_corners));
             float nmin = min(min(n0, n1), min(n2, n3));
             float nmax = max(max(n0, n1), max(n2, n3));
-            float span = max(nmax - nmin, 0.08 * denom);
-            if (raw_val > nmax + 1.5 * span || raw_val < nmin - 1.5 * span) {
-                raw_val = 0.25 * (n0 + n1 + n2 + n3);
+            float span = max(nmax - nmin, 0.08);
+            if (v > nmax + 1.5 * span || v < nmin - 1.5 * span) {
+                v = 0.5 * (n0 + n1 + n2 + n3 - nmin - nmax);
             }
         }
     }
 
-    float v = max(raw_val - bl, 0.0) / denom;
-    if (pc.enable_lsc != 0u) {
-        float nx = (pc.full_w > 1u) ? float(pc.crop_x + x) / float(pc.full_w - 1u) : 0.0;
-        float ny = (pc.full_h > 1u) ? float(pc.crop_y + y) / float(pc.full_h - 1u) : 0.0;
-        v *= sampleLsc(nx, ny, ch);
-    }
-
-    uint color = cfaColorFromChannel(ch);
-    float wb = (color == 0u) ? pc.wb_ev.x : ((color == 2u) ? pc.wb_ev.z : pc.wb_ev.y);
     uint out_idx = y * pc.width + x;
-    plane_out[out_idx] = min(v * wb * pc.wb_ev.w, 3.0);
+    plane_out[out_idx] = v;
     sat_mask_out[out_idx] = sat;
 }

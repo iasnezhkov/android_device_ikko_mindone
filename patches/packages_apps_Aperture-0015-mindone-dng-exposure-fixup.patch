@@ -4,19 +4,19 @@ Date: Sun, 13 Dec 2026 10:45:07 +0900
 Subject: [PATCH] mindone: fix DNG RAW GainMap highlight clipping and
  BaselineExposure
 
-Save CameraX RAW DNG captures to a private temporary file, moderate excessive IMX766 OpcodeList2 GainMap amplification (alpha=0.75), and write a matching negative TIFFTAG_BASELINEEXPOSURE before atomically publishing to MediaStore (IS_PENDING 1 -> 0) so Coil and gallery apps never observe unpatched frames.
+Save CameraX RAW DNG captures to a private temporary file, moderate excessive IMX766 OpcodeList2 GainMap amplification (alpha=0.75), and write a matching negative TIFFTAG_BASELINEEXPOSURE taken from a center-weighted Gaussian mean of the patched gain map (sigma=0.40 of the half-side), so the tag tracks the amplification the metered image area actually receives, before atomically publishing to MediaStore (IS_PENDING 1 -> 0) so Coil and gallery apps never observe unpatched frames.
 ---
- .../org/lineageos/aperture/MindOneDngFixup.kt | 252 ++++++++++++++++++
- .../aperture/viewmodels/CameraViewModel.kt    | 137 +++++++---
- 2 files changed, 357 insertions(+), 32 deletions(-)
+ .../org/lineageos/aperture/MindOneDngFixup.kt | 263 ++++++++++++++++++
+ .../aperture/viewmodels/CameraViewModel.kt    | 137 ++++++---
+ 2 files changed, 368 insertions(+), 32 deletions(-)
  create mode 100644 app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt
 
 diff --git a/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt b/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt
 new file mode 100644
-index 0000000..1b04f1a
+index 0000000..0c874ed
 --- /dev/null
 +++ b/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,263 @@
 +/*
 + * SPDX-FileCopyrightText: 2026 The LineageOS Project
 + * SPDX-License-Identifier: Apache-2.0
@@ -52,7 +52,7 @@ index 0000000..1b04f1a
 +    private const val OPCODE_GAIN_MAP = 9
 +    private const val GAIN_MAP_HEADER_BYTES = 76
 +    private const val GAIN_MAP_ALPHA = 0.75f
-+    private const val BASELINE_EXPOSURE_OFFSET_EV = 0.10
++    private const val GAIN_MAP_CENTER_SIGMA = 0.40
 +    private const val BASELINE_EXPOSURE_MIN_HUNDREDTHS = -115
 +    private const val BASELINE_EXPOSURE_MAX_HUNDREDTHS = -15
 +    private const val MIN_GAIN_MEAN = 1.05
@@ -181,8 +181,9 @@ index 0000000..1b04f1a
 +        if (opCount !in 1..64) return false
 +
 +        var pos = 4
-+        var rawSum = 0.0
-+        var modSum = 0.0
++        var rawWeightedSum = 0.0
++        var modWeightedSum = 0.0
++        var weightSum = 0.0
 +        var valueCount = 0L
 +        for (i in 0 until opCount) {
 +            if (pos > opcodeLen - 16) return false
@@ -200,26 +201,36 @@ index 0000000..1b04f1a
 +                val nVals = mapPtsV.toLong() * mapPtsH.toLong() * mapPlanes.toLong()
 +                if (GAIN_MAP_HEADER_BYTES + nVals * 4L > dataSize.toLong()) return false
 +                var vPos = pos + GAIN_MAP_HEADER_BYTES
-+                for (k in 0L until nVals) {
-+                    val v = opBuf.getFloat(vPos)
-+                    if (!v.isFinite() || v <= 0f) return false
-+                    rawSum += v.toDouble()
-+                    val updated = if (v > 1.0f) 1.0f + GAIN_MAP_ALPHA * (v - 1.0f) else v
-+                    opBuf.putFloat(vPos, updated)
-+                    modSum += updated.toDouble()
-+                    valueCount++
-+                    vPos += 4
++                for (r in 0 until mapPtsV) {
++                    val y = if (mapPtsV > 1) (2.0 * r / (mapPtsV - 1)) - 1.0 else 0.0
++                    for (c in 0 until mapPtsH) {
++                        val x = if (mapPtsH > 1) (2.0 * c / (mapPtsH - 1)) - 1.0 else 0.0
++                        val weight = kotlin.math.exp(
++                            -(x * x + y * y) / (2.0 * GAIN_MAP_CENTER_SIGMA * GAIN_MAP_CENTER_SIGMA)
++                        )
++                        for (p in 0 until mapPlanes) {
++                            val v = opBuf.getFloat(vPos)
++                            if (!v.isFinite() || v <= 0f) return false
++                            val updated = if (v > 1.0f) 1.0f + GAIN_MAP_ALPHA * (v - 1.0f) else v
++                            opBuf.putFloat(vPos, updated)
++                            rawWeightedSum += v.toDouble() * weight
++                            modWeightedSum += updated.toDouble() * weight
++                            weightSum += weight
++                            valueCount++
++                            vPos += 4
++                        }
++                    }
 +                }
 +            }
 +            pos += dataSize
 +        }
 +
-+        if (valueCount == 0L) return false
-+        val rawMean = rawSum / valueCount.toDouble()
-+        val modMean = modSum / valueCount.toDouble()
++        if (valueCount == 0L || weightSum <= 0.0) return false
++        val rawMean = rawWeightedSum / weightSum
++        val modMean = modWeightedSum / weightSum
 +        if (rawMean <= MIN_GAIN_MEAN || modMean <= MIN_GAIN_MEAN) return false
 +
-+        val evShift = ln(modMean) / ln(2.0) - BASELINE_EXPOSURE_OFFSET_EV
++        val evShift = ln(modMean) / ln(2.0)
 +        val beHundredths = (-(evShift * 100.0).roundToInt()).coerceIn(
 +            BASELINE_EXPOSURE_MIN_HUNDREDTHS,
 +            BASELINE_EXPOSURE_MAX_HUNDREDTHS,

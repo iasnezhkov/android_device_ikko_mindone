@@ -6,9 +6,11 @@
 #pragma once
 
 #include "mindone/cam/IspPipeline.h"
+#include "mindone/cam/JpegEncoder.h"
 #include "mindone/cam/SensorProfile.h"
 #include "mindone/cam/ThreeAEngine.h"
 #include "mindone/cam/Types.h"
+#include "mindone/cam/YuvEncoder.h"
 
 #include <cstdint>
 #include <memory>
@@ -65,6 +67,18 @@ struct CaptureRequest {
     bool ae_lock = false;
     bool awb_lock = false;
     AfMode af_mode = AfMode::ContinuousPicture;
+    bool enable_hdr_plus = false;
+    uint32_t hdr_burst_frames = 4;
+    bool enable_video_eis = false;
+    int8_t android_ois_mode = -1;
+    uint8_t android_flash_mode = 0;
+    int8_t android_control_mode = -1;
+    int8_t android_ae_mode = -1;
+    int8_t android_awb_mode = -1;
+    bool ae_off = false;
+    uint64_t manual_exposure_ns = 0;
+    float manual_analog_gain = 0.0f;
+    float zoom_ratio = 1.0f;
     std::vector<int32_t> output_stream_ids;
 };
 
@@ -73,7 +87,10 @@ struct OutputFrame {
     StreamFormat format = StreamFormat::Ycbcr420888;
     uint32_t width = 0;
     uint32_t height = 0;
+    uint64_t timestamp_ns = 0;
     RgbImageU8 preview_or_still;
+    Nv12Image nv12;
+    std::vector<uint8_t> jpeg_bytes;
     RawImage raw_copy;
 };
 
@@ -82,6 +99,25 @@ struct CaptureResult {
     uint64_t sensor_timestamp_ns = 0;
     Status status;
     ThreeAOutput three_a;
+    uint8_t reported_ois_mode = 0;
+    bool used_vulkan_gpu = false;
+    bool used_hdr_plus_burst = false;
+    uint32_t hdr_frames_merged = 0;
+    bool used_video_eis = false;
+    uint64_t applied_exposure_ns = 0;
+    uint64_t applied_frame_duration_ns = 33333333ULL;
+    uint64_t rolling_shutter_skew_ns = 11500000ULL;
+    float applied_analog_gain = 1.0f;
+    uint16_t applied_vcm_code = 240;
+    bool lens_moving = false;
+    uint8_t applied_flash_mode = 0;
+    uint8_t applied_control_mode = 1;
+    uint8_t applied_ae_mode = 1;
+    AfMode applied_af_mode = AfMode::ContinuousPicture;
+    uint8_t applied_awb_mode = 1;
+    bool used_max_resolution = false;
+    Matrix3x3 color_correction_transform;
+    std::array<float, 4> color_correction_gains = {1.96f, 1.0f, 1.0f, 1.56f};
     std::vector<OutputFrame> outputs;
 };
 

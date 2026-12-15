@@ -4,13 +4,23 @@
  */
 
 #include "mindone/cam/gpu/VulkanIspPipeline.h"
+#include "mindone/cam/TileWorkerPool.h"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <vector>
 
 namespace mindone::cam::gpu {
 
@@ -19,13 +29,96 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr uint32_t kSpirvMagic = 0x07230203U;
+constexpr uint32_t kVkApiVersion11 = (1U << 22U) | (1U << 12U);
+constexpr uint32_t kVkApiVersion13 = (1U << 22U) | (3U << 12U);
+constexpr uint64_t kVkWholeSize = ~0ULL;
+constexpr uint64_t kVkFenceTimeoutNs = 10000000000ULL;
+
 constexpr uint32_t kVkStructureTypeApplicationInfo = 0U;
 constexpr uint32_t kVkStructureTypeInstanceCreateInfo = 1U;
 constexpr uint32_t kVkStructureTypeDeviceQueueCreateInfo = 2U;
 constexpr uint32_t kVkStructureTypeDeviceCreateInfo = 3U;
+constexpr uint32_t kVkStructureTypeSubmitInfo = 4U;
+constexpr uint32_t kVkStructureTypeMemoryAllocateInfo = 5U;
+constexpr uint32_t kVkStructureTypeMappedMemoryRange = 6U;
+constexpr uint32_t kVkStructureTypeFenceCreateInfo = 8U;
+constexpr uint32_t kVkStructureTypeQueryPoolCreateInfo = 11U;
+constexpr uint32_t kVkStructureTypeBufferCreateInfo = 12U;
 constexpr uint32_t kVkStructureTypeShaderModuleCreateInfo = 16U;
+constexpr uint32_t kVkStructureTypePipelineShaderStageCreateInfo = 18U;
+constexpr uint32_t kVkStructureTypeComputePipelineCreateInfo = 29U;
+constexpr uint32_t kVkStructureTypePipelineLayoutCreateInfo = 30U;
+constexpr uint32_t kVkStructureTypeDescriptorSetLayoutCreateInfo = 32U;
+constexpr uint32_t kVkStructureTypeDescriptorPoolCreateInfo = 33U;
+constexpr uint32_t kVkStructureTypeDescriptorSetAllocateInfo = 34U;
+constexpr uint32_t kVkStructureTypeWriteDescriptorSet = 35U;
+constexpr uint32_t kVkStructureTypeCommandPoolCreateInfo = 39U;
+constexpr uint32_t kVkStructureTypeCommandBufferAllocateInfo = 40U;
+constexpr uint32_t kVkStructureTypeCommandBufferBeginInfo = 42U;
+constexpr uint32_t kVkStructureTypeMemoryBarrier = 46U;
+constexpr uint32_t kVkStructureTypeExternalMemoryBufferCreateInfo = 1000072000U;
+constexpr uint32_t kVkStructureTypeAndroidHardwareBufferPropertiesAndroid = 1000129001U;
+constexpr uint32_t kVkStructureTypeImportAndroidHardwareBufferInfoAndroid = 1000129003U;
+constexpr uint32_t kVkStructureTypeMemoryDedicatedAllocateInfo = 1000127001U;
+constexpr uint32_t kVkStructureTypePhysicalDeviceExternalBufferInfo = 1000071002U;
+constexpr uint32_t kVkStructureTypeExternalBufferProperties = 1000071003U;
+constexpr uint32_t kVkExternalMemoryHandleTypeAndroidHardwareBufferBit = 0x00000400U;
+constexpr uint32_t kVkExternalMemoryFeatureDedicatedOnlyBit = 0x00000001U;
+constexpr uint32_t kVkExternalMemoryFeatureImportableBit = 0x00000004U;
+constexpr uint32_t kVkMaxExtensionNameSize = 256U;
+constexpr uint32_t kAhbFormatBlob = 0x21U;
+constexpr uint64_t kAhbUsageGpuDataBuffer = 1ULL << 24U;
+constexpr size_t kMaxImportedAhbSlots = 16U;
+
+constexpr const char* kAhbExtensionName = "VK_ANDROID_external_memory_android_hardware_buffer";
+constexpr const char* kQueueFamilyForeignExtensionName = "VK_EXT_queue_family_foreign";
+
 constexpr uint32_t kVkQueueComputeBit = 0x00000002U;
-constexpr uint32_t kVkApiVersion13 = (1U << 22U) | (3U << 12U);
+constexpr uint32_t kVkBufferUsageUniformBufferBit = 0x00000010U;
+constexpr uint32_t kVkBufferUsageStorageBufferBit = 0x00000020U;
+constexpr uint32_t kVkSharingModeExclusive = 0U;
+constexpr uint32_t kVkMemoryPropertyDeviceLocalBit = 0x00000001U;
+constexpr uint32_t kVkMemoryPropertyHostVisibleBit = 0x00000002U;
+constexpr uint32_t kVkMemoryPropertyHostCoherentBit = 0x00000004U;
+constexpr uint32_t kVkMemoryPropertyHostCachedBit = 0x00000008U;
+constexpr uint32_t kVkDescriptorTypeUniformBuffer = 6U;
+constexpr uint32_t kVkDescriptorTypeStorageBuffer = 7U;
+constexpr uint32_t kVkShaderStageComputeBit = 0x00000020U;
+constexpr uint32_t kVkPipelineBindPointCompute = 1U;
+constexpr uint32_t kVkCommandPoolCreateResetCommandBufferBit = 0x00000002U;
+constexpr uint32_t kVkCommandBufferLevelPrimary = 0U;
+constexpr uint32_t kVkCommandBufferUsageOneTimeSubmitBit = 0x00000001U;
+constexpr uint32_t kVkPipelineStageTopOfPipeBit = 0x00000001U;
+constexpr uint32_t kVkPipelineStageComputeShaderBit = 0x00000800U;
+constexpr uint32_t kVkPipelineStageBottomOfPipeBit = 0x00002000U;
+constexpr uint32_t kVkPipelineStageHostBit = 0x00004000U;
+constexpr uint32_t kVkAccessShaderReadBit = 0x00000020U;
+constexpr uint32_t kVkAccessShaderWriteBit = 0x00000040U;
+constexpr uint32_t kVkAccessHostReadBit = 0x00002000U;
+constexpr uint32_t kVkQueryTypeTimestamp = 2U;
+constexpr uint32_t kVkQueryResult64Bit = 0x00000001U;
+constexpr uint32_t kVkQueryResultWaitBit = 0x00000002U;
+
+using VkInstanceHandle = void*;
+using VkPhysicalDeviceHandle = void*;
+using VkDeviceHandle = void*;
+using VkQueueHandle = void*;
+using VkCommandBufferHandle = void*;
+using VkShaderModuleHandle = uint64_t;
+using VkBufferHandle = uint64_t;
+using VkDeviceMemoryHandle = uint64_t;
+using VkDescriptorSetLayoutHandle = uint64_t;
+using VkPipelineLayoutHandle = uint64_t;
+using VkPipelineCacheHandle = uint64_t;
+using VkPipelineHandle = uint64_t;
+using VkDescriptorPoolHandle = uint64_t;
+using VkDescriptorSetHandle = uint64_t;
+using VkCommandPoolHandle = uint64_t;
+using VkFenceHandle = uint64_t;
+using VkSemaphoreHandle = uint64_t;
+using VkQueryPoolHandle = uint64_t;
+using VkDeviceSizeRaw = uint64_t;
+using VkBool32Raw = uint32_t;
 
 struct VkApplicationInfoRaw {
     uint32_t sType;
@@ -91,71 +184,2425 @@ struct VkQueueFamilyPropertiesRaw {
     VkExtent3DRaw minImageTransferGranularity;
 };
 
-struct VkPhysicalDevicePropertiesHead {
+struct alignas(8) VkPhysicalDevicePropertiesRaw {
     uint32_t apiVersion;
     uint32_t driverVersion;
     uint32_t vendorID;
     uint32_t deviceID;
     uint32_t deviceType;
     char deviceName[256];
-    uint8_t rest[768];
+    uint8_t tail[748];
 };
 
-using VkInstanceHandle = void*;
-using VkPhysicalDeviceHandle = void*;
-using VkDeviceHandle = void*;
-using VkShaderModuleHandle = uint64_t;
+struct VkMemoryTypeRaw {
+    uint32_t propertyFlags;
+    uint32_t heapIndex;
+};
+
+struct VkMemoryHeapRaw {
+    VkDeviceSizeRaw size;
+    uint32_t flags;
+};
+
+struct VkPhysicalDeviceMemoryPropertiesRaw {
+    uint32_t memoryTypeCount;
+    VkMemoryTypeRaw memoryTypes[32];
+    uint32_t memoryHeapCount;
+    VkMemoryHeapRaw memoryHeaps[16];
+};
+
+struct VkBufferCreateInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    VkDeviceSizeRaw size;
+    uint32_t usage;
+    uint32_t sharingMode;
+    uint32_t queueFamilyIndexCount;
+    const uint32_t* pQueueFamilyIndices;
+};
+
+struct VkMemoryRequirementsRaw {
+    VkDeviceSizeRaw size;
+    VkDeviceSizeRaw alignment;
+    uint32_t memoryTypeBits;
+};
+
+struct VkMemoryAllocateInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    VkDeviceSizeRaw allocationSize;
+    uint32_t memoryTypeIndex;
+};
+
+struct VkMappedMemoryRangeRaw {
+    uint32_t sType;
+    const void* pNext;
+    VkDeviceMemoryHandle memory;
+    VkDeviceSizeRaw offset;
+    VkDeviceSizeRaw size;
+};
+
+struct VkDescriptorSetLayoutBindingRaw {
+    uint32_t binding;
+    uint32_t descriptorType;
+    uint32_t descriptorCount;
+    uint32_t stageFlags;
+    const void* pImmutableSamplers;
+};
+
+struct VkDescriptorSetLayoutCreateInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    uint32_t bindingCount;
+    const VkDescriptorSetLayoutBindingRaw* pBindings;
+};
+
+struct VkPushConstantRangeRaw {
+    uint32_t stageFlags;
+    uint32_t offset;
+    uint32_t size;
+};
+
+struct VkPipelineLayoutCreateInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    uint32_t setLayoutCount;
+    const VkDescriptorSetLayoutHandle* pSetLayouts;
+    uint32_t pushConstantRangeCount;
+    const VkPushConstantRangeRaw* pPushConstantRanges;
+};
+
+struct VkPipelineShaderStageCreateInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    uint32_t stage;
+    VkShaderModuleHandle module;
+    const char* pName;
+    const void* pSpecializationInfo;
+};
+
+struct VkComputePipelineCreateInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    VkPipelineShaderStageCreateInfoRaw stage;
+    VkPipelineLayoutHandle layout;
+    VkPipelineHandle basePipelineHandle;
+    int32_t basePipelineIndex;
+};
+
+struct VkDescriptorPoolSizeRaw {
+    uint32_t type;
+    uint32_t descriptorCount;
+};
+
+struct VkDescriptorPoolCreateInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    uint32_t maxSets;
+    uint32_t poolSizeCount;
+    const VkDescriptorPoolSizeRaw* pPoolSizes;
+};
+
+struct VkDescriptorSetAllocateInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    VkDescriptorPoolHandle descriptorPool;
+    uint32_t descriptorSetCount;
+    const VkDescriptorSetLayoutHandle* pSetLayouts;
+};
+
+struct VkDescriptorBufferInfoRaw {
+    VkBufferHandle buffer;
+    VkDeviceSizeRaw offset;
+    VkDeviceSizeRaw range;
+};
+
+struct VkWriteDescriptorSetRaw {
+    uint32_t sType;
+    const void* pNext;
+    VkDescriptorSetHandle dstSet;
+    uint32_t dstBinding;
+    uint32_t dstArrayElement;
+    uint32_t descriptorCount;
+    uint32_t descriptorType;
+    const void* pImageInfo;
+    const VkDescriptorBufferInfoRaw* pBufferInfo;
+    const void* pTexelBufferView;
+};
+
+struct VkCommandPoolCreateInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    uint32_t queueFamilyIndex;
+};
+
+struct VkCommandBufferAllocateInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    VkCommandPoolHandle commandPool;
+    uint32_t level;
+    uint32_t commandBufferCount;
+};
+
+struct VkCommandBufferBeginInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    const void* pInheritanceInfo;
+};
+
+struct VkMemoryBarrierRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t srcAccessMask;
+    uint32_t dstAccessMask;
+};
+
+struct VkExtensionPropertiesRaw {
+    char extensionName[kVkMaxExtensionNameSize];
+    uint32_t specVersion;
+};
+
+struct VkExternalMemoryBufferCreateInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t handleTypes;
+};
+
+struct VkAndroidHardwareBufferPropertiesRaw {
+    uint32_t sType;
+    void* pNext;
+    VkDeviceSizeRaw allocationSize;
+    uint32_t memoryTypeBits;
+};
+
+struct VkImportAndroidHardwareBufferInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    AHardwareBuffer* buffer;
+};
+
+struct VkMemoryDedicatedAllocateInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint64_t image;
+    VkBufferHandle buffer;
+};
+
+struct VkPhysicalDeviceExternalBufferInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    uint32_t usage;
+    uint32_t handleType;
+};
+
+struct VkExternalMemoryPropertiesRaw {
+    uint32_t externalMemoryFeatures;
+    uint32_t exportFromImportedHandleTypes;
+    uint32_t compatibleHandleTypes;
+};
+
+struct VkExternalBufferPropertiesRaw {
+    uint32_t sType;
+    void* pNext;
+    VkExternalMemoryPropertiesRaw externalMemoryProperties;
+};
+
+struct AHardwareBufferDescRaw {
+    uint32_t width;
+    uint32_t height;
+    uint32_t layers;
+    uint32_t format;
+    uint64_t usage;
+    uint32_t stride;
+    uint32_t rfu0;
+    uint64_t rfu1;
+};
+
+struct VkSubmitInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t waitSemaphoreCount;
+    const VkSemaphoreHandle* pWaitSemaphores;
+    const uint32_t* pWaitDstStageMask;
+    uint32_t commandBufferCount;
+    const VkCommandBufferHandle* pCommandBuffers;
+    uint32_t signalSemaphoreCount;
+    const VkSemaphoreHandle* pSignalSemaphores;
+};
+
+struct VkFenceCreateInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t flags;
+};
+
+struct VkQueryPoolCreateInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    uint32_t queryType;
+    uint32_t queryCount;
+    uint32_t pipelineStatistics;
+};
+
+static_assert(sizeof(VkPhysicalDevicePropertiesRaw) >= 824U);
+static_assert(sizeof(VkPhysicalDeviceMemoryPropertiesRaw) == 520U);
+static_assert(sizeof(VkBufferCreateInfoRaw) == 56U);
+static_assert(sizeof(VkMemoryRequirementsRaw) == 24U);
+static_assert(sizeof(VkMemoryAllocateInfoRaw) == 32U);
+static_assert(sizeof(VkMappedMemoryRangeRaw) == 40U);
+static_assert(sizeof(VkDescriptorSetLayoutBindingRaw) == 24U);
+static_assert(sizeof(VkDescriptorSetLayoutCreateInfoRaw) == 32U);
+static_assert(sizeof(VkPushConstantRangeRaw) == 12U);
+static_assert(sizeof(VkPipelineLayoutCreateInfoRaw) == 48U);
+static_assert(sizeof(VkPipelineShaderStageCreateInfoRaw) == 48U);
+static_assert(sizeof(VkComputePipelineCreateInfoRaw) == 96U);
+static_assert(sizeof(VkDescriptorPoolSizeRaw) == 8U);
+static_assert(sizeof(VkDescriptorPoolCreateInfoRaw) == 40U);
+static_assert(sizeof(VkDescriptorSetAllocateInfoRaw) == 40U);
+static_assert(sizeof(VkDescriptorBufferInfoRaw) == 24U);
+static_assert(sizeof(VkWriteDescriptorSetRaw) == 64U);
+static_assert(sizeof(VkCommandPoolCreateInfoRaw) == 24U);
+static_assert(sizeof(VkCommandBufferAllocateInfoRaw) == 32U);
+static_assert(sizeof(VkCommandBufferBeginInfoRaw) == 32U);
+static_assert(sizeof(VkMemoryBarrierRaw) == 24U);
+static_assert(sizeof(VkExtensionPropertiesRaw) == 260U);
+static_assert(sizeof(VkExternalMemoryBufferCreateInfoRaw) == 24U);
+static_assert(sizeof(VkAndroidHardwareBufferPropertiesRaw) == 32U);
+static_assert(offsetof(VkAndroidHardwareBufferPropertiesRaw, allocationSize) == 16U);
+static_assert(offsetof(VkAndroidHardwareBufferPropertiesRaw, memoryTypeBits) == 24U);
+static_assert(sizeof(VkImportAndroidHardwareBufferInfoRaw) == 24U);
+static_assert(sizeof(VkMemoryDedicatedAllocateInfoRaw) == 32U);
+static_assert(offsetof(VkMemoryDedicatedAllocateInfoRaw, image) == 16U);
+static_assert(offsetof(VkMemoryDedicatedAllocateInfoRaw, buffer) == 24U);
+static_assert(sizeof(VkPhysicalDeviceExternalBufferInfoRaw) == 32U);
+static_assert(offsetof(VkPhysicalDeviceExternalBufferInfoRaw, flags) == 16U);
+static_assert(offsetof(VkPhysicalDeviceExternalBufferInfoRaw, usage) == 20U);
+static_assert(offsetof(VkPhysicalDeviceExternalBufferInfoRaw, handleType) == 24U);
+static_assert(sizeof(VkExternalMemoryPropertiesRaw) == 12U);
+static_assert(sizeof(VkExternalBufferPropertiesRaw) == 32U);
+static_assert(offsetof(VkExternalBufferPropertiesRaw, externalMemoryProperties) == 16U);
+static_assert(sizeof(AHardwareBufferDescRaw) == 40U);
+static_assert(offsetof(AHardwareBufferDescRaw, format) == 12U);
+static_assert(offsetof(AHardwareBufferDescRaw, usage) == 16U);
+static_assert(sizeof(VkSubmitInfoRaw) == 72U);
+static_assert(sizeof(VkFenceCreateInfoRaw) == 24U);
+static_assert(sizeof(VkQueryPoolCreateInfoRaw) == 32U);
+
+struct alignas(16) BlackLscPush {
+    uint32_t width;
+    uint32_t height;
+    uint32_t full_w;
+    uint32_t full_h;
+    uint32_t crop_x;
+    uint32_t crop_y;
+    uint32_t cfa_pattern;
+    uint32_t is_quad_bayer;
+    uint32_t lsc_w;
+    uint32_t lsc_h;
+    uint32_t enable_lsc;
+    uint32_t enable_dpc;
+    float black_level[4];
+    float wb_ev[4];
+    float white_sat[4];
+};
+static_assert(sizeof(BlackLscPush) == 96U);
+static_assert(offsetof(BlackLscPush, black_level) == 48U);
+static_assert(offsetof(BlackLscPush, wb_ev) == 64U);
+static_assert(offsetof(BlackLscPush, white_sat) == 80U);
+
+struct DemosaicPush {
+    uint32_t width;
+    uint32_t height;
+    uint32_t cfa_pattern;
+    uint32_t is_quad_bayer;
+    float analog_gain;
+    float read_noise_var;
+    float shot_noise_slope;
+    float quad_snr_low;
+    float quad_snr_high;
+};
+static_assert(sizeof(DemosaicPush) == 36U);
+static_assert(offsetof(DemosaicPush, analog_gain) == 16U);
+static_assert(offsetof(DemosaicPush, quad_snr_high) == 32U);
+
+struct LtmBlurPush {
+    uint32_t full_w;
+    uint32_t full_h;
+    uint32_t ds_w;
+    uint32_t ds_h;
+    uint32_t ds;
+    uint32_t mode;
+    int32_t radius;
+};
+static_assert(sizeof(LtmBlurPush) == 28U);
+static_assert(offsetof(LtmBlurPush, ds) == 16U);
+static_assert(offsetof(LtmBlurPush, radius) == 24U);
+
+struct alignas(16) ToneParamsUbo {
+    float ccm_row0[4];
+    float ccm_row1[4];
+    float ccm_row2[4];
+    float color_params[4];
+    float tone_params[4];
+    float contrast_params[4];
+    uint32_t dims[4];
+    uint32_t blur_dims[4];
+};
+static_assert(sizeof(ToneParamsUbo) == 128U);
+static_assert(offsetof(ToneParamsUbo, ccm_row1) == 16U);
+static_assert(offsetof(ToneParamsUbo, color_params) == 48U);
+static_assert(offsetof(ToneParamsUbo, tone_params) == 64U);
+static_assert(offsetof(ToneParamsUbo, contrast_params) == 80U);
+static_assert(offsetof(ToneParamsUbo, dims) == 96U);
+static_assert(offsetof(ToneParamsUbo, blur_dims) == 112U);
+
+struct RlDeconvPush {
+    uint32_t width;
+    uint32_t height;
+    uint32_t pass_mode;
+    float w0;
+    float w1;
+    float w2;
+    float damping;
+    float strength;
+    float overshoot_limit;
+};
+static_assert(sizeof(RlDeconvPush) == 36U);
+static_assert(offsetof(RlDeconvPush, w0) == 12U);
+static_assert(offsetof(RlDeconvPush, overshoot_limit) == 32U);
+
+struct CcmTonemapPush {
+    uint32_t pass_mode;
+};
+static_assert(sizeof(CcmTonemapPush) == 4U);
+
+struct alignas(16) VideoParamsUbo {
+    float ccm_row0[4];
+    float ccm_row1[4];
+    float ccm_row2[4];
+    float black_level[4];
+    float wb_ev[4];
+    float lsc_white[4];
+    float tone_extra[4];
+    uint32_t dims[4];
+    uint32_t crop_full[4];
+    uint32_t meta[4];
+    uint32_t flags[4];
+};
+static_assert(sizeof(VideoParamsUbo) == 176U);
+static_assert(offsetof(VideoParamsUbo, black_level) == 48U);
+static_assert(offsetof(VideoParamsUbo, wb_ev) == 64U);
+static_assert(offsetof(VideoParamsUbo, lsc_white) == 80U);
+static_assert(offsetof(VideoParamsUbo, tone_extra) == 96U);
+static_assert(offsetof(VideoParamsUbo, dims) == 112U);
+static_assert(offsetof(VideoParamsUbo, crop_full) == 128U);
+static_assert(offsetof(VideoParamsUbo, meta) == 144U);
+static_assert(offsetof(VideoParamsUbo, flags) == 160U);
+
+struct HdrMergePush {
+    uint32_t width;
+    uint32_t height;
+    uint32_t grid_w;
+    uint32_t grid_h;
+    uint32_t stride;
+    uint32_t mode;
+    uint32_t pass_parity;
+    uint32_t level;
+    float read_noise_c;
+    float shot_noise_c;
+    float inv_nframes;
+    uint32_t is_ref_frame;
+    uint32_t num_alts;
+    uint32_t alt_stride;
+    uint32_t pyr_stride;
+    uint32_t alt_base;
+    uint32_t search_rad;
+    uint32_t parity_x_base;
+    uint32_t parity_x_step;
+    uint32_t parity_y_base;
+    uint32_t parity_y_step;
+    uint32_t level_count;
+};
+static_assert(sizeof(HdrMergePush) == 88U);
+static_assert(offsetof(HdrMergePush, read_noise_c) == 32U);
+static_assert(offsetof(HdrMergePush, is_ref_frame) == 44U);
+static_assert(offsetof(HdrMergePush, level_count) == 84U);
+
+struct alignas(16) HdrDctBasisUbo {
+    float cos_basis[256];
+    float hann_win[16];
+};
+static_assert(sizeof(HdrDctBasisUbo) == 1088U);
+static_assert(offsetof(HdrDctBasisUbo, hann_win) == 1024U);
+
 using PfnVoid = void (*)();
 using PfnGetInstanceProcAddr = PfnVoid (*)(VkInstanceHandle, const char*);
+using PfnGetDeviceProcAddr = PfnVoid (*)(VkDeviceHandle, const char*);
 using PfnCreateInstance = int32_t (*)(const VkInstanceCreateInfoRaw*, const void*, VkInstanceHandle*);
+using PfnEnumerateInstanceVersion = int32_t (*)(uint32_t*);
 using PfnDestroyInstance = void (*)(VkInstanceHandle, const void*);
 using PfnEnumeratePhysicalDevices = int32_t (*)(VkInstanceHandle, uint32_t*, VkPhysicalDeviceHandle*);
-using PfnGetPhysicalDeviceProperties = void (*)(VkPhysicalDeviceHandle, VkPhysicalDevicePropertiesHead*);
+using PfnGetPhysicalDeviceProperties = void (*)(VkPhysicalDeviceHandle, VkPhysicalDevicePropertiesRaw*);
+using PfnGetPhysicalDeviceMemoryProperties =
+    void (*)(VkPhysicalDeviceHandle, VkPhysicalDeviceMemoryPropertiesRaw*);
 using PfnGetQueueFamilies = void (*)(VkPhysicalDeviceHandle, uint32_t*, VkQueueFamilyPropertiesRaw*);
-using PfnCreateDevice = int32_t (*)(VkPhysicalDeviceHandle, const VkDeviceCreateInfoRaw*, const void*, VkDeviceHandle*);
+using PfnCreateDevice =
+    int32_t (*)(VkPhysicalDeviceHandle, const VkDeviceCreateInfoRaw*, const void*, VkDeviceHandle*);
 using PfnDestroyDevice = void (*)(VkDeviceHandle, const void*);
-using PfnCreateShaderModule = int32_t (*)(VkDeviceHandle, const VkShaderModuleCreateInfoRaw*, const void*, VkShaderModuleHandle*);
+using PfnDeviceWaitIdle = int32_t (*)(VkDeviceHandle);
+using PfnGetDeviceQueue = void (*)(VkDeviceHandle, uint32_t, uint32_t, VkQueueHandle*);
+using PfnCreateShaderModule =
+    int32_t (*)(VkDeviceHandle, const VkShaderModuleCreateInfoRaw*, const void*, VkShaderModuleHandle*);
 using PfnDestroyShaderModule = void (*)(VkDeviceHandle, VkShaderModuleHandle, const void*);
+using PfnCreateDescriptorSetLayout = int32_t (*)(VkDeviceHandle,
+                                                 const VkDescriptorSetLayoutCreateInfoRaw*,
+                                                 const void*, VkDescriptorSetLayoutHandle*);
+using PfnDestroyDescriptorSetLayout =
+    void (*)(VkDeviceHandle, VkDescriptorSetLayoutHandle, const void*);
+using PfnCreatePipelineLayout = int32_t (*)(VkDeviceHandle, const VkPipelineLayoutCreateInfoRaw*,
+                                            const void*, VkPipelineLayoutHandle*);
+using PfnDestroyPipelineLayout = void (*)(VkDeviceHandle, VkPipelineLayoutHandle, const void*);
+using PfnCreateComputePipelines = int32_t (*)(VkDeviceHandle, VkPipelineCacheHandle, uint32_t,
+                                              const VkComputePipelineCreateInfoRaw*, const void*,
+                                              VkPipelineHandle*);
+using PfnDestroyPipeline = void (*)(VkDeviceHandle, VkPipelineHandle, const void*);
+using PfnCreateBuffer =
+    int32_t (*)(VkDeviceHandle, const VkBufferCreateInfoRaw*, const void*, VkBufferHandle*);
+using PfnDestroyBuffer = void (*)(VkDeviceHandle, VkBufferHandle, const void*);
+using PfnGetBufferMemoryRequirements =
+    void (*)(VkDeviceHandle, VkBufferHandle, VkMemoryRequirementsRaw*);
+using PfnAllocateMemory =
+    int32_t (*)(VkDeviceHandle, const VkMemoryAllocateInfoRaw*, const void*, VkDeviceMemoryHandle*);
+using PfnFreeMemory = void (*)(VkDeviceHandle, VkDeviceMemoryHandle, const void*);
+using PfnBindBufferMemory =
+    int32_t (*)(VkDeviceHandle, VkBufferHandle, VkDeviceMemoryHandle, VkDeviceSizeRaw);
+using PfnMapMemory = int32_t (*)(VkDeviceHandle, VkDeviceMemoryHandle, VkDeviceSizeRaw,
+                                 VkDeviceSizeRaw, uint32_t, void**);
+using PfnUnmapMemory = void (*)(VkDeviceHandle, VkDeviceMemoryHandle);
+using PfnFlushMappedMemoryRanges =
+    int32_t (*)(VkDeviceHandle, uint32_t, const VkMappedMemoryRangeRaw*);
+using PfnInvalidateMappedMemoryRanges =
+    int32_t (*)(VkDeviceHandle, uint32_t, const VkMappedMemoryRangeRaw*);
+using PfnCreateDescriptorPool = int32_t (*)(VkDeviceHandle, const VkDescriptorPoolCreateInfoRaw*,
+                                            const void*, VkDescriptorPoolHandle*);
+using PfnDestroyDescriptorPool = void (*)(VkDeviceHandle, VkDescriptorPoolHandle, const void*);
+using PfnAllocateDescriptorSets =
+    int32_t (*)(VkDeviceHandle, const VkDescriptorSetAllocateInfoRaw*, VkDescriptorSetHandle*);
+using PfnUpdateDescriptorSets =
+    void (*)(VkDeviceHandle, uint32_t, const VkWriteDescriptorSetRaw*, uint32_t, const void*);
+using PfnCreateCommandPool = int32_t (*)(VkDeviceHandle, const VkCommandPoolCreateInfoRaw*,
+                                         const void*, VkCommandPoolHandle*);
+using PfnDestroyCommandPool = void (*)(VkDeviceHandle, VkCommandPoolHandle, const void*);
+using PfnAllocateCommandBuffers =
+    int32_t (*)(VkDeviceHandle, const VkCommandBufferAllocateInfoRaw*, VkCommandBufferHandle*);
+using PfnFreeCommandBuffers =
+    void (*)(VkDeviceHandle, VkCommandPoolHandle, uint32_t, const VkCommandBufferHandle*);
+using PfnBeginCommandBuffer =
+    int32_t (*)(VkCommandBufferHandle, const VkCommandBufferBeginInfoRaw*);
+using PfnEndCommandBuffer = int32_t (*)(VkCommandBufferHandle);
+using PfnResetCommandBuffer = int32_t (*)(VkCommandBufferHandle, uint32_t);
+using PfnCmdBindPipeline = void (*)(VkCommandBufferHandle, uint32_t, VkPipelineHandle);
+using PfnCmdBindDescriptorSets = void (*)(VkCommandBufferHandle, uint32_t, VkPipelineLayoutHandle,
+                                          uint32_t, uint32_t, const VkDescriptorSetHandle*, uint32_t,
+                                          const uint32_t*);
+using PfnCmdPushConstants =
+    void (*)(VkCommandBufferHandle, VkPipelineLayoutHandle, uint32_t, uint32_t, uint32_t, const void*);
+using PfnCmdDispatch = void (*)(VkCommandBufferHandle, uint32_t, uint32_t, uint32_t);
+using PfnCmdPipelineBarrier = void (*)(VkCommandBufferHandle, uint32_t, uint32_t, uint32_t, uint32_t,
+                                       const VkMemoryBarrierRaw*, uint32_t, const void*, uint32_t,
+                                       const void*);
+using PfnCreateFence =
+    int32_t (*)(VkDeviceHandle, const VkFenceCreateInfoRaw*, const void*, VkFenceHandle*);
+using PfnDestroyFence = void (*)(VkDeviceHandle, VkFenceHandle, const void*);
+using PfnWaitForFences =
+    int32_t (*)(VkDeviceHandle, uint32_t, const VkFenceHandle*, VkBool32Raw, uint64_t);
+using PfnResetFences = int32_t (*)(VkDeviceHandle, uint32_t, const VkFenceHandle*);
+using PfnQueueSubmit =
+    int32_t (*)(VkQueueHandle, uint32_t, const VkSubmitInfoRaw*, VkFenceHandle);
+using PfnCreateQueryPool =
+    int32_t (*)(VkDeviceHandle, const VkQueryPoolCreateInfoRaw*, const void*, VkQueryPoolHandle*);
+using PfnDestroyQueryPool = void (*)(VkDeviceHandle, VkQueryPoolHandle, const void*);
+using PfnCmdResetQueryPool = void (*)(VkCommandBufferHandle, VkQueryPoolHandle, uint32_t, uint32_t);
+using PfnCmdWriteTimestamp = void (*)(VkCommandBufferHandle, uint32_t, VkQueryPoolHandle, uint32_t);
+using PfnGetQueryPoolResults = int32_t (*)(VkDeviceHandle, VkQueryPoolHandle, uint32_t, uint32_t,
+                                           size_t, void*, VkDeviceSizeRaw, uint32_t);
+using PfnEnumerateDeviceExtensionProperties = int32_t (*)(VkPhysicalDeviceHandle, const char*,
+                                                          uint32_t*, VkExtensionPropertiesRaw*);
+using PfnGetAhbProperties = int32_t (*)(VkDeviceHandle, const AHardwareBuffer*,
+                                        VkAndroidHardwareBufferPropertiesRaw*);
+using PfnAhbAcquire = void (*)(AHardwareBuffer*);
+using PfnAhbRelease = void (*)(AHardwareBuffer*);
+using PfnAhbDescribe = void (*)(const AHardwareBuffer*, AHardwareBufferDescRaw*);
+using PfnGetPhysicalDeviceExternalBufferProperties =
+    void (*)(VkPhysicalDeviceHandle, const VkPhysicalDeviceExternalBufferInfoRaw*,
+             VkExternalBufferPropertiesRaw*);
 
-static const std::array<const char*, 6> kShaderNames = {
+static const std::array<const char*, 7> kShaderNames = {
     "black_lsc",
     "demosaic_ahd",
+    "ltm_blur",
     "ccm_tonemap",
     "rl_deconv",
     "hdr_align_merge",
     "video_isp_eis",
 };
 
+enum class BufferAccess {
+    Upload,
+    Readback,
+    DeviceOnly,
+};
+
+struct GpuBuffer {
+    VkBufferHandle buffer = 0;
+    VkDeviceMemoryHandle memory = 0;
+    uint64_t size = 0;
+    uint32_t usage = 0;
+    uint32_t mem_props = 0;
+    BufferAccess access = BufferAccess::DeviceOnly;
+    void* mapped = nullptr;
+
+    bool isCoherent() const {
+        return (mem_props & kVkMemoryPropertyHostCoherentBit) != 0U;
+    }
+};
+
+struct AeStats {
+    float ae_gain = 1.0f;
+    float backlit_k = 0.0f;
+};
+
+inline float smoothstepf(float edge0, float edge1, float x) {
+    if (edge1 <= edge0) {
+        return x >= edge1 ? 1.0f : 0.0f;
+    }
+    float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
 }
 
+inline float srgbOetfScalar(float lin) {
+    float c = std::clamp(lin, 0.0f, 1.0f);
+    if (c <= 0.0031308f) {
+        return 12.92f * c;
+    }
+    return 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+}
+
+inline float srgbEotfScalar(float enc) {
+    float c = std::clamp(enc, 0.0f, 1.0f);
+    if (c <= 0.04045f) {
+        return c / 12.92f;
+    }
+    return std::pow((c + 0.055f) / 1.055f, 2.4f);
+}
+
+inline float despillLinearGate(float despill_thresh) {
+    return std::max(srgbEotfScalar(despill_thresh) - 1e-4f, 0.0f);
+}
+
+inline void sampleLscQuad(const LscTable& lsc, float norm_x, float norm_y,
+                          std::array<float, 4>* out_gains) {
+    if (!lsc.valid()) {
+        out_gains->fill(1.0f);
+        return;
+    }
+    float nx = std::isfinite(norm_x) ? norm_x : 0.0f;
+    float ny = std::isfinite(norm_y) ? norm_y : 0.0f;
+    float fx = std::clamp(nx, 0.0f, 1.0f) * static_cast<float>(lsc.grid_w - 1U);
+    float fy = std::clamp(ny, 0.0f, 1.0f) * static_cast<float>(lsc.grid_h - 1U);
+    uint32_t x0 = static_cast<uint32_t>(fx);
+    uint32_t y0 = static_cast<uint32_t>(fy);
+    uint32_t x1 = std::min(x0 + 1U, lsc.grid_w - 1U);
+    uint32_t y1 = std::min(y0 + 1U, lsc.grid_h - 1U);
+    float tx = fx - static_cast<float>(x0);
+    float ty = fy - static_cast<float>(y0);
+    const float* g = lsc.gains.data();
+    const size_t o00 = (static_cast<size_t>(y0) * lsc.grid_w + x0) * 4U;
+    const size_t o10 = (static_cast<size_t>(y0) * lsc.grid_w + x1) * 4U;
+    const size_t o01 = (static_cast<size_t>(y1) * lsc.grid_w + x0) * 4U;
+    const size_t o11 = (static_cast<size_t>(y1) * lsc.grid_w + x1) * 4U;
+    for (uint32_t c = 0; c < 4U; ++c) {
+        float top = g[o00 + c] * (1.0f - tx) + g[o10 + c] * tx;
+        float bot = g[o01 + c] * (1.0f - tx) + g[o11 + c] * tx;
+        (*out_gains)[c] = std::clamp(top * (1.0f - ty) + bot * ty, 1.0f, lsc.max_gain_clamp);
+    }
+}
+
+inline void applyCcmSatDespillPixel(float r_in, float g_in, float b_in, float sat_m,
+                                    const Matrix3x3& ccm, float eff_sat, bool enable_despill,
+                                    float despill_thresh, float despill_gate, float* out_r,
+                                    float* out_g, float* out_b) {
+    float cx = std::max(0.0f, ccm.m[0] * r_in + ccm.m[1] * g_in + ccm.m[2] * b_in);
+    float cy = std::max(0.0f, ccm.m[3] * r_in + ccm.m[4] * g_in + ccm.m[5] * b_in);
+    float cz = std::max(0.0f, ccm.m[6] * r_in + ccm.m[7] * g_in + ccm.m[8] * b_in);
+
+    float y_lin = 0.2126f * cx + 0.7152f * cy + 0.0722f * cz;
+    float ro = std::max(0.0f, y_lin + (cx - y_lin) * eff_sat);
+    float go = std::max(0.0f, y_lin + (cy - y_lin) * eff_sat);
+    float bo = std::max(0.0f, y_lin + (cz - y_lin) * eff_sat);
+
+    float c_max = std::max({ro, go, bo});
+    float c_min = std::min({ro, go, bo});
+    float hi_sh = smoothstepf(0.92f, 1.38f, c_max) * smoothstepf(0.45f, 0.85f, c_min);
+    float sm = std::max(sat_m, hi_sh);
+    if (sm > 0.0f) {
+        float neutral = std::max({y_lin, go, c_min});
+        ro = ro * (1.0f - sm) + neutral * sm;
+        go = go * (1.0f - sm) + neutral * sm;
+        bo = bo * (1.0f - sm) + neutral * sm;
+    }
+
+    if (enable_despill) {
+        float y_post = 0.2126f * ro + 0.7152f * go + 0.0722f * bo;
+        float mag_excess = std::min(ro, bo) - go;
+        if (mag_excess > 0.0f && y_post > despill_gate) {
+            float srgb_l = srgbOetfScalar(std::clamp(y_post, 0.0f, 1.0f));
+            if (srgb_l <= despill_thresh) {
+                *out_r = ro;
+                *out_g = go;
+                *out_b = bo;
+                return;
+            }
+            float sr = srgbOetfScalar(std::clamp(ro, 0.0f, 1.0f));
+            float sg = srgbOetfScalar(std::clamp(go, 0.0f, 1.0f));
+            float sb = srgbOetfScalar(std::clamp(bo, 0.0f, 1.0f));
+            float smax = std::max({sr, sg, sb, 1e-4f});
+            float smin = std::min({sr, sg, sb});
+            float srgb_chroma = (smax - smin) / smax;
+            float luma_hi = std::max(0.83f, despill_thresh + 0.02f);
+            float luma_w = smoothstepf(despill_thresh, luma_hi, srgb_l);
+            float neutral_w = 1.0f - smoothstepf(0.22f, 0.38f, srgb_chroma);
+            float w = luma_w * neutral_w * 0.92f;
+            ro = ro * (1.0f - w) + y_post * w;
+            go = go * (1.0f - w) + y_post * w;
+            bo = bo * (1.0f - w) + y_post * w;
+        }
+    }
+    *out_r = ro;
+    *out_g = go;
+    *out_b = bo;
+}
+
+AeStats computeAeStatsFromHist(const std::array<uint64_t, 512>& hist, uint64_t total) {
+    AeStats res;
+    if (total == 0ULL) {
+        return res;
+    }
+    auto histPct = [&](double frac) -> float {
+        uint64_t target = static_cast<uint64_t>(frac * static_cast<double>(total));
+        uint64_t acc = 0;
+        for (size_t b = 0; b < 512U; ++b) {
+            acc += hist[b];
+            if (acc >= target) {
+                return (static_cast<float>(b) + 0.5f) * (2.5f / 511.0f);
+            }
+        }
+        return 2.5f;
+    };
+    float p50 = histPct(0.50);
+    float p95 = histPct(0.95);
+    float p98 = histPct(0.98);
+    if (p50 <= 0.005f) {
+        return res;
+    }
+    float gain_mid = 0.175f / std::max(p50, 0.025f);
+    float gain_hi = 1.25f / std::max(p98, 0.25f);
+    res.ae_gain = std::clamp(std::min(gain_mid, std::max(gain_hi, 1.0f)), 0.85f, 1.95f);
+    float eff_p50 = p50 * res.ae_gain;
+    float eff_p95 = p95 * res.ae_gain;
+    float backlit_hi = smoothstepf(0.60f, 0.92f, eff_p95);
+    float backlit_lo = 1.0f - smoothstepf(0.055f, 0.115f, eff_p50);
+    res.backlit_k = backlit_hi * backlit_lo * 0.88f;
+    return res;
+}
+
+AeStats computeGlobalAeStatsFromRaw(const RawImage& raw, const LinearIspConfig& cfg,
+                                    const Matrix3x3& ccm, float eff_sat, const LscTable& lsc,
+                                    bool do_lsc, TileWorkerPool* pool,
+                                    bool fast_video_step = false,
+                                    const uint16_t* pixels_override = nullptr) {
+    if (!cfg.enable_ltm || !cfg.enable_auto_exposure) {
+        return {};
+    }
+    const uint16_t* pixel_base = pixels_override ? pixels_override : raw.pixels.data();
+    if (!pixel_base) {
+        return {};
+    }
+    const uint32_t w = raw.width;
+    const uint32_t h = raw.height;
+    const uint32_t full_w = raw.sensor_full_width >= w ? raw.sensor_full_width : w;
+    const uint32_t full_h = raw.sensor_full_height >= h ? raw.sensor_full_height : h;
+    const float inv_full_w = full_w > 1U ? 1.0f / static_cast<float>(full_w - 1U) : 0.0f;
+    const float inv_full_h = full_h > 1U ? 1.0f / static_cast<float>(full_h - 1U) : 0.0f;
+    const float ev_scale = std::pow(2.0f, cfg.exposure_ev_offset);
+    const float wl = std::max(raw.white_level, 1.0f);
+    const float sat_lo = std::clamp(cfg.highlight_sat_threshold, 0.70f, 0.94f);
+    const float sat_hi = std::min(sat_lo + 0.08f, 0.97f);
+    const float despill_thresh = std::max(cfg.highlight_despill_luma, 0.101f);
+    const float despill_gate = despillLinearGate(despill_thresh);
+    const uint32_t unit = raw.is_quad_bayer ? 4U : 2U;
+    const uint64_t npix = static_cast<uint64_t>(w) * h;
+    uint32_t step = unit;
+    if (npix > 512ULL * 512ULL) {
+        if (fast_video_step) {
+            step = 32U;
+        } else {
+            step = raw.is_quad_bayer ? 8U : (npix <= 4194304ULL ? 2U : 4U);
+        }
+        step = std::max(step, unit);
+    }
+    const uint32_t nrows = (h >= unit) ? ((h - unit) / step + 1U) : 0U;
+    if (nrows == 0U || w < unit) {
+        return {};
+    }
+
+    struct LocalHist {
+        std::array<uint64_t, 512> bins{};
+        uint64_t count = 0;
+    };
+    const uint32_t nthreads = pool ? pool->threadCount() : 1U;
+    std::vector<LocalHist> local_hists(nthreads);
+    constexpr float kBinScale = 511.0f / 2.5f;
+    const uint32_t qstride = raw.is_quad_bayer ? 2U : 1U;
+
+    auto processRows = [&](uint32_t r0, uint32_t r1, uint32_t wid) {
+        auto& lh = local_hists[wid];
+        for (uint32_t ri = r0; ri < r1; ++ri) {
+            uint32_t y = ri * step;
+            float ny =
+                std::clamp(static_cast<float>(raw.sensor_crop_y + y) * inv_full_h, 0.0f, 1.0f);
+            for (uint32_t x = 0; x + unit <= w; x += step) {
+                float nx =
+                    std::clamp(static_cast<float>(raw.sensor_crop_x + x) * inv_full_w, 0.0f, 1.0f);
+                float sum_rgb[3] = {0.0f, 0.0f, 0.0f};
+                uint32_t cnt_rgb[3] = {0U, 0U, 0U};
+                uint16_t max_q = 0U;
+                std::array<float, 4> lsc_gains = {1.0f, 1.0f, 1.0f, 1.0f};
+                if (do_lsc) {
+                    sampleLscQuad(lsc, nx, ny, &lsc_gains);
+                }
+                for (uint32_t dy = 0; dy < 2U; ++dy) {
+                    uint32_t py = y + dy * qstride;
+                    const uint16_t* row = pixel_base + static_cast<size_t>(py) * w;
+                    for (uint32_t dx = 0; dx < 2U; ++dx) {
+                        uint32_t px = x + dx * qstride;
+                        uint16_t pv = row[px];
+                        max_q = std::max(max_q, pv);
+                        uint32_t cx = raw.is_quad_bayer ? (px >> 1U) : px;
+                        uint32_t cy = raw.is_quad_bayer ? (py >> 1U) : py;
+                        uint8_t ch = cfaChannelAt(raw.cfa, cx, cy);
+                        float bl = raw.black_level[ch];
+                        float denom = std::max(wl - bl, 1.0f);
+                        float v = std::max(static_cast<float>(pv) - bl, 0.0f) / denom;
+                        if (do_lsc) {
+                            v *= lsc_gains[ch];
+                        }
+                        uint8_t color = (ch == 0U) ? 0U : ((ch == 3U) ? 2U : 1U);
+                        v = std::min(v * cfg.wb_gains[color] * ev_scale, 3.0f);
+                        sum_rgb[color] += v;
+                        cnt_rgb[color]++;
+                    }
+                }
+                float cr = cnt_rgb[0] > 0U ? sum_rgb[0] / static_cast<float>(cnt_rgb[0]) : 0.0f;
+                float cg = cnt_rgb[1] > 0U ? sum_rgb[1] / static_cast<float>(cnt_rgb[1]) : 0.0f;
+                float cb = cnt_rgb[2] > 0U ? sum_rgb[2] / static_cast<float>(cnt_rgb[2]) : 0.0f;
+                float sm = smoothstepf(sat_lo, sat_hi, static_cast<float>(max_q) / wl);
+                float ro = 0.0f;
+                float go = 0.0f;
+                float bo = 0.0f;
+                applyCcmSatDespillPixel(cr, cg, cb, sm, ccm, eff_sat,
+                                        cfg.enable_highlight_magenta_despill, despill_thresh,
+                                        despill_gate, &ro, &go, &bo);
+                float l = std::max(1e-6f, 0.2126f * ro + 0.7152f * go + 0.0722f * bo);
+                size_t bin = static_cast<size_t>(std::clamp(l * kBinScale, 0.0f, 511.0f));
+                lh.bins[bin]++;
+                lh.count++;
+            }
+        }
+    };
+    if (pool) {
+        pool->parallelFor(0U, nrows, 16U, processRows);
+    } else {
+        processRows(0U, nrows, 0U);
+    }
+
+    std::array<uint64_t, 512> hist{};
+    uint64_t count = 0;
+    for (const auto& lh : local_hists) {
+        for (size_t b = 0; b < 512U; ++b) {
+            hist[b] += lh.bins[b];
+        }
+        count += lh.count;
+    }
+    return computeAeStatsFromHist(hist, count);
+}
+
+void convertRgbaU8ToRgbU8Rows(const uint8_t* src_rgba8, uint32_t w, uint32_t core_row_off,
+                              uint32_t core_h, uint8_t* dst_rgb, uint32_t dst_row_off,
+                              TileWorkerPool& pool) {
+    pool.parallelFor(0U, core_h, 32U, [&](uint32_t ry0, uint32_t ry1, uint32_t) {
+        for (uint32_t r = ry0; r < ry1; ++r) {
+            const uint8_t* srow = src_rgba8 + static_cast<size_t>(core_row_off + r) * w * 4U;
+            uint8_t* drow = dst_rgb + static_cast<size_t>(dst_row_off + r) * w * 3U;
+            uint32_t x = 0;
+#if defined(__aarch64__)
+            for (; x + 16U <= w; x += 16U) {
+                uint8x16x4_t p = vld4q_u8(srow + x * 4U);
+                uint8x16x3_t out;
+                out.val[0] = p.val[0];
+                out.val[1] = p.val[1];
+                out.val[2] = p.val[2];
+                vst3q_u8(drow + x * 3U, out);
+            }
+#endif
+            for (; x < w; ++x) {
+                drow[x * 3U + 0U] = srow[x * 4U + 0U];
+                drow[x * 3U + 1U] = srow[x * 4U + 1U];
+                drow[x * 3U + 2U] = srow[x * 4U + 2U];
+            }
+        }
+    });
+}
+
+void buildScaledHomographiesInto(const RollingShutterMesh& eis_mesh, uint32_t out_w,
+                                 uint32_t out_h, uint32_t* out_num_slices,
+                                 std::vector<float>* out_buf) {
+    if (eis_mesh.homographies.empty()) {
+        *out_num_slices = 1U;
+        out_buf->assign({1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f});
+        return;
+    }
+    const uint32_t n = static_cast<uint32_t>(eis_mesh.homographies.size());
+    *out_num_slices = n;
+    const float kx = (eis_mesh.width > 0U && out_w > 0U)
+                         ? static_cast<float>(eis_mesh.width) / static_cast<float>(out_w)
+                         : 1.0f;
+    const float ky = (eis_mesh.height > 0U && out_h > 0U)
+                         ? static_cast<float>(eis_mesh.height) / static_cast<float>(out_h)
+                         : 1.0f;
+    const float inv_kx = 1.0f / std::max(kx, 1e-6f);
+    const float inv_ky = 1.0f / std::max(ky, 1e-6f);
+    out_buf->assign(static_cast<size_t>(n) * 12U, 0.0f);
+    std::vector<float>& buf = *out_buf;
+    for (uint32_t s = 0; s < n; ++s) {
+        const auto& m = eis_mesh.homographies[s].m;
+        float* dst = buf.data() + static_cast<size_t>(s) * 12U;
+        dst[0] = m[0];
+        dst[1] = m[1] * ky * inv_kx;
+        dst[2] = m[2] * inv_kx;
+        dst[3] = 0.0f;
+        dst[4] = m[3] * kx * inv_ky;
+        dst[5] = m[4];
+        dst[6] = m[5] * inv_ky;
+        dst[7] = 0.0f;
+        dst[8] = m[6] * kx;
+        dst[9] = m[7] * ky;
+        dst[10] = m[8];
+        dst[11] = 0.0f;
+    }
+}
+
+std::vector<float> buildScaledHomographies(const RollingShutterMesh& eis_mesh, uint32_t out_w,
+                                           uint32_t out_h, uint32_t* out_num_slices) {
+    std::vector<float> buf;
+    buildScaledHomographiesInto(eis_mesh, out_w, out_h, out_num_slices, &buf);
+    return buf;
+}
+
+void splitBayerSubplanesParallel(const RawImage& raw, std::array<std::vector<float>, 4>* planes,
+                                 std::vector<float>* luma, TileWorkerPool& pool) {
+    const uint32_t qw = raw.width / 2U;
+    const uint32_t qh = raw.height / 2U;
+    const size_t qn = static_cast<size_t>(qw) * qh;
+    for (uint32_t c = 0; c < 4U; ++c) {
+        (*planes)[c].resize(qn);
+    }
+    luma->resize(qn);
+    const std::array<uint8_t, 4> cfa_map = {
+        cfaChannelAt(raw.cfa, 0U, 0U),
+        cfaChannelAt(raw.cfa, 1U, 0U),
+        cfaChannelAt(raw.cfa, 0U, 1U),
+        cfaChannelAt(raw.cfa, 1U, 1U),
+    };
+    std::array<float, 4> bl{};
+    std::array<float, 4> inv_span{};
+    for (uint32_t c = 0; c < 4U; ++c) {
+        bl[c] = raw.black_level[cfa_map[c]];
+        inv_span[c] = 1.0f / std::max(raw.white_level - bl[c], 1.0f);
+    }
+    float* p0_out = (*planes)[0].data();
+    float* p1_out = (*planes)[1].data();
+    float* p2_out = (*planes)[2].data();
+    float* p3_out = (*planes)[3].data();
+    float* lum_out = luma->data();
+    const uint16_t* pix = raw.pixels.data();
+    const uint32_t w = raw.width;
+
+    pool.parallelFor(0U, qh, 32U, [&](uint32_t y0, uint32_t y1, uint32_t) {
+        for (uint32_t y = y0; y < y1; ++y) {
+            const uint16_t* r0 = pix + static_cast<size_t>(y * 2U) * w;
+            const uint16_t* r1 = pix + static_cast<size_t>(y * 2U + 1U) * w;
+            const size_t qo = static_cast<size_t>(y) * qw;
+            for (uint32_t x = 0; x < qw; ++x) {
+                const uint32_t bx = x * 2U;
+                const float v0 = std::max(static_cast<float>(r0[bx]) - bl[0], 0.0f) * inv_span[0];
+                const float v1 =
+                    std::max(static_cast<float>(r0[bx + 1U]) - bl[1], 0.0f) * inv_span[1];
+                const float v2 = std::max(static_cast<float>(r1[bx]) - bl[2], 0.0f) * inv_span[2];
+                const float v3 =
+                    std::max(static_cast<float>(r1[bx + 1U]) - bl[3], 0.0f) * inv_span[3];
+                p0_out[qo + x] = v0;
+                p1_out[qo + x] = v1;
+                p2_out[qo + x] = v2;
+                p3_out[qo + x] = v3;
+                lum_out[qo + x] = 0.25f * (v0 + v1 + v2 + v3);
+            }
+        }
+    });
+}
+
+float samplePlaneBilinearClamped(const std::vector<float>& plane, uint32_t w, uint32_t h, float fx,
+                                 float fy) {
+    float cx = std::clamp(fx, 0.0f, static_cast<float>(w - 1U));
+    float cy = std::clamp(fy, 0.0f, static_cast<float>(h - 1U));
+    uint32_t x0 = static_cast<uint32_t>(cx);
+    uint32_t y0 = static_cast<uint32_t>(cy);
+    uint32_t x1 = std::min(x0 + 1U, w - 1U);
+    uint32_t y1 = std::min(y0 + 1U, h - 1U);
+    float tx = cx - static_cast<float>(x0);
+    float ty = cy - static_cast<float>(y0);
+    float p00 = plane[static_cast<size_t>(y0) * w + x0];
+    float p10 = plane[static_cast<size_t>(y0) * w + x1];
+    float p01 = plane[static_cast<size_t>(y1) * w + x0];
+    float p11 = plane[static_cast<size_t>(y1) * w + x1];
+    return (p00 * (1.0f - tx) + p10 * tx) * (1.0f - ty) +
+           (p01 * (1.0f - tx) + p11 * tx) * ty;
+}
+
+void estimateHdrMergeMetricsSampled(const std::vector<std::array<std::vector<float>, 4>>& subplanes,
+                                    const std::vector<TileMotionField>& fields, uint32_t ref_idx,
+                                    uint32_t qw, uint32_t qh, uint32_t grid_w, uint32_t grid_h,
+                                    uint32_t stride, float read_noise_c, float shot_noise_c,
+                                    float* out_snr_gain_db, float* out_ghost_frac) {
+    const size_t nframes = subplanes.size();
+    if (nframes <= 1U || grid_w == 0U || grid_h == 0U) {
+        *out_snr_gain_db = 0.0f;
+        *out_ghost_frac = 0.0f;
+        return;
+    }
+    const float inv_n = 1.0f / static_cast<float>(nframes);
+    const uint32_t step_x = std::max(1U, grid_w / 8U);
+    const uint32_t step_y = std::max(1U, grid_h / 8U);
+    const uint32_t max_tx = qw > 16U ? (qw - 16U) : 0U;
+    const uint32_t max_ty = qh > 16U ? (qh - 16U) : 0U;
+    const auto& rplane = subplanes[ref_idx][1];
+
+    double eff_weight_sq_sum = 0.0;
+    uint64_t eff_weight_cnt = 0;
+    double shrink_sum = 0.0;
+    uint64_t shrink_cnt = 0;
+
+    for (uint32_t gy = 0; gy < grid_h; gy += step_y) {
+        const uint32_t ty = std::min(gy * stride, max_ty);
+        for (uint32_t gx = 0; gx < grid_w; gx += step_x) {
+            const uint32_t tx = std::min(gx * stride, max_tx);
+            const size_t tidx = static_cast<size_t>(gy) * grid_w + gx;
+            float mean_sig = 0.0f;
+            float ref_patch[64];
+            uint32_t pi = 0;
+            for (uint32_t r = 0; r < 16U; r += 2U) {
+                const uint32_t sy = std::min(ty + r, qh - 1U);
+                for (uint32_t c = 0; c < 16U; c += 2U) {
+                    const uint32_t sx = std::min(tx + c, qw - 1U);
+                    float v = rplane[static_cast<size_t>(sy) * qw + sx];
+                    ref_patch[pi++] = v;
+                    mean_sig += v;
+                }
+            }
+            mean_sig *= (1.0f / 64.0f);
+            const float cs2 = std::max(read_noise_c + shot_noise_c * mean_sig, 1e-7f);
+            const float hi_guard = mean_sig > 0.94f ? 0.35f : 1.0f;
+
+            double ref_w = static_cast<double>(inv_n);
+            double alt_w_sq = 0.0;
+            for (size_t i = 0; i < nframes; ++i) {
+                if (i == ref_idx) {
+                    continue;
+                }
+                const TileShift& sh = fields[i].shifts[tidx];
+                const auto& aplane = subplanes[i][1];
+                float alt_mean = 0.0f;
+                float diff_sq_sum = 0.0f;
+                uint32_t k = 0;
+                for (uint32_t r = 0; r < 16U; r += 2U) {
+                    float fy = static_cast<float>(ty + r) + sh.dy;
+                    for (uint32_t c = 0; c < 16U; c += 2U) {
+                        float fx = static_cast<float>(tx + c) + sh.dx;
+                        float av = samplePlaneBilinearClamped(aplane, qw, qh, fx, fy);
+                        alt_mean += av;
+                        float d = av - ref_patch[k++];
+                        diff_sq_sum += d * d;
+                    }
+                }
+                alt_mean *= (1.0f / 64.0f);
+                float dc_d = (alt_mean - mean_sig) * 16.0f;
+                float dc_gate = (cs2 * 4.0f) / (dc_d * dc_d + cs2 * 4.0f);
+                float mean_d2 = diff_sq_sum * (1.0f / 64.0f);
+                float shrink = mean_d2 / (mean_d2 + cs2);
+                float w_alt = (1.0f - shrink) * dc_gate * hi_guard;
+                shrink_sum += static_cast<double>(1.0f - w_alt);
+                shrink_cnt++;
+                ref_w += (1.0 - static_cast<double>(w_alt)) * static_cast<double>(inv_n);
+                double aw = static_cast<double>(w_alt) * static_cast<double>(inv_n);
+                alt_w_sq += aw * aw;
+            }
+            eff_weight_sq_sum += ref_w * ref_w + alt_w_sq;
+            eff_weight_cnt++;
+        }
+    }
+
+    *out_ghost_frac =
+        shrink_cnt > 0 ? static_cast<float>(shrink_sum / static_cast<double>(shrink_cnt)) : 0.0f;
+    if (eff_weight_cnt > 0) {
+        double var_ratio = std::max(eff_weight_sq_sum / static_cast<double>(eff_weight_cnt), 1e-4);
+        *out_snr_gain_db = static_cast<float>(-10.0 * std::log10(var_ratio));
+    } else {
+        *out_snr_gain_db = 0.0f;
+    }
+}
+
+}
+
+struct VulkanIspPipeline::ImportedAhbSlot {
+    AHardwareBuffer* ahb = nullptr;
+    uint64_t req_bytes = 0;
+    uint64_t alloc_size = 0;
+    VkBufferHandle buffer = 0;
+    VkDeviceMemoryHandle memory = 0;
+    void* mapped = nullptr;
+    uint32_t mem_props = 0;
+    uint64_t stamp = 0;
+    bool map_attempted = false;
+
+    bool isCoherent() const {
+        return (mem_props & kVkMemoryPropertyHostCoherentBit) != 0U;
+    }
+};
+
 struct VulkanIspPipeline::RuntimeHandles {
+    std::mutex gpu_mu;
+    std::unique_ptr<TileWorkerPool> worker_pool;
+    std::vector<float> scratch_homog;
+    std::vector<float> cached_vid_lsc;
+    float cached_vid_lsc_clamp = -1.0f;
+    uint32_t cached_vid_lsc_grid_w = 0U;
+    uint32_t cached_vid_lsc_grid_h = 0U;
     void* lib = nullptr;
     VkInstanceHandle instance = nullptr;
     VkPhysicalDeviceHandle phys = nullptr;
     VkDeviceHandle device = nullptr;
+    VkQueueHandle queue = nullptr;
+    uint32_t queue_family = 0;
+    uint32_t max_storage_buffer_range = 128U * 1024U * 1024U;
+    uint64_t non_coherent_atom_size = 64ULL;
+    float timestamp_period_ns = 0.0f;
+    uint64_t timestamp_mask = 0ULL;
+    VkPhysicalDeviceMemoryPropertiesRaw mem_props{};
+
     PfnDestroyInstance destroy_instance = nullptr;
     PfnDestroyDevice destroy_device = nullptr;
+    PfnDeviceWaitIdle device_wait_idle = nullptr;
+    PfnGetDeviceQueue get_device_queue = nullptr;
     PfnCreateShaderModule create_shader = nullptr;
     PfnDestroyShaderModule destroy_shader = nullptr;
-    std::vector<VkShaderModuleHandle> shader_modules;
+    PfnCreateDescriptorSetLayout create_ds_layout = nullptr;
+    PfnDestroyDescriptorSetLayout destroy_ds_layout = nullptr;
+    PfnCreatePipelineLayout create_pipe_layout = nullptr;
+    PfnDestroyPipelineLayout destroy_pipe_layout = nullptr;
+    PfnCreateComputePipelines create_compute_pipelines = nullptr;
+    PfnDestroyPipeline destroy_pipeline = nullptr;
+    PfnCreateBuffer create_buffer = nullptr;
+    PfnDestroyBuffer destroy_buffer = nullptr;
+    PfnGetBufferMemoryRequirements get_buf_mem_req = nullptr;
+    PfnAllocateMemory allocate_memory = nullptr;
+    PfnFreeMemory free_memory = nullptr;
+    PfnBindBufferMemory bind_buffer_memory = nullptr;
+    PfnMapMemory map_memory = nullptr;
+    PfnUnmapMemory unmap_memory = nullptr;
+    PfnFlushMappedMemoryRanges flush_mem = nullptr;
+    PfnInvalidateMappedMemoryRanges invalidate_mem = nullptr;
+    PfnCreateDescriptorPool create_ds_pool = nullptr;
+    PfnDestroyDescriptorPool destroy_ds_pool = nullptr;
+    PfnAllocateDescriptorSets alloc_ds = nullptr;
+    PfnUpdateDescriptorSets update_ds = nullptr;
+    PfnCreateCommandPool create_cmd_pool = nullptr;
+    PfnDestroyCommandPool destroy_cmd_pool = nullptr;
+    PfnAllocateCommandBuffers alloc_cmd_bufs = nullptr;
+    PfnFreeCommandBuffers free_cmd_bufs = nullptr;
+    PfnBeginCommandBuffer begin_cmd = nullptr;
+    PfnEndCommandBuffer end_cmd = nullptr;
+    PfnResetCommandBuffer reset_cmd = nullptr;
+    PfnCmdBindPipeline cmd_bind_pipeline = nullptr;
+    PfnCmdBindDescriptorSets cmd_bind_ds = nullptr;
+    PfnCmdPushConstants cmd_push_constants = nullptr;
+    PfnCmdDispatch cmd_dispatch = nullptr;
+    PfnCmdPipelineBarrier cmd_barrier = nullptr;
+    PfnCreateFence create_fence = nullptr;
+    PfnDestroyFence destroy_fence = nullptr;
+    PfnWaitForFences wait_fences = nullptr;
+    PfnResetFences reset_fences = nullptr;
+    PfnQueueSubmit queue_submit = nullptr;
+    PfnCreateQueryPool create_query_pool = nullptr;
+    PfnDestroyQueryPool destroy_query_pool = nullptr;
+    PfnCmdResetQueryPool cmd_reset_query_pool = nullptr;
+    PfnCmdWriteTimestamp cmd_write_timestamp = nullptr;
+    PfnGetQueryPoolResults get_query_results = nullptr;
+    PfnGetAhbProperties get_ahb_props = nullptr;
+    PfnAhbAcquire ahb_acquire = nullptr;
+    PfnAhbRelease ahb_release = nullptr;
+    PfnAhbDescribe ahb_describe = nullptr;
+    void* ahb_lib = nullptr;
+    bool ahb_import_supported = false;
+    bool ahb_dedicated_only = false;
+    std::vector<ImportedAhbSlot> ahb_slots;
+    uint64_t ahb_stamp = 0;
+    VkBufferHandle bound_vid_input = 0;
 
-    void releaseShaders() {
-        if (device && destroy_shader) {
-            for (VkShaderModuleHandle mod : shader_modules) {
-                if (mod != 0) {
-                    destroy_shader(device, mod, nullptr);
+    VkCommandPoolHandle cmd_pool = 0;
+    VkCommandBufferHandle cmd_buf = nullptr;
+    VkFenceHandle fence = 0;
+    VkQueryPoolHandle query_pool = 0;
+
+    std::array<VkShaderModuleHandle, 7> shader_modules{};
+
+    VkDescriptorPoolHandle ds_pool = 0;
+    VkDescriptorSetLayoutHandle dsl_black_lsc = 0;
+    VkDescriptorSetLayoutHandle dsl_demosaic = 0;
+    VkDescriptorSetLayoutHandle dsl_ltm_blur = 0;
+    VkDescriptorSetLayoutHandle dsl_ccm_tonemap = 0;
+    VkDescriptorSetLayoutHandle dsl_rl_deconv = 0;
+    VkDescriptorSetLayoutHandle dsl_hdr_merge = 0;
+    VkDescriptorSetLayoutHandle dsl_video_eis = 0;
+
+    VkPipelineLayoutHandle pl_black_lsc = 0;
+    VkPipelineLayoutHandle pl_demosaic = 0;
+    VkPipelineLayoutHandle pl_ltm_blur = 0;
+    VkPipelineLayoutHandle pl_ccm_tonemap = 0;
+    VkPipelineLayoutHandle pl_rl_deconv = 0;
+    VkPipelineLayoutHandle pl_hdr_merge = 0;
+    VkPipelineLayoutHandle pl_video_eis = 0;
+
+    VkPipelineHandle pipe_black_lsc = 0;
+    VkPipelineHandle pipe_demosaic = 0;
+    VkPipelineHandle pipe_ltm_blur = 0;
+    VkPipelineHandle pipe_ccm_tonemap = 0;
+    VkPipelineHandle pipe_rl_deconv = 0;
+    VkPipelineHandle pipe_hdr_merge = 0;
+    VkPipelineHandle pipe_video_eis = 0;
+
+    VkDescriptorSetHandle ds_black_lsc = 0;
+    VkDescriptorSetHandle ds_demosaic = 0;
+    VkDescriptorSetHandle ds_ltm_b2t = 0;
+    VkDescriptorSetHandle ds_ltm_t2m = 0;
+    VkDescriptorSetHandle ds_ltm_m2b = 0;
+    VkDescriptorSetHandle ds_ltm_b2f = 0;
+    VkDescriptorSetHandle ds_ltm_m2f = 0;
+    VkDescriptorSetHandle ds_ltm_f2t = 0;
+    VkDescriptorSetHandle ds_ccm_tonemap = 0;
+    VkDescriptorSetHandle ds_rl_obs0 = 0;
+    VkDescriptorSetHandle ds_rl_obs1 = 0;
+    VkDescriptorSetHandle ds_rl_a0 = 0;
+    VkDescriptorSetHandle ds_rl_a1 = 0;
+    VkDescriptorSetHandle ds_rl_b0 = 0;
+    VkDescriptorSetHandle ds_rl_b1 = 0;
+    VkDescriptorSetHandle ds_rl_sharp = 0;
+    VkDescriptorSetHandle ds_ltm_o2p = 0;
+    VkDescriptorSetHandle ds_ltm_p2t = 0;
+    VkDescriptorSetHandle ds_ltm_t2f = 0;
+    VkDescriptorSetHandle ds_ltm_f2m = 0;
+    VkDescriptorSetHandle ds_hdr_merge = 0;
+    VkDescriptorSetHandle ds_video_eis = 0;
+
+    GpuBuffer buf_raw_packed;
+    GpuBuffer buf_lsc;
+    GpuBuffer buf_plane;
+    GpuBuffer buf_sat;
+    GpuBuffer buf_cam_rgb;
+    GpuBuffer buf_sdr_out;
+    GpuBuffer buf_hdr_gain;
+    GpuBuffer buf_rl_obs;
+    GpuBuffer buf_final_rgba8;
+    GpuBuffer buf_ds_sat_rgb;
+    GpuBuffer buf_ds_base;
+    GpuBuffer buf_ds_fine;
+    GpuBuffer buf_ds_mid;
+    GpuBuffer buf_ds_tmp;
+    GpuBuffer buf_lut;
+    GpuBuffer buf_tone_ubo;
+
+    GpuBuffer buf_vid_raw;
+    GpuBuffer buf_vid_lsc;
+    GpuBuffer buf_vid_homog;
+    GpuBuffer buf_vid_y;
+    GpuBuffer buf_vid_uv;
+    GpuBuffer buf_vid_ubo;
+
+    GpuBuffer buf_hdr_ref;
+    GpuBuffer buf_hdr_alt;
+    GpuBuffer buf_hdr_shifts;
+    GpuBuffer buf_hdr_acc;
+    GpuBuffer buf_hdr_wgt;
+    GpuBuffer buf_hdr_pyr_ref;
+    GpuBuffer buf_hdr_pyr_alt;
+    GpuBuffer buf_hdr_basis;
+
+    bool device_funcs_loaded = false;
+    bool compute_ready = false;
+    bool hdr_ready = false;
+    bool video_ready = false;
+    bool descriptors_dirty = true;
+    bool video_descriptors_dirty = true;
+    bool hdr_descriptors_dirty = true;
+
+    int32_t findMemoryType(uint32_t type_bits, uint32_t required, uint32_t preferred) const {
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount && i < 32U; ++i) {
+            if ((type_bits & (1U << i)) != 0U) {
+                uint32_t flags = mem_props.memoryTypes[i].propertyFlags;
+                if ((flags & (required | preferred)) == (required | preferred)) {
+                    return static_cast<int32_t>(i);
                 }
             }
         }
-        shader_modules.clear();
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount && i < 32U; ++i) {
+            if ((type_bits & (1U << i)) != 0U) {
+                uint32_t flags = mem_props.memoryTypes[i].propertyFlags;
+                if ((flags & required) == required) {
+                    return static_cast<int32_t>(i);
+                }
+            }
+        }
+        return -1;
+    }
+
+    int32_t selectMemoryType(uint32_t type_bits, BufferAccess access) const {
+        if (access == BufferAccess::DeviceOnly) {
+            for (uint32_t i = 0; i < mem_props.memoryTypeCount && i < 32U; ++i) {
+                if ((type_bits & (1U << i)) != 0U) {
+                    uint32_t flags = mem_props.memoryTypes[i].propertyFlags;
+                    if ((flags & kVkMemoryPropertyDeviceLocalBit) != 0U &&
+                        (flags & kVkMemoryPropertyHostVisibleBit) == 0U) {
+                        return static_cast<int32_t>(i);
+                    }
+                }
+            }
+            int32_t idx = findMemoryType(type_bits, kVkMemoryPropertyDeviceLocalBit, 0U);
+            if (idx >= 0) return idx;
+            return findMemoryType(type_bits, 0U, 0U);
+        }
+        if (access == BufferAccess::Readback) {
+            int32_t idx = findMemoryType(
+                type_bits, kVkMemoryPropertyHostVisibleBit | kVkMemoryPropertyHostCachedBit,
+                kVkMemoryPropertyDeviceLocalBit | kVkMemoryPropertyHostCoherentBit);
+            if (idx >= 0) return idx;
+            idx = findMemoryType(type_bits,
+                                 kVkMemoryPropertyHostVisibleBit | kVkMemoryPropertyHostCachedBit,
+                                 kVkMemoryPropertyDeviceLocalBit);
+            if (idx >= 0) return idx;
+            idx = findMemoryType(type_bits,
+                                 kVkMemoryPropertyHostVisibleBit | kVkMemoryPropertyHostCoherentBit,
+                                 kVkMemoryPropertyDeviceLocalBit);
+            if (idx >= 0) return idx;
+            return findMemoryType(type_bits, kVkMemoryPropertyHostVisibleBit,
+                                  kVkMemoryPropertyDeviceLocalBit);
+        }
+        int32_t idx = findMemoryType(
+            type_bits, kVkMemoryPropertyHostVisibleBit | kVkMemoryPropertyHostCoherentBit,
+            kVkMemoryPropertyDeviceLocalBit);
+        if (idx >= 0) return idx;
+        return findMemoryType(type_bits, kVkMemoryPropertyHostVisibleBit,
+                              kVkMemoryPropertyDeviceLocalBit);
+    }
+
+    void destroyBuffer(GpuBuffer& gb) {
+        if (device) {
+            if (gb.mapped && gb.memory && unmap_memory) {
+                unmap_memory(device, gb.memory);
+            }
+            if (gb.buffer && destroy_buffer) {
+                destroy_buffer(device, gb.buffer, nullptr);
+            }
+            if (gb.memory && free_memory) {
+                free_memory(device, gb.memory, nullptr);
+            }
+        }
+        gb = {};
+    }
+
+    bool ensureBuffer(GpuBuffer& gb, uint64_t min_bytes, uint32_t usage, BufferAccess access,
+                      bool* dirty_flag = nullptr) {
+        uint64_t req_bytes = std::max<uint64_t>(min_bytes, 16ULL);
+        bool access_ok = (gb.access == access) || (access == BufferAccess::DeviceOnly);
+        if (gb.buffer != 0 && gb.size >= req_bytes && gb.usage == usage && access_ok) {
+            return true;
+        }
+        destroyBuffer(gb);
+
+        VkBufferCreateInfoRaw bci{};
+        bci.sType = kVkStructureTypeBufferCreateInfo;
+        bci.size = req_bytes;
+        bci.usage = usage;
+        bci.sharingMode = kVkSharingModeExclusive;
+
+        VkBufferHandle buf = 0;
+        if (create_buffer(device, &bci, nullptr, &buf) != 0 || buf == 0) {
+            return false;
+        }
+
+        VkMemoryRequirementsRaw mreq{};
+        get_buf_mem_req(device, buf, &mreq);
+        int32_t mem_idx = selectMemoryType(mreq.memoryTypeBits, access);
+        if (mem_idx < 0) {
+            destroy_buffer(device, buf, nullptr);
+            return false;
+        }
+
+        VkMemoryAllocateInfoRaw mai{};
+        mai.sType = kVkStructureTypeMemoryAllocateInfo;
+        mai.allocationSize = mreq.size;
+        mai.memoryTypeIndex = static_cast<uint32_t>(mem_idx);
+
+        VkDeviceMemoryHandle mem = 0;
+        if (allocate_memory(device, &mai, nullptr, &mem) != 0 || mem == 0) {
+            destroy_buffer(device, buf, nullptr);
+            return false;
+        }
+
+        if (bind_buffer_memory(device, buf, mem, 0ULL) != 0) {
+            free_memory(device, mem, nullptr);
+            destroy_buffer(device, buf, nullptr);
+            return false;
+        }
+
+        void* mapped = nullptr;
+        if (access != BufferAccess::DeviceOnly) {
+            if (map_memory(device, mem, 0ULL, kVkWholeSize, 0U, &mapped) != 0 || !mapped) {
+                free_memory(device, mem, nullptr);
+                destroy_buffer(device, buf, nullptr);
+                return false;
+            }
+        }
+
+        gb.buffer = buf;
+        gb.memory = mem;
+        gb.size = req_bytes;
+        gb.usage = usage;
+        gb.mem_props = mem_props.memoryTypes[mem_idx].propertyFlags;
+        gb.access = access;
+        gb.mapped = mapped;
+        if (mapped && req_bytes <= 4096ULL) {
+            std::memset(mapped, 0, static_cast<size_t>(req_bytes));
+            flushBuffer(gb);
+        }
+        if (dirty_flag) {
+            *dirty_flag = true;
+        } else {
+            descriptors_dirty = true;
+        }
+        return true;
+    }
+
+    TileWorkerPool& workerPool() {
+        if (!worker_pool) {
+            worker_pool = std::make_unique<TileWorkerPool>(0U);
+        }
+        return *worker_pool;
+    }
+
+    void parallelMemcpy(void* dst, const void* src, size_t bytes) {
+        constexpr size_t kParallelCopyFloor = 256U * 1024U;
+        if (bytes == 0U) {
+            return;
+        }
+        if (bytes < kParallelCopyFloor) {
+            std::memcpy(dst, src, bytes);
+            return;
+        }
+        TileWorkerPool& pool = workerPool();
+        const uint32_t lanes = std::min<uint32_t>(4U, std::max<uint32_t>(1U, pool.threadCount()));
+        if (lanes <= 1U) {
+            std::memcpy(dst, src, bytes);
+            return;
+        }
+        const size_t chunk = ((bytes + lanes - 1U) / lanes + 63U) & ~static_cast<size_t>(63U);
+        auto* out = static_cast<uint8_t*>(dst);
+        const auto* in = static_cast<const uint8_t*>(src);
+        pool.parallelFor(0U, lanes, 1U, [&](uint32_t l0, uint32_t l1, uint32_t) {
+            for (uint32_t l = l0; l < l1; ++l) {
+                const size_t off = static_cast<size_t>(l) * chunk;
+                if (off >= bytes) {
+                    continue;
+                }
+                std::memcpy(out + off, in + off, std::min(chunk, bytes - off));
+            }
+        });
+    }
+
+    void flushBuffer(const GpuBuffer& gb) const {
+        flushBuffer(gb, gb.size);
+    }
+
+    void flushBuffer(const GpuBuffer& gb, uint64_t bytes) const {
+        if (!gb.memory || !gb.mapped || gb.isCoherent() || !flush_mem) {
+            return;
+        }
+        const uint64_t atom = std::max<uint64_t>(non_coherent_atom_size, 1ULL);
+        uint64_t size = kVkWholeSize;
+        if (bytes < gb.size) {
+            const uint64_t aligned = ((bytes + atom - 1ULL) / atom) * atom;
+            size = std::min(aligned, gb.size);
+            if (size == 0ULL) {
+                return;
+            }
+            if (size >= gb.size) {
+                size = kVkWholeSize;
+            }
+        }
+        VkMappedMemoryRangeRaw range{};
+        range.sType = kVkStructureTypeMappedMemoryRange;
+        range.memory = gb.memory;
+        range.offset = 0ULL;
+        range.size = size;
+        flush_mem(device, 1U, &range);
+    }
+
+    void invalidateBuffer(const GpuBuffer& gb) const {
+        if (!gb.memory || !gb.mapped || gb.isCoherent() || !invalidate_mem) {
+            return;
+        }
+        VkMappedMemoryRangeRaw range{};
+        range.sType = kVkStructureTypeMappedMemoryRange;
+        range.memory = gb.memory;
+        range.offset = 0ULL;
+        range.size = kVkWholeSize;
+        invalidate_mem(device, 1U, &range);
+    }
+
+    void loadAhbSymbols() {
+        if (ahb_lib) {
+            return;
+        }
+#if defined(__ANDROID__)
+        static const std::array<const char*, 2> kAhbLibs = {
+            "libnativewindow.so",
+            "libandroid.so",
+        };
+        for (const char* cand : kAhbLibs) {
+            void* handle = ::dlopen(cand, RTLD_NOW | RTLD_LOCAL);
+            if (!handle) {
+                continue;
+            }
+            auto acquire = reinterpret_cast<PfnAhbAcquire>(::dlsym(handle, "AHardwareBuffer_acquire"));
+            auto release = reinterpret_cast<PfnAhbRelease>(::dlsym(handle, "AHardwareBuffer_release"));
+            auto describe =
+                reinterpret_cast<PfnAhbDescribe>(::dlsym(handle, "AHardwareBuffer_describe"));
+            if (!acquire || !release || !describe) {
+                ::dlclose(handle);
+                continue;
+            }
+            ahb_lib = handle;
+            ahb_acquire = acquire;
+            ahb_release = release;
+            ahb_describe = describe;
+            return;
+        }
+#endif
+    }
+
+    int32_t selectAhbMemoryType(uint32_t type_bits) const {
+        int32_t idx = findMemoryType(type_bits, kVkMemoryPropertyHostVisibleBit,
+                                     kVkMemoryPropertyHostCoherentBit);
+        if (idx >= 0) {
+            return idx;
+        }
+        return findMemoryType(type_bits, 0U, 0U);
+    }
+
+    void destroyAhbSlotVulkan(ImportedAhbSlot& slot) {
+        if (bound_vid_input != 0 && bound_vid_input == slot.buffer) {
+            bound_vid_input = 0;
+            video_descriptors_dirty = true;
+        }
+        if (device) {
+            if (slot.mapped && slot.memory && unmap_memory) {
+                unmap_memory(device, slot.memory);
+            }
+            if (slot.buffer && destroy_buffer) {
+                destroy_buffer(device, slot.buffer, nullptr);
+            }
+            if (slot.memory && free_memory) {
+                free_memory(device, slot.memory, nullptr);
+            }
+        }
+        slot.mapped = nullptr;
+        slot.map_attempted = false;
+        slot.buffer = 0;
+        slot.memory = 0;
+        slot.mem_props = 0U;
+    }
+
+    void destroyAhbSlot(ImportedAhbSlot& slot) {
+        destroyAhbSlotVulkan(slot);
+        if (slot.ahb && ahb_release) {
+            ahb_release(slot.ahb);
+        }
+        slot = {};
+    }
+
+    void releaseAhbSlots() {
+        if (!ahb_slots.empty() && device && device_wait_idle) {
+            device_wait_idle(device);
+        }
+        for (ImportedAhbSlot& slot : ahb_slots) {
+            destroyAhbSlot(slot);
+        }
+        ahb_slots.clear();
+        ahb_slots.reserve(kMaxImportedAhbSlots);
+    }
+
+    bool dropAhbSlot(AHardwareBuffer* ahb) {
+        bool found = false;
+        for (const ImportedAhbSlot& slot : ahb_slots) {
+            if (slot.ahb == ahb) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+        if (device && device_wait_idle) {
+            device_wait_idle(device);
+        }
+        for (size_t i = ahb_slots.size(); i > 0U; --i) {
+            const size_t idx = i - 1U;
+            if (ahb_slots[idx].ahb != ahb) {
+                continue;
+            }
+            destroyAhbSlot(ahb_slots[idx]);
+            ahb_slots.erase(ahb_slots.begin() + static_cast<ptrdiff_t>(idx));
+        }
+        return true;
+    }
+
+    void evictOldestAhbSlot() {
+        if (ahb_slots.empty()) {
+            return;
+        }
+        size_t oldest = 0;
+        for (size_t i = 1; i < ahb_slots.size(); ++i) {
+            if (ahb_slots[i].stamp < ahb_slots[oldest].stamp) {
+                oldest = i;
+            }
+        }
+        if (device && device_wait_idle) {
+            device_wait_idle(device);
+        }
+        destroyAhbSlot(ahb_slots[oldest]);
+        ahb_slots.erase(ahb_slots.begin() + static_cast<ptrdiff_t>(oldest));
+    }
+
+    ImportedAhbSlot* importAhb(AHardwareBuffer* ahb, uint64_t req_bytes,
+                               bool* out_newly_imported) {
+        if (out_newly_imported) {
+            *out_newly_imported = false;
+        }
+        if (!ahb_import_supported || !ahb || req_bytes == 0ULL || !device || !get_ahb_props ||
+            !ahb_acquire || !ahb_release || !ahb_describe) {
+            return nullptr;
+        }
+        if (ahb_slots.capacity() < kMaxImportedAhbSlots) {
+            ahb_slots.reserve(kMaxImportedAhbSlots);
+        }
+        ImportedAhbSlot* existing = nullptr;
+        for (ImportedAhbSlot& slot : ahb_slots) {
+            if (slot.ahb != ahb) {
+                continue;
+            }
+            if (slot.req_bytes == req_bytes) {
+                slot.stamp = ++ahb_stamp;
+                return &slot;
+            }
+            existing = &slot;
+            break;
+        }
+
+        AHardwareBufferDescRaw desc{};
+        ahb_describe(ahb, &desc);
+        if (desc.format != kAhbFormatBlob || desc.height != 1U || desc.layers != 1U ||
+            (desc.usage & kAhbUsageGpuDataBuffer) == 0ULL ||
+            static_cast<uint64_t>(desc.width) < req_bytes) {
+            return nullptr;
+        }
+
+        VkAndroidHardwareBufferPropertiesRaw props{};
+        props.sType = kVkStructureTypeAndroidHardwareBufferPropertiesAndroid;
+        if (get_ahb_props(device, ahb, &props) != 0 || props.memoryTypeBits == 0U ||
+            props.allocationSize < req_bytes) {
+            return nullptr;
+        }
+
+        VkExternalMemoryBufferCreateInfoRaw ext{};
+        ext.sType = kVkStructureTypeExternalMemoryBufferCreateInfo;
+        ext.handleTypes = kVkExternalMemoryHandleTypeAndroidHardwareBufferBit;
+
+        VkBufferCreateInfoRaw bci{};
+        bci.sType = kVkStructureTypeBufferCreateInfo;
+        bci.pNext = &ext;
+        bci.size = req_bytes;
+        bci.usage = kVkBufferUsageStorageBufferBit;
+        bci.sharingMode = kVkSharingModeExclusive;
+
+        VkBufferHandle buf = 0;
+        if (create_buffer(device, &bci, nullptr, &buf) != 0 || buf == 0) {
+            return nullptr;
+        }
+
+        VkMemoryRequirementsRaw mreq{};
+        get_buf_mem_req(device, buf, &mreq);
+        const uint32_t common_bits = props.memoryTypeBits & mreq.memoryTypeBits;
+        const int32_t mem_idx = selectAhbMemoryType(common_bits);
+        if (common_bits == 0U || mem_idx < 0 || mreq.size > props.allocationSize) {
+            destroy_buffer(device, buf, nullptr);
+            return nullptr;
+        }
+
+        VkMemoryDedicatedAllocateInfoRaw dedicated{};
+        dedicated.sType = kVkStructureTypeMemoryDedicatedAllocateInfo;
+        dedicated.buffer = buf;
+
+        VkImportAndroidHardwareBufferInfoRaw import_info{};
+        import_info.sType = kVkStructureTypeImportAndroidHardwareBufferInfoAndroid;
+        import_info.pNext = ahb_dedicated_only ? static_cast<const void*>(&dedicated) : nullptr;
+        import_info.buffer = ahb;
+
+        VkMemoryAllocateInfoRaw mai{};
+        mai.sType = kVkStructureTypeMemoryAllocateInfo;
+        mai.pNext = &import_info;
+        mai.allocationSize = props.allocationSize;
+        mai.memoryTypeIndex = static_cast<uint32_t>(mem_idx);
+
+        VkDeviceMemoryHandle mem = 0;
+        if (allocate_memory(device, &mai, nullptr, &mem) != 0 || mem == 0) {
+            destroy_buffer(device, buf, nullptr);
+            return nullptr;
+        }
+        if (bind_buffer_memory(device, buf, mem, 0ULL) != 0) {
+            free_memory(device, mem, nullptr);
+            destroy_buffer(device, buf, nullptr);
+            return nullptr;
+        }
+
+        if (existing) {
+            if (device_wait_idle) {
+                device_wait_idle(device);
+            }
+            destroyAhbSlotVulkan(*existing);
+            existing->req_bytes = req_bytes;
+            existing->alloc_size = props.allocationSize;
+            existing->buffer = buf;
+            existing->memory = mem;
+            existing->mem_props = mem_props.memoryTypes[mem_idx].propertyFlags;
+            existing->stamp = ++ahb_stamp;
+            if (out_newly_imported) {
+                *out_newly_imported = true;
+            }
+            return existing;
+        }
+
+        if (ahb_slots.size() >= kMaxImportedAhbSlots) {
+            evictOldestAhbSlot();
+        }
+
+        ImportedAhbSlot slot;
+        slot.ahb = ahb;
+        slot.req_bytes = req_bytes;
+        slot.alloc_size = props.allocationSize;
+        slot.buffer = buf;
+        slot.memory = mem;
+        slot.mem_props = mem_props.memoryTypes[mem_idx].propertyFlags;
+        slot.stamp = ++ahb_stamp;
+        ahb_slots.push_back(slot);
+        ahb_acquire(ahb);
+        if (out_newly_imported) {
+            *out_newly_imported = true;
+        }
+        return &ahb_slots.back();
+    }
+
+    const uint16_t* mapAhbSlotForHostRead(ImportedAhbSlot& slot) {
+        if (!slot.mapped && !slot.map_attempted) {
+            slot.map_attempted = true;
+            if (device && map_memory && slot.memory != 0 &&
+                (slot.mem_props & kVkMemoryPropertyHostVisibleBit) != 0U) {
+                void* ptr = nullptr;
+                if (map_memory(device, slot.memory, 0ULL, kVkWholeSize, 0U, &ptr) != 0) {
+                    ptr = nullptr;
+                }
+                slot.mapped = ptr;
+            }
+        }
+        if (!slot.mapped) {
+            return nullptr;
+        }
+        if (!slot.isCoherent() && invalidate_mem) {
+            VkMappedMemoryRangeRaw range{};
+            range.sType = kVkStructureTypeMappedMemoryRange;
+            range.memory = slot.memory;
+            range.offset = 0ULL;
+            range.size = kVkWholeSize;
+            invalidate_mem(device, 1U, &range);
+        }
+        return static_cast<const uint16_t*>(slot.mapped);
+    }
+
+    void releaseIspBuffers() {
+        destroyBuffer(buf_raw_packed);
+        destroyBuffer(buf_lsc);
+        destroyBuffer(buf_plane);
+        destroyBuffer(buf_sat);
+        destroyBuffer(buf_cam_rgb);
+        destroyBuffer(buf_sdr_out);
+        destroyBuffer(buf_hdr_gain);
+        destroyBuffer(buf_rl_obs);
+        destroyBuffer(buf_final_rgba8);
+        destroyBuffer(buf_ds_sat_rgb);
+        destroyBuffer(buf_ds_base);
+        destroyBuffer(buf_ds_fine);
+        destroyBuffer(buf_ds_mid);
+        destroyBuffer(buf_ds_tmp);
+        destroyBuffer(buf_lut);
+        destroyBuffer(buf_tone_ubo);
+        descriptors_dirty = true;
+    }
+
+    void releaseVideoBuffers() {
+        destroyBuffer(buf_vid_raw);
+        destroyBuffer(buf_vid_lsc);
+        destroyBuffer(buf_vid_homog);
+        destroyBuffer(buf_vid_y);
+        destroyBuffer(buf_vid_uv);
+        destroyBuffer(buf_vid_ubo);
+        cached_vid_lsc.clear();
+        cached_vid_lsc.shrink_to_fit();
+        cached_vid_lsc_grid_w = 0U;
+        cached_vid_lsc_grid_h = 0U;
+        cached_vid_lsc_clamp = -1.0f;
+        bound_vid_input = 0;
+        video_descriptors_dirty = true;
+    }
+
+    void releaseHdrBuffers() {
+        destroyBuffer(buf_hdr_ref);
+        destroyBuffer(buf_hdr_alt);
+        destroyBuffer(buf_hdr_shifts);
+        destroyBuffer(buf_hdr_acc);
+        destroyBuffer(buf_hdr_wgt);
+        destroyBuffer(buf_hdr_pyr_ref);
+        destroyBuffer(buf_hdr_pyr_alt);
+        destroyBuffer(buf_hdr_basis);
+        hdr_descriptors_dirty = true;
+    }
+
+    void releaseBuffers() {
+        releaseIspBuffers();
+        releaseVideoBuffers();
+        releaseHdrBuffers();
+    }
+
+    void releasePipelines() {
+        if (device) {
+            if (pipe_black_lsc && destroy_pipeline) destroy_pipeline(device, pipe_black_lsc, nullptr);
+            if (pipe_demosaic && destroy_pipeline) destroy_pipeline(device, pipe_demosaic, nullptr);
+            if (pipe_ltm_blur && destroy_pipeline) destroy_pipeline(device, pipe_ltm_blur, nullptr);
+            if (pipe_ccm_tonemap && destroy_pipeline) {
+                destroy_pipeline(device, pipe_ccm_tonemap, nullptr);
+            }
+            if (pipe_rl_deconv && destroy_pipeline) destroy_pipeline(device, pipe_rl_deconv, nullptr);
+            if (pipe_hdr_merge && destroy_pipeline) destroy_pipeline(device, pipe_hdr_merge, nullptr);
+            if (pipe_video_eis && destroy_pipeline) destroy_pipeline(device, pipe_video_eis, nullptr);
+
+            if (pl_black_lsc && destroy_pipe_layout) {
+                destroy_pipe_layout(device, pl_black_lsc, nullptr);
+            }
+            if (pl_demosaic && destroy_pipe_layout) {
+                destroy_pipe_layout(device, pl_demosaic, nullptr);
+            }
+            if (pl_ltm_blur && destroy_pipe_layout) {
+                destroy_pipe_layout(device, pl_ltm_blur, nullptr);
+            }
+            if (pl_ccm_tonemap && destroy_pipe_layout) {
+                destroy_pipe_layout(device, pl_ccm_tonemap, nullptr);
+            }
+            if (pl_rl_deconv && destroy_pipe_layout) {
+                destroy_pipe_layout(device, pl_rl_deconv, nullptr);
+            }
+            if (pl_hdr_merge && destroy_pipe_layout) {
+                destroy_pipe_layout(device, pl_hdr_merge, nullptr);
+            }
+            if (pl_video_eis && destroy_pipe_layout) {
+                destroy_pipe_layout(device, pl_video_eis, nullptr);
+            }
+
+            if (dsl_black_lsc && destroy_ds_layout) {
+                destroy_ds_layout(device, dsl_black_lsc, nullptr);
+            }
+            if (dsl_demosaic && destroy_ds_layout) {
+                destroy_ds_layout(device, dsl_demosaic, nullptr);
+            }
+            if (dsl_ltm_blur && destroy_ds_layout) {
+                destroy_ds_layout(device, dsl_ltm_blur, nullptr);
+            }
+            if (dsl_ccm_tonemap && destroy_ds_layout) {
+                destroy_ds_layout(device, dsl_ccm_tonemap, nullptr);
+            }
+            if (dsl_rl_deconv && destroy_ds_layout) {
+                destroy_ds_layout(device, dsl_rl_deconv, nullptr);
+            }
+            if (dsl_hdr_merge && destroy_ds_layout) {
+                destroy_ds_layout(device, dsl_hdr_merge, nullptr);
+            }
+            if (dsl_video_eis && destroy_ds_layout) {
+                destroy_ds_layout(device, dsl_video_eis, nullptr);
+            }
+
+            if (ds_pool && destroy_ds_pool) destroy_ds_pool(device, ds_pool, nullptr);
+        }
+        pipe_black_lsc = 0;
+        pipe_demosaic = 0;
+        pipe_ltm_blur = 0;
+        pipe_ccm_tonemap = 0;
+        pipe_rl_deconv = 0;
+        pipe_hdr_merge = 0;
+        pipe_video_eis = 0;
+        pl_black_lsc = 0;
+        pl_demosaic = 0;
+        pl_ltm_blur = 0;
+        pl_ccm_tonemap = 0;
+        pl_rl_deconv = 0;
+        pl_hdr_merge = 0;
+        pl_video_eis = 0;
+        dsl_black_lsc = 0;
+        dsl_demosaic = 0;
+        dsl_ltm_blur = 0;
+        dsl_ccm_tonemap = 0;
+        dsl_rl_deconv = 0;
+        dsl_hdr_merge = 0;
+        dsl_video_eis = 0;
+        ds_pool = 0;
+        ds_black_lsc = 0;
+        ds_demosaic = 0;
+        ds_ltm_b2t = 0;
+        ds_ltm_t2m = 0;
+        ds_ltm_m2b = 0;
+        ds_ltm_b2f = 0;
+        ds_ltm_m2f = 0;
+        ds_ltm_f2t = 0;
+        ds_ltm_o2p = 0;
+        ds_ltm_p2t = 0;
+        ds_ltm_t2f = 0;
+        ds_ltm_f2m = 0;
+        ds_ccm_tonemap = 0;
+        ds_rl_obs0 = 0;
+        ds_rl_obs1 = 0;
+        ds_rl_a0 = 0;
+        ds_rl_a1 = 0;
+        ds_rl_b0 = 0;
+        ds_rl_b1 = 0;
+        ds_rl_sharp = 0;
+        ds_hdr_merge = 0;
+        ds_video_eis = 0;
+        bound_vid_input = 0;
+        compute_ready = false;
+        hdr_ready = false;
+        video_ready = false;
+        descriptors_dirty = true;
+        video_descriptors_dirty = true;
+        hdr_descriptors_dirty = true;
+    }
+
+    void releaseShaders() {
+        if (device && destroy_shader) {
+            for (VkShaderModuleHandle& mod : shader_modules) {
+                if (mod != 0) {
+                    destroy_shader(device, mod, nullptr);
+                    mod = 0;
+                }
+            }
+        } else {
+            shader_modules.fill(0);
+        }
+    }
+
+    bool buildComputePipelines() {
+        if (device && device_wait_idle) {
+            device_wait_idle(device);
+        }
+        releasePipelines();
+        if (!device || !device_funcs_loaded) {
+            return false;
+        }
+        const bool has_isp = shader_modules[0] != 0 && shader_modules[1] != 0 &&
+                             shader_modules[2] != 0 && shader_modules[3] != 0 &&
+                             shader_modules[4] != 0;
+        const bool has_hdr = shader_modules[5] != 0;
+        const bool has_video = shader_modules[6] != 0;
+        if (!has_isp && !has_hdr && !has_video) {
+            return false;
+        }
+
+        auto makePipeline = [&](const std::vector<VkDescriptorSetLayoutBindingRaw>& bindings,
+                                uint32_t push_bytes, VkShaderModuleHandle mod,
+                                VkDescriptorSetLayoutHandle* out_dsl,
+                                VkPipelineLayoutHandle* out_pl,
+                                VkPipelineHandle* out_pipe) -> bool {
+            VkDescriptorSetLayoutCreateInfoRaw dci{};
+            dci.sType = kVkStructureTypeDescriptorSetLayoutCreateInfo;
+            dci.bindingCount = static_cast<uint32_t>(bindings.size());
+            dci.pBindings = bindings.data();
+            if (create_ds_layout(device, &dci, nullptr, out_dsl) != 0 || *out_dsl == 0) {
+                return false;
+            }
+
+            VkPushConstantRangeRaw pcr{};
+            pcr.stageFlags = kVkShaderStageComputeBit;
+            pcr.offset = 0U;
+            pcr.size = push_bytes;
+
+            VkPipelineLayoutCreateInfoRaw plci{};
+            plci.sType = kVkStructureTypePipelineLayoutCreateInfo;
+            plci.setLayoutCount = 1U;
+            plci.pSetLayouts = out_dsl;
+            plci.pushConstantRangeCount = push_bytes > 0U ? 1U : 0U;
+            plci.pPushConstantRanges = push_bytes > 0U ? &pcr : nullptr;
+            if (create_pipe_layout(device, &plci, nullptr, out_pl) != 0 || *out_pl == 0) {
+                return false;
+            }
+
+            VkComputePipelineCreateInfoRaw cpci{};
+            cpci.sType = kVkStructureTypeComputePipelineCreateInfo;
+            cpci.stage.sType = kVkStructureTypePipelineShaderStageCreateInfo;
+            cpci.stage.stage = kVkShaderStageComputeBit;
+            cpci.stage.module = mod;
+            cpci.stage.pName = "main";
+            cpci.layout = *out_pl;
+            cpci.basePipelineHandle = 0;
+            cpci.basePipelineIndex = -1;
+            if (create_compute_pipelines(device, 0, 1U, &cpci, nullptr, out_pipe) != 0 ||
+                *out_pipe == 0) {
+                return false;
+            }
+            return true;
+        };
+
+        auto ssbo = [](uint32_t b) -> VkDescriptorSetLayoutBindingRaw {
+            return {b, kVkDescriptorTypeStorageBuffer, 1U, kVkShaderStageComputeBit, nullptr};
+        };
+        auto ubo = [](uint32_t b) -> VkDescriptorSetLayoutBindingRaw {
+            return {b, kVkDescriptorTypeUniformBuffer, 1U, kVkShaderStageComputeBit, nullptr};
+        };
+
+        std::array<VkDescriptorPoolSizeRaw, 2> pool_sizes = {{
+            {kVkDescriptorTypeStorageBuffer, 256U},
+            {kVkDescriptorTypeUniformBuffer, 24U},
+        }};
+        VkDescriptorPoolCreateInfoRaw dpci{};
+        dpci.sType = kVkStructureTypeDescriptorPoolCreateInfo;
+        dpci.maxSets = 48U;
+        dpci.poolSizeCount = static_cast<uint32_t>(pool_sizes.size());
+        dpci.pPoolSizes = pool_sizes.data();
+        if (create_ds_pool(device, &dpci, nullptr, &ds_pool) != 0 || ds_pool == 0) {
+            releasePipelines();
+            return false;
+        }
+
+        if (has_isp) {
+            bool isp_ok =
+                makePipeline({ssbo(0), ssbo(1), ssbo(2), ssbo(3)}, sizeof(BlackLscPush),
+                             shader_modules[0], &dsl_black_lsc, &pl_black_lsc, &pipe_black_lsc) &&
+                makePipeline({ssbo(0), ssbo(1)}, sizeof(DemosaicPush), shader_modules[1],
+                             &dsl_demosaic, &pl_demosaic, &pipe_demosaic) &&
+                makePipeline({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ubo(5)},
+                             sizeof(LtmBlurPush), shader_modules[2], &dsl_ltm_blur, &pl_ltm_blur,
+                             &pipe_ltm_blur) &&
+                makePipeline({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ssbo(5), ssbo(6), ubo(7),
+                              ssbo(8), ssbo(9), ssbo(10)},
+                             sizeof(CcmTonemapPush), shader_modules[3], &dsl_ccm_tonemap,
+                             &pl_ccm_tonemap, &pipe_ccm_tonemap) &&
+                makePipeline({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ssbo(5)},
+                             sizeof(RlDeconvPush), shader_modules[4], &dsl_rl_deconv, &pl_rl_deconv,
+                             &pipe_rl_deconv);
+            if (!isp_ok) {
+                releasePipelines();
+                return false;
+            }
+            std::array<VkDescriptorSetLayoutHandle, 20> layouts = {
+                dsl_black_lsc, dsl_demosaic,
+                dsl_ltm_blur,  dsl_ltm_blur,  dsl_ltm_blur,  dsl_ltm_blur,  dsl_ltm_blur,
+                dsl_ltm_blur,  dsl_ltm_blur,  dsl_ltm_blur,  dsl_ltm_blur,  dsl_ltm_blur,
+                dsl_ccm_tonemap,
+                dsl_rl_deconv, dsl_rl_deconv, dsl_rl_deconv, dsl_rl_deconv, dsl_rl_deconv,
+                dsl_rl_deconv, dsl_rl_deconv,
+            };
+            std::array<VkDescriptorSetHandle, 20> sets{};
+            VkDescriptorSetAllocateInfoRaw dsai{};
+            dsai.sType = kVkStructureTypeDescriptorSetAllocateInfo;
+            dsai.descriptorPool = ds_pool;
+            dsai.descriptorSetCount = static_cast<uint32_t>(layouts.size());
+            dsai.pSetLayouts = layouts.data();
+            if (alloc_ds(device, &dsai, sets.data()) != 0) {
+                releasePipelines();
+                return false;
+            }
+            ds_black_lsc = sets[0];
+            ds_demosaic = sets[1];
+            ds_ltm_b2t = sets[2];
+            ds_ltm_t2m = sets[3];
+            ds_ltm_m2b = sets[4];
+            ds_ltm_b2f = sets[5];
+            ds_ltm_m2f = sets[6];
+            ds_ltm_f2t = sets[7];
+            ds_ltm_o2p = sets[8];
+            ds_ltm_p2t = sets[9];
+            ds_ltm_t2f = sets[10];
+            ds_ltm_f2m = sets[11];
+            ds_ccm_tonemap = sets[12];
+            ds_rl_obs0 = sets[13];
+            ds_rl_obs1 = sets[14];
+            ds_rl_a0 = sets[15];
+            ds_rl_a1 = sets[16];
+            ds_rl_b0 = sets[17];
+            ds_rl_b1 = sets[18];
+            ds_rl_sharp = sets[19];
+            compute_ready = true;
+            descriptors_dirty = true;
+        }
+
+        if (has_hdr) {
+            if (makePipeline({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ssbo(5), ssbo(6),
+                              ubo(7)},
+                             sizeof(HdrMergePush), shader_modules[5], &dsl_hdr_merge, &pl_hdr_merge,
+                             &pipe_hdr_merge)) {
+                VkDescriptorSetAllocateInfoRaw dsai{};
+                dsai.sType = kVkStructureTypeDescriptorSetAllocateInfo;
+                dsai.descriptorPool = ds_pool;
+                dsai.descriptorSetCount = 1U;
+                dsai.pSetLayouts = &dsl_hdr_merge;
+                if (alloc_ds(device, &dsai, &ds_hdr_merge) == 0 && ds_hdr_merge != 0) {
+                    hdr_ready = true;
+                    hdr_descriptors_dirty = true;
+                }
+            }
+        }
+
+        if (has_video) {
+            if (makePipeline({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ubo(5)}, 0U,
+                             shader_modules[6], &dsl_video_eis, &pl_video_eis, &pipe_video_eis)) {
+                VkDescriptorSetAllocateInfoRaw dsai{};
+                dsai.sType = kVkStructureTypeDescriptorSetAllocateInfo;
+                dsai.descriptorPool = ds_pool;
+                dsai.descriptorSetCount = 1U;
+                dsai.pSetLayouts = &dsl_video_eis;
+                if (alloc_ds(device, &dsai, &ds_video_eis) == 0 && ds_video_eis != 0) {
+                    video_ready = true;
+                    video_descriptors_dirty = true;
+                }
+            }
+        }
+
+        return compute_ready || hdr_ready || video_ready;
+    }
+
+    void updateAllDescriptors() {
+        if (!descriptors_dirty) {
+            return;
+        }
+        std::array<VkDescriptorBufferInfoRaw, 128> infos{};
+        std::array<VkWriteDescriptorSetRaw, 128> writes{};
+        uint32_t n = 0;
+
+        auto bind = [&](VkDescriptorSetHandle set, uint32_t binding, const GpuBuffer& gb,
+                        uint32_t type) {
+            infos[n] = {gb.buffer, 0ULL, kVkWholeSize};
+            VkWriteDescriptorSetRaw& w = writes[n];
+            w = {};
+            w.sType = kVkStructureTypeWriteDescriptorSet;
+            w.dstSet = set;
+            w.dstBinding = binding;
+            w.dstArrayElement = 0U;
+            w.descriptorCount = 1U;
+            w.descriptorType = type;
+            w.pBufferInfo = &infos[n];
+            n++;
+        };
+
+        auto bindLtm = [&](VkDescriptorSetHandle set, const GpuBuffer& pin, const GpuBuffer& pout) {
+            bind(set, 0U, buf_cam_rgb, kVkDescriptorTypeStorageBuffer);
+            bind(set, 1U, buf_sat, kVkDescriptorTypeStorageBuffer);
+            bind(set, 2U, pin, kVkDescriptorTypeStorageBuffer);
+            bind(set, 3U, pout, kVkDescriptorTypeStorageBuffer);
+            bind(set, 4U, buf_ds_sat_rgb, kVkDescriptorTypeStorageBuffer);
+            bind(set, 5U, buf_tone_ubo, kVkDescriptorTypeUniformBuffer);
+        };
+
+        auto bindRl = [&](VkDescriptorSetHandle set, const GpuBuffer& est_in,
+                          const GpuBuffer& est_out, const GpuBuffer& prev_est) {
+            bind(set, 0U, buf_sdr_out, kVkDescriptorTypeStorageBuffer);
+            bind(set, 1U, est_in, kVkDescriptorTypeStorageBuffer);
+            bind(set, 2U, est_out, kVkDescriptorTypeStorageBuffer);
+            bind(set, 3U, buf_final_rgba8, kVkDescriptorTypeStorageBuffer);
+            bind(set, 4U, prev_est, kVkDescriptorTypeStorageBuffer);
+            bind(set, 5U, buf_rl_obs, kVkDescriptorTypeStorageBuffer);
+        };
+
+        bind(ds_black_lsc, 0U, buf_raw_packed, kVkDescriptorTypeStorageBuffer);
+        bind(ds_black_lsc, 1U, buf_lsc, kVkDescriptorTypeStorageBuffer);
+        bind(ds_black_lsc, 2U, buf_plane, kVkDescriptorTypeStorageBuffer);
+        bind(ds_black_lsc, 3U, buf_sat, kVkDescriptorTypeStorageBuffer);
+
+        bind(ds_demosaic, 0U, buf_plane, kVkDescriptorTypeStorageBuffer);
+        bind(ds_demosaic, 1U, buf_cam_rgb, kVkDescriptorTypeStorageBuffer);
+
+        bindLtm(ds_ltm_b2t, buf_ds_base, buf_ds_tmp);
+        bindLtm(ds_ltm_t2m, buf_ds_tmp, buf_ds_mid);
+        bindLtm(ds_ltm_m2b, buf_ds_mid, buf_ds_base);
+        bindLtm(ds_ltm_b2f, buf_ds_base, buf_ds_fine);
+        bindLtm(ds_ltm_m2f, buf_ds_mid, buf_ds_fine);
+        bindLtm(ds_ltm_f2t, buf_ds_fine, buf_ds_tmp);
+        bindLtm(ds_ltm_o2p, buf_rl_obs, buf_plane);
+        bindLtm(ds_ltm_p2t, buf_plane, buf_ds_tmp);
+        bindLtm(ds_ltm_t2f, buf_ds_tmp, buf_ds_fine);
+        bindLtm(ds_ltm_f2m, buf_ds_fine, buf_ds_mid);
+
+        bind(ds_ccm_tonemap, 0U, buf_cam_rgb, kVkDescriptorTypeStorageBuffer);
+        bind(ds_ccm_tonemap, 1U, buf_sat, kVkDescriptorTypeStorageBuffer);
+        bind(ds_ccm_tonemap, 2U, buf_ds_base, kVkDescriptorTypeStorageBuffer);
+        bind(ds_ccm_tonemap, 3U, buf_plane, kVkDescriptorTypeStorageBuffer);
+        bind(ds_ccm_tonemap, 4U, buf_lut, kVkDescriptorTypeStorageBuffer);
+        bind(ds_ccm_tonemap, 5U, buf_sdr_out, kVkDescriptorTypeStorageBuffer);
+        bind(ds_ccm_tonemap, 6U, buf_hdr_gain, kVkDescriptorTypeStorageBuffer);
+        bind(ds_ccm_tonemap, 7U, buf_tone_ubo, kVkDescriptorTypeUniformBuffer);
+        bind(ds_ccm_tonemap, 8U, buf_ds_mid, kVkDescriptorTypeStorageBuffer);
+        bind(ds_ccm_tonemap, 9U, buf_rl_obs, kVkDescriptorTypeStorageBuffer);
+        bind(ds_ccm_tonemap, 10U, buf_final_rgba8, kVkDescriptorTypeStorageBuffer);
+
+        bindRl(ds_rl_obs0, buf_rl_obs, buf_hdr_gain, buf_rl_obs);
+        bindRl(ds_rl_obs1, buf_hdr_gain, buf_plane, buf_rl_obs);
+        bindRl(ds_rl_a0, buf_plane, buf_hdr_gain, buf_plane);
+        bindRl(ds_rl_a1, buf_hdr_gain, buf_sat, buf_plane);
+        bindRl(ds_rl_b0, buf_sat, buf_hdr_gain, buf_sat);
+        bindRl(ds_rl_b1, buf_hdr_gain, buf_plane, buf_sat);
+        bind(ds_rl_sharp, 0U, buf_final_rgba8, kVkDescriptorTypeStorageBuffer);
+        bind(ds_rl_sharp, 1U, buf_rl_obs, kVkDescriptorTypeStorageBuffer);
+        bind(ds_rl_sharp, 2U, buf_hdr_gain, kVkDescriptorTypeStorageBuffer);
+        bind(ds_rl_sharp, 3U, buf_sdr_out, kVkDescriptorTypeStorageBuffer);
+        bind(ds_rl_sharp, 4U, buf_rl_obs, kVkDescriptorTypeStorageBuffer);
+        bind(ds_rl_sharp, 5U, buf_rl_obs, kVkDescriptorTypeStorageBuffer);
+
+        update_ds(device, n, writes.data(), 0U, nullptr);
+        descriptors_dirty = false;
+    }
+
+    void updateVideoDescriptors(VkBufferHandle input_buf) {
+        if (!video_descriptors_dirty && bound_vid_input == input_buf) {
+            return;
+        }
+        std::array<VkDescriptorBufferInfoRaw, 6> infos{};
+        std::array<VkWriteDescriptorSetRaw, 6> writes{};
+        auto bindRaw = [&](uint32_t idx, uint32_t binding, VkBufferHandle handle, uint32_t type) {
+            infos[idx] = {handle, 0ULL, kVkWholeSize};
+            VkWriteDescriptorSetRaw& w = writes[idx];
+            w = {};
+            w.sType = kVkStructureTypeWriteDescriptorSet;
+            w.dstSet = ds_video_eis;
+            w.dstBinding = binding;
+            w.descriptorCount = 1U;
+            w.descriptorType = type;
+            w.pBufferInfo = &infos[idx];
+        };
+        bindRaw(0U, 0U, input_buf, kVkDescriptorTypeStorageBuffer);
+        bindRaw(1U, 1U, buf_vid_lsc.buffer, kVkDescriptorTypeStorageBuffer);
+        bindRaw(2U, 2U, buf_vid_homog.buffer, kVkDescriptorTypeStorageBuffer);
+        bindRaw(3U, 3U, buf_vid_y.buffer, kVkDescriptorTypeStorageBuffer);
+        bindRaw(4U, 4U, buf_vid_uv.buffer, kVkDescriptorTypeStorageBuffer);
+        bindRaw(5U, 5U, buf_vid_ubo.buffer, kVkDescriptorTypeUniformBuffer);
+        update_ds(device, 6U, writes.data(), 0U, nullptr);
+        bound_vid_input = input_buf;
+        video_descriptors_dirty = false;
+    }
+
+    void updateHdrDescriptors() {
+        if (!hdr_descriptors_dirty) {
+            return;
+        }
+        std::array<VkDescriptorBufferInfoRaw, 8> infos{};
+        std::array<VkWriteDescriptorSetRaw, 8> writes{};
+        auto bind = [&](uint32_t idx, uint32_t binding, const GpuBuffer& gb, uint32_t type) {
+            infos[idx] = {gb.buffer, 0ULL, kVkWholeSize};
+            VkWriteDescriptorSetRaw& w = writes[idx];
+            w = {};
+            w.sType = kVkStructureTypeWriteDescriptorSet;
+            w.dstSet = ds_hdr_merge;
+            w.dstBinding = binding;
+            w.descriptorCount = 1U;
+            w.descriptorType = type;
+            w.pBufferInfo = &infos[idx];
+        };
+        bind(0U, 0U, buf_hdr_ref, kVkDescriptorTypeStorageBuffer);
+        bind(1U, 1U, buf_hdr_alt, kVkDescriptorTypeStorageBuffer);
+        bind(2U, 2U, buf_hdr_shifts, kVkDescriptorTypeStorageBuffer);
+        bind(3U, 3U, buf_hdr_acc, kVkDescriptorTypeStorageBuffer);
+        bind(4U, 4U, buf_hdr_wgt, kVkDescriptorTypeStorageBuffer);
+        bind(5U, 5U, buf_hdr_pyr_ref, kVkDescriptorTypeStorageBuffer);
+        bind(6U, 6U, buf_hdr_pyr_alt, kVkDescriptorTypeStorageBuffer);
+        bind(7U, 7U, buf_hdr_basis, kVkDescriptorTypeUniformBuffer);
+        update_ds(device, 8U, writes.data(), 0U, nullptr);
+        hdr_descriptors_dirty = false;
+    }
+
+    template <typename RecordFn>
+    bool submitAndWait(RecordFn&& record_fn) {
+        if (reset_cmd(cmd_buf, 0U) != 0) {
+            return false;
+        }
+        VkCommandBufferBeginInfoRaw bi{};
+        bi.sType = kVkStructureTypeCommandBufferBeginInfo;
+        bi.flags = kVkCommandBufferUsageOneTimeSubmitBit;
+        if (begin_cmd(cmd_buf, &bi) != 0) {
+            return false;
+        }
+        record_fn(cmd_buf);
+        if (end_cmd(cmd_buf) != 0) {
+            return false;
+        }
+        if (reset_fences(device, 1U, &fence) != 0) {
+            return false;
+        }
+        VkSubmitInfoRaw si{};
+        si.sType = kVkStructureTypeSubmitInfo;
+        si.commandBufferCount = 1U;
+        si.pCommandBuffers = &cmd_buf;
+        if (queue_submit(queue, 1U, &si, fence) != 0) {
+            return false;
+        }
+        if (wait_fences(device, 1U, &fence, 1U, kVkFenceTimeoutNs) != 0) {
+            if (device_wait_idle) {
+                device_wait_idle(device);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    void recordHostReadBarrier(VkCommandBufferHandle cb) const {
+        VkMemoryBarrierRaw mb{};
+        mb.sType = kVkStructureTypeMemoryBarrier;
+        mb.srcAccessMask = kVkAccessShaderWriteBit;
+        mb.dstAccessMask = kVkAccessShaderReadBit | kVkAccessHostReadBit;
+        cmd_barrier(cb, kVkPipelineStageComputeShaderBit,
+                    kVkPipelineStageComputeShaderBit | kVkPipelineStageHostBit, 0U, 1U, &mb, 0U,
+                    nullptr, 0U, nullptr);
+    }
+
+    void recordComputeBarrier(VkCommandBufferHandle cb) const {
+        VkMemoryBarrierRaw mb{};
+        mb.sType = kVkStructureTypeMemoryBarrier;
+        mb.srcAccessMask = kVkAccessShaderWriteBit;
+        mb.dstAccessMask = kVkAccessShaderReadBit | kVkAccessShaderWriteBit;
+        cmd_barrier(cb, kVkPipelineStageComputeShaderBit, kVkPipelineStageComputeShaderBit, 0U, 1U,
+                    &mb, 0U, nullptr, 0U, nullptr);
+    }
+
+    void recordTimestamp(VkCommandBufferHandle cb, uint32_t stage, uint32_t query) const {
+        if (query_pool != 0 && cmd_write_timestamp) {
+            cmd_write_timestamp(cb, stage, query_pool, query);
+        }
+    }
+
+    bool readSingleTimestampRangeMs(double* out_ms) const {
+        if (query_pool == 0 || !get_query_results || timestamp_period_ns <= 0.0f) {
+            return false;
+        }
+        std::array<uint64_t, 2> ts{};
+        if (get_query_results(device, query_pool, 0U, 2U, sizeof(ts), ts.data(), sizeof(uint64_t),
+                              kVkQueryResult64Bit | kVkQueryResultWaitBit) != 0) {
+            return false;
+        }
+        uint64_t diff = (ts[1] - ts[0]) & timestamp_mask;
+        *out_ms = static_cast<double>(diff) * static_cast<double>(timestamp_period_ns) * 1e-6;
+        return true;
+    }
+
+    bool readTimestampsMs(std::array<double, 5>* out_ms) const {
+        if (query_pool == 0 || !get_query_results || timestamp_period_ns <= 0.0f) {
+            return false;
+        }
+        std::array<uint64_t, 6> ts{};
+        if (get_query_results(device, query_pool, 0U, 6U, sizeof(ts), ts.data(), sizeof(uint64_t),
+                              kVkQueryResult64Bit | kVkQueryResultWaitBit) != 0) {
+            return false;
+        }
+        const double tick_to_ms = static_cast<double>(timestamp_period_ns) * 1e-6;
+        for (size_t i = 0; i < 5U; ++i) {
+            uint64_t diff = (ts[i + 1U] - ts[i]) & timestamp_mask;
+            (*out_ms)[i] = static_cast<double>(diff) * tick_to_ms;
+        }
+        return true;
     }
 
     void releaseAll() {
-        releaseShaders();
-        if (device && destroy_device) {
-            destroy_device(device, nullptr);
-            device = nullptr;
+        if (device && device_wait_idle) {
+            device_wait_idle(device);
         }
+        releaseAhbSlots();
+        releaseBuffers();
+        releasePipelines();
+        releaseShaders();
+        if (device) {
+            if (query_pool && destroy_query_pool) {
+                destroy_query_pool(device, query_pool, nullptr);
+            }
+            if (fence && destroy_fence) {
+                destroy_fence(device, fence, nullptr);
+            }
+            if (cmd_buf && cmd_pool && free_cmd_bufs) {
+                free_cmd_bufs(device, cmd_pool, 1U, &cmd_buf);
+            }
+            if (cmd_pool && destroy_cmd_pool) {
+                destroy_cmd_pool(device, cmd_pool, nullptr);
+            }
+            if (destroy_device) {
+                destroy_device(device, nullptr);
+            }
+        }
+        query_pool = 0;
+        fence = 0;
+        cmd_buf = nullptr;
+        cmd_pool = 0;
+        queue = nullptr;
+        device = nullptr;
+        device_funcs_loaded = false;
+        timestamp_period_ns = 0.0f;
+        timestamp_mask = 0ULL;
         if (instance && destroy_instance) {
             destroy_instance(instance, nullptr);
             instance = nullptr;
@@ -164,8 +2611,20 @@ struct VulkanIspPipeline::RuntimeHandles {
             ::dlclose(lib);
             lib = nullptr;
         }
+        get_ahb_props = nullptr;
+        ahb_acquire = nullptr;
+        ahb_release = nullptr;
+        ahb_describe = nullptr;
+        ahb_import_supported = false;
+        ahb_dedicated_only = false;
+        if (ahb_lib) {
+            ::dlclose(ahb_lib);
+            ahb_lib = nullptr;
+        }
         phys = nullptr;
     }
+
+    RuntimeHandles() { ahb_slots.reserve(kMaxImportedAhbSlots); }
 
     ~RuntimeHandles() { releaseAll(); }
 };
@@ -246,21 +2705,48 @@ Status VulkanIspPipeline::probeVulkanDevice() {
         return Status::Ok();
     }
 
+    uint32_t req_api = kVkApiVersion11;
+    auto enum_instance_version = reinterpret_cast<PfnEnumerateInstanceVersion>(
+        get_proc(nullptr, "vkEnumerateInstanceVersion"));
+    if (enum_instance_version) {
+        uint32_t loader_api = 0U;
+        if (enum_instance_version(&loader_api) == 0) {
+            if (loader_api >= kVkApiVersion13) {
+                req_api = kVkApiVersion13;
+            } else if (loader_api >= kVkApiVersion11) {
+                req_api = kVkApiVersion11;
+            } else {
+                req_api = 1U << 22U;
+            }
+        }
+    } else {
+        req_api = 1U << 22U;
+    }
+
     VkApplicationInfoRaw app{};
     app.sType = kVkStructureTypeApplicationInfo;
     app.pApplicationName = "mindone_open_camera";
     app.applicationVersion = 1U;
     app.pEngineName = "mindone_isp";
     app.engineVersion = 1U;
-    app.apiVersion = kVkApiVersion13;
+    app.apiVersion = req_api;
 
     VkInstanceCreateInfoRaw ici{};
     ici.sType = kVkStructureTypeInstanceCreateInfo;
     ici.pApplicationInfo = &app;
 
     if (create_instance(&ici, nullptr, &rt_->instance) != 0 || !rt_->instance) {
-        rt_->releaseAll();
-        return Status::Ok();
+        rt_->instance = nullptr;
+        if (req_api > kVkApiVersion11) {
+            app.apiVersion = kVkApiVersion11;
+            if (create_instance(&ici, nullptr, &rt_->instance) != 0 || !rt_->instance) {
+                rt_->instance = nullptr;
+            }
+        }
+        if (!rt_->instance) {
+            rt_->releaseAll();
+            return Status::Ok();
+        }
     }
 
     rt_->destroy_instance =
@@ -269,18 +2755,18 @@ Status VulkanIspPipeline::probeVulkanDevice() {
         get_proc(rt_->instance, "vkEnumeratePhysicalDevices"));
     auto get_props = reinterpret_cast<PfnGetPhysicalDeviceProperties>(
         get_proc(rt_->instance, "vkGetPhysicalDeviceProperties"));
+    auto get_mem_props = reinterpret_cast<PfnGetPhysicalDeviceMemoryProperties>(
+        get_proc(rt_->instance, "vkGetPhysicalDeviceMemoryProperties"));
     auto get_qfams = reinterpret_cast<PfnGetQueueFamilies>(
         get_proc(rt_->instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
     auto create_dev =
         reinterpret_cast<PfnCreateDevice>(get_proc(rt_->instance, "vkCreateDevice"));
-    rt_->destroy_device =
-        reinterpret_cast<PfnDestroyDevice>(get_proc(rt_->instance, "vkDestroyDevice"));
-    rt_->create_shader =
-        reinterpret_cast<PfnCreateShaderModule>(get_proc(rt_->instance, "vkCreateShaderModule"));
-    rt_->destroy_shader =
-        reinterpret_cast<PfnDestroyShaderModule>(get_proc(rt_->instance, "vkDestroyShaderModule"));
+    auto get_dev_proc =
+        reinterpret_cast<PfnGetDeviceProcAddr>(get_proc(rt_->instance, "vkGetDeviceProcAddr"));
+    auto enum_dev_exts = reinterpret_cast<PfnEnumerateDeviceExtensionProperties>(
+        get_proc(rt_->instance, "vkEnumerateDeviceExtensionProperties"));
 
-    if (!rt_->destroy_instance || !rt_->destroy_device || !enum_devs || !get_props || !get_qfams ||
+    if (!rt_->destroy_instance || !enum_devs || !get_props || !get_mem_props || !get_qfams ||
         !create_dev) {
         rt_->releaseAll();
         return Status::Ok();
@@ -297,6 +2783,14 @@ Status VulkanIspPipeline::probeVulkanDevice() {
         return Status::Ok();
     }
 
+    struct DevCandidate {
+        VkPhysicalDeviceHandle handle = nullptr;
+        uint32_t queue_family = 0;
+        uint32_t ts_valid_bits = 0;
+        int score = 0;
+        VkPhysicalDevicePropertiesRaw props{};
+    };
+    std::vector<DevCandidate> candidates;
     for (VkPhysicalDeviceHandle cand_dev : devs) {
         uint32_t qcount = 0;
         get_qfams(cand_dev, &qcount, nullptr);
@@ -305,48 +2799,328 @@ Status VulkanIspPipeline::probeVulkanDevice() {
         get_qfams(cand_dev, &qcount, qprops.data());
         for (uint32_t qi = 0; qi < qcount; ++qi) {
             if ((qprops[qi].queueFlags & kVkQueueComputeBit) != 0U) {
-                float prio = 1.0f;
-                VkDeviceQueueCreateInfoRaw qci{};
-                qci.sType = kVkStructureTypeDeviceQueueCreateInfo;
-                qci.queueFamilyIndex = qi;
-                qci.queueCount = 1U;
-                qci.pQueuePriorities = &prio;
+                DevCandidate dc;
+                dc.handle = cand_dev;
+                dc.queue_family = qi;
+                dc.ts_valid_bits = qprops[qi].timestampValidBits;
+                get_props(cand_dev, &dc.props);
+                if (dc.props.deviceType == 2U) dc.score = 40;
+                else if (dc.props.deviceType == 1U) dc.score = 30;
+                else if (dc.props.deviceType == 3U) dc.score = 20;
+                else dc.score = 10;
+                candidates.push_back(dc);
+                break;
+            }
+        }
+    }
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [](const DevCandidate& a, const DevCandidate& b) { return a.score > b.score; });
 
-                VkDeviceCreateInfoRaw dci{};
-                dci.sType = kVkStructureTypeDeviceCreateInfo;
-                dci.queueCreateInfoCount = 1U;
-                dci.pQueueCreateInfos = &qci;
+    auto loadDevFn = [&](const char* name) -> PfnVoid {
+        PfnVoid fn = nullptr;
+        if (get_dev_proc && rt_->device) {
+            fn = get_dev_proc(rt_->device, name);
+        }
+        if (!fn && rt_->instance) {
+            fn = get_proc(rt_->instance, name);
+        }
+        return fn;
+    };
 
-                if (create_dev(cand_dev, &dci, nullptr, &rt_->device) == 0 && rt_->device) {
-                    VkPhysicalDevicePropertiesHead props{};
-                    get_props(cand_dev, &props);
-                    rt_->phys = cand_dev;
-                    info_.device_ready = true;
-                    info_.using_cpu_fallback = true;
-                    info_.device_name = props.deviceName;
-                    info_.api_version = props.apiVersion;
-                    info_.compute_queue_family = qi;
-                    return Status::Ok();
+    auto deviceHasExtension = [&](VkPhysicalDeviceHandle dev, const char* name) -> bool {
+        if (!enum_dev_exts) {
+            return false;
+        }
+        uint32_t ext_count = 0;
+        if (enum_dev_exts(dev, nullptr, &ext_count, nullptr) != 0 || ext_count == 0U) {
+            return false;
+        }
+        std::vector<VkExtensionPropertiesRaw> exts(ext_count);
+        if (enum_dev_exts(dev, nullptr, &ext_count, exts.data()) != 0) {
+            return false;
+        }
+        for (uint32_t i = 0; i < ext_count && i < exts.size(); ++i) {
+            exts[i].extensionName[kVkMaxExtensionNameSize - 1U] = '\0';
+            if (std::strcmp(exts[i].extensionName, name) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (const auto& cand : candidates) {
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfoRaw qci{};
+        qci.sType = kVkStructureTypeDeviceQueueCreateInfo;
+        qci.queueFamilyIndex = cand.queue_family;
+        qci.queueCount = 1U;
+        qci.pQueuePriorities = &prio;
+
+        std::vector<const char*> wanted_exts;
+        bool ahb_dedicated_only = false;
+        if (app.apiVersion >= kVkApiVersion11 && cand.props.apiVersion >= kVkApiVersion11 &&
+            deviceHasExtension(cand.handle, kAhbExtensionName) &&
+            deviceHasExtension(cand.handle, kQueueFamilyForeignExtensionName)) {
+            auto get_ext_buf_props =
+                reinterpret_cast<PfnGetPhysicalDeviceExternalBufferProperties>(
+                    get_proc(rt_->instance, "vkGetPhysicalDeviceExternalBufferProperties"));
+            if (get_ext_buf_props) {
+                VkPhysicalDeviceExternalBufferInfoRaw ebi{};
+                ebi.sType = kVkStructureTypePhysicalDeviceExternalBufferInfo;
+                ebi.usage = kVkBufferUsageStorageBufferBit;
+                ebi.handleType = kVkExternalMemoryHandleTypeAndroidHardwareBufferBit;
+                VkExternalBufferPropertiesRaw ebp{};
+                ebp.sType = kVkStructureTypeExternalBufferProperties;
+                get_ext_buf_props(cand.handle, &ebi, &ebp);
+                const uint32_t ext_features = ebp.externalMemoryProperties.externalMemoryFeatures;
+                if ((ext_features & kVkExternalMemoryFeatureImportableBit) != 0U) {
+                    ahb_dedicated_only =
+                        (ext_features & kVkExternalMemoryFeatureDedicatedOnlyBit) != 0U;
+                    wanted_exts.push_back(kAhbExtensionName);
+                    wanted_exts.push_back(kQueueFamilyForeignExtensionName);
                 }
             }
         }
+
+        VkDeviceCreateInfoRaw dci{};
+        dci.sType = kVkStructureTypeDeviceCreateInfo;
+        dci.queueCreateInfoCount = 1U;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = static_cast<uint32_t>(wanted_exts.size());
+        dci.ppEnabledExtensionNames = wanted_exts.empty() ? nullptr : wanted_exts.data();
+
+        bool ahb_ext_enabled = !wanted_exts.empty();
+        if (create_dev(cand.handle, &dci, nullptr, &rt_->device) != 0 || !rt_->device) {
+            rt_->device = nullptr;
+            if (!ahb_ext_enabled) {
+                continue;
+            }
+            ahb_ext_enabled = false;
+            ahb_dedicated_only = false;
+            dci.enabledExtensionCount = 0U;
+            dci.ppEnabledExtensionNames = nullptr;
+            if (create_dev(cand.handle, &dci, nullptr, &rt_->device) != 0 || !rt_->device) {
+                rt_->device = nullptr;
+                continue;
+            }
+        }
+
+        rt_->phys = cand.handle;
+        rt_->queue_family = cand.queue_family;
+        get_mem_props(cand.handle, &rt_->mem_props);
+
+        const uint8_t* prop_bytes = reinterpret_cast<const uint8_t*>(&cand.props);
+        uint32_t max_ssbo = 0;
+        uint32_t ts_compute = 0;
+        float ts_period = 0.0f;
+        uint64_t atom_sz = 0;
+        std::memcpy(&max_ssbo, prop_bytes + 324U, sizeof(uint32_t));
+        std::memcpy(&ts_compute, prop_bytes + 716U, sizeof(uint32_t));
+        std::memcpy(&ts_period, prop_bytes + 720U, sizeof(float));
+        std::memcpy(&atom_sz, prop_bytes + 792U, sizeof(uint64_t));
+        rt_->max_storage_buffer_range = max_ssbo >= (16U * 1024U * 1024U)
+                                            ? max_ssbo
+                                            : (128U * 1024U * 1024U);
+        rt_->non_coherent_atom_size = atom_sz > 0ULL ? atom_sz : 64ULL;
+
+        rt_->destroy_device = reinterpret_cast<PfnDestroyDevice>(loadDevFn("vkDestroyDevice"));
+        rt_->device_wait_idle = reinterpret_cast<PfnDeviceWaitIdle>(loadDevFn("vkDeviceWaitIdle"));
+        rt_->get_device_queue = reinterpret_cast<PfnGetDeviceQueue>(loadDevFn("vkGetDeviceQueue"));
+        rt_->create_shader =
+            reinterpret_cast<PfnCreateShaderModule>(loadDevFn("vkCreateShaderModule"));
+        rt_->destroy_shader =
+            reinterpret_cast<PfnDestroyShaderModule>(loadDevFn("vkDestroyShaderModule"));
+        rt_->create_ds_layout = reinterpret_cast<PfnCreateDescriptorSetLayout>(
+            loadDevFn("vkCreateDescriptorSetLayout"));
+        rt_->destroy_ds_layout = reinterpret_cast<PfnDestroyDescriptorSetLayout>(
+            loadDevFn("vkDestroyDescriptorSetLayout"));
+        rt_->create_pipe_layout =
+            reinterpret_cast<PfnCreatePipelineLayout>(loadDevFn("vkCreatePipelineLayout"));
+        rt_->destroy_pipe_layout =
+            reinterpret_cast<PfnDestroyPipelineLayout>(loadDevFn("vkDestroyPipelineLayout"));
+        rt_->create_compute_pipelines =
+            reinterpret_cast<PfnCreateComputePipelines>(loadDevFn("vkCreateComputePipelines"));
+        rt_->destroy_pipeline =
+            reinterpret_cast<PfnDestroyPipeline>(loadDevFn("vkDestroyPipeline"));
+        rt_->create_buffer = reinterpret_cast<PfnCreateBuffer>(loadDevFn("vkCreateBuffer"));
+        rt_->destroy_buffer = reinterpret_cast<PfnDestroyBuffer>(loadDevFn("vkDestroyBuffer"));
+        rt_->get_buf_mem_req = reinterpret_cast<PfnGetBufferMemoryRequirements>(
+            loadDevFn("vkGetBufferMemoryRequirements"));
+        rt_->allocate_memory =
+            reinterpret_cast<PfnAllocateMemory>(loadDevFn("vkAllocateMemory"));
+        rt_->free_memory = reinterpret_cast<PfnFreeMemory>(loadDevFn("vkFreeMemory"));
+        rt_->bind_buffer_memory =
+            reinterpret_cast<PfnBindBufferMemory>(loadDevFn("vkBindBufferMemory"));
+        rt_->map_memory = reinterpret_cast<PfnMapMemory>(loadDevFn("vkMapMemory"));
+        rt_->unmap_memory = reinterpret_cast<PfnUnmapMemory>(loadDevFn("vkUnmapMemory"));
+        rt_->flush_mem =
+            reinterpret_cast<PfnFlushMappedMemoryRanges>(loadDevFn("vkFlushMappedMemoryRanges"));
+        rt_->invalidate_mem = reinterpret_cast<PfnInvalidateMappedMemoryRanges>(
+            loadDevFn("vkInvalidateMappedMemoryRanges"));
+        rt_->create_ds_pool =
+            reinterpret_cast<PfnCreateDescriptorPool>(loadDevFn("vkCreateDescriptorPool"));
+        rt_->destroy_ds_pool =
+            reinterpret_cast<PfnDestroyDescriptorPool>(loadDevFn("vkDestroyDescriptorPool"));
+        rt_->alloc_ds =
+            reinterpret_cast<PfnAllocateDescriptorSets>(loadDevFn("vkAllocateDescriptorSets"));
+        rt_->update_ds =
+            reinterpret_cast<PfnUpdateDescriptorSets>(loadDevFn("vkUpdateDescriptorSets"));
+        rt_->create_cmd_pool =
+            reinterpret_cast<PfnCreateCommandPool>(loadDevFn("vkCreateCommandPool"));
+        rt_->destroy_cmd_pool =
+            reinterpret_cast<PfnDestroyCommandPool>(loadDevFn("vkDestroyCommandPool"));
+        rt_->alloc_cmd_bufs =
+            reinterpret_cast<PfnAllocateCommandBuffers>(loadDevFn("vkAllocateCommandBuffers"));
+        rt_->free_cmd_bufs =
+            reinterpret_cast<PfnFreeCommandBuffers>(loadDevFn("vkFreeCommandBuffers"));
+        rt_->begin_cmd =
+            reinterpret_cast<PfnBeginCommandBuffer>(loadDevFn("vkBeginCommandBuffer"));
+        rt_->end_cmd = reinterpret_cast<PfnEndCommandBuffer>(loadDevFn("vkEndCommandBuffer"));
+        rt_->reset_cmd =
+            reinterpret_cast<PfnResetCommandBuffer>(loadDevFn("vkResetCommandBuffer"));
+        rt_->cmd_bind_pipeline =
+            reinterpret_cast<PfnCmdBindPipeline>(loadDevFn("vkCmdBindPipeline"));
+        rt_->cmd_bind_ds =
+            reinterpret_cast<PfnCmdBindDescriptorSets>(loadDevFn("vkCmdBindDescriptorSets"));
+        rt_->cmd_push_constants =
+            reinterpret_cast<PfnCmdPushConstants>(loadDevFn("vkCmdPushConstants"));
+        rt_->cmd_dispatch = reinterpret_cast<PfnCmdDispatch>(loadDevFn("vkCmdDispatch"));
+        rt_->cmd_barrier =
+            reinterpret_cast<PfnCmdPipelineBarrier>(loadDevFn("vkCmdPipelineBarrier"));
+        rt_->create_fence = reinterpret_cast<PfnCreateFence>(loadDevFn("vkCreateFence"));
+        rt_->destroy_fence = reinterpret_cast<PfnDestroyFence>(loadDevFn("vkDestroyFence"));
+        rt_->wait_fences = reinterpret_cast<PfnWaitForFences>(loadDevFn("vkWaitForFences"));
+        rt_->reset_fences = reinterpret_cast<PfnResetFences>(loadDevFn("vkResetFences"));
+        rt_->queue_submit = reinterpret_cast<PfnQueueSubmit>(loadDevFn("vkQueueSubmit"));
+
+        rt_->create_query_pool =
+            reinterpret_cast<PfnCreateQueryPool>(loadDevFn("vkCreateQueryPool"));
+        rt_->destroy_query_pool =
+            reinterpret_cast<PfnDestroyQueryPool>(loadDevFn("vkDestroyQueryPool"));
+        rt_->cmd_reset_query_pool =
+            reinterpret_cast<PfnCmdResetQueryPool>(loadDevFn("vkCmdResetQueryPool"));
+        rt_->cmd_write_timestamp =
+            reinterpret_cast<PfnCmdWriteTimestamp>(loadDevFn("vkCmdWriteTimestamp"));
+        rt_->get_query_results =
+            reinterpret_cast<PfnGetQueryPoolResults>(loadDevFn("vkGetQueryPoolResults"));
+
+        if (ahb_ext_enabled) {
+            rt_->get_ahb_props = reinterpret_cast<PfnGetAhbProperties>(
+                loadDevFn("vkGetAndroidHardwareBufferPropertiesANDROID"));
+            if (rt_->get_ahb_props) {
+                rt_->loadAhbSymbols();
+                rt_->ahb_import_supported = rt_->ahb_acquire != nullptr &&
+                                            rt_->ahb_release != nullptr &&
+                                            rt_->ahb_describe != nullptr;
+                rt_->ahb_dedicated_only = rt_->ahb_import_supported && ahb_dedicated_only;
+            }
+        }
+
+        bool all_ok = rt_->destroy_device && rt_->device_wait_idle && rt_->get_device_queue &&
+                      rt_->create_shader && rt_->destroy_shader && rt_->create_ds_layout &&
+                      rt_->destroy_ds_layout && rt_->create_pipe_layout &&
+                      rt_->destroy_pipe_layout && rt_->create_compute_pipelines &&
+                      rt_->destroy_pipeline && rt_->create_buffer && rt_->destroy_buffer &&
+                      rt_->get_buf_mem_req && rt_->allocate_memory && rt_->free_memory &&
+                      rt_->bind_buffer_memory && rt_->map_memory && rt_->unmap_memory &&
+                      rt_->flush_mem && rt_->invalidate_mem && rt_->create_ds_pool &&
+                      rt_->destroy_ds_pool && rt_->alloc_ds && rt_->update_ds &&
+                      rt_->create_cmd_pool && rt_->destroy_cmd_pool && rt_->alloc_cmd_bufs &&
+                      rt_->free_cmd_bufs && rt_->begin_cmd && rt_->end_cmd && rt_->reset_cmd &&
+                      rt_->cmd_bind_pipeline && rt_->cmd_bind_ds && rt_->cmd_push_constants &&
+                      rt_->cmd_dispatch && rt_->cmd_barrier && rt_->create_fence &&
+                      rt_->destroy_fence && rt_->wait_fences && rt_->reset_fences &&
+                      rt_->queue_submit;
+        if (!all_ok) {
+            rt_->releaseAll();
+            return Status::Ok();
+        }
+
+        rt_->get_device_queue(rt_->device, cand.queue_family, 0U, &rt_->queue);
+        if (!rt_->queue) {
+            rt_->releaseAll();
+            return Status::Ok();
+        }
+
+        VkCommandPoolCreateInfoRaw cpci{};
+        cpci.sType = kVkStructureTypeCommandPoolCreateInfo;
+        cpci.flags = kVkCommandPoolCreateResetCommandBufferBit;
+        cpci.queueFamilyIndex = cand.queue_family;
+        if (rt_->create_cmd_pool(rt_->device, &cpci, nullptr, &rt_->cmd_pool) != 0 ||
+            rt_->cmd_pool == 0) {
+            rt_->releaseAll();
+            return Status::Ok();
+        }
+
+        VkCommandBufferAllocateInfoRaw cbai{};
+        cbai.sType = kVkStructureTypeCommandBufferAllocateInfo;
+        cbai.commandPool = rt_->cmd_pool;
+        cbai.level = kVkCommandBufferLevelPrimary;
+        cbai.commandBufferCount = 1U;
+        if (rt_->alloc_cmd_bufs(rt_->device, &cbai, &rt_->cmd_buf) != 0 || !rt_->cmd_buf) {
+            rt_->releaseAll();
+            return Status::Ok();
+        }
+
+        VkFenceCreateInfoRaw fci{};
+        fci.sType = kVkStructureTypeFenceCreateInfo;
+        if (rt_->create_fence(rt_->device, &fci, nullptr, &rt_->fence) != 0 || rt_->fence == 0) {
+            rt_->releaseAll();
+            return Status::Ok();
+        }
+
+        if (rt_->create_query_pool && rt_->destroy_query_pool && rt_->cmd_reset_query_pool &&
+            rt_->cmd_write_timestamp && rt_->get_query_results && ts_compute != 0U &&
+            cand.ts_valid_bits > 0U && ts_period > 0.0f && std::isfinite(ts_period)) {
+            VkQueryPoolCreateInfoRaw qpci{};
+            qpci.sType = kVkStructureTypeQueryPoolCreateInfo;
+            qpci.queryType = kVkQueryTypeTimestamp;
+            qpci.queryCount = 6U;
+            if (rt_->create_query_pool(rt_->device, &qpci, nullptr, &rt_->query_pool) == 0 &&
+                rt_->query_pool != 0) {
+                rt_->timestamp_period_ns = ts_period;
+                rt_->timestamp_mask = (cand.ts_valid_bits >= 64U)
+                                          ? ~0ULL
+                                          : ((1ULL << cand.ts_valid_bits) - 1ULL);
+            }
+        }
+
+        rt_->device_funcs_loaded = true;
+        info_.device_ready = true;
+        info_.using_cpu_fallback = true;
+        std::array<char, 256> dev_name{};
+        std::memcpy(dev_name.data(), cand.props.deviceName, 255U);
+        dev_name[255] = '\0';
+        info_.device_name = dev_name.data();
+        info_.api_version = cand.props.apiVersion;
+        info_.compute_queue_family = cand.queue_family;
+        info_.max_storage_buffer_range = rt_->max_storage_buffer_range;
+        info_.ahb_import_supported = rt_->ahb_import_supported;
+        return Status::Ok();
     }
 
     rt_->releaseAll();
     return Status::Ok();
 }
 
-Status VulkanIspPipeline::loadAllShaderAssets() {
+Status VulkanIspPipeline::loadAllShaderAssetsLocked() {
+    std::lock_guard<std::mutex> lock(rt_->gpu_mu);
     shaders_.clear();
+    if (rt_->device && rt_->device_wait_idle) {
+        rt_->device_wait_idle(rt_->device);
+    }
+    rt_->releasePipelines();
     rt_->releaseShaders();
 
-    for (const char* name : kShaderNames) {
+    for (size_t idx = 0; idx < kShaderNames.size(); ++idx) {
+        const char* name = kShaderNames[idx];
         std::string filename = std::string(name) + ".spv";
         bool found = false;
         for (const auto& dir : cfg_.shader_search_dirs) {
             if (dir.empty()) continue;
             fs::path cand = fs::path(dir) / filename;
-            if (!fs::exists(cand)) continue;
+            std::error_code ec;
+            if (!fs::exists(cand, ec) || ec) continue;
             SpirvShaderAsset asset;
             Status st = loadSpirvFile(name, cand.string(), &asset);
             if (st.ok()) {
@@ -357,7 +3131,7 @@ Status VulkanIspPipeline::loadAllShaderAssets() {
                     smci.pCode = asset.words.data();
                     VkShaderModuleHandle mod = 0;
                     if (rt_->create_shader(rt_->device, &smci, nullptr, &mod) == 0 && mod != 0) {
-                        rt_->shader_modules.push_back(mod);
+                        rt_->shader_modules[idx] = mod;
                     }
                 }
                 shaders_.push_back(std::move(asset));
@@ -370,61 +3144,1817 @@ Status VulkanIspPipeline::loadAllShaderAssets() {
         }
     }
     info_.loaded_shader_count = static_cast<uint32_t>(shaders_.size());
+    loaded_shader_count_.store(info_.loaded_shader_count, std::memory_order_release);
+    if (rt_->device && rt_->device_funcs_loaded && !cfg_.force_cpu_fallback) {
+        rt_->buildComputePipelines();
+        info_.using_cpu_fallback = !rt_->compute_ready;
+    } else {
+        info_.using_cpu_fallback = true;
+    }
+    return Status::Ok();
+}
+
+Status VulkanIspPipeline::initializeLocked() {
+    if (initialized_.load(std::memory_order_acquire)) {
+        return Status::Ok();
+    }
+    Status pst;
+    {
+        std::lock_guard<std::mutex> glock(rt_->gpu_mu);
+        pst = probeVulkanDevice();
+    }
+    if (!pst.ok()) {
+        return pst;
+    }
+    Status sst = loadAllShaderAssetsLocked();
+    if (!sst.ok()) {
+        std::lock_guard<std::mutex> glock(rt_->gpu_mu);
+        rt_->releaseAll();
+        info_ = {};
+        info_.using_cpu_fallback = true;
+        loaded_shader_count_.store(0U, std::memory_order_release);
+        return sst;
+    }
+    initialized_.store(true, std::memory_order_release);
     return Status::Ok();
 }
 
 Status VulkanIspPipeline::initialize() {
-    if (initialized_) {
-        return Status::Ok();
-    }
-    Status pst = probeVulkanDevice();
-    if (!pst.ok()) {
-        return pst;
-    }
-    Status sst = loadAllShaderAssets();
-    if (!sst.ok()) {
-        rt_->releaseAll();
-        info_ = {};
-        info_.using_cpu_fallback = true;
-        return sst;
-    }
-    initialized_ = true;
-    return Status::Ok();
+    std::lock_guard<std::mutex> lock(state_mu_);
+    return initializeLocked();
 }
 
 Status VulkanIspPipeline::reloadShaders() {
-    if (!initialized_) {
-        return initialize();
+    std::lock_guard<std::mutex> lock(state_mu_);
+    if (!initialized_.load(std::memory_order_acquire)) {
+        return initializeLocked();
     }
-    return loadAllShaderAssets();
+    return loadAllShaderAssetsLocked();
 }
 
 void VulkanIspPipeline::shutdown() {
+    std::lock_guard<std::mutex> lock(state_mu_);
     if (rt_) {
+        std::lock_guard<std::mutex> glock(rt_->gpu_mu);
         rt_->releaseAll();
     }
     shaders_.clear();
     info_ = {};
     info_.using_cpu_fallback = true;
-    initialized_ = false;
+    loaded_shader_count_.store(0U, std::memory_order_release);
+    initialized_.store(false, std::memory_order_release);
+}
+
+VulkanDeviceInfo VulkanIspPipeline::deviceInfo() const {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    return info_;
+}
+
+VulkanPassTimings VulkanIspPipeline::lastTimings() const {
+    std::lock_guard<std::mutex> lock(timings_mu_);
+    return last_timings_;
+}
+
+std::vector<SpirvShaderAsset> VulkanIspPipeline::loadedShaders() const {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    return shaders_;
+}
+
+bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& profile,
+                                   const LinearIspConfig& cfg, RgbImageF32* out_linear,
+                                   RgbImageU8* out_srgb, VulkanPassTimings* out_timings) {
+    if (cfg_.force_cpu_fallback || !rt_) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(rt_->gpu_mu);
+    if (!rt_->compute_ready) {
+        return false;
+    }
+
+    const uint32_t w = raw.width;
+    const uint32_t h = raw.height;
+    const uint32_t full_w = raw.sensor_full_width >= w ? raw.sensor_full_width : w;
+    const uint32_t full_h = raw.sensor_full_height >= h ? raw.sensor_full_height : h;
+
+    const LscTable& lsc = cfg.custom_lsc.valid() ? cfg.custom_lsc : profile.default_lsc;
+    const bool do_lsc = cfg.enable_lsc && lsc.valid();
+    const bool do_ltm = cfg.enable_ltm;
+    const bool do_lc =
+        cfg.enable_local_contrast && (cfg.local_contrast_fine > 0.0f || cfg.local_contrast_mid > 0.0f);
+    const bool do_lut = cfg.enable_lut && cfg.lut.valid();
+    const bool do_rl = cfg.enable_rl_deconv && cfg.rl_strength > 0.0f && cfg.rl_iterations > 0U;
+    const bool do_cnr = cfg.enable_chroma_nr && cfg.chroma_nr_strength > 0.0f;
+    const bool do_sharp = cfg.enable_sharpen && cfg.sharpen_amount > 0.0f;
+    const uint32_t rl_iters = do_rl ? std::clamp(cfg.rl_iterations, 1U, 8U) : 0U;
+
+    const int32_t blur_r = std::clamp(static_cast<int32_t>(std::min(w, h) / 64U), 2, 16);
+    const int32_t mid_r = std::clamp(static_cast<int32_t>(std::min(w, h) / 48U), 4, 12);
+    const uint32_t raw_halo =
+        12U + std::max<uint32_t>(static_cast<uint32_t>(blur_r), 2U + static_cast<uint32_t>(mid_r)) +
+        4U * rl_iters;
+    const uint32_t halo = (raw_halo + 3U) & ~3U;
+
+    const uint64_t ssbo_limit = static_cast<uint64_t>(rt_->max_storage_buffer_range);
+    const uint64_t vec4_budget =
+        std::min<uint64_t>(ssbo_limit / 2ULL, 64ULL * 1024ULL * 1024ULL);
+    const uint64_t row_vec4_bytes = static_cast<uint64_t>(w) * 16ULL;
+    if (row_vec4_bytes == 0ULL || vec4_budget < row_vec4_bytes * 16ULL) {
+        return false;
+    }
+
+    uint32_t max_ext_h = static_cast<uint32_t>(vec4_budget / row_vec4_bytes);
+    max_ext_h &= ~3U;
+    uint32_t strip_core_step = h;
+    uint32_t alloc_ext_h = h;
+    if (h > max_ext_h) {
+        if (max_ext_h <= 2U * halo + 16U) {
+            return false;
+        }
+        strip_core_step = (max_ext_h - 2U * halo) & ~3U;
+        if (strip_core_step < 16U) {
+            return false;
+        }
+        alloc_ext_h = max_ext_h;
+    }
+
+    const uint32_t ltm_ds = (w >= 256U && alloc_ext_h >= 128U) ? 2U : 1U;
+    const uint32_t max_dw = (w + ltm_ds - 1U) / ltm_ds;
+    const uint32_t max_dh = (alloc_ext_h + ltm_ds - 1U) / ltm_ds;
+
+    const uint64_t max_strip_npix = static_cast<uint64_t>(w) * alloc_ext_h;
+    const uint64_t raw_packed_bytes = ((max_strip_npix + 1ULL) / 2ULL) * 4ULL;
+    const uint64_t float_bytes = max_strip_npix * sizeof(float);
+    const uint64_t rgba8_bytes = max_strip_npix * sizeof(uint32_t);
+    const uint64_t vec4_bytes = max_strip_npix * 4ULL * sizeof(float);
+    const uint64_t ds_npix_alloc = static_cast<uint64_t>(max_dw) * max_dh;
+    const uint64_t ds_float_bytes = ds_npix_alloc * sizeof(float);
+    const uint64_t lsc_bytes =
+        do_lsc ? static_cast<uint64_t>(lsc.gains.size()) * sizeof(float) : 16ULL;
+    const uint64_t lut_entries =
+        do_lut ? static_cast<uint64_t>(cfg.lut.size) * cfg.lut.size * cfg.lut.size : 1ULL;
+    const uint64_t lut_bytes = lut_entries * 4ULL * sizeof(float);
+
+    if (vec4_bytes > ssbo_limit) {
+        return false;
+    }
+
+    const BufferAccess sat_access = out_linear ? BufferAccess::Readback : BufferAccess::DeviceOnly;
+    const BufferAccess cam_access = out_linear ? BufferAccess::Readback : BufferAccess::DeviceOnly;
+    const bool final_in_rgba8 = (do_rl != do_sharp);
+    const bool need_final_rgba8 = do_rl || do_sharp || do_cnr;
+    const BufferAccess sdr_access =
+        (!final_in_rgba8 && out_srgb) ? BufferAccess::Readback : BufferAccess::DeviceOnly;
+    const BufferAccess final_rgba8_access =
+        (final_in_rgba8 && out_srgb) ? BufferAccess::Readback : BufferAccess::DeviceOnly;
+
+    if (!rt_->ensureBuffer(rt_->buf_raw_packed, raw_packed_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::Upload) ||
+        !rt_->ensureBuffer(rt_->buf_lsc, lsc_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::Upload) ||
+        !rt_->ensureBuffer(rt_->buf_plane, float_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::DeviceOnly) ||
+        !rt_->ensureBuffer(rt_->buf_sat, float_bytes, kVkBufferUsageStorageBufferBit, sat_access) ||
+        !rt_->ensureBuffer(rt_->buf_cam_rgb, vec4_bytes, kVkBufferUsageStorageBufferBit,
+                           cam_access) ||
+        !rt_->ensureBuffer(rt_->buf_sdr_out, rgba8_bytes, kVkBufferUsageStorageBufferBit,
+                           sdr_access) ||
+        !rt_->ensureBuffer(rt_->buf_hdr_gain, float_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::DeviceOnly) ||
+        !rt_->ensureBuffer(rt_->buf_rl_obs, float_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::DeviceOnly) ||
+        !rt_->ensureBuffer(rt_->buf_final_rgba8, need_final_rgba8 ? rgba8_bytes : 16ULL,
+                           kVkBufferUsageStorageBufferBit, final_rgba8_access) ||
+        !rt_->ensureBuffer(rt_->buf_ds_sat_rgb, 16ULL, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::DeviceOnly) ||
+        !rt_->ensureBuffer(rt_->buf_ds_base, ds_float_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::DeviceOnly) ||
+        !rt_->ensureBuffer(rt_->buf_ds_fine, ds_float_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::DeviceOnly) ||
+        !rt_->ensureBuffer(rt_->buf_ds_mid, ds_float_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::DeviceOnly) ||
+        !rt_->ensureBuffer(rt_->buf_ds_tmp, ds_float_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::DeviceOnly) ||
+        !rt_->ensureBuffer(rt_->buf_lut, lut_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::Upload) ||
+        !rt_->ensureBuffer(rt_->buf_tone_ubo, sizeof(ToneParamsUbo), kVkBufferUsageUniformBufferBit,
+                           BufferAccess::Upload)) {
+        rt_->releaseIspBuffers();
+        return false;
+    }
+
+    rt_->updateAllDescriptors();
+
+    if (do_lsc) {
+        std::memcpy(rt_->buf_lsc.mapped, lsc.gains.data(), lsc.gains.size() * sizeof(float));
+        rt_->flushBuffer(rt_->buf_lsc, lsc.gains.size() * sizeof(float));
+    }
+    if (do_lut) {
+        float* dst_lut = static_cast<float*>(rt_->buf_lut.mapped);
+        const float* src_lut = cfg.lut.table.data();
+        for (uint64_t i = 0; i < lut_entries; ++i) {
+            dst_lut[i * 4ULL + 0ULL] = src_lut[i * 3ULL + 0ULL];
+            dst_lut[i * 4ULL + 1ULL] = src_lut[i * 3ULL + 1ULL];
+            dst_lut[i * 4ULL + 2ULL] = src_lut[i * 3ULL + 2ULL];
+            dst_lut[i * 4ULL + 3ULL] = 1.0f;
+        }
+        rt_->flushBuffer(rt_->buf_lut, lut_entries * 4ULL * sizeof(float));
+    }
+
+    const Matrix3x3 ccm = profile.interpolateCcm(cfg.cct_kelvin);
+    const float sat_clamped = std::clamp(cfg.saturation, 0.0f, 2.0f);
+    const float iso_desat = 1.0f - 0.14f * smoothstepf(16.0f, 64.0f, cfg.analog_gain);
+    const float eff_sat = sat_clamped * iso_desat;
+    const float ev_scale = std::pow(2.0f, cfg.exposure_ev_offset);
+    const float wl = std::max(raw.white_level, 1.0f);
+    const float sat_lo = std::clamp(cfg.highlight_sat_threshold, 0.70f, 0.94f);
+    const float sat_hi = std::min(sat_lo + 0.08f, 0.97f);
+    const float despill_thresh = std::max(cfg.highlight_despill_luma, 0.101f);
+    const float despill_gate = despillLinearGate(despill_thresh);
+    const float g_clamped = std::max(cfg.analog_gain, 1.0f);
+    const float temp_scale = std::exp(profile.noise_model.temp_dark_current_k *
+                                      std::max(cfg.sensor_temp_c - 25.0f, 0.0f));
+    const float read_var_base = profile.noise_model.read_noise_var_base * temp_scale;
+    const float read_var = read_var_base * g_clamped * g_clamped;
+    const float shot_k = profile.noise_model.shot_noise_slope * g_clamped;
+    const float lc_mid_var = std::max(read_var + shot_k * 0.2025f, 1e-9f);
+    const float lc_noise_floor = std::max(std::sqrt(lc_mid_var) * 2.5f, 0.012f);
+    const float lc_lim = std::clamp(cfg.sharpen_overshoot_limit * 0.9f, 0.01f, 0.06f);
+    const float rl_eff_damp =
+        cfg.rl_damping * (1.0f + 0.35f * std::max(cfg.analog_gain - 1.0f, 0.0f));
+    const float rl_lim = std::clamp(cfg.sharpen_overshoot_limit, 0.01f, 0.08f);
+    const float rl_strength = std::clamp(cfg.rl_strength, 0.0f, 1.0f);
+    const float sharp_lim = std::clamp(cfg.sharpen_overshoot_limit, 0.01f, 0.08f);
+    const float rl_inv_2s2 = 0.5f / std::max(cfg.rl_psf_sigma * cfg.rl_psf_sigma, 0.0625f);
+    const float rl_k1 = std::exp(-rl_inv_2s2);
+    const float rl_k4 = (rl_k1 * rl_k1) * (rl_k1 * rl_k1);
+    const float rl_inv_sum = 1.0f / (1.0f + 2.0f * (rl_k1 + rl_k4));
+    const float rl_w0 = rl_inv_sum;
+    const float rl_w1 = rl_k1 * rl_inv_sum;
+    const float rl_w2 = rl_k4 * rl_inv_sum;
+
+    TileWorkerPool& pool = rt_->workerPool();
+    const AeStats ae = computeGlobalAeStatsFromRaw(raw, cfg, ccm, eff_sat, lsc, do_lsc, &pool);
+
+    if (out_linear) {
+        out_linear->width = w;
+        out_linear->height = h;
+        out_linear->rgb.resize(static_cast<size_t>(w) * h * 3U);
+    }
+    if (out_srgb) {
+        out_srgb->width = w;
+        out_srgb->height = h;
+        out_srgb->rgb.resize(static_cast<size_t>(w) * h * 3U);
+    }
+
+    const bool multi_strip = (strip_core_step < h);
+    VulkanPassTimings timings{};
+    timings.used_gpu_device = true;
+    timings.verified_shaders = info_.loaded_shader_count;
+
+    auto recordLtmBasePasses = [&](VkCommandBufferHandle cb, uint32_t ext_h, uint32_t ds,
+                                   uint32_t dw, uint32_t dh) {
+        if (!do_ltm) {
+            return;
+        }
+        const uint32_t dgx = (dw + 15U) / 16U;
+        const uint32_t dgy = (dh + 15U) / 16U;
+        const int32_t br_ds =
+            std::clamp((blur_r + static_cast<int32_t>(ds) - 1) / static_cast<int32_t>(ds), 1, 16);
+
+        LtmBlurPush lp{};
+        lp.full_w = w;
+        lp.full_h = ext_h;
+        lp.ds_w = dw;
+        lp.ds_h = dh;
+        lp.ds = ds;
+        lp.mode = 0U;
+        lp.radius = 1;
+
+        auto dispatchLtm = [&](VkDescriptorSetHandle dset, uint32_t mode, int32_t rad, uint32_t ggx,
+                               uint32_t ggy) {
+            lp.mode = mode;
+            lp.radius = rad;
+            rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_ltm_blur, 0U, 1U, &dset, 0U,
+                             nullptr);
+            rt_->cmd_push_constants(cb, rt_->pl_ltm_blur, kVkShaderStageComputeBit, 0U,
+                                    sizeof(LtmBlurPush), &lp);
+            rt_->cmd_dispatch(cb, ggx, ggy, 1U);
+            rt_->recordComputeBarrier(cb);
+        };
+
+        rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_ltm_blur);
+        dispatchLtm(rt_->ds_ltm_b2t, 0U, 1, dgx, dgy);
+        dispatchLtm(rt_->ds_ltm_t2m, 1U, br_ds, dgx, dgy);
+        dispatchLtm(rt_->ds_ltm_m2b, 2U, br_ds, dgx, dgy);
+    };
+
+    auto recordLtmLocalContrastPasses = [&](VkCommandBufferHandle cb, uint32_t ext_h, uint32_t gx,
+                                            uint32_t gy) {
+        if (!do_lc) {
+            return;
+        }
+        const uint32_t mw = (w + 1U) / 2U;
+        const uint32_t mh = (ext_h + 1U) / 2U;
+        const uint32_t mgx = (mw + 15U) / 16U;
+        const uint32_t mgy = (mh + 15U) / 16U;
+        const int32_t mr_ds = std::clamp((mid_r + 1) / 2, 1, 16);
+
+        LtmBlurPush lp{};
+        lp.full_w = w;
+        lp.full_h = ext_h;
+        lp.ds_w = mw;
+        lp.ds_h = mh;
+        lp.ds = 2U;
+        lp.mode = 0U;
+        lp.radius = 1;
+
+        auto dispatchLtm = [&](VkDescriptorSetHandle dset, uint32_t mode, int32_t rad, uint32_t ggx,
+                               uint32_t ggy) {
+            lp.mode = mode;
+            lp.radius = rad;
+            rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_ltm_blur, 0U, 1U, &dset, 0U,
+                             nullptr);
+            rt_->cmd_push_constants(cb, rt_->pl_ltm_blur, kVkShaderStageComputeBit, 0U,
+                                    sizeof(LtmBlurPush), &lp);
+            rt_->cmd_dispatch(cb, ggx, ggy, 1U);
+            rt_->recordComputeBarrier(cb);
+        };
+
+        rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_ltm_blur);
+        dispatchLtm(rt_->ds_ltm_o2p, 4U, 2, gx, gy);
+        dispatchLtm(rt_->ds_ltm_p2t, 5U, 1, mgx, mgy);
+        dispatchLtm(rt_->ds_ltm_t2f, 1U, mr_ds, mgx, mgy);
+        dispatchLtm(rt_->ds_ltm_f2m, 2U, mr_ds, mgx, mgy);
+    };
+
+    auto recordTonemapPass = [&](VkCommandBufferHandle cb, uint32_t gx, uint32_t gy,
+                                 uint32_t pass_mode) {
+        CcmTonemapPush tp{};
+        tp.pass_mode = pass_mode;
+        rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_ccm_tonemap);
+        rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_ccm_tonemap, 0U, 1U,
+                         &rt_->ds_ccm_tonemap, 0U, nullptr);
+        rt_->cmd_push_constants(cb, rt_->pl_ccm_tonemap, kVkShaderStageComputeBit, 0U,
+                                sizeof(CcmTonemapPush), &tp);
+        rt_->cmd_dispatch(cb, gx, gy, 1U);
+    };
+
+    auto recordRlPasses = [&](VkCommandBufferHandle cb, uint32_t ext_h) {
+        if (!do_rl && !do_sharp) {
+            return;
+        }
+        const uint32_t gx = (w + 31U) / 32U;
+        const uint32_t gy = (ext_h + 7U) / 8U;
+
+        RlDeconvPush rl_pc{};
+        rl_pc.width = w;
+        rl_pc.height = ext_h;
+        rl_pc.pass_mode = 0U;
+        rl_pc.w0 = rl_w0;
+        rl_pc.w1 = rl_w1;
+        rl_pc.w2 = rl_w2;
+        rl_pc.damping = rl_eff_damp;
+        rl_pc.strength = rl_strength;
+        rl_pc.overshoot_limit = rl_lim;
+
+        rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_rl_deconv);
+
+        if (!do_rl) {
+            rl_pc.pass_mode = 5U;
+            rl_pc.strength = cfg.sharpen_amount;
+            rl_pc.overshoot_limit = sharp_lim;
+            rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_rl_deconv, 0U, 1U,
+                             &rt_->ds_rl_obs0, 0U, nullptr);
+            rt_->cmd_push_constants(cb, rt_->pl_rl_deconv, kVkShaderStageComputeBit, 0U,
+                                    sizeof(RlDeconvPush), &rl_pc);
+            rt_->cmd_dispatch(cb, gx, gy, 1U);
+            return;
+        }
+
+        bool cur_is_a = true;
+        for (uint32_t it = 0; it < rl_iters; ++it) {
+            VkDescriptorSetHandle ds0 = 0;
+            VkDescriptorSetHandle ds1 = 0;
+            if (it == 0U) {
+                ds0 = rt_->ds_rl_obs0;
+                ds1 = rt_->ds_rl_obs1;
+                cur_is_a = true;
+            } else {
+                ds0 = cur_is_a ? rt_->ds_rl_a0 : rt_->ds_rl_b0;
+                ds1 = cur_is_a ? rt_->ds_rl_a1 : rt_->ds_rl_b1;
+                cur_is_a = !cur_is_a;
+            }
+            rl_pc.pass_mode = 0U;
+            rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_rl_deconv, 0U, 1U, &ds0, 0U,
+                             nullptr);
+            rt_->cmd_push_constants(cb, rt_->pl_rl_deconv, kVkShaderStageComputeBit, 0U,
+                                    sizeof(RlDeconvPush), &rl_pc);
+            rt_->cmd_dispatch(cb, gx, gy, 1U);
+            rt_->recordComputeBarrier(cb);
+
+            const bool last_iter = (it + 1U == rl_iters);
+            rl_pc.pass_mode = last_iter ? 4U : 1U;
+            rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_rl_deconv, 0U, 1U, &ds1, 0U,
+                             nullptr);
+            rt_->cmd_push_constants(cb, rt_->pl_rl_deconv, kVkShaderStageComputeBit, 0U,
+                                    sizeof(RlDeconvPush), &rl_pc);
+            rt_->cmd_dispatch(cb, gx, gy, 1U);
+            if (!last_iter) {
+                rt_->recordComputeBarrier(cb);
+            }
+        }
+
+        if (do_sharp) {
+            rt_->recordComputeBarrier(cb);
+            rl_pc.pass_mode = 5U;
+            rl_pc.strength = cfg.sharpen_amount;
+            rl_pc.overshoot_limit = sharp_lim;
+            rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_rl_deconv, 0U, 1U,
+                             &rt_->ds_rl_sharp, 0U, nullptr);
+            rt_->cmd_push_constants(cb, rt_->pl_rl_deconv, kVkShaderStageComputeBit, 0U,
+                                    sizeof(RlDeconvPush), &rl_pc);
+            rt_->cmd_dispatch(cb, gx, gy, 1U);
+        }
+    };
+
+    for (uint32_t core_y0 = 0; core_y0 < h; core_y0 += strip_core_step) {
+        const uint32_t core_y1 = std::min(core_y0 + strip_core_step, h);
+        const uint32_t ext_y0 =
+            (multi_strip && core_y0 > halo) ? ((core_y0 - halo) & ~3U) : 0U;
+        const uint32_t ext_y1 = multi_strip ? std::min(core_y1 + halo, h) : h;
+        const uint32_t ext_h = ext_y1 - ext_y0;
+        const uint32_t core_row_off = core_y0 - ext_y0;
+        const uint32_t core_h = core_y1 - core_y0;
+        const uint64_t strip_npix = static_cast<uint64_t>(w) * ext_h;
+        const uint32_t gx = (w + 15U) / 16U;
+        const uint32_t gy = (ext_h + 15U) / 16U;
+        const uint32_t ds = ltm_ds;
+        const uint32_t dw = (w + ds - 1U) / ds;
+        const uint32_t dh = (ext_h + ds - 1U) / ds;
+
+        const uint64_t copy_bytes = strip_npix * sizeof(uint16_t);
+        rt_->parallelMemcpy(rt_->buf_raw_packed.mapped,
+                            raw.pixels.data() + static_cast<size_t>(ext_y0) * w,
+                            static_cast<size_t>(copy_bytes));
+        if ((strip_npix & 1ULL) != 0ULL) {
+            uint8_t* tail = static_cast<uint8_t*>(rt_->buf_raw_packed.mapped) + copy_bytes;
+            tail[0] = 0U;
+            tail[1] = 0U;
+        }
+        rt_->flushBuffer(rt_->buf_raw_packed, ((strip_npix + 1ULL) / 2ULL) * 4ULL);
+
+        BlackLscPush bl_pc{};
+        bl_pc.width = w;
+        bl_pc.height = ext_h;
+        bl_pc.full_w = full_w;
+        bl_pc.full_h = full_h;
+        bl_pc.crop_x = raw.sensor_crop_x;
+        bl_pc.crop_y = raw.sensor_crop_y + ext_y0;
+        bl_pc.cfa_pattern = static_cast<uint32_t>(raw.cfa);
+        bl_pc.is_quad_bayer = raw.is_quad_bayer ? 1U : 0U;
+        bl_pc.lsc_w = do_lsc ? lsc.grid_w : 0U;
+        bl_pc.lsc_h = do_lsc ? lsc.grid_h : 0U;
+        bl_pc.enable_lsc = do_lsc ? 1U : 0U;
+        bl_pc.enable_dpc = cfg.enable_dpc ? 1U : 0U;
+        bl_pc.black_level[0] = raw.black_level[0];
+        bl_pc.black_level[1] = raw.black_level[1];
+        bl_pc.black_level[2] = raw.black_level[2];
+        bl_pc.black_level[3] = raw.black_level[3];
+        bl_pc.wb_ev[0] = cfg.wb_gains[0];
+        bl_pc.wb_ev[1] = cfg.wb_gains[1];
+        bl_pc.wb_ev[2] = cfg.wb_gains[2];
+        bl_pc.wb_ev[3] = ev_scale;
+        bl_pc.white_sat[0] = wl;
+        bl_pc.white_sat[1] = sat_lo;
+        bl_pc.white_sat[2] = sat_hi;
+        bl_pc.white_sat[3] = lsc.max_gain_clamp;
+
+        DemosaicPush dm_pc{};
+        dm_pc.width = w;
+        dm_pc.height = ext_h;
+        dm_pc.cfa_pattern = static_cast<uint32_t>(raw.cfa);
+        dm_pc.is_quad_bayer = raw.is_quad_bayer ? 1U : 0U;
+        dm_pc.analog_gain = cfg.analog_gain;
+        dm_pc.read_noise_var = read_var_base;
+        dm_pc.shot_noise_slope = profile.noise_model.shot_noise_slope;
+        dm_pc.quad_snr_low = cfg.quad_snr_low;
+        dm_pc.quad_snr_high = cfg.quad_snr_high;
+
+        ToneParamsUbo ubo{};
+        ubo.ccm_row0[0] = ccm.m[0];
+        ubo.ccm_row0[1] = ccm.m[1];
+        ubo.ccm_row0[2] = ccm.m[2];
+        ubo.ccm_row1[0] = ccm.m[3];
+        ubo.ccm_row1[1] = ccm.m[4];
+        ubo.ccm_row1[2] = ccm.m[5];
+        ubo.ccm_row2[0] = ccm.m[6];
+        ubo.ccm_row2[1] = ccm.m[7];
+        ubo.ccm_row2[2] = ccm.m[8];
+        ubo.color_params[0] = sat_clamped;
+        ubo.color_params[1] = iso_desat;
+        ubo.color_params[2] = cfg.enable_highlight_magenta_despill ? despill_thresh : 2.0f;
+        ubo.color_params[3] = 0.0f;
+        ubo.ccm_row0[3] = read_var;
+        ubo.ccm_row1[3] = profile.noise_model.shot_noise_slope * g_clamped;
+        ubo.ccm_row2[3] = do_cnr ? std::clamp(cfg.chroma_nr_strength, 0.0f, 1.0f) : 0.0f;
+        ubo.tone_params[0] = cfg.shadow_lift;
+        ubo.tone_params[1] = cfg.highlight_rolloff;
+        ubo.tone_params[2] = ae.ae_gain;
+        ubo.tone_params[3] = ae.backlit_k;
+        ubo.contrast_params[0] = do_lc ? cfg.local_contrast_fine : 0.0f;
+        ubo.contrast_params[1] = do_lc ? cfg.local_contrast_mid : 0.0f;
+        ubo.contrast_params[2] = lc_noise_floor;
+        ubo.contrast_params[3] = do_lc ? lc_lim : 0.0f;
+        ubo.dims[0] = w;
+        ubo.dims[1] = ext_h;
+        ubo.dims[2] = do_ltm ? 1U : 0U;
+        ubo.dims[3] = do_lut ? cfg.lut.size : 0U;
+        ubo.blur_dims[0] = dw;
+        ubo.blur_dims[1] = dh;
+        ubo.blur_dims[2] = ds;
+        ubo.blur_dims[3] = (do_lc ? 1U : 0U) | (do_cnr ? 2U : 0U);
+        std::memcpy(rt_->buf_tone_ubo.mapped, &ubo, sizeof(ToneParamsUbo));
+        rt_->flushBuffer(rt_->buf_tone_ubo, sizeof(ToneParamsUbo));
+
+        if (out_linear) {
+            auto ts0 = std::chrono::steady_clock::now();
+            if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
+                    rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_black_lsc);
+                    rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_black_lsc, 0U, 1U,
+                                     &rt_->ds_black_lsc, 0U, nullptr);
+                    rt_->cmd_push_constants(cb, rt_->pl_black_lsc, kVkShaderStageComputeBit, 0U,
+                                            sizeof(BlackLscPush), &bl_pc);
+                    rt_->cmd_dispatch(cb, gx, gy, 1U);
+                    rt_->recordComputeBarrier(cb);
+
+                    rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_demosaic);
+                    rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_demosaic, 0U, 1U,
+                                     &rt_->ds_demosaic, 0U, nullptr);
+                    rt_->cmd_push_constants(cb, rt_->pl_demosaic, kVkShaderStageComputeBit, 0U,
+                                            sizeof(DemosaicPush), &dm_pc);
+                    rt_->cmd_dispatch(cb, gx, gy, 1U);
+                    rt_->recordHostReadBarrier(cb);
+                })) {
+                return false;
+            }
+            auto ts1 = std::chrono::steady_clock::now();
+            timings.demosaic_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+
+            rt_->invalidateBuffer(rt_->buf_cam_rgb);
+            rt_->invalidateBuffer(rt_->buf_sat);
+            const float* cam_ptr = static_cast<const float*>(rt_->buf_cam_rgb.mapped);
+            const float* sat_ptr = static_cast<const float*>(rt_->buf_sat.mapped);
+            float* lin_dst = out_linear->rgb.data();
+            pool.parallelFor(0U, core_h, 32U, [&](uint32_t ry0, uint32_t ry1, uint32_t) {
+                for (uint32_t r = ry0; r < ry1; ++r) {
+                    const size_t src_row = static_cast<size_t>(core_row_off + r) * w;
+                    const size_t dst_row = static_cast<size_t>(core_y0 + r) * w;
+                    for (uint32_t x = 0; x < w; ++x) {
+                        const size_t si = src_row + x;
+                        const size_t di = (dst_row + x) * 3U;
+                        float ro = 0.0f;
+                        float go = 0.0f;
+                        float bo = 0.0f;
+                        applyCcmSatDespillPixel(cam_ptr[si * 4U + 0U], cam_ptr[si * 4U + 1U],
+                                                cam_ptr[si * 4U + 2U], sat_ptr[si], ccm, eff_sat,
+                                                cfg.enable_highlight_magenta_despill,
+                                                despill_thresh, despill_gate, &ro, &go, &bo);
+                        lin_dst[di + 0U] = ro;
+                        lin_dst[di + 1U] = go;
+                        lin_dst[di + 2U] = bo;
+                    }
+                }
+            });
+
+            if (out_srgb) {
+                auto ts2 = std::chrono::steady_clock::now();
+                if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
+                        recordLtmBasePasses(cb, ext_h, ds, dw, dh);
+                        recordTonemapPass(cb, gx, gy, 0U);
+                        if (do_lc || do_cnr || do_rl || do_sharp) {
+                            rt_->recordComputeBarrier(cb);
+                        }
+                        if (do_lc) {
+                            recordLtmLocalContrastPasses(cb, ext_h, gx, gy);
+                            recordTonemapPass(cb, gx, gy, 1U);
+                            if (do_cnr || do_rl || do_sharp) {
+                                rt_->recordComputeBarrier(cb);
+                            }
+                        }
+                        if (do_cnr) {
+                            recordTonemapPass(cb, gx, gy, 2U);
+                            if (do_rl || do_sharp) {
+                                rt_->recordComputeBarrier(cb);
+                            }
+                        }
+                        recordRlPasses(cb, ext_h);
+                        rt_->recordHostReadBarrier(cb);
+                    })) {
+                    return false;
+                }
+                auto ts3 = std::chrono::steady_clock::now();
+                timings.ccm_tonemap_ms +=
+                    std::chrono::duration<double, std::milli>(ts3 - ts2).count();
+            }
+        } else {
+            auto tg0 = std::chrono::steady_clock::now();
+            if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
+                    if (rt_->query_pool != 0 && rt_->cmd_reset_query_pool) {
+                        rt_->cmd_reset_query_pool(cb, rt_->query_pool, 0U, 6U);
+                    }
+                    rt_->recordTimestamp(cb, kVkPipelineStageTopOfPipeBit, 0U);
+
+                    rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_black_lsc);
+                    rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_black_lsc, 0U, 1U,
+                                     &rt_->ds_black_lsc, 0U, nullptr);
+                    rt_->cmd_push_constants(cb, rt_->pl_black_lsc, kVkShaderStageComputeBit, 0U,
+                                            sizeof(BlackLscPush), &bl_pc);
+                    rt_->cmd_dispatch(cb, gx, gy, 1U);
+                    rt_->recordComputeBarrier(cb);
+                    rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 1U);
+
+                    rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_demosaic);
+                    rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_demosaic, 0U, 1U,
+                                     &rt_->ds_demosaic, 0U, nullptr);
+                    rt_->cmd_push_constants(cb, rt_->pl_demosaic, kVkShaderStageComputeBit, 0U,
+                                            sizeof(DemosaicPush), &dm_pc);
+                    rt_->cmd_dispatch(cb, gx, gy, 1U);
+                    rt_->recordComputeBarrier(cb);
+                    rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 2U);
+
+                    recordLtmBasePasses(cb, ext_h, ds, dw, dh);
+                    rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 3U);
+
+                    recordTonemapPass(cb, gx, gy, 0U);
+                    if (do_lc || do_cnr || do_rl || do_sharp) {
+                        rt_->recordComputeBarrier(cb);
+                    }
+                    if (do_lc) {
+                        recordLtmLocalContrastPasses(cb, ext_h, gx, gy);
+                        recordTonemapPass(cb, gx, gy, 1U);
+                        if (do_cnr || do_rl || do_sharp) {
+                            rt_->recordComputeBarrier(cb);
+                        }
+                    }
+                    if (do_cnr) {
+                        recordTonemapPass(cb, gx, gy, 2U);
+                        if (do_rl || do_sharp) {
+                            rt_->recordComputeBarrier(cb);
+                        }
+                    }
+                    rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 4U);
+
+                    recordRlPasses(cb, ext_h);
+                    rt_->recordHostReadBarrier(cb);
+                    rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 5U);
+                })) {
+                return false;
+            }
+            auto tg1 = std::chrono::steady_clock::now();
+            std::array<double, 5> pass_ms{};
+            double wall_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
+            if (rt_->readTimestampsMs(&pass_ms) &&
+                (pass_ms[0] + pass_ms[1] + pass_ms[2] + pass_ms[3] + pass_ms[4]) > 0.001) {
+                timings.black_lsc_ms += pass_ms[0];
+                timings.demosaic_ms += pass_ms[1];
+                timings.ltm_prep_ms += pass_ms[2];
+                timings.ccm_tonemap_ms += pass_ms[3];
+                timings.rl_deconv_ms += pass_ms[4];
+            } else {
+                timings.ccm_tonemap_ms += wall_ms;
+            }
+        }
+
+        if (out_srgb) {
+            auto tr0 = std::chrono::steady_clock::now();
+            const GpuBuffer& final_srgb_buf =
+                final_in_rgba8 ? rt_->buf_final_rgba8 : rt_->buf_sdr_out;
+            rt_->invalidateBuffer(final_srgb_buf);
+            convertRgbaU8ToRgbU8Rows(static_cast<const uint8_t*>(final_srgb_buf.mapped), w,
+                                     core_row_off, core_h, out_srgb->rgb.data(), core_y0, pool);
+            auto tr1 = std::chrono::steady_clock::now();
+            timings.readback_ms += std::chrono::duration<double, std::milli>(tr1 - tr0).count();
+        }
+        timings.strips_dispatched++;
+    }
+
+    if (out_timings) {
+        *out_timings = timings;
+    }
+    return true;
 }
 
 Status VulkanIspPipeline::process(const RawImage& raw, const SensorProfile& profile,
                                   const LinearIspConfig& cfg, RgbImageF32* out_linear,
                                   RgbImageU8* out_srgb) {
-    if (!initialized_) {
+    if (!raw.valid()) {
+        return Status::Error(ErrorCode::InvalidArgument, "invalid input RawImage");
+    }
+    if (!initialized_.load(std::memory_order_acquire)) {
         Status ist = initialize();
         if (!ist.ok()) {
             return ist;
         }
     }
     auto t0 = std::chrono::steady_clock::now();
+    VulkanPassTimings timings{};
+    if (processGpu(raw, profile, cfg, out_linear, out_srgb, &timings)) {
+        auto t1 = std::chrono::steady_clock::now();
+        timings.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        {
+            std::lock_guard<std::mutex> tlock(timings_mu_);
+            last_timings_ = timings;
+        }
+        return Status::Ok();
+    }
+
     Status st = cpu_fallback_.process(raw, profile, cfg, out_linear, out_srgb);
     auto t1 = std::chrono::steady_clock::now();
-    last_timings_.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    last_timings_.used_gpu_device = false;
-    last_timings_.verified_shaders = info_.loaded_shader_count;
+    VulkanPassTimings cpu_timings{};
+    cpu_timings.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    cpu_timings.used_gpu_device = false;
+    cpu_timings.verified_shaders = loaded_shader_count_.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> tlock(timings_mu_);
+        last_timings_ = cpu_timings;
+    }
     return st;
+}
+
+bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t* host_pixels,
+                                             AHardwareBuffer* raw_ahb,
+                                             const SensorProfile& profile,
+                                             const LinearIspConfig& cfg,
+                                             const RollingShutterMesh& eis_mesh, uint32_t out_w,
+                                             uint32_t out_h, YuvColorStandard standard,
+                                             YuvRange range, Nv12Image* out_nv12,
+                                             VideoGpuTimings* out_timings, Status* out_error) {
+    const uint32_t min_raw_dim = raw.is_quad_bayer ? 4U : 2U;
+    const uint32_t raw_dim_mask = raw.is_quad_bayer ? 3U : 1U;
+    const bool zero_copy = raw_ahb != nullptr;
+    auto fail = [out_error](ErrorCode code, const char* msg) -> bool {
+        if (out_error) {
+            *out_error = Status::Error(code, msg);
+        }
+        return false;
+    };
+    if (cfg_.force_cpu_fallback || !rt_) {
+        return fail(ErrorCode::UnsupportedFormat,
+                    "no Vulkan compute device is available for the video ISP path");
+    }
+    if (raw.width < min_raw_dim || raw.height < min_raw_dim ||
+        (raw.width & raw_dim_mask) != 0U || (raw.height & raw_dim_mask) != 0U || out_w < 2U ||
+        out_h < 2U || (out_w & 1U) != 0U || (out_h & 1U) != 0U) {
+        return fail(ErrorCode::InvalidArgument, "invalid video frame input or output dimensions");
+    }
+    if (!zero_copy && !host_pixels) {
+        return fail(ErrorCode::InvalidArgument, "null RAW16 host plane for the upload video path");
+    }
+    std::lock_guard<std::mutex> lock(rt_->gpu_mu);
+    if (!rt_->video_ready) {
+        return fail(ErrorCode::InvalidState,
+                    "the video ISP and EIS compute pipeline is not ready on this device");
+    }
+    if (zero_copy && !rt_->ahb_import_supported) {
+        return fail(ErrorCode::UnsupportedFormat,
+                    "VK_ANDROID_external_memory_android_hardware_buffer import is not available");
+    }
+
+    const uint64_t ssbo_limit = static_cast<uint64_t>(rt_->max_storage_buffer_range);
+    const uint64_t max_raw_pixels = std::min<uint64_t>(ssbo_limit / 2ULL, 0x7FFFFFFFULL);
+    if (static_cast<uint64_t>(raw.width) > max_raw_pixels / raw.height) {
+        return fail(ErrorCode::InvalidArgument,
+                    "RAW16 frame exceeds maxStorageBufferRange on this device");
+    }
+    if (out_w > 0xFFFFFFFCU) {
+        return fail(ErrorCode::InvalidArgument,
+                    "NV12 output width overflows the 32-bit row stride");
+    }
+    const uint64_t raw_npix = static_cast<uint64_t>(raw.width) * raw.height;
+    const uint64_t raw_packed_bytes = ((raw_npix + 1ULL) / 2ULL) * 4ULL;
+    const uint64_t stride_u32_64 = (static_cast<uint64_t>(out_w) + 3ULL) / 4ULL;
+    const uint64_t row_bytes = stride_u32_64 * 4ULL;
+    if (row_bytes == 0ULL || row_bytes > ssbo_limit / out_h) {
+        return fail(ErrorCode::InvalidArgument,
+                    "NV12 output exceeds maxStorageBufferRange on this device");
+    }
+    const uint32_t stride_u32 = static_cast<uint32_t>(stride_u32_64);
+    const uint64_t y_bytes = row_bytes * out_h;
+    const uint64_t uv_bytes = row_bytes * (out_h / 2U);
+    if (raw_packed_bytes > ssbo_limit || y_bytes > ssbo_limit || uv_bytes > ssbo_limit) {
+        return fail(ErrorCode::InvalidArgument,
+                    "video frame buffers exceed maxStorageBufferRange on this device");
+    }
+
+    const LscTable& lsc = cfg.custom_lsc.valid() ? cfg.custom_lsc : profile.default_lsc;
+    const bool do_lsc = cfg.enable_lsc && lsc.valid();
+    const uint64_t lsc_bytes =
+        do_lsc ? static_cast<uint64_t>(lsc.gains.size()) * sizeof(float) : 16ULL;
+
+    uint32_t num_slices = 1U;
+    buildScaledHomographiesInto(eis_mesh, out_w, out_h, &num_slices, &rt_->scratch_homog);
+    const std::vector<float>& homog_vec4 = rt_->scratch_homog;
+    const uint64_t homog_bytes = static_cast<uint64_t>(homog_vec4.size()) * sizeof(float);
+
+    ImportedAhbSlot* ahb_slot = nullptr;
+    const uint16_t* ae_pixels = host_pixels;
+    if (zero_copy) {
+        bool newly_imported = false;
+        ahb_slot = rt_->importAhb(raw_ahb, raw_packed_bytes, &newly_imported);
+        if (!ahb_slot) {
+            return fail(ErrorCode::UnsupportedFormat,
+                        "AHardwareBuffer import into a Vulkan storage buffer failed");
+        }
+        if (cfg.enable_ltm && cfg.enable_auto_exposure) {
+            ae_pixels = rt_->mapAhbSlotForHostRead(*ahb_slot);
+            if (!ae_pixels) {
+                if (newly_imported) {
+                    rt_->dropAhbSlot(raw_ahb);
+                }
+                return fail(ErrorCode::UnsupportedFormat,
+                            "imported AHardwareBuffer memory is not host mappable; disable "
+                            "auto exposure to run fully without host reads");
+            }
+        }
+    }
+
+    const VkBufferHandle prev_lsc_buf = rt_->buf_vid_lsc.buffer;
+    if ((!zero_copy &&
+         !rt_->ensureBuffer(rt_->buf_vid_raw, raw_packed_bytes, kVkBufferUsageStorageBufferBit,
+                            BufferAccess::Upload, &rt_->video_descriptors_dirty)) ||
+        !rt_->ensureBuffer(rt_->buf_vid_lsc, lsc_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::Upload, &rt_->video_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_vid_homog, homog_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::Upload, &rt_->video_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_vid_y, y_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::Readback, &rt_->video_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_vid_uv, uv_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::Readback, &rt_->video_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_vid_ubo, sizeof(VideoParamsUbo), kVkBufferUsageUniformBufferBit,
+                           BufferAccess::Upload, &rt_->video_descriptors_dirty)) {
+        rt_->releaseVideoBuffers();
+        return fail(ErrorCode::UnsupportedFormat,
+                    "video ISP storage buffer allocation failed on this device");
+    }
+    const VkBufferHandle input_buf = zero_copy ? ahb_slot->buffer : rt_->buf_vid_raw.buffer;
+    if (input_buf == 0) {
+        return fail(ErrorCode::UnsupportedFormat, "video ISP input storage buffer is not bound");
+    }
+    rt_->updateVideoDescriptors(input_buf);
+
+    auto tu0 = std::chrono::steady_clock::now();
+    if (!zero_copy) {
+        const uint64_t copy_bytes = raw_npix * sizeof(uint16_t);
+        rt_->parallelMemcpy(rt_->buf_vid_raw.mapped, host_pixels,
+                            static_cast<size_t>(copy_bytes));
+        if ((raw_npix & 1ULL) != 0ULL) {
+            uint8_t* tail = static_cast<uint8_t*>(rt_->buf_vid_raw.mapped) + copy_bytes;
+            tail[0] = 0U;
+            tail[1] = 0U;
+        }
+        rt_->flushBuffer(rt_->buf_vid_raw, raw_packed_bytes);
+    }
+
+    if (do_lsc) {
+        const bool lsc_changed = rt_->buf_vid_lsc.buffer != prev_lsc_buf ||
+                                 rt_->cached_vid_lsc.size() != lsc.gains.size() ||
+                                 rt_->cached_vid_lsc_grid_w != lsc.grid_w ||
+                                 rt_->cached_vid_lsc_grid_h != lsc.grid_h ||
+                                 rt_->cached_vid_lsc_clamp != lsc.max_gain_clamp ||
+                                 !std::equal(rt_->cached_vid_lsc.begin(), rt_->cached_vid_lsc.end(),
+                                             lsc.gains.begin());
+        if (lsc_changed) {
+            std::memcpy(rt_->buf_vid_lsc.mapped, lsc.gains.data(),
+                        lsc.gains.size() * sizeof(float));
+            rt_->flushBuffer(rt_->buf_vid_lsc, lsc.gains.size() * sizeof(float));
+            rt_->cached_vid_lsc = lsc.gains;
+            rt_->cached_vid_lsc_grid_w = lsc.grid_w;
+            rt_->cached_vid_lsc_grid_h = lsc.grid_h;
+            rt_->cached_vid_lsc_clamp = lsc.max_gain_clamp;
+        }
+    }
+    std::memcpy(rt_->buf_vid_homog.mapped, homog_vec4.data(), static_cast<size_t>(homog_bytes));
+    rt_->flushBuffer(rt_->buf_vid_homog, homog_bytes);
+
+    const Matrix3x3 ccm = profile.interpolateCcm(cfg.cct_kelvin);
+    const float sat_clamped = std::clamp(cfg.saturation, 0.0f, 2.0f);
+    const float iso_desat = 1.0f - 0.14f * smoothstepf(16.0f, 64.0f, cfg.analog_gain);
+    const float eff_sat = sat_clamped * iso_desat;
+    const float ev_scale = std::pow(2.0f, cfg.exposure_ev_offset);
+    const float wl = std::max(raw.white_level, 1.0f);
+    const uint32_t full_w = raw.sensor_full_width >= raw.width ? raw.sensor_full_width : raw.width;
+    const uint32_t full_h =
+        raw.sensor_full_height >= raw.height ? raw.sensor_full_height : raw.height;
+
+    const AeStats ae = computeGlobalAeStatsFromRaw(raw, cfg, ccm, eff_sat, lsc, do_lsc,
+                                                   &rt_->workerPool(), true, ae_pixels);
+
+    const uint32_t yuv_flags = ((standard == YuvColorStandard::Bt709) ? 1U : 0U) |
+                               ((range == YuvRange::Full) ? 2U : 0U);
+    VideoParamsUbo ubo{};
+    ubo.ccm_row0[0] = ccm.m[0];
+    ubo.ccm_row0[1] = ccm.m[1];
+    ubo.ccm_row0[2] = ccm.m[2];
+    ubo.ccm_row1[0] = ccm.m[3];
+    ubo.ccm_row1[1] = ccm.m[4];
+    ubo.ccm_row1[2] = ccm.m[5];
+    ubo.ccm_row2[0] = ccm.m[6];
+    ubo.ccm_row2[1] = ccm.m[7];
+    ubo.ccm_row2[2] = ccm.m[8];
+    ubo.black_level[0] = raw.black_level[0];
+    ubo.black_level[1] = raw.black_level[1];
+    ubo.black_level[2] = raw.black_level[2];
+    ubo.black_level[3] = raw.black_level[3];
+    ubo.wb_ev[0] = cfg.wb_gains[0];
+    ubo.wb_ev[1] = cfg.wb_gains[1];
+    ubo.wb_ev[2] = cfg.wb_gains[2];
+    ubo.wb_ev[3] = ev_scale;
+    ubo.lsc_white[0] = wl;
+    ubo.lsc_white[1] = lsc.max_gain_clamp;
+    ubo.lsc_white[2] = eff_sat;
+    ubo.lsc_white[3] = cfg.shadow_lift;
+    ubo.tone_extra[0] = cfg.highlight_rolloff;
+    ubo.tone_extra[1] = ae.ae_gain;
+    ubo.tone_extra[2] = ae.backlit_k;
+    ubo.tone_extra[3] = 0.0f;
+    ubo.dims[0] = raw.width;
+    ubo.dims[1] = raw.height;
+    ubo.dims[2] = out_w;
+    ubo.dims[3] = out_h;
+    ubo.crop_full[0] = full_w;
+    ubo.crop_full[1] = full_h;
+    ubo.crop_full[2] = raw.sensor_crop_x;
+    ubo.crop_full[3] = raw.sensor_crop_y;
+    ubo.meta[0] = num_slices;
+    ubo.meta[1] = static_cast<uint32_t>(raw.cfa);
+    ubo.meta[2] = do_lsc ? lsc.grid_w : 0U;
+    ubo.meta[3] = do_lsc ? lsc.grid_h : 0U;
+    ubo.flags[0] = do_lsc ? 1U : 0U;
+    ubo.flags[1] = raw.is_quad_bayer ? 1U : 0U;
+    ubo.flags[2] = stride_u32;
+    ubo.flags[3] = yuv_flags;
+    std::memcpy(rt_->buf_vid_ubo.mapped, &ubo, sizeof(VideoParamsUbo));
+    rt_->flushBuffer(rt_->buf_vid_ubo, sizeof(VideoParamsUbo));
+    auto tu1 = std::chrono::steady_clock::now();
+
+    const uint32_t gx = (stride_u32 + 15U) / 16U;
+    const uint32_t gy = ((out_h / 2U) + 15U) / 16U;
+    auto tg0 = std::chrono::steady_clock::now();
+    if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
+            if (rt_->query_pool != 0 && rt_->cmd_reset_query_pool) {
+                rt_->cmd_reset_query_pool(cb, rt_->query_pool, 0U, 2U);
+            }
+            rt_->recordTimestamp(cb, kVkPipelineStageTopOfPipeBit, 0U);
+            rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_video_eis);
+            rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_video_eis, 0U, 1U,
+                             &rt_->ds_video_eis, 0U, nullptr);
+            rt_->cmd_dispatch(cb, gx, gy, 1U);
+            rt_->recordHostReadBarrier(cb);
+            rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 1U);
+        })) {
+        return fail(ErrorCode::HardwareError,
+                    "video ISP and EIS compute dispatch did not complete on this device");
+    }
+    auto tg1 = std::chrono::steady_clock::now();
+
+    double gpu_kernel_ms = 0.0;
+    if (!rt_->readSingleTimestampRangeMs(&gpu_kernel_ms) || gpu_kernel_ms <= 0.0001) {
+        gpu_kernel_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
+    }
+
+    auto tr0 = std::chrono::steady_clock::now();
+    rt_->invalidateBuffer(rt_->buf_vid_y);
+    rt_->invalidateBuffer(rt_->buf_vid_uv);
+    out_nv12->width = out_w;
+    out_nv12->height = out_h;
+    out_nv12->y_stride = out_w;
+    out_nv12->uv_stride = out_w;
+    out_nv12->standard = standard;
+    out_nv12->range = range;
+    out_nv12->y_plane.resize(static_cast<size_t>(out_w) * out_h);
+    out_nv12->uv_plane.resize(static_cast<size_t>(out_w) * (out_h / 2U));
+
+    const uint8_t* src_y = static_cast<const uint8_t*>(rt_->buf_vid_y.mapped);
+    const uint8_t* src_uv = static_cast<const uint8_t*>(rt_->buf_vid_uv.mapped);
+    const size_t src_pitch = static_cast<size_t>(stride_u32) * 4U;
+    if (src_pitch == out_w) {
+        std::memcpy(out_nv12->y_plane.data(), src_y, out_nv12->y_plane.size());
+        std::memcpy(out_nv12->uv_plane.data(), src_uv, out_nv12->uv_plane.size());
+    } else {
+        for (uint32_t y = 0; y < out_h; ++y) {
+            std::memcpy(out_nv12->y_plane.data() + static_cast<size_t>(y) * out_w,
+                        src_y + static_cast<size_t>(y) * src_pitch, out_w);
+        }
+        for (uint32_t y = 0; y < out_h / 2U; ++y) {
+            std::memcpy(out_nv12->uv_plane.data() + static_cast<size_t>(y) * out_w,
+                        src_uv + static_cast<size_t>(y) * src_pitch, out_w);
+        }
+    }
+    auto tr1 = std::chrono::steady_clock::now();
+
+    if (out_timings) {
+        out_timings->upload_ms = std::chrono::duration<double, std::milli>(tu1 - tu0).count();
+        out_timings->gpu_kernel_ms = gpu_kernel_ms;
+        out_timings->readback_ms = std::chrono::duration<double, std::milli>(tr1 - tr0).count();
+        out_timings->used_gpu_device = true;
+        out_timings->zero_copy_ahb = zero_copy;
+    }
+    return true;
+}
+
+Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const SensorProfile& profile,
+                                               const LinearIspConfig& cfg,
+                                               const RollingShutterMesh& eis_mesh, uint32_t out_w,
+                                               uint32_t out_h, YuvColorStandard standard,
+                                               YuvRange range, Nv12Image* out_nv12) {
+    const LscTable& lsc = cfg.custom_lsc.valid() ? cfg.custom_lsc : profile.default_lsc;
+    const bool do_lsc = cfg.enable_lsc && lsc.valid();
+    const Matrix3x3 ccm = profile.interpolateCcm(cfg.cct_kelvin);
+    const float sat_clamped = std::clamp(cfg.saturation, 0.0f, 2.0f);
+    const float iso_desat = 1.0f - 0.14f * smoothstepf(16.0f, 64.0f, cfg.analog_gain);
+    const float eff_sat = sat_clamped * iso_desat;
+    const float ev_scale = std::pow(2.0f, cfg.exposure_ev_offset);
+    const float wl = std::max(raw.white_level, 1.0f);
+    const uint32_t full_w = raw.sensor_full_width >= raw.width ? raw.sensor_full_width : raw.width;
+    const uint32_t full_h =
+        raw.sensor_full_height >= raw.height ? raw.sensor_full_height : raw.height;
+    const float inv_full_w = full_w > 1U ? 1.0f / static_cast<float>(full_w - 1U) : 0.0f;
+    const float inv_full_h = full_h > 1U ? 1.0f / static_cast<float>(full_h - 1U) : 0.0f;
+
+    TileWorkerPool pool(cfg.num_threads);
+    const AeStats ae =
+        computeGlobalAeStatsFromRaw(raw, cfg, ccm, eff_sat, lsc, do_lsc, nullptr, true);
+
+    uint32_t num_slices = 1U;
+    std::vector<float> homog_vec4 = buildScaledHomographies(eis_mesh, out_w, out_h, &num_slices);
+
+    const float scale_x = static_cast<float>(raw.width) / static_cast<float>(std::max(out_w, 1U));
+    const float scale_y = static_cast<float>(raw.height) / static_cast<float>(std::max(out_h, 1U));
+    const uint32_t shift = raw.is_quad_bayer ? 2U : 1U;
+    const float inv_step = raw.is_quad_bayer ? 0.25f : 0.5f;
+    const float off = raw.is_quad_bayer ? 1.5f : 0.5f;
+    const uint32_t max_qx = std::max((raw.width >> shift) - 1U, 1U);
+    const uint32_t max_qy = std::max((raw.height >> shift) - 1U, 1U);
+    const uint32_t cfa = static_cast<uint32_t>(raw.cfa);
+    const float inv_r = 1.0f / std::max(wl - raw.black_level[0], 1.0f);
+    const float inv_g0 = 1.0f / std::max(wl - raw.black_level[1], 1.0f);
+    const float inv_g1 = 1.0f / std::max(wl - raw.black_level[2], 1.0f);
+    const float inv_b = 1.0f / std::max(wl - raw.black_level[3], 1.0f);
+    const float ae_gain = ae.ae_gain > 0.1f ? ae.ae_gain : 1.0f;
+    const float knee = 0.62f;
+    const float w_span = std::max(cfg.highlight_rolloff * 2.2f - knee, 0.45f);
+    const float alpha = (1.0f - knee) / w_span;
+
+    auto sampleQuad = [&](uint32_t qx, uint32_t qy, const std::array<float, 4>& lg,
+                          std::array<float, 3>* out_rgb) {
+        float p00 = 0.0f;
+        float p10 = 0.0f;
+        float p01 = 0.0f;
+        float p11 = 0.0f;
+        if (raw.is_quad_bayer) {
+            uint32_t bx = std::min(qx * 4U, (raw.width - 4U) & ~3U);
+            uint32_t by = std::min(qy * 4U, (raw.height - 4U) & ~3U);
+            p00 = static_cast<float>(raw.pixels[static_cast<size_t>(by) * raw.width + bx]);
+            p10 = static_cast<float>(raw.pixels[static_cast<size_t>(by) * raw.width + bx + 2U]);
+            p01 = static_cast<float>(raw.pixels[static_cast<size_t>(by + 2U) * raw.width + bx]);
+            p11 =
+                static_cast<float>(raw.pixels[static_cast<size_t>(by + 2U) * raw.width + bx + 2U]);
+        } else {
+            uint32_t bx = std::min(qx * 2U, (raw.width - 2U) & ~1U);
+            uint32_t by = std::min(qy * 2U, (raw.height - 2U) & ~1U);
+            const uint16_t* r0 = raw.pixels.data() + static_cast<size_t>(by) * raw.width + bx;
+            const uint16_t* r1 = raw.pixels.data() + static_cast<size_t>(by + 1U) * raw.width + bx;
+            p00 = static_cast<float>(r0[0]);
+            p10 = static_cast<float>(r0[1]);
+            p01 = static_cast<float>(r1[0]);
+            p11 = static_cast<float>(r1[1]);
+        }
+        float r_raw = p00;
+        float g0_raw = p10;
+        float g1_raw = p01;
+        float b_raw = p11;
+        if (cfa == 1U) {
+            r_raw = p10;
+            g0_raw = p00;
+            g1_raw = p11;
+            b_raw = p01;
+        } else if (cfa == 2U) {
+            r_raw = p01;
+            g0_raw = p11;
+            g1_raw = p00;
+            b_raw = p10;
+        } else if (cfa == 3U) {
+            r_raw = p11;
+            g0_raw = p01;
+            g1_raw = p10;
+            b_raw = p00;
+        }
+        float r = std::max(r_raw - raw.black_level[0], 0.0f) * inv_r * lg[0];
+        float g0 = std::max(g0_raw - raw.black_level[1], 0.0f) * inv_g0 * lg[1];
+        float g1 = std::max(g1_raw - raw.black_level[2], 0.0f) * inv_g1 * lg[2];
+        float b = std::max(b_raw - raw.black_level[3], 0.0f) * inv_b * lg[3];
+        (*out_rgb)[0] = std::min(r * cfg.wb_gains[0] * ev_scale, 3.0f);
+        (*out_rgb)[1] = std::min(0.5f * (g0 + g1) * cfg.wb_gains[1] * ev_scale, 3.0f);
+        (*out_rgb)[2] = std::min(b * cfg.wb_gains[2] * ev_scale, 3.0f);
+    };
+
+    RgbImageU8 rgb;
+    rgb.width = out_w;
+    rgb.height = out_h;
+    rgb.rgb.resize(static_cast<size_t>(out_w) * out_h * 3U);
+
+    pool.parallelFor(0U, out_h, 16U, [&](uint32_t y0, uint32_t y1, uint32_t) {
+        for (uint32_t oy = y0; oy < y1; ++oy) {
+            const uint32_t s =
+                std::min((oy * num_slices) / std::max(out_h, 1U), num_slices - 1U);
+            const float* hp = homog_vec4.data() + static_cast<size_t>(s) * 12U;
+            uint8_t* dst = rgb.rgb.data() + static_cast<size_t>(oy) * out_w * 3U;
+            const float fy = static_cast<float>(oy);
+            for (uint32_t ox = 0; ox < out_w; ++ox) {
+                const float fx = static_cast<float>(ox);
+                float den = hp[8] * fx + hp[9] * fy + hp[10];
+                float inv_den = std::abs(den) > 1e-6f ? (1.0f / den) : 1.0f;
+                float sx = (hp[0] * fx + hp[1] * fy + hp[2]) * inv_den * scale_x;
+                float sy = (hp[4] * fx + hp[5] * fy + hp[6]) * inv_den * scale_y;
+
+                std::array<float, 4> lg = {1.0f, 1.0f, 1.0f, 1.0f};
+                if (do_lsc) {
+                    float nx = std::clamp(
+                        (static_cast<float>(raw.sensor_crop_x) + sx) * inv_full_w, 0.0f, 1.0f);
+                    float ny = std::clamp(
+                        (static_cast<float>(raw.sensor_crop_y) + sy) * inv_full_h, 0.0f, 1.0f);
+                    for (uint8_t ch = 0; ch < 4U; ++ch) {
+                        lg[ch] = lsc.sample(nx, ny, ch);
+                    }
+                }
+
+                float qfx = std::clamp((sx - off) * inv_step, 0.0f, static_cast<float>(max_qx));
+                float qfy = std::clamp((sy - off) * inv_step, 0.0f, static_cast<float>(max_qy));
+                uint32_t qx0 = static_cast<uint32_t>(qfx);
+                uint32_t qy0 = static_cast<uint32_t>(qfy);
+                uint32_t qx1 = std::min(qx0 + 1U, max_qx);
+                uint32_t qy1 = std::min(qy0 + 1U, max_qy);
+                float tx = qfx - static_cast<float>(qx0);
+                float ty = qfy - static_cast<float>(qy0);
+                std::array<float, 3> c00{};
+                std::array<float, 3> c10{};
+                std::array<float, 3> c01{};
+                std::array<float, 3> c11{};
+                sampleQuad(qx0, qy0, lg, &c00);
+                sampleQuad(qx1, qy0, lg, &c10);
+                sampleQuad(qx0, qy1, lg, &c01);
+                sampleQuad(qx1, qy1, lg, &c11);
+                float cam_r = (c00[0] * (1.0f - tx) + c10[0] * tx) * (1.0f - ty) +
+                              (c01[0] * (1.0f - tx) + c11[0] * tx) * ty;
+                float cam_g = (c00[1] * (1.0f - tx) + c10[1] * tx) * (1.0f - ty) +
+                              (c01[1] * (1.0f - tx) + c11[1] * tx) * ty;
+                float cam_b = (c00[2] * (1.0f - tx) + c10[2] * tx) * (1.0f - ty) +
+                              (c01[2] * (1.0f - tx) + c11[2] * tx) * ty;
+
+                float cr = std::max(0.0f, ccm.m[0] * cam_r + ccm.m[1] * cam_g + ccm.m[2] * cam_b);
+                float cg = std::max(0.0f, ccm.m[3] * cam_r + ccm.m[4] * cam_g + ccm.m[5] * cam_b);
+                float cb = std::max(0.0f, ccm.m[6] * cam_r + ccm.m[7] * cam_g + ccm.m[8] * cam_b);
+                float y_lin = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+                float sr = std::max(0.0f, y_lin + (cr - y_lin) * eff_sat);
+                float sg = std::max(0.0f, y_lin + (cg - y_lin) * eff_sat);
+                float sb = std::max(0.0f, y_lin + (cb - y_lin) * eff_sat);
+
+                float c_max = std::max({sr, sg, sb});
+                float c_min = std::min({sr, sg, sb});
+                float hi_sh = smoothstepf(0.92f, 1.38f, c_max) * smoothstepf(0.45f, 0.85f, c_min);
+                if (hi_sh > 0.0f) {
+                    float neu = std::max({y_lin, sg, c_min});
+                    sr = sr * (1.0f - hi_sh) + neu * hi_sh;
+                    sg = sg * (1.0f - hi_sh) + neu * hi_sh;
+                    sb = sb * (1.0f - hi_sh) + neu * hi_sh;
+                }
+
+                float hdr_y = std::max(0.2126f * sr + 0.7152f * sg + 0.0722f * sb, 1e-6f);
+                float ys = hdr_y * ae_gain;
+                float sh_boost = 1.0f + cfg.shadow_lift * 0.85f * std::exp(-ys * 7.5f);
+                if (ae.backlit_k > 0.0f) {
+                    sh_boost +=
+                        ae.backlit_k * smoothstepf(0.008f, 0.032f, ys) * std::exp(-ys * 4.0f);
+                }
+                float xv = ys * sh_boost;
+                float mapped = xv;
+                if (xv > knee) {
+                    float t = (xv - knee) / w_span;
+                    mapped = knee + (1.0f - knee) * (t / (t + alpha));
+                }
+                float out_l = std::clamp(mapped, 0.0f, 1.0f);
+                float sc = out_l / hdr_y;
+                sr *= sc;
+                sg *= sc;
+                sb *= sc;
+                float mn = std::min({sr, sg, sb});
+                float hi_w = smoothstepf(0.76f, 0.92f, out_l) * smoothstepf(0.48f, 0.72f, mn);
+                if (hi_w > 0.0f) {
+                    sr = sr * (1.0f - hi_w) + out_l * hi_w;
+                    sg = sg * (1.0f - hi_w) + out_l * hi_w;
+                    sb = sb * (1.0f - hi_w) + out_l * hi_w;
+                }
+                dst[ox * 3U + 0U] =
+                    static_cast<uint8_t>(std::lround(srgbOetfScalar(sr) * 255.0f));
+                dst[ox * 3U + 1U] =
+                    static_cast<uint8_t>(std::lround(srgbOetfScalar(sg) * 255.0f));
+                dst[ox * 3U + 2U] =
+                    static_cast<uint8_t>(std::lround(srgbOetfScalar(sb) * 255.0f));
+            }
+        }
+    });
+
+    return encodeRgbToNv12(rgb, standard, range, out_nv12);
+}
+
+Status VulkanIspPipeline::processVideoFrame(const RawImage& raw, const SensorProfile& profile,
+                                            const LinearIspConfig& cfg,
+                                            const RollingShutterMesh& eis_mesh, uint32_t out_w,
+                                            uint32_t out_h, Nv12Image* out_nv12,
+                                            VideoGpuTimings* out_timings,
+                                            YuvColorStandard standard, YuvRange range) {
+    if (!raw.valid() || !out_nv12 || out_w < 2U || out_h < 2U || (out_w & 1U) != 0U ||
+        (out_h & 1U) != 0U) {
+        return Status::Error(ErrorCode::InvalidArgument,
+                             "invalid video frame input or output dimensions");
+    }
+    if (!initialized_.load(std::memory_order_acquire)) {
+        Status ist = initialize();
+        if (!ist.ok()) {
+            return ist;
+        }
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    VideoGpuTimings vt{};
+    if (processVideoFrameGpu(raw, raw.pixels.data(), nullptr, profile, cfg, eis_mesh, out_w, out_h,
+                             standard, range, out_nv12, &vt)) {
+        auto t1 = std::chrono::steady_clock::now();
+        vt.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (out_timings) {
+            *out_timings = vt;
+        }
+        return Status::Ok();
+    }
+    Status st = processVideoFrameCpu(raw, profile, cfg, eis_mesh, out_w, out_h, standard, range,
+                                     out_nv12);
+    auto t1 = std::chrono::steady_clock::now();
+    if (out_timings) {
+        *out_timings = {};
+        out_timings->total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        out_timings->used_gpu_device = false;
+    }
+    return st;
+}
+
+Status VulkanIspPipeline::processVideoFrameAhb(AHardwareBuffer* raw_ahb, uint32_t raw_width,
+                                               uint32_t raw_height, CfaPattern bayer,
+                                               uint16_t white_level, const SensorProfile& profile,
+                                               const LinearIspConfig& cfg,
+                                               const RollingShutterMesh& eis_mesh, uint32_t out_w,
+                                               uint32_t out_h, Nv12Image* out_nv12,
+                                               VideoGpuTimings* out_timings,
+                                               YuvColorStandard standard, YuvRange range) {
+    if (out_timings) {
+        *out_timings = {};
+    }
+    if (!raw_ahb) {
+        return Status::Error(ErrorCode::InvalidArgument,
+                             "null AHardwareBuffer passed as video frame input");
+    }
+    if (!out_nv12 || raw_width < 4U || raw_height < 4U || (raw_width & 1U) != 0U ||
+        (raw_height & 1U) != 0U || static_cast<uint8_t>(bayer) > 3U || white_level == 0U ||
+        out_w < 2U || out_h < 2U || (out_w & 1U) != 0U || (out_h & 1U) != 0U) {
+        return Status::Error(ErrorCode::InvalidArgument,
+                             "invalid AHardwareBuffer video frame input or output dimensions");
+    }
+    constexpr uint64_t kMaxAhbRawPixels = 0x7FFFFFFFULL;
+    if (static_cast<uint64_t>(raw_width) > kMaxAhbRawPixels / raw_height) {
+        return Status::Error(ErrorCode::InvalidArgument,
+                             "raw dimensions overflow AHB byte size");
+    }
+    if (out_w > 0xFFFFFFFCU) {
+        return Status::Error(ErrorCode::InvalidArgument,
+                             "NV12 output width overflows the 32-bit row stride");
+    }
+    if (!initialized_.load(std::memory_order_acquire)) {
+        Status ist = initialize();
+        if (!ist.ok()) {
+            return ist;
+        }
+    }
+    if (!deviceInfo().ahb_import_supported) {
+        return Status::Error(
+            ErrorCode::UnsupportedFormat,
+            "zero-copy AHardwareBuffer import is unsupported on this Vulkan device");
+    }
+
+    RawImage frame_header;
+    frame_header.width = raw_width;
+    frame_header.height = raw_height;
+    frame_header.sensor_full_width = raw_width;
+    frame_header.sensor_full_height = raw_height;
+    frame_header.sensor_crop_x = 0U;
+    frame_header.sensor_crop_y = 0U;
+    frame_header.bit_depth = profile.bit_depth;
+    frame_header.cfa = bayer;
+    frame_header.is_quad_bayer = false;
+    frame_header.black_level = profile.black_level;
+    frame_header.white_level = static_cast<float>(white_level);
+
+    auto t0 = std::chrono::steady_clock::now();
+    VideoGpuTimings vt{};
+    Status gst = Status::Error(ErrorCode::UnsupportedFormat,
+                               "zero-copy AHardwareBuffer video dispatch failed on this device");
+    if (!processVideoFrameGpu(frame_header, nullptr, raw_ahb, profile, cfg, eis_mesh, out_w, out_h,
+                              standard, range, out_nv12, &vt, &gst)) {
+        if (out_timings) {
+            *out_timings = {};
+        }
+        return gst;
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    vt.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    if (out_timings) {
+        *out_timings = vt;
+    }
+    return Status::Ok();
+}
+
+void VulkanIspPipeline::invalidateImportedBuffer(AHardwareBuffer* raw_ahb) {
+    if (!rt_ || !raw_ahb) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(rt_->gpu_mu);
+    rt_->dropAhbSlot(raw_ahb);
+}
+
+void VulkanIspPipeline::clearImportedBuffers() {
+    if (!rt_) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(rt_->gpu_mu);
+    rt_->releaseAhbSlots();
+}
+
+size_t VulkanIspPipeline::importedBufferCount() const {
+    if (!rt_) {
+        return 0U;
+    }
+    std::lock_guard<std::mutex> lock(rt_->gpu_mu);
+    return rt_->ahb_slots.size();
+}
+
+bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst,
+                                             const SensorProfile& profile,
+                                             const BurstAlignConfig& cfg,
+                                             BurstMergeResult* out_result, double* out_merge_ms) {
+    if (cfg_.force_cpu_fallback || !rt_ || !out_result || burst.empty()) {
+        return false;
+    }
+    const RawImage& first = burst[0];
+    if (!first.valid() || (first.width & 1U) != 0U || (first.height & 1U) != 0U ||
+        first.is_quad_bayer || first.width < 32U || first.height < 32U) {
+        return false;
+    }
+    for (size_t i = 1; i < burst.size(); ++i) {
+        if (!burst[i].valid() || burst[i].width != first.width || burst[i].height != first.height ||
+            burst[i].is_quad_bayer) {
+            return false;
+        }
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    if (burst.size() == 1U) {
+        out_result->merged_raw = burst[0];
+        out_result->reference_index = 0U;
+        out_result->motion_fields.clear();
+        out_result->mean_abs_shift_px = 0.0f;
+        out_result->ghost_rejection_fraction = 0.0f;
+        out_result->estimated_snr_gain_db = 0.0f;
+        if (out_merge_ms) {
+            *out_merge_ms = 0.0;
+        }
+        return true;
+    }
+
+    std::lock_guard<std::mutex> lock(rt_->gpu_mu);
+    if (!rt_->hdr_ready) {
+        return false;
+    }
+
+    const uint32_t w = first.width;
+    const uint32_t h = first.height;
+    const uint32_t qw = w / 2U;
+    const uint32_t qh = h / 2U;
+    const uint64_t qn = static_cast<uint64_t>(qw) * qh;
+    const uint64_t plane_bytes = qn * sizeof(float);
+    const uint64_t ssbo_limit = static_cast<uint64_t>(rt_->max_storage_buffer_range);
+    if (plane_bytes > ssbo_limit / 2ULL) {
+        return false;
+    }
+
+    constexpr uint32_t kTile = 16U;
+    constexpr uint32_t kStride = 8U;
+    const uint32_t grid_w = (qw <= kTile) ? 1U : ((qw - kTile + kStride - 1U) / kStride + 1U);
+    const uint32_t grid_h = (qh <= kTile) ? 1U : ((qh - kTile + kStride - 1U) / kStride + 1U);
+    const uint64_t ntiles = static_cast<uint64_t>(grid_w) * grid_h;
+
+    uint32_t level_count = 1U;
+    std::array<uint32_t, 5> lvl_w{};
+    std::array<uint32_t, 5> lvl_h{};
+    std::array<uint64_t, 5> lvl_off{};
+    lvl_w[0] = qw;
+    lvl_h[0] = qh;
+    lvl_off[0] = 0ULL;
+    uint64_t pyr_floats = 0ULL;
+    {
+        const uint32_t requested = std::clamp(cfg.pyramid_levels, 1U, 4U);
+        for (uint32_t l = 1; l < requested; ++l) {
+            if (lvl_w[l - 1U] < 16U || lvl_h[l - 1U] < 16U) {
+                break;
+            }
+            lvl_w[l] = (lvl_w[l - 1U] + 1U) / 2U;
+            lvl_h[l] = (lvl_h[l - 1U] + 1U) / 2U;
+            lvl_off[l] = pyr_floats;
+            pyr_floats += static_cast<uint64_t>(lvl_w[l]) * lvl_h[l];
+            level_count = l + 1U;
+        }
+    }
+    const uint64_t pyr_bytes = std::max<uint64_t>(pyr_floats * sizeof(float), 16ULL);
+
+    const size_t nframes_all = burst.size();
+    const uint32_t num_alts_total = static_cast<uint32_t>(nframes_all - 1U);
+    const uint64_t alt_budget = ssbo_limit / 2ULL;
+    uint32_t chunk_alts = num_alts_total;
+    if (plane_bytes > 0ULL) {
+        chunk_alts = static_cast<uint32_t>(std::max<uint64_t>(alt_budget / plane_bytes, 1ULL));
+        chunk_alts = std::min(chunk_alts, num_alts_total);
+    }
+    if (chunk_alts == 0U) {
+        chunk_alts = 1U;
+    }
+    if (pyr_bytes > 0ULL && pyr_floats > 0ULL) {
+        const uint64_t pyr_budget = std::max<uint64_t>(alt_budget / pyr_bytes, 1ULL);
+        chunk_alts = static_cast<uint32_t>(
+            std::min<uint64_t>(static_cast<uint64_t>(chunk_alts), pyr_budget));
+        if (chunk_alts == 0U) {
+            chunk_alts = 1U;
+        }
+    }
+    const uint64_t alt_batch_bytes = plane_bytes * chunk_alts;
+    const uint64_t pyr_batch_bytes = pyr_bytes * chunk_alts;
+    const uint64_t shift_bytes = ntiles * 2ULL * sizeof(float) * std::max(num_alts_total, 1U);
+
+    if (!rt_->ensureBuffer(rt_->buf_hdr_ref, plane_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::Upload, &rt_->hdr_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_hdr_alt, alt_batch_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::Upload, &rt_->hdr_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_hdr_shifts, shift_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::Readback, &rt_->hdr_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_hdr_acc, plane_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::Readback, &rt_->hdr_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_hdr_wgt, plane_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::DeviceOnly, &rt_->hdr_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_hdr_pyr_ref, pyr_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::DeviceOnly, &rt_->hdr_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_hdr_pyr_alt, pyr_batch_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::DeviceOnly, &rt_->hdr_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_hdr_basis, sizeof(HdrDctBasisUbo),
+                           kVkBufferUsageUniformBufferBit, BufferAccess::Upload,
+                           &rt_->hdr_descriptors_dirty)) {
+        rt_->releaseHdrBuffers();
+        return false;
+    }
+    rt_->updateHdrDescriptors();
+
+    {
+        HdrDctBasisUbo basis{};
+        constexpr double kPi = 3.14159265358979323846;
+        for (uint32_t k = 0; k < 16U; ++k) {
+            const double alpha = (k == 0U) ? 0.25 : 0.35355339;
+            for (uint32_t n = 0; n < 16U; ++n) {
+                basis.cos_basis[k * 16U + n] = static_cast<float>(
+                    alpha * std::cos(kPi * (static_cast<double>(n) + 0.5) *
+                                     static_cast<double>(k) / 16.0));
+            }
+        }
+        for (uint32_t i = 0; i < 16U; ++i) {
+            basis.hann_win[i] = static_cast<float>(
+                0.5 - 0.5 * std::cos(2.0 * kPi * (static_cast<double>(i) + 0.5) / 16.0));
+        }
+        std::memcpy(rt_->buf_hdr_basis.mapped, &basis, sizeof(HdrDctBasisUbo));
+        rt_->flushBuffer(rt_->buf_hdr_basis, sizeof(HdrDctBasisUbo));
+    }
+
+    uint32_t ref_idx = 0U;
+    if (cfg.ref_frame_index >= 0 && static_cast<size_t>(cfg.ref_frame_index) < burst.size()) {
+        ref_idx = static_cast<uint32_t>(cfg.ref_frame_index);
+    } else {
+        ref_idx = selectSharpestReferenceFrame(burst);
+    }
+
+    const size_t nframes = burst.size();
+    TileWorkerPool& pool = rt_->workerPool();
+    std::vector<std::array<std::vector<float>, 4>> subplanes(nframes);
+    std::vector<std::vector<float>> lumas(nframes);
+    for (size_t i = 0; i < nframes; ++i) {
+        splitBayerSubplanesParallel(burst[i], &subplanes[i], &lumas[i], pool);
+    }
+
+    const float wiener_c = std::max(cfg.wiener_c, 0.5f);
+    const float v0 = profile.noise_model.variance(0.0f, cfg.analog_gain, cfg.sensor_temp_c);
+    const float v1 = profile.noise_model.variance(1.0f, cfg.analog_gain, cfg.sensor_temp_c);
+    const float read_noise_c = wiener_c * std::max(v0, 0.0f);
+    const float shot_noise_c = wiener_c * std::max(v1 - v0, 0.0f);
+    const float inv_n = 1.0f / static_cast<float>(nframes);
+
+    const uint32_t search_rad = static_cast<uint32_t>(std::clamp(cfg.search_radius, 1, 8));
+
+    HdrMergePush pc{};
+    pc.width = qw;
+    pc.height = qh;
+    pc.grid_w = grid_w;
+    pc.grid_h = grid_h;
+    pc.stride = kStride;
+    pc.read_noise_c = read_noise_c;
+    pc.shot_noise_c = shot_noise_c;
+    pc.inv_nframes = inv_n;
+    pc.num_alts = 0U;
+    pc.alt_stride = static_cast<uint32_t>(qn);
+    pc.pyr_stride = static_cast<uint32_t>(pyr_floats);
+    pc.alt_base = 0U;
+    pc.search_rad = search_rad;
+    pc.parity_x_base = 0U;
+    pc.parity_x_step = 1U;
+    pc.parity_y_base = 0U;
+    pc.parity_y_step = 1U;
+    pc.level_count = level_count;
+
+    const uint32_t pix_gx = (qw + 15U) / 16U;
+    const uint32_t pix_gy = (qh + 15U) / 16U;
+    const uint32_t grd_gx = (grid_w + 15U) / 16U;
+    const uint32_t grd_gy = (grid_h + 15U) / 16U;
+
+    auto parityBase = [&](uint32_t cls, uint32_t grid) -> uint32_t {
+        return (cls == 2U) ? (grid - 1U) : cls;
+    };
+    auto parityStep = [&](uint32_t cls) -> uint32_t { return (cls == 2U) ? 1U : 2U; };
+    auto parityCount = [&](uint32_t cls, uint32_t grid) -> uint32_t {
+        if (cls == 2U) {
+            return 1U;
+        }
+        return (grid > cls) ? ((grid - cls + 1U) / 2U) : 0U;
+    };
+
+    auto recordAlign = [&](VkCommandBufferHandle cb, uint32_t alt_base, uint32_t alts) {
+        HdrMergePush p = pc;
+        p.num_alts = alts;
+        p.alt_base = alt_base;
+        p.mode = 4U;
+        p.level = 0U;
+        p.is_ref_frame = 0U;
+        rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
+                                sizeof(HdrMergePush), &p);
+        rt_->cmd_dispatch(cb, grd_gx, grd_gy, 1U);
+        rt_->recordComputeBarrier(cb);
+
+        for (uint32_t lv = 1; lv < level_count; ++lv) {
+            const uint32_t lgx = (lvl_w[lv] + 15U) / 16U;
+            const uint32_t lgy = (lvl_h[lv] + 15U) / 16U;
+            p.mode = 5U;
+            p.level = lv;
+            p.is_ref_frame = 1U;
+            rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
+                                    sizeof(HdrMergePush), &p);
+            rt_->cmd_dispatch(cb, lgx, lgy, 1U);
+            p.is_ref_frame = 0U;
+            for (uint32_t a = 0; a < alts; ++a) {
+                p.alt_base = a;
+                rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
+                                        sizeof(HdrMergePush), &p);
+                rt_->cmd_dispatch(cb, lgx, lgy, 1U);
+            }
+            p.alt_base = alt_base;
+            rt_->recordComputeBarrier(cb);
+        }
+
+        p.mode = 0U;
+        p.is_ref_frame = 0U;
+        for (int32_t lv = static_cast<int32_t>(level_count) - 1; lv >= 0; --lv) {
+            p.level = static_cast<uint32_t>(lv);
+            for (uint32_t a = 0; a < alts; ++a) {
+                p.alt_base = a;
+                rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
+                                        sizeof(HdrMergePush), &p);
+                rt_->cmd_dispatch(cb, grid_w, grid_h, 1U);
+            }
+            rt_->recordComputeBarrier(cb);
+        }
+    };
+
+    auto recordMergeChunk = [&](VkCommandBufferHandle cb, uint32_t alts, bool include_ref) {
+        HdrMergePush p = pc;
+        p.num_alts = alts;
+        p.alt_base = 0U;
+        p.is_ref_frame = include_ref ? 1U : 0U;
+        p.mode = 1U;
+        for (uint32_t cls_y = 0; cls_y < 3U; ++cls_y) {
+            const uint32_t cnt_y = parityCount(cls_y, grid_h);
+            if (cnt_y == 0U) {
+                continue;
+            }
+            for (uint32_t cls_x = 0; cls_x < 3U; ++cls_x) {
+                const uint32_t cnt_x = parityCount(cls_x, grid_w);
+                if (cnt_x == 0U) {
+                    continue;
+                }
+                p.pass_parity = cls_y * 3U + cls_x;
+                p.parity_x_base = parityBase(cls_x, grid_w);
+                p.parity_x_step = parityStep(cls_x);
+                p.parity_y_base = parityBase(cls_y, grid_h);
+                p.parity_y_step = parityStep(cls_y);
+                rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
+                                        sizeof(HdrMergePush), &p);
+                rt_->cmd_dispatch(cb, cnt_x, cnt_y, 1U);
+                rt_->recordComputeBarrier(cb);
+            }
+        }
+    };
+
+    std::vector<uint32_t> alt_order;
+    alt_order.reserve(num_alts_total);
+    for (size_t i = 0; i < nframes_all; ++i) {
+        if (i != ref_idx) {
+            alt_order.push_back(static_cast<uint32_t>(i));
+        }
+    }
+
+    std::vector<float> all_shifts(static_cast<size_t>(ntiles) * 2U * num_alts_total, 0.0f);
+    rt_->parallelMemcpy(rt_->buf_hdr_ref.mapped, lumas[ref_idx].data(),
+                        static_cast<size_t>(plane_bytes));
+    rt_->flushBuffer(rt_->buf_hdr_ref, plane_bytes);
+
+    for (uint32_t base = 0; base < num_alts_total; base += chunk_alts) {
+        const uint32_t alts = std::min(chunk_alts, num_alts_total - base);
+        for (uint32_t a = 0; a < alts; ++a) {
+            rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_alt.mapped) +
+                                    static_cast<size_t>(a) * plane_bytes,
+                                lumas[alt_order[base + a]].data(),
+                                static_cast<size_t>(plane_bytes));
+        }
+        rt_->flushBuffer(rt_->buf_hdr_alt, plane_bytes * alts);
+        if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
+                rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_hdr_merge);
+                rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_hdr_merge, 0U, 1U,
+                                 &rt_->ds_hdr_merge, 0U, nullptr);
+                recordAlign(cb, base, alts);
+                rt_->recordHostReadBarrier(cb);
+            })) {
+            return false;
+        }
+        rt_->invalidateBuffer(rt_->buf_hdr_shifts);
+        std::memcpy(all_shifts.data() + static_cast<size_t>(base) * ntiles * 2U,
+                    rt_->buf_hdr_shifts.mapped,
+                    static_cast<size_t>(ntiles) * 2U * alts * sizeof(float));
+    }
+
+    std::vector<TileMotionField> fields(nframes_all);
+    double shift_sum = 0.0;
+    uint64_t shift_cnt = 0;
+    for (size_t i = 0; i < nframes_all; ++i) {
+        fields[i].grid_w = grid_w;
+        fields[i].grid_h = grid_h;
+        fields[i].tile_size = kTile;
+        fields[i].stride = kStride;
+        fields[i].shifts.assign(static_cast<size_t>(ntiles), {});
+    }
+    for (uint32_t a = 0; a < num_alts_total; ++a) {
+        const float* src = all_shifts.data() + static_cast<size_t>(a) * ntiles * 2U;
+        auto& dst = fields[alt_order[a]].shifts;
+        for (size_t tidx = 0; tidx < static_cast<size_t>(ntiles); ++tidx) {
+            const float dx = src[tidx * 2U + 0U];
+            const float dy = src[tidx * 2U + 1U];
+            dst[tidx] = {dx, dy, 0.0f};
+            shift_sum += static_cast<double>(std::hypot(dx, dy) * 2.0f);
+            shift_cnt++;
+        }
+    }
+
+    std::array<std::vector<float>, 4> merged_planes;
+    for (uint32_t ch = 0; ch < 4U; ++ch) {
+        merged_planes[ch].resize(static_cast<size_t>(qn));
+    }
+
+    for (uint32_t ch = 0; ch < 4U; ++ch) {
+        rt_->parallelMemcpy(rt_->buf_hdr_ref.mapped, subplanes[ref_idx][ch].data(),
+                            static_cast<size_t>(plane_bytes));
+        rt_->flushBuffer(rt_->buf_hdr_ref, plane_bytes);
+
+        bool first_chunk = true;
+        for (uint32_t base = 0; base < num_alts_total; base += chunk_alts) {
+            const uint32_t alts = std::min(chunk_alts, num_alts_total - base);
+            for (uint32_t a = 0; a < alts; ++a) {
+                rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_alt.mapped) +
+                                        static_cast<size_t>(a) * plane_bytes,
+                                    subplanes[alt_order[base + a]][ch].data(),
+                                    static_cast<size_t>(plane_bytes));
+            }
+            rt_->flushBuffer(rt_->buf_hdr_alt, plane_bytes * alts);
+            std::memcpy(rt_->buf_hdr_shifts.mapped,
+                        all_shifts.data() + static_cast<size_t>(base) * ntiles * 2U,
+                        static_cast<size_t>(ntiles) * 2U * alts * sizeof(float));
+            rt_->flushBuffer(rt_->buf_hdr_shifts,
+                             static_cast<uint64_t>(ntiles) * 2ULL * alts * sizeof(float));
+
+            const bool last_chunk = (base + alts >= num_alts_total);
+            const bool clear_first = first_chunk;
+            if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
+                    rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_hdr_merge);
+                    rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_hdr_merge, 0U, 1U,
+                                     &rt_->ds_hdr_merge, 0U, nullptr);
+                    if (clear_first) {
+                        HdrMergePush p = pc;
+                        p.mode = 2U;
+                        p.num_alts = alts;
+                        rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
+                                                sizeof(HdrMergePush), &p);
+                        rt_->cmd_dispatch(cb, pix_gx, pix_gy, 1U);
+                        rt_->recordComputeBarrier(cb);
+                    }
+                    recordMergeChunk(cb, alts, clear_first);
+                    if (last_chunk) {
+                        HdrMergePush p = pc;
+                        p.mode = 3U;
+                        p.num_alts = alts;
+                        rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
+                                                sizeof(HdrMergePush), &p);
+                        rt_->cmd_dispatch(cb, pix_gx, pix_gy, 1U);
+                        rt_->recordHostReadBarrier(cb);
+                    }
+                })) {
+                return false;
+            }
+            first_chunk = false;
+        }
+
+        rt_->invalidateBuffer(rt_->buf_hdr_acc);
+        rt_->parallelMemcpy(merged_planes[ch].data(), rt_->buf_hdr_acc.mapped,
+                            static_cast<size_t>(plane_bytes));
+    }
+
+    RawImage merged = burst[ref_idx];
+    merged.pixels.resize(static_cast<size_t>(w) * h);
+    const std::array<uint8_t, 4> cfa_map = {
+        cfaChannelAt(merged.cfa, 0U, 0U),
+        cfaChannelAt(merged.cfa, 1U, 0U),
+        cfaChannelAt(merged.cfa, 0U, 1U),
+        cfaChannelAt(merged.cfa, 1U, 1U),
+    };
+    std::array<float, 4> bl{};
+    std::array<float, 4> span{};
+    for (uint32_t c = 0; c < 4U; ++c) {
+        bl[c] = merged.black_level[cfa_map[c]];
+        span[c] = std::max(merged.white_level - bl[c], 1.0f);
+    }
+    const long max_dn = std::clamp(static_cast<long>(std::lround(merged.white_level)), 1L, 65535L);
+    uint16_t* dst_pix = merged.pixels.data();
+    pool.parallelFor(0U, qh, 32U, [&](uint32_t y0, uint32_t y1, uint32_t) {
+        for (uint32_t y = y0; y < y1; ++y) {
+            uint16_t* r0 = dst_pix + static_cast<size_t>(y * 2U) * w;
+            uint16_t* r1 = dst_pix + static_cast<size_t>(y * 2U + 1U) * w;
+            const size_t qo = static_cast<size_t>(y) * qw;
+            for (uint32_t x = 0; x < qw; ++x) {
+                const uint32_t bx = x * 2U;
+                r0[bx] = static_cast<uint16_t>(std::clamp(
+                    std::lround(merged_planes[0][qo + x] * span[0] + bl[0]), 0L, max_dn));
+                r0[bx + 1U] = static_cast<uint16_t>(std::clamp(
+                    std::lround(merged_planes[1][qo + x] * span[1] + bl[1]), 0L, max_dn));
+                r1[bx] = static_cast<uint16_t>(std::clamp(
+                    std::lround(merged_planes[2][qo + x] * span[2] + bl[2]), 0L, max_dn));
+                r1[bx + 1U] = static_cast<uint16_t>(std::clamp(
+                    std::lround(merged_planes[3][qo + x] * span[3] + bl[3]), 0L, max_dn));
+            }
+        }
+    });
+
+    float snr_gain_db = 0.0f;
+    float ghost_frac = 0.0f;
+    estimateHdrMergeMetricsSampled(subplanes, fields, ref_idx, qw, qh, grid_w, grid_h, kStride,
+                                   read_noise_c, shot_noise_c, &snr_gain_db, &ghost_frac);
+
+    out_result->merged_raw = std::move(merged);
+    out_result->reference_index = ref_idx;
+    out_result->motion_fields = std::move(fields);
+    out_result->mean_abs_shift_px =
+        shift_cnt > 0 ? static_cast<float>(shift_sum / static_cast<double>(shift_cnt)) : 0.0f;
+    out_result->ghost_rejection_fraction = ghost_frac;
+    out_result->estimated_snr_gain_db = snr_gain_db;
+
+    auto t1 = std::chrono::steady_clock::now();
+    if (out_merge_ms) {
+        *out_merge_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+    return true;
 }
 
 Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<RawImage>& burst,
@@ -433,7 +4963,7 @@ Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<RawImage>& burst
                                               const LinearIspConfig& isp_cfg,
                                               RgbImageF32* out_linear, RgbImageU8* out_srgb,
                                               BurstMergeResult* out_merge) {
-    if (!initialized_) {
+    if (!initialized_.load(std::memory_order_acquire)) {
         Status ist = initialize();
         if (!ist.ok()) {
             return ist;
@@ -441,15 +4971,24 @@ Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<RawImage>& burst
     }
     auto t0 = std::chrono::steady_clock::now();
     BurstMergeResult merged;
-    Status st = mergeHdrPlusBurst(burst, profile, burst_cfg, &merged);
-    if (!st.ok()) {
-        return st;
+    double hdr_merge_ms = 0.0;
+    bool gpu_merged = mergeHdrPlusBurstGpu(burst, profile, burst_cfg, &merged, &hdr_merge_ms);
+    if (!gpu_merged) {
+        auto tm0 = std::chrono::steady_clock::now();
+        Status mst = mergeHdrPlusBurst(burst, profile, burst_cfg, &merged);
+        auto tm1 = std::chrono::steady_clock::now();
+        hdr_merge_ms = std::chrono::duration<double, std::milli>(tm1 - tm0).count();
+        if (!mst.ok()) {
+            return mst;
+        }
     }
-    st = cpu_fallback_.process(merged.merged_raw, profile, isp_cfg, out_linear, out_srgb);
+    Status st = process(merged.merged_raw, profile, isp_cfg, out_linear, out_srgb);
     auto t1 = std::chrono::steady_clock::now();
-    last_timings_.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    last_timings_.used_gpu_device = false;
-    last_timings_.verified_shaders = info_.loaded_shader_count;
+    {
+        std::lock_guard<std::mutex> tlock(timings_mu_);
+        last_timings_.hdr_merge_ms = hdr_merge_ms;
+        last_timings_.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
     if (out_merge && st.ok()) {
         *out_merge = std::move(merged);
     }
@@ -462,7 +5001,7 @@ Status VulkanIspPipeline::processMfsrBurst(const std::vector<RawImage>& burst,
                                            const LinearIspConfig& isp_cfg,
                                            RgbImageF32* out_linear, RgbImageU8* out_srgb,
                                            WronskiMfsrResult* out_mfsr) {
-    if (!initialized_) {
+    if (!initialized_.load(std::memory_order_acquire)) {
         Status ist = initialize();
         if (!ist.ok()) {
             return ist;
@@ -472,9 +5011,14 @@ Status VulkanIspPipeline::processMfsrBurst(const std::vector<RawImage>& burst,
     Status st = developWronskiMfsrBurst(burst, profile, isp_cfg, mfsr_cfg, out_linear, out_srgb,
                                         out_mfsr);
     auto t1 = std::chrono::steady_clock::now();
-    last_timings_.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    last_timings_.used_gpu_device = false;
-    last_timings_.verified_shaders = info_.loaded_shader_count;
+    VulkanPassTimings mfsr_timings{};
+    mfsr_timings.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    mfsr_timings.used_gpu_device = false;
+    mfsr_timings.verified_shaders = loaded_shader_count_.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> tlock(timings_mu_);
+        last_timings_ = mfsr_timings;
+    }
     return st;
 }
 

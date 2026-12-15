@@ -44,6 +44,98 @@ void testRaw10RoundTrip() {
     st = mindone::cam::unpackMipiRaw10(packed.data(), packed.size(), kW, kH, 0, &unpacked);
     CHECK(st.ok());
     CHECK(unpacked == src);
+
+    std::vector<uint16_t> unpacked_scalar;
+    st = mindone::cam::unpackMipiRaw10Scalar(packed.data(), packed.size(), kW, kH, 0,
+                                             &unpacked_scalar);
+    CHECK(st.ok());
+    CHECK(unpacked == unpacked_scalar);
+
+    for (uint32_t tw : {4U, 12U, 16U, 20U, 28U, 68U}) {
+        constexpr uint32_t kTh = 7U;
+        std::vector<uint16_t> ts(tw * kTh);
+        for (size_t i = 0; i < ts.size(); ++i) {
+            ts[i] = static_cast<uint16_t>((i * 97 + 31) & 0x03FFU);
+        }
+        std::vector<uint8_t> tp;
+        CHECK(mindone::cam::packMipiRaw10(ts.data(), tw, kTh, &tp).ok());
+        uint32_t packed_row = (tw / 4U) * 5U;
+        uint32_t padded_stride = packed_row + 11U;
+        std::vector<uint8_t> padded(static_cast<size_t>(padded_stride) * kTh, 0xA5U);
+        for (uint32_t y = 0; y < kTh; ++y) {
+            std::copy(tp.begin() + static_cast<ptrdiff_t>(y * packed_row),
+                      tp.begin() + static_cast<ptrdiff_t>((y + 1U) * packed_row),
+                      padded.begin() + static_cast<ptrdiff_t>(y * padded_stride));
+        }
+        std::vector<uint16_t> u_fast;
+        std::vector<uint16_t> u_ref;
+        CHECK(mindone::cam::unpackMipiRaw10(padded.data(), padded.size(), tw, kTh, padded_stride,
+                                            &u_fast)
+                  .ok());
+        CHECK(mindone::cam::unpackMipiRaw10Scalar(padded.data(), padded.size(), tw, kTh,
+                                                  padded_stride, &u_ref)
+                  .ok());
+        CHECK(u_fast == ts);
+        CHECK(u_fast == u_ref);
+    }
+}
+
+void testNeonMultiThreadParity() {
+    auto profile = mindone::cam::createImx766MindOneProfile();
+    mindone::cam::RawImage raw;
+    raw.width = 192;
+    raw.height = 144;
+    raw.bit_depth = 10;
+    raw.cfa = mindone::cam::CfaPattern::Rggb;
+    raw.black_level = profile.black_level;
+    raw.white_level = profile.white_level;
+    raw.pixels.resize(static_cast<size_t>(raw.width) * raw.height);
+    for (uint32_t y = 0; y < raw.height; ++y) {
+        for (uint32_t x = 0; x < raw.width; ++x) {
+            float fx = static_cast<float>(x) / static_cast<float>(raw.width);
+            float fy = static_cast<float>(y) / static_cast<float>(raw.height);
+            float wave = 0.5f + 0.35f * std::sin(fx * 18.0f) * std::cos(fy * 14.0f);
+            if (x > 130 && y < 40) {
+                wave = 0.99f;
+            }
+            uint16_t dn = static_cast<uint16_t>(
+                std::clamp(std::lround(64.0f + wave * 950.0f), 0L, 1023L));
+            raw.pixels[static_cast<size_t>(y) * raw.width + x] = dn;
+        }
+    }
+    raw.pixels[static_cast<size_t>(60) * raw.width + 64] = 1023U;
+
+    mindone::cam::LinearIspPipeline pipe;
+    mindone::cam::LinearIspConfig ref_cfg;
+    ref_cfg.num_threads = 1;
+    ref_cfg.force_scalar = true;
+    ref_cfg.enable_lut = true;
+    ref_cfg.lut = mindone::cam::Lut3D::createIdentity(17);
+
+    mindone::cam::LinearIspConfig fast_cfg = ref_cfg;
+    fast_cfg.num_threads = 0;
+    fast_cfg.force_scalar = false;
+
+    mindone::cam::RgbImageU8 ref_srgb;
+    mindone::cam::RgbImageU8 fast_srgb;
+    CHECK(pipe.process(raw, profile, ref_cfg, nullptr, &ref_srgb).ok());
+    CHECK(pipe.process(raw, profile, fast_cfg, nullptr, &fast_srgb).ok());
+    CHECK(ref_srgb.rgb.size() == fast_srgb.rgb.size());
+
+    int max_abs_diff = 0;
+    double sum_abs = 0.0;
+    for (size_t i = 0; i < ref_srgb.rgb.size(); ++i) {
+        int d = std::abs(static_cast<int>(fast_srgb.rgb[i]) - static_cast<int>(ref_srgb.rgb[i]));
+        if (d > max_abs_diff) {
+            max_abs_diff = d;
+        }
+        sum_abs += static_cast<double>(d);
+    }
+    double mean_abs = sum_abs / static_cast<double>(ref_srgb.rgb.size());
+    std::cout << "NEON+MT vs Scalar-1T parity: max_abs_diff=" << max_abs_diff
+              << " mean_abs=" << mean_abs << "\n";
+    CHECK(max_abs_diff <= 1);
+    CHECK(mean_abs < 0.05);
 }
 
 void testImx766ProfileAndCcmInterpolation() {
@@ -115,7 +207,12 @@ void testSyntheticIspAndDngRoundTrip() {
     }
     raw.pixels[static_cast<size_t>(40) * raw.width + 32] = 1023U;
 
-    std::string tmp_dng = "/tmp/mindone_test_roundtrip.dng";
+    std::error_code tec;
+    fs::path tmp_dir = fs::temp_directory_path(tec);
+    if (tec || tmp_dir.empty()) {
+        tmp_dir = fs::current_path(tec);
+    }
+    std::string tmp_dng = (tmp_dir / "mindone_test_roundtrip.dng").string();
     mindone::cam::DngMetadata write_meta;
     write_meta.width = raw.width;
     write_meta.height = raw.height;
@@ -236,7 +333,9 @@ void testRealMindOneGoldenDngs() {
     const std::string dng_12mp = (raw_dir / "2026-12-15-08-38-05-508.dng").string();
     const std::string dng_50mp = (raw_dir / "2026-12-15-08-37-57-182.dng").string();
 
-    if (!fs::exists(dng_12mp) || !fs::exists(dng_50mp)) {
+    std::error_code ec1;
+    std::error_code ec2;
+    if (!fs::exists(dng_12mp, ec1) || ec1 || !fs::exists(dng_50mp, ec2) || ec2) {
         std::cout << "Skipping real Golden-DNG test (files not present on host)\n";
         return;
     }
@@ -315,6 +414,7 @@ void testRealMindOneGoldenDngs() {
 
 int main() {
     testRaw10RoundTrip();
+    testNeonMultiThreadParity();
     testImx766ProfileAndCcmInterpolation();
     testLut3DIdentity();
     testSyntheticIspAndDngRoundTrip();

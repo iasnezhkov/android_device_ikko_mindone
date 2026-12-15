@@ -127,9 +127,14 @@ void testSensorRegistryAndMetadata() {
     CHECK(c1.facing_front && c1.sensor_orientation == 270);
     CHECK(c0.hardware_level == 3);
     CHECK(c0.supports_ultra_high_res && c0.supports_ultra_hdr);
-    CHECK(c0.active_array_width == 8192 && c0.active_array_height == 6144);
+    CHECK(c0.active_array_width == 4096 && c0.active_array_height == 3072);
     CHECK(c0.default_pixel_array_width == 4096 && c0.default_pixel_array_height == 3072);
+    CHECK(c0.max_res_active_array_width == 8192 && c0.max_res_active_array_height == 6144);
+    CHECK(c0.max_res_pixel_array_width == 8192 && c0.max_res_pixel_array_height == 6144);
+    CHECK(c0.binning_factor[0] == 2 && c0.binning_factor[1] == 2);
     CHECK(!c0.max_res_streams.empty());
+    CHECK(!c0.jpegr_streams.empty());
+    CHECK(!c0.max_res_jpegr_streams.empty());
 }
 
 void testThreeAPdafGravityAeAwb() {

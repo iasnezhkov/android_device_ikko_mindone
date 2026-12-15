@@ -6,8 +6,10 @@ set -euo pipefail
 usage() {
     cat >&2 <<'EOF'
 usage: compile_shaders.sh [output_dir]
-  Compiles all GLSL 450 compute shaders in gpu/shaders/*.comp to Vulkan 1.3 SPIR-V
-  using glslc (-O) and validates every .spv with spirv-val (--target-env vulkan1.3).
+  Compiles all GLSL 450 compute shaders in gpu/shaders/*.comp to Vulkan 1.1 SPIR-V
+  using glslc (-O) and validates every .spv with spirv-val under both
+  --target-env vulkan1.1 and --target-env vulkan1.3, so one binary runs on the
+  Mali-G57 DDK (Vulkan 1.3) and on Mesa PanVK (Vulkan 1.1).
 EOF
     exit 2
 }
@@ -59,7 +61,8 @@ fi
 for src in "${SHADER_DIR}"/*.comp; do
     base="$(basename "${src}" .comp)"
     out="${OUT_DIR}/${base}.spv"
-    "${COMPILER}" --target-env=vulkan1.3 -O "${src}" -o "${out}"
+    "${COMPILER}" --target-env=vulkan1.1 -O "${src}" -o "${out}"
+    "${VALIDATOR}" --target-env vulkan1.1 "${out}"
     "${VALIDATOR}" --target-env vulkan1.3 "${out}"
-    echo "OK ${base}.spv ($(wc -c < "${out}" | tr -d ' ') bytes, vulkan1.3)"
+    echo "OK ${base}.spv ($(wc -c < "${out}" | tr -d ' ') bytes, vulkan1.1+1.3)"
 done

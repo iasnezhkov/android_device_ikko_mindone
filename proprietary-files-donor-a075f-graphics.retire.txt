@@ -9,7 +9,6 @@ vendor/lib64/hw/vulkan.mali.so
 vendor/lib64/libaiselector.so
 vendor/lib64/libcomposer_ext.so
 vendor/lib64/libdpframework.so
-vendor/lib64/libged.so
 vendor/lib64/libgpu_aux.so
 vendor/lib64/libgpud.so
 vendor/lib64/libgralloc_extra.so

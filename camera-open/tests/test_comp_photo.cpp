@@ -13,6 +13,7 @@
 #include "mindone/cam/UltraHdrGainmap.h"
 #include "mindone/cam/VideoEisPipeline.h"
 #include "mindone/cam/WronskiMfsr.h"
+#include "mindone/cam/YuvEncoder.h"
 #include "mindone/cam/gpu/VulkanIspPipeline.h"
 #include "mindone/cam/hal/CameraSessionCore.h"
 #include "mindone/cam/hal/MtkIsp6sLegacyBackend.h"
@@ -160,7 +161,8 @@ void testRealMindOneDngBurstHdrPlus() {
         (raw_dir / "2026-12-15-08-38-10-023.dng").string(),
     };
     for (const auto& p : paths) {
-        if (!fs::exists(p)) {
+        std::error_code ec;
+        if (!fs::exists(p, ec) || ec) {
             std::cout << "Skipping real DNG burst test (files absent)\n";
             return;
         }
@@ -564,22 +566,29 @@ void testVideoEisGyroOisRollingShutter() {
 
 void testVulkanRuntimeAndSpirvAssets() {
     VulkanIspConfig vk_cfg;
+    std::string expected_shader_dir;
 #if defined(MINDONE_SHADER_BUILD_DIR)
     vk_cfg.shader_search_dirs.insert(vk_cfg.shader_search_dirs.begin(), MINDONE_SHADER_BUILD_DIR);
+    expected_shader_dir = MINDONE_SHADER_BUILD_DIR;
 #endif
+    if (const char* env_dir = std::getenv("MINDONE_SHADER_DIR"); env_dir && env_dir[0] != '\0') {
+        vk_cfg.shader_search_dirs.insert(vk_cfg.shader_search_dirs.begin(), env_dir);
+        expected_shader_dir = env_dir;
+    }
     VulkanIspPipeline vk_pipe(vk_cfg);
     CHECK(vk_pipe.initialize().ok());
     std::cout << "Vulkan runtime probe: loader=" << (vk_pipe.deviceInfo().loader_found ? "yes" : "no")
               << " gpu_ready=" << (vk_pipe.deviceInfo().device_ready ? "yes" : "no")
               << " shaders_loaded=" << vk_pipe.loadedShaders().size() << "\n";
-#if defined(MINDONE_SHADER_BUILD_DIR)
-    if (fs::exists(fs::path(MINDONE_SHADER_BUILD_DIR) / "black_lsc.spv")) {
-        CHECK(vk_pipe.loadedShaders().size() == 6);
-        for (const auto& s : vk_pipe.loadedShaders()) {
-            CHECK(s.valid());
+    if (!expected_shader_dir.empty()) {
+        std::error_code ec;
+        if (fs::exists(fs::path(expected_shader_dir) / "black_lsc.spv", ec) && !ec) {
+            CHECK(vk_pipe.loadedShaders().size() == 7);
+            for (const auto& s : vk_pipe.loadedShaders()) {
+                CHECK(s.valid());
+            }
         }
     }
-#endif
     CHECK(vk_pipe.reloadShaders().ok());
 
     auto profile = createImx766MindOneProfile();
@@ -591,9 +600,247 @@ void testVulkanRuntimeAndSpirvAssets() {
     raw.pixels.assign(64U * 48U, 360U);
 
     LinearIspConfig icfg;
+    RgbImageF32 lin;
     RgbImageU8 srgb;
-    CHECK(vk_pipe.process(raw, profile, icfg, nullptr, &srgb).ok());
-    CHECK(srgb.valid());
+    CHECK(vk_pipe.process(raw, profile, icfg, &lin, &srgb).ok());
+    CHECK(lin.valid() && srgb.valid());
+    const VulkanPassTimings& vt = vk_pipe.lastTimings();
+    CHECK(vt.total_ms >= 0.0);
+    CHECK(vt.verified_shaders == vk_pipe.deviceInfo().loaded_shader_count);
+    CHECK(vt.used_gpu_device == !vk_pipe.deviceInfo().using_cpu_fallback);
+
+    vk_pipe.shutdown();
+    CHECK(vk_pipe.initialize().ok());
+    RgbImageU8 srgb2;
+    CHECK(vk_pipe.process(raw, profile, icfg, nullptr, &srgb2).ok());
+    CHECK(srgb2.valid() && srgb2.rgb == srgb.rgb);
+
+    VulkanIspConfig cpu_only_cfg = vk_cfg;
+    cpu_only_cfg.force_cpu_fallback = true;
+    VulkanIspPipeline cpu_vk(cpu_only_cfg);
+    CHECK(cpu_vk.initialize().ok());
+    CHECK(cpu_vk.deviceInfo().using_cpu_fallback);
+    RgbImageU8 srgb_cpu_vk;
+    CHECK(cpu_vk.process(raw, profile, icfg, nullptr, &srgb_cpu_vk).ok());
+    CHECK(!cpu_vk.lastTimings().used_gpu_device);
+    CHECK(srgb_cpu_vk.valid());
+
+    RawImage tex_raw = raw;
+    for (uint32_t y = 0; y < tex_raw.height; ++y) {
+        for (uint32_t x = 0; x < tex_raw.width; ++x) {
+            float u = static_cast<float>(x) / static_cast<float>(tex_raw.width);
+            float v = static_cast<float>(y) / static_cast<float>(tex_raw.height);
+            float wave = 0.5f + 0.35f * std::sin(u * 12.0f) * std::cos(v * 9.0f);
+            uint16_t dn = static_cast<uint16_t>(120.0f + wave * 600.0f);
+            tex_raw.pixels[static_cast<size_t>(y) * tex_raw.width + x] = dn;
+        }
+    }
+
+    VideoEisConfig ecfg;
+    ecfg.frame_width = 64;
+    ecfg.frame_height = 48;
+    ecfg.focal_length_px = 48.0f;
+    ecfg.row_slices = 8;
+    ecfg.readout_time_ns = 11500000ULL;
+    VideoEisPipeline eis(ecfg);
+    for (uint64_t t = 0; t <= 100000000ULL; t += 2500000ULL) {
+        eis.pushGyroSample({t, {0.15f, -0.05f, 0.0f}});
+        eis.pushOisSample({t, 0.001f, -0.002f});
+    }
+    RollingShutterMesh mesh;
+    CHECK(eis.computeFrameMesh(50000000ULL, 4000000ULL, &mesh).ok());
+
+    Nv12Image nv12_vk;
+    Nv12Image nv12_cpu;
+    VideoGpuTimings vid_vk_t{};
+    VideoGpuTimings vid_cpu_t{};
+    CHECK(vk_pipe.processVideoFrame(tex_raw, profile, icfg, mesh, 64U, 48U, &nv12_vk, &vid_vk_t)
+              .ok());
+    CHECK(cpu_vk.processVideoFrame(tex_raw, profile, icfg, mesh, 64U, 48U, &nv12_cpu, &vid_cpu_t)
+              .ok());
+    CHECK(nv12_vk.valid() && nv12_cpu.valid());
+    CHECK(vid_vk_t.total_ms >= 0.0);
+    CHECK(!vid_cpu_t.used_gpu_device);
+    CHECK(!vk_pipe.processVideoFrame(tex_raw, profile, icfg, mesh, 63U, 48U, &nv12_vk, &vid_vk_t)
+               .ok());
+    RgbImageU8 vid_rgb_vk;
+    RgbImageU8 vid_rgb_cpu;
+    CHECK(decodeNv12ToRgb(nv12_vk, &vid_rgb_vk).ok());
+    CHECK(decodeNv12ToRgb(nv12_cpu, &vid_rgb_cpu).ok());
+    double vid_psnr = computeRgbPsnrDb(vid_rgb_vk, vid_rgb_cpu);
+    CHECK(vid_psnr > 38.0);
+
+    std::vector<RawImage> hdr_burst;
+    std::mt19937 rng(20261215U);
+    std::normal_distribution<float> noise(0.0f, 8.0f);
+    const std::array<std::pair<int32_t, int32_t>, 4> shifts = {{{0, 0}, {2, 0}, {0, 2}, {2, 2}}};
+    for (size_t f = 0; f < 4U; ++f) {
+        RawImage fr = tex_raw;
+        int32_t dx = shifts[f].first;
+        int32_t dy = shifts[f].second;
+        for (uint32_t y = 0; y < fr.height; ++y) {
+            uint32_t sy = static_cast<uint32_t>(
+                std::clamp(static_cast<int32_t>(y) + dy, 0, static_cast<int32_t>(fr.height - 1U)));
+            for (uint32_t x = 0; x < fr.width; ++x) {
+                uint32_t sx = static_cast<uint32_t>(std::clamp(
+                    static_cast<int32_t>(x) + dx, 0, static_cast<int32_t>(fr.width - 1U)));
+                float v = static_cast<float>(tex_raw.pixels[static_cast<size_t>(sy) * fr.width + sx]) +
+                          noise(rng);
+                fr.pixels[static_cast<size_t>(y) * fr.width + x] =
+                    static_cast<uint16_t>(std::clamp(std::lround(v), 0L, 1023L));
+            }
+        }
+        hdr_burst.push_back(std::move(fr));
+    }
+    BurstAlignConfig bcfg;
+    bcfg.analog_gain = 4.0f;
+    bcfg.ref_frame_index = 0;
+    RgbImageU8 hdr_srgb_vk;
+    RgbImageU8 hdr_srgb_cpu;
+    BurstMergeResult hdr_merge_vk;
+    BurstMergeResult hdr_merge_cpu;
+    CHECK(vk_pipe.processHdrPlusBurst(hdr_burst, profile, bcfg, icfg, nullptr, &hdr_srgb_vk,
+                                      &hdr_merge_vk)
+              .ok());
+    CHECK(cpu_vk.processHdrPlusBurst(hdr_burst, profile, bcfg, icfg, nullptr, &hdr_srgb_cpu,
+                                     &hdr_merge_cpu)
+              .ok());
+    CHECK(hdr_merge_vk.merged_raw.valid() && hdr_srgb_vk.valid());
+    CHECK(hdr_merge_vk.estimated_snr_gain_db > 1.5f);
+    CHECK(vk_pipe.lastTimings().hdr_merge_ms >= 0.0);
+    double hdr_psnr = computeRgbPsnrDb(hdr_srgb_vk, hdr_srgb_cpu);
+    CHECK(hdr_psnr > 32.0);
+}
+
+void testZeroCopyAhbImportContract() {
+    VideoGpuTimings default_timings{};
+    CHECK(!default_timings.zero_copy_ahb);
+    CHECK(!default_timings.used_gpu_device);
+
+    VulkanDeviceInfo default_info{};
+    CHECK(!default_info.ahb_import_supported);
+
+    auto profile = createImx766MindOneProfile();
+    LinearIspConfig icfg;
+    RollingShutterMesh mesh;
+    Nv12Image nv12;
+    VideoGpuTimings vt{};
+
+    VulkanIspConfig vk_cfg;
+    vk_cfg.shader_search_dirs.insert(vk_cfg.shader_search_dirs.begin(), MINDONE_SHADER_BUILD_DIR);
+    VulkanIspPipeline vk_pipe(vk_cfg);
+    CHECK(vk_pipe.initialize().ok());
+    CHECK(vk_pipe.importedBufferCount() == 0U);
+
+    Status null_st = vk_pipe.processVideoFrameAhb(nullptr, 64U, 48U, CfaPattern::Rggb, 1023U,
+                                                  profile, icfg, mesh, 64U, 48U, &nv12, &vt);
+    CHECK(null_st.code == ErrorCode::InvalidArgument);
+    CHECK(!vt.zero_copy_ahb);
+
+    AHardwareBuffer* fake_ahb = reinterpret_cast<AHardwareBuffer*>(0x1);
+    CHECK(vk_pipe.processVideoFrameAhb(fake_ahb, 64U, 48U, CfaPattern::Rggb, 1023U, profile, icfg,
+                                       mesh, 64U, 48U, nullptr, &vt)
+              .code == ErrorCode::InvalidArgument);
+    CHECK(vk_pipe.processVideoFrameAhb(fake_ahb, 63U, 48U, CfaPattern::Rggb, 1023U, profile, icfg,
+                                       mesh, 64U, 48U, &nv12, &vt)
+              .code == ErrorCode::InvalidArgument);
+    CHECK(vk_pipe.processVideoFrameAhb(fake_ahb, 64U, 48U, CfaPattern::Rggb, 1023U, profile, icfg,
+                                       mesh, 64U, 47U, &nv12, &vt)
+              .code == ErrorCode::InvalidArgument);
+    CHECK(vk_pipe.processVideoFrameAhb(fake_ahb, 64U, 48U, CfaPattern::Rggb, 0U, profile, icfg,
+                                       mesh, 64U, 48U, &nv12, &vt)
+              .code == ErrorCode::InvalidArgument);
+    CHECK(vk_pipe.processVideoFrameAhb(fake_ahb, 2U, 48U, CfaPattern::Rggb, 1023U, profile, icfg,
+                                       mesh, 64U, 48U, &nv12, &vt)
+              .code == ErrorCode::InvalidArgument);
+    CHECK(vk_pipe.processVideoFrameAhb(fake_ahb, 64U, 2U, CfaPattern::Rggb, 1023U, profile, icfg,
+                                       mesh, 64U, 48U, &nv12, &vt)
+              .code == ErrorCode::InvalidArgument);
+    CHECK(vk_pipe.processVideoFrameAhb(fake_ahb, 64U, 48U, static_cast<CfaPattern>(4), 1023U,
+                                       profile, icfg, mesh, 64U, 48U, &nv12, &vt)
+              .code == ErrorCode::InvalidArgument);
+    CHECK(vk_pipe.processVideoFrameAhb(fake_ahb, 64U, 48U, static_cast<CfaPattern>(255), 1023U,
+                                       profile, icfg, mesh, 64U, 48U, &nv12, &vt)
+              .code == ErrorCode::InvalidArgument);
+
+    Status overflow_dims_st =
+        vk_pipe.processVideoFrameAhb(fake_ahb, 0xB5052250U, 0xB504C418U, CfaPattern::Rggb, 1023U,
+                                     profile, icfg, mesh, 64U, 48U, &nv12, &vt);
+    CHECK(overflow_dims_st.code == ErrorCode::InvalidArgument);
+    CHECK(!vt.zero_copy_ahb);
+    CHECK(!vt.used_gpu_device);
+    CHECK(vt.total_ms == 0.0);
+    CHECK(!nv12.valid());
+    CHECK(vk_pipe.importedBufferCount() == 0U);
+
+    Status overflow_out_st =
+        vk_pipe.processVideoFrameAhb(fake_ahb, 64U, 48U, CfaPattern::Rggb, 1023U, profile, icfg,
+                                     mesh, 0xFFFFFFFEU, 48U, &nv12, &vt);
+    CHECK(overflow_out_st.code == ErrorCode::InvalidArgument);
+    CHECK(!vt.zero_copy_ahb);
+    CHECK(!vt.used_gpu_device);
+    CHECK(vt.total_ms == 0.0);
+    CHECK(!nv12.valid());
+    CHECK(vk_pipe.importedBufferCount() == 0U);
+
+    CHECK(vk_pipe.processVideoFrameAhb(fake_ahb, 0xFFFFFFFEU, 4U, CfaPattern::Rggb, 1023U, profile,
+                                       icfg, mesh, 64U, 48U, &nv12, &vt)
+              .code == ErrorCode::InvalidArgument);
+    Status huge_out_st =
+        vk_pipe.processVideoFrameAhb(fake_ahb, 64U, 48U, CfaPattern::Rggb, 1023U, profile, icfg,
+                                     mesh, 0xFFFFFFFCU, 0xFFFFFFFEU, &nv12, &vt);
+    CHECK(!huge_out_st.ok());
+    CHECK(!vt.used_gpu_device);
+    CHECK(!nv12.valid());
+    CHECK(vk_pipe.importedBufferCount() == 0U);
+
+#if !defined(__ANDROID__)
+    CHECK(!vk_pipe.deviceInfo().ahb_import_supported);
+    Status host_st = vk_pipe.processVideoFrameAhb(fake_ahb, 64U, 48U, CfaPattern::Rggb, 1023U,
+                                                  profile, icfg, mesh, 64U, 48U, &nv12, &vt);
+    CHECK(host_st.code == ErrorCode::UnsupportedFormat);
+    CHECK(!vt.zero_copy_ahb);
+    CHECK(!vt.used_gpu_device);
+    CHECK(vt.total_ms == 0.0);
+    CHECK(!nv12.valid());
+    CHECK(vk_pipe.importedBufferCount() == 0U);
+#endif
+
+    vk_pipe.invalidateImportedBuffer(nullptr);
+    vk_pipe.invalidateImportedBuffer(fake_ahb);
+    vk_pipe.clearImportedBuffers();
+    CHECK(vk_pipe.importedBufferCount() == 0U);
+
+    RawImage raw;
+    raw.width = 64;
+    raw.height = 48;
+    raw.bit_depth = 10;
+    raw.cfa = CfaPattern::Rggb;
+    raw.black_level = profile.black_level;
+    raw.white_level = 1023.0f;
+    raw.pixels.assign(64U * 48U, 360U);
+    Nv12Image upload_nv12;
+    VideoGpuTimings upload_vt{};
+    CHECK(vk_pipe.processVideoFrame(raw, profile, icfg, mesh, 64U, 48U, &upload_nv12, &upload_vt)
+              .ok());
+    CHECK(upload_nv12.valid());
+    CHECK(!upload_vt.zero_copy_ahb);
+
+    vk_pipe.shutdown();
+    CHECK(vk_pipe.importedBufferCount() == 0U);
+    CHECK(!vk_pipe.deviceInfo().ahb_import_supported);
+
+    VulkanIspConfig cpu_cfg = vk_cfg;
+    cpu_cfg.force_cpu_fallback = true;
+    VulkanIspPipeline cpu_pipe(cpu_cfg);
+    CHECK(cpu_pipe.initialize().ok());
+    CHECK(!cpu_pipe.deviceInfo().ahb_import_supported);
+    CHECK(cpu_pipe.processVideoFrameAhb(fake_ahb, 64U, 48U, CfaPattern::Rggb, 1023U, profile, icfg,
+                                        mesh, 64U, 48U, &nv12, &vt)
+              .code == ErrorCode::UnsupportedFormat);
+    CHECK(cpu_pipe.importedBufferCount() == 0U);
+
+    std::cout << "Zero-copy AHardwareBuffer import contract: PASS\n";
 }
 
 void testLegacyMtkBackendAndMrawContainer() {
@@ -656,7 +903,16 @@ void testLegacyMtkBackendAndMrawContainer() {
     backend.close();
     CHECK(best_vcm == 380);
 
-    std::string mraw_path = "/tmp/mindone_test_burst.mraw";
+    fs::path tmp_base = "/tmp";
+    if (const char* td = std::getenv("TMPDIR"); td && td[0] != '\0') {
+        tmp_base = td;
+    } else {
+        std::error_code tec;
+        if (!fs::exists(tmp_base, tec) || tec) {
+            tmp_base = "/data/local/tmp";
+        }
+    }
+    std::string mraw_path = (tmp_base / "mindone_test_burst.mraw").string();
     CHECK(writeMrawFile(mraw_path, burst).ok());
     MrawBurstContainer reread;
     CHECK(readMrawFile(mraw_path, &reread).ok());
@@ -667,8 +923,24 @@ void testLegacyMtkBackendAndMrawContainer() {
 }
 
 void testMultiSensorJsonAndLookPresetsAndPng() {
+    fs::path pdir;
+    if (const char* env_pdir = std::getenv("MINDONE_PROFILES_DIR"); env_pdir && env_pdir[0] != '\0') {
+        pdir = env_pdir;
+    } else {
+        std::error_code ec;
+        if (fs::exists(fs::path("profiles") / "sony_imx766_mindone.json", ec) && !ec) {
+            pdir = "profiles";
+        }
 #if defined(MINDONE_PROFILES_DIR)
-    fs::path pdir(MINDONE_PROFILES_DIR);
+        else if (fs::exists(fs::path(MINDONE_PROFILES_DIR) / "sony_imx766_mindone.json", ec) && !ec) {
+            pdir = MINDONE_PROFILES_DIR;
+        }
+#endif
+    }
+    if (pdir.empty()) {
+        std::cout << "Skipping multi-sensor JSON test (profiles dir not present)\n";
+        return;
+    }
     SensorProfile imx766_json;
     CHECK(SensorRegistry::loadProfileFromJsonFile((pdir / "sony_imx766_mindone.json").string(),
                                                   &imx766_json)
@@ -729,7 +1001,16 @@ void testMultiSensorJsonAndLookPresetsAndPng() {
     Vec3f mono_out = mono_look.lut.sampleTetrahedral({0.8f, 0.4f, 0.2f});
     CHECK(std::abs(mono_out.x - mono_out.y) < 1e-4f && std::abs(mono_out.x - mono_out.z) < 1e-4f);
 
-    std::string png_path = "/tmp/mindone_test_out.png";
+    fs::path tmp_base = "/tmp";
+    if (const char* td = std::getenv("TMPDIR"); td && td[0] != '\0') {
+        tmp_base = td;
+    } else {
+        std::error_code tec;
+        if (!fs::exists(tmp_base, tec) || tec) {
+            tmp_base = "/data/local/tmp";
+        }
+    }
+    std::string png_path = (tmp_base / "mindone_test_out.png").string();
     CHECK(writePngFile(png_path, cres.outputs[0].preview_or_still).ok());
     std::ifstream pf(png_path, std::ios::binary);
     CHECK(pf.is_open());
@@ -740,7 +1021,6 @@ void testMultiSensorJsonAndLookPresetsAndPng() {
     std::remove(png_path.c_str());
 
     std::cout << "Multi-sensor JSON (IMX766 + IMX890), 4 Looks, and native PNG: PASS\n";
-#endif
 }
 
 void testAdversarialSecurityAndContractRegressions() {
@@ -845,7 +1125,12 @@ void testAdversarialSecurityAndContractRegressions() {
     qb_raw.black_level = profile.black_level;
     qb_raw.white_level = 1023.0f;
     qb_raw.pixels.assign(256, 300U);
-    std::string qb_dng = "/tmp/mindone_test_qb_roundtrip.dng";
+    std::error_code tec;
+    fs::path qb_tmp_dir = fs::temp_directory_path(tec);
+    if (tec || qb_tmp_dir.empty()) {
+        qb_tmp_dir = fs::current_path(tec);
+    }
+    std::string qb_dng = (qb_tmp_dir / "mindone_test_qb_roundtrip.dng").string();
     DngMetadata qmeta;
     qmeta.width = 16;
     qmeta.height = 16;
@@ -870,6 +1155,7 @@ int main() {
     testUltraHdrGainmapAndIso21496();
     testVideoEisGyroOisRollingShutter();
     testVulkanRuntimeAndSpirvAssets();
+    testZeroCopyAhbImportContract();
     testLegacyMtkBackendAndMrawContainer();
     testMultiSensorJsonAndLookPresetsAndPng();
     testAdversarialSecurityAndContractRegressions();

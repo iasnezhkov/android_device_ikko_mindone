@@ -35,7 +35,10 @@ cc_library_shared {
     defaults: ["mindone_audio_impl_defaults"],
     srcs: ["audio_hw.c"],
     cflags: ["-DMINDONE_AUDIO_RUST_ROUTES"],
-    static_libs: ["libmindone_audio_routes_ffi"],
+    static_libs: [
+        "libmindone_audio_routes_ffi",
+        "libmindone_speech_param_ffi",
+    ],
     export_include_dirs: ["."],
     compile_multilib: "64",
 }
@@ -97,4 +100,51 @@ rust_test {
     rustlibs: ["libmindone_audio_routes"],
     prefer_rlib: true,
     test_suites: ["device-tests"],
+}
+
+rust_library_rlib {
+    name: "libmindone_speech_param",
+    crate_name: "mindone_speech_param",
+    vendor: true,
+    host_supported: true,
+    lints: "vendor",
+    clippy_lints: "vendor",
+    target: {
+        glibc: {
+            enabled: false,
+        },
+    },
+    compile_multilib: "64",
+    edition: "2021",
+    srcs: ["rust_speech/src/lib.rs"],
+}
+
+rust_ffi_static {
+    name: "libmindone_speech_param_ffi",
+    crate_name: "mindone_speech_param_ffi",
+    vendor: true,
+    host_supported: true,
+    lints: "vendor",
+    clippy_lints: "none",
+    target: {
+        glibc: {
+            enabled: false,
+        },
+    },
+    compile_multilib: "64",
+    edition: "2021",
+    srcs: ["rust_speech/ffi/lib.rs"],
+    rustlibs: ["libmindone_speech_param"],
+    prefer_rlib: true,
+    export_include_dirs: ["."],
+}
+
+rust_test_host {
+    name: "mindone_speech_param_test",
+    crate_name: "mindone_speech_param_test",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    edition: "2021",
+    srcs: ["rust_speech/src/lib.rs"],
+    test_suites: ["general-tests"],
 }

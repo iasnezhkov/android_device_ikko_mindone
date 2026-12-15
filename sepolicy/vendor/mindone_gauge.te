@@ -11,6 +11,13 @@ allow mindone_gauged self:netlink_socket { create bind read write };
 allow mindone_gauged sysfs_batteryinfo:dir search;
 allow mindone_gauged sysfs_batteryinfo:file { getattr open read };
 allow mindone_gauged sysfs_batteryinfo:lnk_file read;
+allow mindone_gauged sysfs_mindone_gauge_learned:file { getattr open read write };
 allow mindone_gauged mindone_gauge_data_file:dir { search open read write add_name remove_name };
 allow mindone_gauged mindone_gauge_data_file:file { create open read write append getattr rename unlink };
+allow mindone_gauged gauge_learned_data_file:dir search;
+allow mindone_gauged gauge_learned_data_file:file { getattr open read };
+allow mindone_gauged mnt_vendor_file:dir search;
+allow mindone_gauged nvcfg_file:dir search;
+allow mindone_gauged nvcfg_file:file { getattr open read };
+allow mindone_gauged MT_pmic_adc_cali_device:chr_file rw_file_perms;
 get_prop(mindone_gauged, vendor_mindone_gauge_config_prop)

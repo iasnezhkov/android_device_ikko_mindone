@@ -1,0 +1,19 @@
+[package]
+name = "mindone_speech_param"
+version = "1.0.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+
+[lib]
+name = "mindone_speech_param"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mindone_speech_probe"
+path = "src/bin/mindone_speech_probe.rs"
+
+[dependencies]
+
+[workspace]
+members = ["ffi"]

@@ -12,6 +12,7 @@ cc_library {
     compile_multilib: "64",
     export_include_dirs: ["core/include"],
     srcs: [
+        "core/src/TileWorkerPool.cpp",
         "core/src/SensorProfile.cpp",
         "core/src/Imx766Profile.cpp",
         "core/src/RawUnpacker.cpp",
@@ -21,6 +22,8 @@ cc_library {
         "core/src/BurstAlignMerge.cpp",
         "core/src/WronskiMfsr.cpp",
         "core/src/UltraHdrGainmap.cpp",
+        "core/src/YuvEncoder.cpp",
+        "core/src/JpegEncoder.cpp",
         "core/src/VideoEisPipeline.cpp",
         "core/src/MrawContainer.cpp",
     ],
@@ -47,7 +50,10 @@ cc_library {
     ],
     target: {
         android: {
-            shared_libs: ["libdl"],
+            shared_libs: [
+                "libdl",
+                "libvulkan",
+            ],
         },
         host: {
             host_ldlibs: ["-ldl"],
@@ -72,6 +78,8 @@ cc_library {
         "hal/src/V4l2CaptureBackend.cpp",
         "hal/src/MtkIsp6sLegacyBackend.cpp",
         "hal/src/StaticMetadataBuilder.cpp",
+        "hal/src/OisController.cpp",
+        "hal/src/HallFlipMonitor.cpp",
         "hal/src/CameraSessionCore.cpp",
     ],
     shared_libs: [
@@ -92,30 +100,49 @@ cc_binary {
     vendor: true,
     relative_install_path: "hw",
     init_rc: ["hal/android.hardware.camera.provider-service.mindone.open.rc"],
+    vintf_fragments: ["hal/android.hardware.camera.provider-service.mindone.open.xml"],
     compile_multilib: "64",
     srcs: [
         "hal/src/CameraProviderAidl.cpp",
         "hal/src/main.cpp",
     ],
+    static_libs: [
+        "libaidlcommonsupport",
+    ],
     shared_libs: [
         "libmindone_isp_core",
         "libmindone_isp_gpu",
         "libmindone_open_camera_hal",
-        "android.hardware.camera.provider-V1-ndk",
-        "android.hardware.camera.device-V1-ndk",
+        "android.hardware.camera.provider-V3-ndk",
+        "android.hardware.camera.device-V3-ndk",
         "android.hardware.camera.common-V1-ndk",
+        "android.hardware.camera.metadata-V3-ndk",
+        "android.hardware.graphics.common-V7-ndk",
+        "libcamera_metadata",
         "libfmq",
+        "libnativewindow",
+        "libvulkan",
+        "libsync",
         "libbinder_ndk",
         "liblog",
         "libutils",
         "libcutils",
         "libbase",
-        "libcamera_metadata",
+    ],
+    required: [
+        "mindone_isp_shader_black_lsc",
+        "mindone_isp_shader_demosaic_ahd",
+        "mindone_isp_shader_ltm_blur",
+        "mindone_isp_shader_ccm_tonemap",
+        "mindone_isp_shader_rl_deconv",
+        "mindone_isp_shader_hdr_align_merge",
+        "mindone_isp_shader_video_isp_eis",
+        "mindone_camera_profile_imx766",
     ],
     header_libs: ["libsystem_headers"],
     cpp_std: "c++20",
     cflags: [
-        "-DMINDONE_AOSP_AIDL_BUILD",
+        "-DMINDONE_ANDROID_SOONG_BUILD",
         "-Wall",
         "-Wextra",
         "-Werror",
@@ -133,6 +160,11 @@ cc_binary {
         "libmindone_isp_gpu",
         "libmindone_open_camera_hal",
     ],
+    target: {
+        android: {
+            shared_libs: ["libnativewindow"],
+        },
+    },
     cpp_std: "c++20",
     cflags: [
         "-Wall",
@@ -161,6 +193,7 @@ genrule {
     srcs: [
         "gpu/shaders/black_lsc.comp",
         "gpu/shaders/demosaic_ahd.comp",
+        "gpu/shaders/ltm_blur.comp",
         "gpu/shaders/ccm_tonemap.comp",
         "gpu/shaders/rl_deconv.comp",
         "gpu/shaders/hdr_align_merge.comp",
@@ -169,12 +202,13 @@ genrule {
     out: [
         "black_lsc.spv",
         "demosaic_ahd.spv",
+        "ltm_blur.spv",
         "ccm_tonemap.spv",
         "rl_deconv.spv",
         "hdr_align_merge.spv",
         "video_isp_eis.spv",
     ],
-    cmd: "for f in $(in); do base=$$(basename $$f .comp); $(location glslangValidator) -V --target-env vulkan1.3 $$f -o $(genDir)/$$base.spv; done",
+    cmd: "for f in $(in); do base=$$(basename $$f .comp); $(location glslangValidator) -V --target-env vulkan1.1 $$f -o $(genDir)/$$base.spv; done",
 }
 
 prebuilt_etc {
@@ -191,6 +225,14 @@ prebuilt_etc {
     sub_dir: "camera/mindone/shaders",
     src: ":mindone_isp_shaders_spv{demosaic_ahd.spv}",
     filename: "demosaic_ahd.spv",
+}
+
+prebuilt_etc {
+    name: "mindone_isp_shader_ltm_blur",
+    vendor: true,
+    sub_dir: "camera/mindone/shaders",
+    src: ":mindone_isp_shaders_spv{ltm_blur.spv}",
+    filename: "ltm_blur.spv",
 }
 
 prebuilt_etc {

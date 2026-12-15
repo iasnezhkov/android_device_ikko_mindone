@@ -25,6 +25,7 @@ layout(push_constant) uniform PushParams {
 } pc;
 
 shared float s_tile[22][22];
+shared float s_green[18][18];
 
 float loadClamped(int x, int y) {
     int cx = clamp(x, 0, int(pc.width) - 1);
@@ -123,14 +124,13 @@ void main() {
 
     uint x = gl_GlobalInvocationID.x;
     uint y = gl_GlobalInvocationID.y;
-    if (x >= pc.width || y >= pc.height) {
-        return;
-    }
-
     int lx = int(gl_LocalInvocationID.x) + 3;
     int ly = int(gl_LocalInvocationID.y) + 3;
 
     if (pc.is_quad_bayer != 0u) {
+        if (x >= pc.width || y >= pc.height) {
+            return;
+        }
         vec3 binned = demosaicQuadBinned(x, y);
         float q_avg = quadCellAvg(int(x >> 1u), int(y >> 1u));
         float detail = s_tile[ly][lx] - q_avg;
@@ -144,31 +144,48 @@ void main() {
         return;
     }
 
+    int gbase_x = int(gl_WorkGroupID.x * 16u) - 1;
+    int gbase_y = int(gl_WorkGroupID.y * 16u) - 1;
+    for (uint i = tid; i < 324u; i += 256u) {
+        uint gy = i / 18u;
+        uint gx = i % 18u;
+        uint cx = uint(clamp(gbase_x + int(gx), 0, int(pc.width) - 1));
+        uint cy = uint(clamp(gbase_y + int(gy), 0, int(pc.height) - 1));
+        s_green[gy][gx] = interpGreenShared(int(gx) + 2, int(gy) + 2, cx, cy);
+    }
+    barrier();
+
+    if (x >= pc.width || y >= pc.height) {
+        return;
+    }
+
+    int sx = int(gl_LocalInvocationID.x) + 1;
+    int sy = int(gl_LocalInvocationID.y) + 1;
     uint color = cfaColorAt(x, y, 0u);
-    float g = interpGreenShared(lx, ly, x, y);
+    float g = s_green[sy][sx];
     float r = g;
     float b = g;
 
     if (color == 0u) {
         r = s_tile[ly][lx];
-        float b00 = s_tile[ly - 1][lx - 1] - interpGreenShared(lx - 1, ly - 1, max(x, 1u) - 1u, max(y, 1u) - 1u);
-        float b10 = s_tile[ly - 1][lx + 1] - interpGreenShared(lx + 1, ly - 1, min(x + 1u, pc.width - 1u), max(y, 1u) - 1u);
-        float b01 = s_tile[ly + 1][lx - 1] - interpGreenShared(lx - 1, ly + 1, max(x, 1u) - 1u, min(y + 1u, pc.height - 1u));
-        float b11 = s_tile[ly + 1][lx + 1] - interpGreenShared(lx + 1, ly + 1, min(x + 1u, pc.width - 1u), min(y + 1u, pc.height - 1u));
+        float b00 = s_tile[ly - 1][lx - 1] - s_green[sy - 1][sx - 1];
+        float b10 = s_tile[ly - 1][lx + 1] - s_green[sy - 1][sx + 1];
+        float b01 = s_tile[ly + 1][lx - 1] - s_green[sy + 1][sx - 1];
+        float b11 = s_tile[ly + 1][lx + 1] - s_green[sy + 1][sx + 1];
         b = max(0.0, g + 0.25 * (b00 + b10 + b01 + b11));
     } else if (color == 2u) {
         b = s_tile[ly][lx];
-        float r00 = s_tile[ly - 1][lx - 1] - interpGreenShared(lx - 1, ly - 1, max(x, 1u) - 1u, max(y, 1u) - 1u);
-        float r10 = s_tile[ly - 1][lx + 1] - interpGreenShared(lx + 1, ly - 1, min(x + 1u, pc.width - 1u), max(y, 1u) - 1u);
-        float r01 = s_tile[ly + 1][lx - 1] - interpGreenShared(lx - 1, ly + 1, max(x, 1u) - 1u, min(y + 1u, pc.height - 1u));
-        float r11 = s_tile[ly + 1][lx + 1] - interpGreenShared(lx + 1, ly + 1, min(x + 1u, pc.width - 1u), min(y + 1u, pc.height - 1u));
+        float r00 = s_tile[ly - 1][lx - 1] - s_green[sy - 1][sx - 1];
+        float r10 = s_tile[ly - 1][lx + 1] - s_green[sy - 1][sx + 1];
+        float r01 = s_tile[ly + 1][lx - 1] - s_green[sy + 1][sx - 1];
+        float r11 = s_tile[ly + 1][lx + 1] - s_green[sy + 1][sx + 1];
         r = max(0.0, g + 0.25 * (r00 + r10 + r01 + r11));
     } else {
         uint left_c = cfaColorAt(x > 0u ? x - 1u : x + 1u, y, 0u);
-        float hd = 0.5 * ((s_tile[ly][lx - 1] - interpGreenShared(lx - 1, ly, max(x, 1u) - 1u, y)) +
-                          (s_tile[ly][lx + 1] - interpGreenShared(lx + 1, ly, min(x + 1u, pc.width - 1u), y)));
-        float vd = 0.5 * ((s_tile[ly - 1][lx] - interpGreenShared(lx, ly - 1, x, max(y, 1u) - 1u)) +
-                          (s_tile[ly + 1][lx] - interpGreenShared(lx, ly + 1, x, min(y + 1u, pc.height - 1u))));
+        float hd = 0.5 * ((s_tile[ly][lx - 1] - s_green[sy][sx - 1]) +
+                          (s_tile[ly][lx + 1] - s_green[sy][sx + 1]));
+        float vd = 0.5 * ((s_tile[ly - 1][lx] - s_green[sy - 1][sx]) +
+                          (s_tile[ly + 1][lx] - s_green[sy + 1][sx]));
         if (left_c == 0u) {
             r = max(0.0, g + hd);
             b = max(0.0, g + vd);

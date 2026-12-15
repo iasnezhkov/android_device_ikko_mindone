@@ -3,6 +3,7 @@
 
 #include "Resources.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cerrno>
 #include <set>
@@ -27,6 +28,25 @@ int main() {
     assert(resourceHint(0x00c00000, 44) == "MTK_GPU_MIN_44");
     assert(resourceHint(0x00c00000, 45).empty());
     assert(resourceHint(0xdeadbeef, 1).empty());
+
+    {
+        constexpr int32_t kSignedOppNum = 45;
+        constexpr int32_t kSegmentUpbound = 7;
+        constexpr int32_t kWorkingFloorIndex = kSignedOppNum - 1 - kSegmentUpbound;
+        static_assert(kWorkingFloorIndex == 37);
+        for (int32_t index : {0, 10, 17, 25, 29, kWorkingFloorIndex}) {
+            assert(index >= 0 && index <= kWorkingFloorIndex);
+        }
+        for (int32_t requested : {0, 17, 44}) {
+            const std::string hint = resourceHint(0x00c00000, requested);
+            assert(hint == "MTK_GPU_MIN_" + std::to_string(requested));
+            assert(std::min(requested, kWorkingFloorIndex) <= kWorkingFloorIndex);
+        }
+        assert(std::min(44, kWorkingFloorIndex) == kWorkingFloorIndex);
+        for (int32_t index : {kWorkingFloorIndex + 1, 44, 100}) {
+            assert(index > kWorkingFloorIndex);
+        }
+    }
 
     assert(scenarioHint(11) == "MTK_LAUNCH");
     assert(scenarioHint(81) == "MTK_LAUNCH");

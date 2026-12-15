@@ -7,14 +7,23 @@
 
 #include "mindone/cam/BurstAlignMerge.h"
 #include "mindone/cam/IspPipeline.h"
+#include "mindone/cam/VideoEisPipeline.h"
 #include "mindone/cam/WronskiMfsr.h"
+#include "mindone/cam/YuvEncoder.h"
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
+struct AHardwareBuffer;
+
 namespace mindone::cam::gpu {
+
+using YuvImageNv12 = Nv12Image;
 
 struct SpirvShaderAsset {
     std::string name;
@@ -37,6 +46,8 @@ struct VulkanDeviceInfo {
     uint32_t api_version = 0;
     uint32_t compute_queue_family = 0;
     uint32_t loaded_shader_count = 0;
+    uint32_t max_storage_buffer_range = 0;
+    bool ahb_import_supported = false;
 };
 
 struct VulkanIspConfig {
@@ -48,10 +59,29 @@ struct VulkanIspConfig {
     bool require_all_shaders = false;
 };
 
-struct VulkanStageTimings {
+struct VulkanPassTimings {
+    double hdr_merge_ms = 0.0;
+    double black_lsc_ms = 0.0;
+    double demosaic_ms = 0.0;
+    double ltm_prep_ms = 0.0;
+    double ccm_tonemap_ms = 0.0;
+    double rl_deconv_ms = 0.0;
+    double readback_ms = 0.0;
     double total_ms = 0.0;
+    uint32_t strips_dispatched = 0;
     bool used_gpu_device = false;
     uint32_t verified_shaders = 0;
+};
+
+using VulkanStageTimings = VulkanPassTimings;
+
+struct VideoGpuTimings {
+    double upload_ms = 0.0;
+    double gpu_kernel_ms = 0.0;
+    double readback_ms = 0.0;
+    double total_ms = 0.0;
+    bool used_gpu_device = false;
+    bool zero_copy_ahb = false;
 };
 
 class VulkanIspPipeline : public IIspPipeline {
@@ -66,6 +96,25 @@ class VulkanIspPipeline : public IIspPipeline {
     Status process(const RawImage& raw, const SensorProfile& profile, const LinearIspConfig& cfg,
                    RgbImageF32* out_linear, RgbImageU8* out_srgb) override;
 
+    Status processVideoFrame(const RawImage& raw, const SensorProfile& profile,
+                             const LinearIspConfig& cfg, const RollingShutterMesh& eis_mesh,
+                             uint32_t out_w, uint32_t out_h, Nv12Image* out_nv12,
+                             VideoGpuTimings* out_timings = nullptr,
+                             YuvColorStandard standard = YuvColorStandard::Bt709,
+                             YuvRange range = YuvRange::Full);
+
+    Status processVideoFrameAhb(AHardwareBuffer* raw_ahb, uint32_t raw_width, uint32_t raw_height,
+                                CfaPattern bayer, uint16_t white_level,
+                                const SensorProfile& profile, const LinearIspConfig& cfg,
+                                const RollingShutterMesh& eis_mesh, uint32_t out_w, uint32_t out_h,
+                                Nv12Image* out_nv12, VideoGpuTimings* out_timings = nullptr,
+                                YuvColorStandard standard = YuvColorStandard::Bt709,
+                                YuvRange range = YuvRange::Full);
+
+    void invalidateImportedBuffer(AHardwareBuffer* raw_ahb);
+    void clearImportedBuffers();
+    size_t importedBufferCount() const;
+
     Status processHdrPlusBurst(const std::vector<RawImage>& burst, const SensorProfile& profile,
                                const BurstAlignConfig& burst_cfg, const LinearIspConfig& isp_cfg,
                                RgbImageF32* out_linear, RgbImageU8* out_srgb,
@@ -76,26 +125,46 @@ class VulkanIspPipeline : public IIspPipeline {
                             RgbImageF32* out_linear, RgbImageU8* out_srgb,
                             WronskiMfsrResult* out_mfsr = nullptr);
 
-    const VulkanDeviceInfo& deviceInfo() const { return info_; }
-    const VulkanStageTimings& lastTimings() const { return last_timings_; }
-    const std::vector<SpirvShaderAsset>& loadedShaders() const { return shaders_; }
+    VulkanDeviceInfo deviceInfo() const;
+    VulkanPassTimings lastTimings() const;
+    std::vector<SpirvShaderAsset> loadedShaders() const;
 
     static Status loadSpirvFile(const std::string& name, const std::string& path,
                                 SpirvShaderAsset* out_asset);
 
   private:
     struct RuntimeHandles;
+    struct ImportedAhbSlot;
 
     Status probeVulkanDevice();
-    Status loadAllShaderAssets();
+    Status loadAllShaderAssetsLocked();
+    Status initializeLocked();
+    bool processGpu(const RawImage& raw, const SensorProfile& profile, const LinearIspConfig& cfg,
+                    RgbImageF32* out_linear, RgbImageU8* out_srgb, VulkanPassTimings* out_timings);
+    bool processVideoFrameGpu(const RawImage& raw, const uint16_t* host_pixels,
+                              AHardwareBuffer* raw_ahb, const SensorProfile& profile,
+                              const LinearIspConfig& cfg, const RollingShutterMesh& eis_mesh,
+                              uint32_t out_w, uint32_t out_h, YuvColorStandard standard,
+                              YuvRange range, Nv12Image* out_nv12, VideoGpuTimings* out_timings,
+                              Status* out_error = nullptr);
+    Status processVideoFrameCpu(const RawImage& raw, const SensorProfile& profile,
+                                const LinearIspConfig& cfg, const RollingShutterMesh& eis_mesh,
+                                uint32_t out_w, uint32_t out_h, YuvColorStandard standard,
+                                YuvRange range, Nv12Image* out_nv12);
+    bool mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst, const SensorProfile& profile,
+                              const BurstAlignConfig& cfg, BurstMergeResult* out_result,
+                              double* out_merge_ms);
 
     VulkanIspConfig cfg_;
     VulkanDeviceInfo info_;
-    VulkanStageTimings last_timings_;
+    VulkanPassTimings last_timings_;
     std::vector<SpirvShaderAsset> shaders_;
     LinearIspPipeline cpu_fallback_;
     std::unique_ptr<RuntimeHandles> rt_;
-    bool initialized_ = false;
+    mutable std::mutex state_mu_;
+    mutable std::mutex timings_mu_;
+    std::atomic<bool> initialized_{false};
+    std::atomic<uint32_t> loaded_shader_count_{0};
 };
 
 }

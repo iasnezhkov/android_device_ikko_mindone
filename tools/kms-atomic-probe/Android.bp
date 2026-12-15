@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_defaults {
+    name: "kms_atomic_probe_defaults",
+    cpp_std: "c++20",
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    local_include_dirs: ["."],
+}
+
+cc_library_static {
+    name: "libkms_atomic_probe_core",
+    defaults: ["kms_atomic_probe_defaults"],
+    vendor: true,
+    srcs: [
+        "kms_atomic_probe.cpp",
+        "kms_probe_device.cpp",
+    ],
+    export_include_dirs: ["."],
+}
+
+cc_binary {
+    name: "kms-atomic-probe",
+    defaults: ["kms_atomic_probe_defaults"],
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["main.cpp"],
+    static_libs: ["libkms_atomic_probe_core"],
+}
+
+cc_test_host {
+    name: "kms_atomic_probe_test",
+    defaults: ["kms_atomic_probe_defaults"],
+    cflags: ["-UNDEBUG"],
+    gtest: false,
+    srcs: [
+        "kms_atomic_probe.cpp",
+        "tests/kms_atomic_probe_test.cpp",
+    ],
+    test_suites: ["general-tests"],
+    sanitize: {
+        address: true,
+        undefined: true,
+    },
+}

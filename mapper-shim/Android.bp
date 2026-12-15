@@ -1,0 +1,20 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+cc_library_shared {
+    name: "mapper.mediatek.shim",
+    stem: "mapper.mediatek",
+    vendor: true,
+    compile_multilib: "64",
+    relative_install_path: "hw",
+    header_libs: [
+        "libimapper_stablec",
+        "libcutils_headers",
+    ],
+    srcs: ["mapper_shim.cpp"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}

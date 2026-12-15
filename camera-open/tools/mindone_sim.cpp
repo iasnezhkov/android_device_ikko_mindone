@@ -21,7 +21,7 @@ namespace {
 void usage() {
     std::cerr << "usage: mindone_sim <input.dng> [--crop x,y,w,h] [--out-ppm out.ppm] "
                  "[--out-png out.png] [--out-dng out.dng] [--look natural|iphone_like|vivid|monochrome] "
-                 "[--cct 5200] [--gain 1.0] [--sat 1.10]\n";
+                 "[--cct 5200] [--gain 1.0] [--sat 1.10] [--threads 0] [--scalar]\n";
 }
 
 bool parseCrop(const std::string& arg, mindone::cam::Rect* out) {
@@ -56,6 +56,8 @@ int main(int argc, char** argv) {
     float gain = 1.0f;
     float sat = 1.10f;
     bool sat_override = false;
+    uint32_t num_threads = 0;
+    bool force_scalar = false;
 
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
@@ -80,6 +82,10 @@ int main(int argc, char** argv) {
         } else if (arg == "--sat" && i + 1 < argc) {
             sat = std::stof(argv[++i]);
             sat_override = true;
+        } else if (arg == "--threads" && i + 1 < argc) {
+            num_threads = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--scalar") {
+            force_scalar = true;
         } else {
             usage();
             return EXIT_FAILURE;
@@ -100,6 +106,8 @@ int main(int argc, char** argv) {
     mindone::cam::LinearIspConfig cfg;
     cfg.cct_kelvin = cct;
     cfg.analog_gain = gain;
+    cfg.num_threads = num_threads;
+    cfg.force_scalar = force_scalar;
     if (!look_name.empty()) {
         mindone::cam::LookPreset preset;
         mindone::cam::Status lst =

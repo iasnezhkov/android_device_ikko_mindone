@@ -24,11 +24,10 @@ vendor/lib64/egl/mt6789/libGLES_mali.so;SYMLINK=vendor/lib64/egl/libGLES_mali.so
 vendor/lib64/hw/hwcomposer.mtk_common.so|9c74699560df8dec4449b9d5fb46634458a6c046|8acd56ba4f0f5f0d27049a4dcc5d4841ecbdb886
 vendor/lib64/hw/libsimplehwc.so|1bf42208a70967e38605bddd4ac046152448038a|2b7db590235a3efb4199b9fcd97ef4d549531902
 vendor/lib64/hw/mt6789/android.hardware.graphics.allocator-V2-mediatek.so;SYMLINK=vendor/lib64/hw/android.hardware.graphics.allocator-V2-mediatek.so|575223cd4641da6016e4d73c13a0dd6780226225|3fb090612bd7de09747637df2684104114764a07
-vendor/lib64/hw/mt6789/mapper.mediatek.so;SYMLINK=vendor/lib64/hw/mapper.mediatek.so|41ae8adc03b37e62ccb0f5649cde0496808a8e73|a7ba73a0580260ccd8ad55aa36e5ca1955cb1bf7
+vendor/lib64/hw/mt6789/mapper.mediatek.so|41ae8adc03b37e62ccb0f5649cde0496808a8e73|a7ba73a0580260ccd8ad55aa36e5ca1955cb1bf7
 vendor/lib64/hw/mt6789/vulkan.mali.so;SYMLINK=vendor/lib64/hw/vulkan.mali.so|fa5b1a86336b0d2c51034aa71bb0e9d56c980eea
 vendor/lib64/libblulight_defender.so|9d01ea23c96998c439d7ef59eb3e1f7fb90c5481
 vendor/lib64/libcomposer_ext.so|6b55277299772d5d918d2a0df8c3bf3c5a7b4572
-vendor/lib64/libged.so|43639d31e063eeb18c6da0551c00cab8a8012c3d
 vendor/lib64/libgpu_aux.so|631e216c3f78bc08095b9e318071dc0e69094598
 vendor/lib64/libgpud.so|dd091d2e443ca2213e48b86e1b170e9459a0f57d|4c2ad1b70672cf7e1d239d8ff2af102623e03f56
 vendor/lib64/libgralloc_extra.so|df26d1b35d3d679471d9fa4dba903e9e5ffc71b6

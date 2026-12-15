@@ -19,10 +19,26 @@ StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& pr
     c.facing_front = logical.facing_front;
     c.sensor_orientation = logical.orientation_deg;
 
-    c.active_array_width = profile.full_width;
-    c.active_array_height = profile.full_height;
+    c.active_array_width = profile.binned_width;
+    c.active_array_height = profile.binned_height;
+    c.pre_correction_active_array = {0, 0, profile.binned_width, profile.binned_height};
     c.default_pixel_array_width = profile.binned_width;
     c.default_pixel_array_height = profile.binned_height;
+    c.max_res_active_array_width = profile.full_width;
+    c.max_res_active_array_height = profile.full_height;
+    c.max_res_pre_correction_active_array = {0, 0, profile.full_width, profile.full_height};
+    c.max_res_pixel_array_width = profile.full_width;
+    c.max_res_pixel_array_height = profile.full_height;
+    const int32_t bin_x =
+        (profile.binned_width > 0U && profile.full_width >= profile.binned_width)
+            ? static_cast<int32_t>(profile.full_width / profile.binned_width)
+            : 1;
+    const int32_t bin_y =
+        (profile.binned_height > 0U && profile.full_height >= profile.binned_height)
+            ? static_cast<int32_t>(profile.full_height / profile.binned_height)
+            : 1;
+    c.binning_factor = {std::max(1, bin_x), std::max(1, bin_y)};
+    c.color_filter_arrangement = profile.cfa;
     c.focal_length_mm = profile.focal_length_mm;
     c.aperture_f = profile.aperture_f;
     c.physical_width_mm =
@@ -37,14 +53,21 @@ StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& pr
     c.iso_min = static_cast<int32_t>(profile.iso_base);
     c.iso_max = static_cast<int32_t>(
         std::lround(static_cast<float>(profile.iso_base) * profile.max_analog_gain_binned));
+    c.max_analog_sensitivity = c.iso_max;
     c.exposure_min_ns = 50000LL;
     c.exposure_max_ns = 2000000000LL;
+    c.max_frame_duration_ns = c.exposure_max_ns;
+    c.tonemap_max_curve_points = 64U;
+    c.timestamp_source = 1U;
     c.lsc_map_width = profile.default_lsc.grid_w;
     c.lsc_map_height = profile.default_lsc.grid_h;
     c.color_matrix1 = profile.dng_color_matrix1;
     c.color_matrix2 = profile.dng_color_matrix2;
     c.forward_matrix1 = profile.dng_forward_matrix1;
     c.forward_matrix2 = profile.dng_forward_matrix2;
+    c.calibration_transform1 = Matrix3x3{};
+    c.calibration_transform2 = Matrix3x3{};
+    c.color_correction_transform = profile.interpolateCcm(5000.0f);
 
     c.supports_raw = true;
     c.supports_ultra_high_res =
@@ -52,6 +75,22 @@ StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& pr
     c.supports_ultra_hdr = true;
     c.supports_hlg10 = true;
     c.supports_ois = true;
+    c.has_flash_unit = true;
+    c.min_focus_distance = 10.0f;
+    c.hyperfocal_distance = 0.25f;
+    c.max_digital_zoom = 8.0f;
+    c.available_ois_modes = c.supports_ois ? std::vector<uint8_t>{0, 1} : std::vector<uint8_t>{0};
+    c.available_video_stabilization_modes = {0, 1};
+    c.available_ae_fps_ranges = {{10, 30}, {15, 30}, {30, 30}, {60, 60}, {120, 120}};
+    c.available_stream_use_cases = {
+        StreamUseCase::Default,           StreamUseCase::Preview,
+        StreamUseCase::StillCapture,      StreamUseCase::VideoRecord,
+        StreamUseCase::PreviewVideoStill, StreamUseCase::VideoCall,
+    };
+    c.available_capabilities = {0, 1, 2, 3, 5};
+    if (c.supports_ultra_high_res) {
+        c.available_capabilities.push_back(16);
+    }
 
     auto addDefault = [&](StreamFormat fmt, uint32_t w, uint32_t h, uint64_t min_dur,
                           uint64_t stall) {
@@ -67,8 +106,8 @@ StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& pr
     addDefault(StreamFormat::Ycbcr420888, 1920, 1080, 16666667ULL, 0);
     addDefault(StreamFormat::Ycbcr420888, bw, bh, 35971223ULL, 0);
     addDefault(StreamFormat::Blob, bw, bh, 35971223ULL, 250000000ULL);
-    addDefault(StreamFormat::JpegR, bw, bh, 35971223ULL, 290000000ULL);
     addDefault(StreamFormat::Raw16, bw, bh, 35971223ULL, 0);
+    c.jpegr_streams.push_back({StreamFormat::JpegR, bw, bh, 35971223ULL, 290000000ULL, false});
 
     if (c.supports_ultra_high_res) {
         const uint32_t fw = profile.full_width;
@@ -76,11 +115,11 @@ StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& pr
         c.max_res_streams.push_back(
             {StreamFormat::Blob, fw, fh, 100000000ULL, 650000000ULL, true});
         c.max_res_streams.push_back(
-            {StreamFormat::JpegR, fw, fh, 100000000ULL, 750000000ULL, true});
-        c.max_res_streams.push_back(
             {StreamFormat::Ycbcr420888, fw, fh, 100000000ULL, 400000000ULL, true});
         c.max_res_streams.push_back(
             {StreamFormat::Raw16, fw, fh, 100000000ULL, 0, true});
+        c.max_res_jpegr_streams.push_back(
+            {StreamFormat::JpegR, fw, fh, 100000000ULL, 750000000ULL, true});
     }
 
     return c;
@@ -98,6 +137,22 @@ bool StaticMetadataBuilder::validate(const StaticCameraCharacteristics& chars,
     if (chars.active_array_width < 640 || chars.active_array_height < 480) {
         return fail("active array dimensions invalid");
     }
+    if (chars.active_array_width > chars.default_pixel_array_width ||
+        chars.active_array_height > chars.default_pixel_array_height) {
+        return fail("active array exceeds default pixel array");
+    }
+    if (chars.pre_correction_active_array.width < chars.active_array_width ||
+        chars.pre_correction_active_array.height < chars.active_array_height ||
+        chars.pre_correction_active_array.width > chars.default_pixel_array_width ||
+        chars.pre_correction_active_array.height > chars.default_pixel_array_height) {
+        return fail("pre_correction_active_array out of pixel_array bounds");
+    }
+    if (chars.tonemap_max_curve_points < 64U) {
+        return fail("tonemap_max_curve_points must be at least 64");
+    }
+    if (chars.available_capabilities.empty()) {
+        return fail("available_capabilities empty");
+    }
     if (chars.sensor_orientation != 0 && chars.sensor_orientation != 90 &&
         chars.sensor_orientation != 180 && chars.sensor_orientation != 270) {
         return fail("sensor orientation must be multiple of 90");
@@ -111,20 +166,55 @@ bool StaticMetadataBuilder::validate(const StaticCameraCharacteristics& chars,
     if (chars.default_streams.empty()) {
         return fail("no default stream configurations declared");
     }
-    if (chars.supports_ultra_high_res && chars.max_res_streams.empty()) {
-        return fail("ultra high resolution enabled without max_res_streams");
+    for (const auto& s : chars.default_streams) {
+        if (s.format == StreamFormat::JpegR) {
+            return fail("JPEG_R format must not be declared in SCALER stream configurations");
+        }
+        if (s.width > chars.active_array_width || s.height > chars.active_array_height) {
+            return fail("default stream exceeds active array size");
+        }
     }
-    double det = static_cast<double>(chars.color_matrix1.at(0, 0)) *
-                     (chars.color_matrix1.at(1, 1) * chars.color_matrix1.at(2, 2) -
-                      chars.color_matrix1.at(1, 2) * chars.color_matrix1.at(2, 1)) -
-                 static_cast<double>(chars.color_matrix1.at(0, 1)) *
-                     (chars.color_matrix1.at(1, 0) * chars.color_matrix1.at(2, 2) -
-                      chars.color_matrix1.at(1, 2) * chars.color_matrix1.at(2, 0)) +
-                 static_cast<double>(chars.color_matrix1.at(0, 2)) *
-                     (chars.color_matrix1.at(1, 0) * chars.color_matrix1.at(2, 1) -
-                      chars.color_matrix1.at(1, 1) * chars.color_matrix1.at(2, 0));
-    if (std::abs(det) < 1e-4) {
+    if (chars.supports_ultra_hdr && chars.jpegr_streams.empty()) {
+        return fail("ultra HDR enabled without jpegr_streams");
+    }
+    if (chars.supports_ultra_high_res) {
+        if (chars.max_res_streams.empty()) {
+            return fail("ultra high resolution enabled without max_res_streams");
+        }
+        if (chars.max_res_active_array_width < chars.active_array_width ||
+            chars.max_res_active_array_height < chars.active_array_height ||
+            chars.max_res_active_array_width > chars.max_res_pixel_array_width ||
+            chars.max_res_active_array_height > chars.max_res_pixel_array_height ||
+            chars.binning_factor[0] < 2 || chars.binning_factor[1] < 2) {
+            return fail("invalid maximum resolution sensor geometry or binning factor");
+        }
+        for (const auto& s : chars.max_res_streams) {
+            if (s.format == StreamFormat::JpegR) {
+                return fail("JPEG_R format must not be declared in max-res SCALER configurations");
+            }
+            if (s.width > chars.max_res_active_array_width ||
+                s.height > chars.max_res_active_array_height) {
+                return fail("max-res stream exceeds max-res active array size");
+            }
+        }
+    }
+    auto matrixDet = [](const Matrix3x3& m) -> double {
+        return static_cast<double>(m.at(0, 0)) *
+                   (m.at(1, 1) * m.at(2, 2) - m.at(1, 2) * m.at(2, 1)) -
+               static_cast<double>(m.at(0, 1)) *
+                   (m.at(1, 0) * m.at(2, 2) - m.at(1, 2) * m.at(2, 0)) +
+               static_cast<double>(m.at(0, 2)) *
+                   (m.at(1, 0) * m.at(2, 1) - m.at(1, 1) * m.at(2, 0));
+    };
+    if (std::abs(matrixDet(chars.color_matrix1)) < 1e-4) {
         return fail("color_matrix1 is singular");
+    }
+    if (std::abs(matrixDet(chars.calibration_transform1)) < 1e-4 ||
+        std::abs(matrixDet(chars.calibration_transform2)) < 1e-4) {
+        return fail("calibration_transform is singular");
+    }
+    if (std::abs(matrixDet(chars.color_correction_transform)) < 1e-4) {
+        return fail("color_correction_transform is singular");
     }
     return true;
 }

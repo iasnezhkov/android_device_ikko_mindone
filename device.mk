@@ -65,6 +65,7 @@ PRODUCT_PACKAGES += \
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/configs/audio/audio_effects_config.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_effects_config.xml \
     $(LOCAL_PATH)/configs/audio/audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_configuration.xml \
+    $(LOCAL_PATH)/configs/audio/audio_policy_volumes.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_volumes.xml \
     $(LOCAL_PATH)/configs/audio/default_volume_tables.xml:$(TARGET_COPY_OUT_VENDOR)/etc/default_volume_tables.xml \
     $(LOCAL_PATH)/configs/audio/r_submix_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/r_submix_audio_policy_configuration.xml \
     $(LOCAL_PATH)/configs/audio/usb_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/usb_audio_policy_configuration.xml
@@ -241,7 +242,8 @@ PRODUCT_PACKAGES += \
     android.hardware.power-service.lineage-libperfmgr \
     libmtkperf_client_vendor \
     libmtkperf_client \
-    vendor.mediatek.hardware.mtkpower@1.2-service.mindone
+    vendor.mediatek.hardware.mtkpower@1.2-service.mindone \
+    vendor.mediatek.hardware.power@2.0
 
 ENABLE_VENDOR_RIL_SERVICE := true
 
@@ -381,6 +383,8 @@ PRODUCT_COPY_FILES += \
 
 PRODUCT_PACKAGES += vendor.lineage.livedisplay-service.mindone
 
+PRODUCT_PACKAGES += libged
+
 PRODUCT_PACKAGES += android.hardware.tetheroffload-service.mindone
 
 PRODUCT_PACKAGES += \
@@ -395,3 +399,36 @@ PRODUCT_PACKAGES += UpdaterOverlayMindone
 endif
 
 PRODUCT_PACKAGES += mindone_gauged
+
+MINDONE_OPEN_HWC ?= false
+MINDONE_OPEN_GRALLOC ?= vendor
+MINDONE_OPEN_GPU ?= mali_ddk
+MINDONE_OPEN_CAMERA ?= vendor
+
+ifeq ($(MINDONE_OPEN_GRALLOC),vendor)
+PRODUCT_PACKAGES += mapper.mediatek.shim
+endif
+
+ifeq ($(MINDONE_OPEN_GRALLOC),minigbm)
+ifneq ($(MINDONE_OPEN_GPU),panfrost)
+$(error MINDONE_OPEN_GRALLOC=minigbm requires MINDONE_OPEN_GPU=panfrost. minigbm hands out \
+plain gbm/dma-buf handles, while libGLES_mali.so and every libmtkcam* consumer read the \
+MediaTek private_handle_t through libgralloc_extra and ged_ge_get, so mixing them corrupts \
+every buffer the GPU or the stock camera touches. Switch the GPU to panfrost in the same \
+build, or keep MINDONE_OPEN_GRALLOC=vendor)
+endif
+ifneq ($(MINDONE_OPEN_CAMERA),open)
+$(error MINDONE_OPEN_GRALLOC=minigbm requires MINDONE_OPEN_CAMERA=open. The nineteen libmtkcam* \
+consumers rewritten by extract-files.py read the MediaTek private_handle_t through \
+libgralloc_extra and ged_ge_get, so the stock camera stack cannot read a plain gbm/dma-buf \
+handle. Switch the camera to the open stack in the same build, or keep \
+MINDONE_OPEN_GRALLOC=vendor)
+endif
+endif
+
+ifeq ($(MINDONE_OPEN_HWC),true)
+PRODUCT_PACKAGES += android.hardware.composer.hwc3-service.drm
+PRODUCT_PACKAGES_DEBUG += kms-atomic-probe
+PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)/configs/gralloc/dpu_linear.xml:$(TARGET_COPY_OUT_VENDOR)/etc/gralloc/dpu.xml
+endif

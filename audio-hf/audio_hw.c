@@ -15,6 +15,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <poll.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,8 @@
 
 _Static_assert(sizeof(struct pcm_config) == 64, "tinyalsa v2 LP64 configuration ABI");
 #include <audio_route/audio_route.h>
+
+#include "speech_param_packer.h"
 
 #if defined(MINDONE_AUDIO_RUST_ROUTES)
 #include "AudioRustRoutes.h"
@@ -755,19 +758,45 @@ static int output_pcm_device(const struct mindone_stream_out *out, enum output_d
 #define SP_PARAM_BUF_CAPACITY 49152u
 #define SP_IDX_VOLUME_DEFAULT 3u
 
+#define SPH_OPEN_PARAM_DIR "/vendor/etc/audio_param"
+
+enum sph_param_source {
+    SPH_PARAM_SOURCE_OFF,
+    SPH_PARAM_SOURCE_VENDOR,
+    SPH_PARAM_SOURCE_OPEN,
+};
+
 struct sp_input_attr {
     uint32_t inputDevice;
     uint32_t outputDevice;
     uint32_t idxVolume;
     uint32_t scenario;
-    uint32_t featureOn;
-    uint16_t ttyMode;
+    uint32_t ttyMode;
+    uint16_t speechFeatureOn;
     uint8_t custType;
     uint8_t ipcPath;
     uint8_t extraMode;
     uint8_t memoryIdx;
     uint8_t pad[2];
 } __attribute__((packed));
+
+_Static_assert(sizeof(struct sp_input_attr) == 28,
+               "sp_input_attr must match the MediaTek SpeechParserAttribute ABI");
+_Static_assert(sizeof(struct sp_input_attr) == sizeof(struct mindone_sph_input_attr),
+               "sp_input_attr and mindone_sph_input_attr must stay layout compatible");
+_Static_assert(offsetof(struct sp_input_attr, ttyMode) == 16 &&
+                   offsetof(struct mindone_sph_input_attr, ttyMode) == 16,
+               "ttyMode sits at +0x10");
+_Static_assert(offsetof(struct sp_input_attr, speechFeatureOn) == 20 &&
+                   offsetof(struct mindone_sph_input_attr, speechFeatureOn) == 20,
+               "speechFeatureOn sits at +0x14");
+_Static_assert(offsetof(struct sp_input_attr, custType) == 22 &&
+                   offsetof(struct sp_input_attr, ipcPath) == 23 &&
+                   offsetof(struct sp_input_attr, extraMode) == 24 &&
+                   offsetof(struct sp_input_attr, memoryIdx) == 25,
+               "the trailing byte fields sit at +0x16..+0x19");
+_Static_assert(SP_PARAM_BUF_CAPACITY == MINDONE_SPEECH_PARAM_BUFFER_SIZE,
+               "the Gen95 parameter buffer is 49152 bytes");
 
 struct sp_out_buf {
     uint32_t memorySize;
@@ -985,6 +1014,87 @@ done:
     close(fd);
     if (rc)
         ALOGE("%s: USIP parameter write failed (%d)", __func__, rc);
+    return rc;
+}
+
+static enum sph_param_source sph_param_source(void)
+{
+    char value[PROPERTY_VALUE_MAX];
+
+    if (property_get(PROP_SPH_PARAM_ENABLE, value, "") <= 0)
+        return SPH_PARAM_SOURCE_VENDOR;
+    if (!strcmp(value, "open"))
+        return SPH_PARAM_SOURCE_OPEN;
+    if (!strcmp(value, "vendor") || !strcmp(value, "legacy"))
+        return SPH_PARAM_SOURCE_VENDOR;
+    return property_get_bool(PROP_SPH_PARAM_ENABLE, true) ? SPH_PARAM_SOURCE_VENDOR
+                                                          : SPH_PARAM_SOURCE_OFF;
+}
+
+static void sph_open_input_attr(const struct sp_input_attr *in,
+                                struct mindone_sph_input_attr *out)
+{
+    out->inputDevice = in->inputDevice;
+    out->outputDevice = in->outputDevice;
+    out->idxVolume = in->idxVolume;
+    out->scenario = in->scenario;
+    out->ttyMode = in->ttyMode;
+    out->speechFeatureOn = in->speechFeatureOn;
+    out->custType = in->custType;
+    out->ipcPath = in->ipcPath;
+    out->extraMode = in->extraMode;
+    out->memoryIdx = in->memoryIdx;
+    out->pad[0] = 0;
+    out->pad[1] = 0;
+}
+
+static int sph_param_fetch_open(struct mindone_audio_device *adev, enum output_device out,
+                                unsigned char *info)
+{
+    struct sp_input_attr attr;
+    struct mindone_sph_input_attr request;
+    unsigned char *param_buf = NULL;
+    uint32_t md_version = 0u, offset = 0u;
+    size_t size = 0u;
+    int32_t build;
+    int rc = sph_md_version(&md_version);
+
+    if (rc)
+        return rc;
+    param_buf = calloc(1, SP_PARAM_BUF_CAPACITY);
+    if (!param_buf)
+        return -ENOMEM;
+    sph_input_attr_for_route(out, &attr);
+    sph_open_input_attr(&attr, &request);
+    build = mindone_speech_param_build(SPH_OPEN_PARAM_DIR, md_version, &request, param_buf,
+                                       SP_PARAM_BUF_CAPACITY, &size);
+    if (build) {
+        ALOGE("%s: the open packer rejected route=%d md=%#x (%d)", __func__, out, md_version,
+              build);
+        rc = (build == MINDONE_SPEECH_PARAM_ERR_MISSING_FILE ||
+              build == MINDONE_SPEECH_PARAM_ERR_IO)
+                 ? -ENOENT
+                 : -EPROTO;
+        goto done;
+    }
+    if (!size || size > SP_PARAM_BUF_CAPACITY) {
+        rc = -EPROTO;
+        goto done;
+    }
+    if (mindone_speech_param_validate(param_buf, size)) {
+        rc = -EPROTO;
+        goto done;
+    }
+    rc = sph_usip_write(adev, param_buf, (uint32_t)size, &offset);
+    if (!rc) {
+        sph_info_set_real_params(info, (uint32_t)size, offset);
+        ALOGI("%s: open USIP params route=%d out=%#x vol=%u size=%zu offset=%u", __func__, out,
+              attr.outputDevice, attr.idxVolume, size, offset);
+    }
+done:
+    free(param_buf);
+    if (rc)
+        ALOGE("%s: open USIP parameter build failed (%d)", __func__, rc);
     return rc;
 }
 
@@ -1257,6 +1367,27 @@ static int speech_ccci_off(struct mindone_audio_device *adev)
     return rc;
 }
 
+static int sph_param_fetch(struct mindone_audio_device *adev, enum output_device out,
+                           unsigned char *info)
+{
+    int rc;
+
+    switch (sph_param_source()) {
+    case SPH_PARAM_SOURCE_OFF:
+        return 0;
+    case SPH_PARAM_SOURCE_OPEN:
+        rc = sph_param_fetch_open(adev, out, info);
+        if (!rc)
+            return 0;
+        ALOGW("%s: open USIP parameters unavailable (%d), falling back to the vendor parser",
+              __func__, rc);
+        return sph_param_fetch_real(adev, out, info);
+    case SPH_PARAM_SOURCE_VENDOR:
+    default:
+        return sph_param_fetch_real(adev, out, info);
+    }
+}
+
 static int speech_ccci_set_mode(struct mindone_audio_device *adev, enum output_device out)
 {
     unsigned char info[SPH_INFO_PAYLOAD_SIZE];
@@ -1267,11 +1398,9 @@ static int speech_ccci_set_mode(struct mindone_audio_device *adev, enum output_d
     build_sph_info(info);
     if (out == OUT_DEVICE_BT_SCO)
         speech_bt_info(info, adev->bt_wb);
-    if (property_get_bool(PROP_SPH_PARAM_ENABLE, true)) {
-        rc = sph_param_fetch_real(adev, out, info);
-        if (rc)
-            return rc;
-    }
+    rc = sph_param_fetch(adev, out, info);
+    if (rc)
+        return rc;
     rc = ccci_receive(adev->speech_fd, 0, true);
     if (rc)
         return rc;
@@ -1298,11 +1427,9 @@ static int speech_ccci_on(struct mindone_audio_device *adev, enum output_device 
         build_sph_info(info);
         if (out == OUT_DEVICE_BT_SCO)
             speech_bt_info(info, adev->bt_wb);
-        if (property_get_bool(PROP_SPH_PARAM_ENABLE, true)) {
-            rc = sph_param_fetch_real(adev, out, info);
-            if (rc)
-                break;
-        }
+        rc = sph_param_fetch(adev, out, info);
+        if (rc)
+            break;
         rc = ccci_receive(adev->speech_fd, 0, true);
         if (rc)
             break;
@@ -1968,7 +2095,7 @@ static int out_aidl_run(struct mindone_stream_out *out)
     sw.avail_min = out->hw_config.period_size;
     sw.start_threshold = 1;
     sw.stop_threshold = ULONG_MAX;
-    sw.silence_size = ULONG_MAX;
+    sw.silence_size = out->routed_device == OUT_DEVICE_BT_SCO ? 0 : ULONG_MAX;
     sw.proto = SNDRV_PROTOCOL_VERSION(2, 0, 12);
     sw.tstamp_type = SNDRV_PCM_TSTAMP_TYPE_MONOTONIC;
     rc = aidl_pcm_ioctl(out->pcm, SNDRV_PCM_IOCTL_SW_PARAMS, &sw);

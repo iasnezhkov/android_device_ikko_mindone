@@ -5,29 +5,601 @@
 
 #include "mindone/cam/hal/CameraProviderAidl.h"
 
-#if defined(__ANDROID__) && defined(MINDONE_AOSP_AIDL_BUILD)
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 
+#if defined(MINDONE_ANDROID_SOONG_BUILD)
+#include <aidl/android/hardware/camera/common/CameraDeviceStatus.h>
 #include <aidl/android/hardware/camera/common/CameraResourceCost.h>
 #include <aidl/android/hardware/camera/common/Status.h>
+#include <aidl/android/hardware/camera/common/TorchModeStatus.h>
 #include <aidl/android/hardware/camera/device/BnCameraDevice.h>
 #include <aidl/android/hardware/camera/device/BnCameraDeviceSession.h>
+#include <aidl/android/hardware/camera/device/ConfigureStreamsRet.h>
 #include <aidl/android/hardware/camera/device/ICameraDeviceCallback.h>
 #include <aidl/android/hardware/camera/provider/BnCameraProvider.h>
 #include <aidl/android/hardware/graphics/common/BufferUsage.h>
+#include <aidl/android/hardware/graphics/common/Dataspace.h>
 #include <aidl/android/hardware/graphics/common/PixelFormat.h>
+#include <aidlcommonsupport/NativeHandle.h>
+#include <android/hardware_buffer.h>
+#include <cutils/native_handle.h>
 #include <fmq/AidlMessageQueue.h>
+#include <log/log.h>
+#include <sync/sync.h>
+#include <sys/stat.h>
 #include <system/camera_metadata.h>
+#include <unistd.h>
+#include <vndk/hardware_buffer.h>
 
-#include <algorithm>
-#include <cstring>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
+#include <thread>
+#include <unordered_map>
 #include <vector>
+#endif
 
 namespace mindone::cam::hal {
+
+AsyncCaptureSession::AsyncCaptureSession(std::shared_ptr<CameraSessionCore> session,
+                                         NotifyFn on_notify, ResultFn on_result,
+                                         FenceWaitFn fence_wait)
+    : session_(std::move(session)),
+      on_notify_(std::move(on_notify)),
+      on_result_(std::move(on_result)),
+      fence_wait_(std::move(fence_wait)) {
+    worker_ = std::thread(&AsyncCaptureSession::workerLoop, this);
+}
+
+AsyncCaptureSession::~AsyncCaptureSession() {
+    close();
+}
+
+Status AsyncCaptureSession::submitRequest(AsyncCaptureJob job) {
+    if (closed_.load(std::memory_order_acquire)) {
+        return Status::Error(ErrorCode::Disconnected, "session closed");
+    }
+    if (!session_) {
+        return Status::Error(ErrorCode::InvalidState, "session is null");
+    }
+    {
+        std::lock_guard<std::mutex> lock(queue_mu_);
+        if (stop_worker_) {
+            return Status::Error(ErrorCode::Disconnected, "session stopping");
+        }
+        pending_.push_back(std::move(job));
+    }
+    queue_cv_.notify_one();
+    return Status::Ok();
+}
+
+Status AsyncCaptureSession::flush() {
+    if (closed_.load(std::memory_order_acquire)) {
+        return Status::Ok();
+    }
+    flushing_.store(true, std::memory_order_release);
+    if (session_) {
+        session_->requestFlushAbort();
+    }
+    for (;;) {
+        std::deque<AsyncCaptureJob> drained;
+        {
+            std::unique_lock<std::mutex> lock(queue_mu_);
+            drained.swap(pending_);
+            idle_cv_.wait(lock, [this]() { return !worker_busy_; });
+            if (drained.empty() && pending_.empty()) {
+                break;
+            }
+            while (!pending_.empty()) {
+                drained.push_back(std::move(pending_.front()));
+                pending_.pop_front();
+            }
+        }
+        for (auto& job : drained) {
+            deliverRequestError(job);
+        }
+    }
+    Status st = session_ ? session_->flush() : Status::Ok();
+    flushing_.store(false, std::memory_order_release);
+    return st;
+}
+
+void AsyncCaptureSession::close() {
+    if (closed_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    flushing_.store(true, std::memory_order_release);
+    if (session_) {
+        session_->requestFlushAbort();
+    }
+    std::deque<AsyncCaptureJob> drained;
+    {
+        std::lock_guard<std::mutex> lock(queue_mu_);
+        stop_worker_ = true;
+        drained.swap(pending_);
+    }
+    queue_cv_.notify_all();
+    idle_cv_.notify_all();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    for (auto& job : drained) {
+        deliverRequestError(job);
+    }
+    if (session_) {
+        session_->close();
+    }
+}
+
+size_t AsyncCaptureSession::pendingCount() const {
+    std::lock_guard<std::mutex> lock(queue_mu_);
+    return pending_.size();
+}
+
+void AsyncCaptureSession::deliverRequestError(AsyncCaptureJob& job) {
+    if (on_notify_) {
+        AsyncNotifyEvent ev;
+        ev.kind = AsyncNotifyKind::ErrorRequest;
+        ev.frame_number = job.request.frame_number;
+        ev.error_stream_id = -1;
+        on_notify_(ev);
+    }
+    if (on_result_) {
+        AsyncCaptureResultEvent res;
+        res.frame_number = job.request.frame_number;
+        res.input_stream_id = -1;
+        res.input_buffer_id = 0;
+        res.partial_result = 0;
+        res.buffers.reserve(job.buffers.size());
+        for (auto& b : job.buffers) {
+            AsyncBufferResult br;
+            br.stream_id = b.stream_id;
+            br.buffer_id = b.buffer_id;
+            br.ok = false;
+            br.release_fence_fd = b.acquire_fence_fd;
+            b.acquire_fence_fd = -1;
+            res.buffers.push_back(br);
+        }
+        on_result_(std::move(res));
+    }
+}
+
+void AsyncCaptureSession::workerLoop() {
+    for (;;) {
+        AsyncCaptureJob job;
+        {
+            std::unique_lock<std::mutex> lock(queue_mu_);
+            queue_cv_.wait(lock, [this]() { return stop_worker_ || !pending_.empty(); });
+            if (stop_worker_ && pending_.empty()) {
+                return;
+            }
+            job = std::move(pending_.front());
+            pending_.pop_front();
+            worker_busy_ = true;
+        }
+
+        if (flushing_.load(std::memory_order_acquire) || closed_.load(std::memory_order_acquire)) {
+            deliverRequestError(job);
+        } else {
+            CaptureResult core_res;
+            Status st = session_ ? session_->processCaptureRequest(job.request, &core_res)
+                                 : Status::Error(ErrorCode::InvalidState, "session null");
+            if (!st.ok() || flushing_.load(std::memory_order_acquire) ||
+                closed_.load(std::memory_order_acquire)) {
+                deliverRequestError(job);
+            } else {
+                if (on_notify_) {
+                    AsyncNotifyEvent shutter;
+                    shutter.kind = AsyncNotifyKind::Shutter;
+                    shutter.frame_number = job.request.frame_number;
+                    shutter.timestamp_ns = core_res.sensor_timestamp_ns;
+                    shutter.error_stream_id = -1;
+                    on_notify_(shutter);
+                }
+                AsyncCaptureResultEvent res;
+                res.frame_number = job.request.frame_number;
+                res.input_stream_id = -1;
+                res.input_buffer_id = 0;
+                res.partial_result = 1;
+                res.core_result = std::move(core_res);
+                res.buffers.reserve(job.buffers.size());
+                for (auto& b : job.buffers) {
+                    AsyncBufferResult br;
+                    br.stream_id = b.stream_id;
+                    br.buffer_id = b.buffer_id;
+                    br.ok = true;
+                    br.release_fence_fd = -1;
+                    if (b.acquire_fence_fd >= 0 && fence_wait_) {
+                        if (fence_wait_(b.acquire_fence_fd, 3000) != 0) {
+                            br.ok = false;
+                            br.release_fence_fd = b.acquire_fence_fd;
+                            b.acquire_fence_fd = -1;
+                            if (on_notify_) {
+                                AsyncNotifyEvent berr;
+                                berr.kind = AsyncNotifyKind::ErrorBuffer;
+                                berr.frame_number = job.request.frame_number;
+                                berr.error_stream_id = b.stream_id;
+                                on_notify_(berr);
+                            }
+                            res.buffers.push_back(br);
+                            continue;
+                        }
+                        b.acquire_fence_fd = -1;
+                    }
+                    bool found_stream = false;
+                    for (const auto& of : res.core_result.outputs) {
+                        if (of.stream_id == b.stream_id) {
+                            found_stream = true;
+                            break;
+                        }
+                    }
+                    if (!found_stream) {
+                        br.ok = false;
+                    }
+                    res.buffers.push_back(br);
+                }
+                if (on_result_) {
+                    on_result_(std::move(res));
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(queue_mu_);
+            worker_busy_ = false;
+        }
+        idle_cv_.notify_all();
+    }
+}
+
+OpenCameraProviderService::OpenCameraProviderService(std::shared_ptr<CameraProviderCore> core)
+    : core_(core ? std::move(core) : std::make_shared<CameraProviderCore>()),
+      cb_state_(std::make_shared<AsyncCallbackState>()) {}
+
+OpenCameraProviderService::~OpenCameraProviderService() {
+    stopCallbackWorker();
+}
+
+void OpenCameraProviderService::ensureCallbackWorkerLocked() {
+    if (cb_state_->worker.joinable() || cb_state_->stopping) {
+        return;
+    }
+    std::shared_ptr<AsyncCallbackState> st = cb_state_;
+    cb_state_->worker = std::thread([st]() {
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lock(st->mu);
+                st->cv.wait(lock, [&st]() { return st->stopping || !st->jobs.empty(); });
+                if (st->stopping && st->jobs.empty()) {
+                    return;
+                }
+                job = std::move(st->jobs.front());
+                st->jobs.pop_front();
+            }
+            if (job) {
+                job();
+            }
+        }
+    });
+}
+
+void OpenCameraProviderService::stopCallbackWorker() {
+    if (core_) {
+        core_->setPresenceCallback(nullptr);
+        core_->setTorchCallback(nullptr);
+    }
+    if (!cb_state_) {
+        return;
+    }
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> lock(cb_state_->mu);
+        cb_state_->stopping = true;
+        cb_state_->status_cb = nullptr;
+        cb_state_->torch_cb = nullptr;
+        cb_state_->jobs.clear();
+        to_join = std::move(cb_state_->worker);
+    }
+    cb_state_->cv.notify_all();
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+}
+
+std::string OpenCameraProviderService::toAidlDeviceName(const std::string& camera_id) {
+    if (camera_id.find('/') != std::string::npos) {
+        return camera_id;
+    }
+    return "device@1.1/internal/" + camera_id;
+}
+
+std::string OpenCameraProviderService::fromAidlDeviceName(const std::string& aidl_name) {
+    size_t pos = aidl_name.rfind('/');
+    if (pos == std::string::npos) {
+        return aidl_name;
+    }
+    return aidl_name.substr(pos + 1U);
+}
+
+StreamFormat OpenCameraProviderService::classifyStreamFormat(uint32_t hal_pixel_format,
+                                                             int32_t dataspace) {
+    if (hal_pixel_format == static_cast<uint32_t>(StreamFormat::Blob)) {
+        return (dataspace == kAidlDataspaceJpegR) ? StreamFormat::JpegR : StreamFormat::Blob;
+    }
+    if (hal_pixel_format == static_cast<uint32_t>(StreamFormat::Raw16)) {
+        return StreamFormat::Raw16;
+    }
+    if (hal_pixel_format == static_cast<uint32_t>(StreamFormat::ImplementationDefined)) {
+        return StreamFormat::ImplementationDefined;
+    }
+    if (hal_pixel_format == static_cast<uint32_t>(StreamFormat::Ycbcr420888)) {
+        return StreamFormat::Ycbcr420888;
+    }
+    return static_cast<StreamFormat>(hal_pixel_format);
+}
+
+bool OpenCameraProviderService::isMaxResolutionStream(
+    uint32_t width, uint32_t height, uint32_t default_pixel_array_width,
+    uint32_t default_pixel_array_height, const std::vector<uint8_t>& sensor_pixel_modes_used) {
+    for (uint8_t mode : sensor_pixel_modes_used) {
+        if (mode == kSensorPixelModeMaxResolution) {
+            return true;
+        }
+    }
+    return width > default_pixel_array_width || height > default_pixel_array_height;
+}
+
+bool OpenCameraProviderService::computeBlobTrailerLayout(size_t jpeg_size,
+                                                         size_t stream_buffer_size,
+                                                         size_t jpeg_max_size,
+                                                         size_t mapped_capacity_bytes,
+                                                         size_t* out_trailer_offset) {
+    if (!out_trailer_offset || jpeg_size == 0U) {
+        return false;
+    }
+    size_t logical_size = stream_buffer_size > 0U ? stream_buffer_size : jpeg_max_size;
+    if (logical_size < kCameraJpegBlobTrailerSize) {
+        return false;
+    }
+    if (mapped_capacity_bytes > 0U) {
+        if (stream_buffer_size > 0U && stream_buffer_size > mapped_capacity_bytes) {
+            return false;
+        }
+        if (logical_size > mapped_capacity_bytes) {
+            logical_size = mapped_capacity_bytes;
+        }
+    }
+    if (logical_size < kCameraJpegBlobTrailerSize ||
+        jpeg_size > logical_size - kCameraJpegBlobTrailerSize) {
+        return false;
+    }
+    *out_trailer_offset = logical_size - kCameraJpegBlobTrailerSize;
+    return true;
+}
+
+std::vector<std::string> OpenCameraProviderService::getCameraIdList() const {
+    std::vector<std::string> out;
+    auto ids = core_->getCameraIdList();
+    out.reserve(ids.size());
+    for (const auto& id : ids) {
+        out.push_back(toAidlDeviceName(id));
+    }
+    return out;
+}
+
+void OpenCameraProviderService::setStatusCallback(StatusCallback cb) {
+    if (!cb) {
+        {
+            std::lock_guard<std::mutex> lock(cb_state_->mu);
+            cb_state_->status_cb = nullptr;
+        }
+        core_->setPresenceCallback(nullptr);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(cb_state_->mu);
+        cb_state_->status_cb = std::move(cb);
+        ensureCallbackWorkerLocked();
+    }
+    std::weak_ptr<AsyncCallbackState> weak_state = cb_state_;
+    core_->setPresenceCallback([weak_state](const std::string& camera_id, bool present) {
+        auto st = weak_state.lock();
+        if (!st) {
+            return;
+        }
+        std::string aidl_name = toAidlDeviceName(camera_id);
+        {
+            std::lock_guard<std::mutex> lock(st->mu);
+            if (st->stopping || !st->status_cb) {
+                return;
+            }
+            st->jobs.push_back([weak_state, aidl_name = std::move(aidl_name), present]() {
+                auto inner = weak_state.lock();
+                if (!inner) {
+                    return;
+                }
+                StatusCallback target;
+                {
+                    std::lock_guard<std::mutex> ilock(inner->mu);
+                    if (inner->stopping) {
+                        return;
+                    }
+                    target = inner->status_cb;
+                }
+                if (target) {
+                    target(aidl_name, present);
+                }
+            });
+        }
+        st->cv.notify_one();
+    });
+}
+
+void OpenCameraProviderService::setTorchStatusCallback(TorchStatusCallback cb) {
+    if (!cb) {
+        {
+            std::lock_guard<std::mutex> lock(cb_state_->mu);
+            cb_state_->torch_cb = nullptr;
+        }
+        core_->setTorchCallback(nullptr);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(cb_state_->mu);
+        cb_state_->torch_cb = std::move(cb);
+        ensureCallbackWorkerLocked();
+    }
+    std::weak_ptr<AsyncCallbackState> weak_state = cb_state_;
+    core_->setTorchCallback([weak_state](const std::string& camera_id, TorchModeState state) {
+        auto st = weak_state.lock();
+        if (!st) {
+            return;
+        }
+        std::string aidl_name = toAidlDeviceName(camera_id);
+        {
+            std::lock_guard<std::mutex> lock(st->mu);
+            if (st->stopping || !st->torch_cb) {
+                return;
+            }
+            st->jobs.push_back([weak_state, aidl_name = std::move(aidl_name), state]() {
+                auto inner = weak_state.lock();
+                if (!inner) {
+                    return;
+                }
+                TorchStatusCallback target;
+                {
+                    std::lock_guard<std::mutex> ilock(inner->mu);
+                    if (inner->stopping) {
+                        return;
+                    }
+                    target = inner->torch_cb;
+                }
+                if (target) {
+                    target(aidl_name, state);
+                }
+            });
+        }
+        st->cv.notify_one();
+    });
+}
+
+Status OpenCameraProviderService::getCharacteristics(const std::string& aidl_name,
+                                                     StaticCameraCharacteristics* out_chars) const {
+    return core_->getCharacteristics(fromAidlDeviceName(aidl_name), out_chars);
+}
+
+Status OpenCameraProviderService::getResourceCost(const std::string& aidl_name,
+                                                  ProviderDeviceCost* out_cost) const {
+    if (!out_cost) {
+        return Status::Error(ErrorCode::InvalidArgument, "out_cost is null");
+    }
+    std::string id = fromAidlDeviceName(aidl_name);
+    StaticCameraCharacteristics chars;
+    Status st = core_->getCharacteristics(id, &chars);
+    if (!st.ok()) {
+        return st;
+    }
+    out_cost->resource_cost = 100;
+    out_cost->conflicting_devices.clear();
+    for (const auto& peer_id : core_->getCameraIdList()) {
+        if (peer_id != id) {
+            out_cost->conflicting_devices.push_back(toAidlDeviceName(peer_id));
+        }
+    }
+    return Status::Ok();
+}
+
+bool OpenCameraProviderService::isStreamCombinationSupported(
+    const std::string& aidl_name, const std::vector<StreamConfig>& streams) const {
+    return core_->isStreamCombinationSupported(fromAidlDeviceName(aidl_name), streams);
+}
+
+CaptureRequest OpenCameraProviderService::buildDefaultRequest(RequestTemplateKind tmpl) const {
+    CaptureRequest req;
+    req.android_ois_mode = 1;
+    switch (tmpl) {
+        case RequestTemplateKind::Preview:
+            req.af_mode = AfMode::ContinuousPicture;
+            req.is_still_capture = false;
+            req.enable_hdr_plus = false;
+            req.enable_video_eis = false;
+            break;
+        case RequestTemplateKind::StillCapture:
+            req.af_mode = AfMode::ContinuousPicture;
+            req.is_still_capture = true;
+            req.enable_hdr_plus = true;
+            req.hdr_burst_frames = 4;
+            req.enable_video_eis = false;
+            break;
+        case RequestTemplateKind::VideoRecord:
+            req.af_mode = AfMode::ContinuousVideo;
+            req.is_still_capture = false;
+            req.enable_hdr_plus = false;
+            req.enable_video_eis = true;
+            break;
+        case RequestTemplateKind::VideoSnapshot:
+            req.af_mode = AfMode::ContinuousVideo;
+            req.is_still_capture = true;
+            req.enable_hdr_plus = false;
+            req.enable_video_eis = true;
+            break;
+        case RequestTemplateKind::ZeroShutterLag:
+            req.af_mode = AfMode::ContinuousPicture;
+            req.is_still_capture = false;
+            req.enable_hdr_plus = false;
+            req.enable_video_eis = false;
+            break;
+        case RequestTemplateKind::Manual:
+            req.af_mode = AfMode::Off;
+            req.ae_off = true;
+            req.android_ois_mode = 0;
+            req.is_still_capture = false;
+            req.enable_hdr_plus = false;
+            req.enable_video_eis = false;
+            break;
+    }
+    return req;
+}
+
+Status OpenCameraProviderService::openSession(const std::string& aidl_name,
+                                              std::shared_ptr<CameraSessionCore>* out_session) {
+    return core_->openSession(fromAidlDeviceName(aidl_name), out_session);
+}
+
+void OpenCameraProviderService::closeSession(const std::string& aidl_name) {
+    core_->closeSession(fromAidlDeviceName(aidl_name));
+}
+
+Status OpenCameraProviderService::setTorchMode(const std::string& aidl_name, bool enable) {
+    return core_->setTorchMode(fromAidlDeviceName(aidl_name), enable);
+}
+
+Status OpenCameraProviderService::turnOnTorchWithStrengthLevel(const std::string& aidl_name,
+                                                               int32_t level) {
+    if (level <= 0 || level > 1) {
+        return Status::Error(ErrorCode::InvalidArgument, "invalid torch strength level");
+    }
+    return setTorchMode(aidl_name, true);
+}
+
+int32_t OpenCameraProviderService::getTorchStrengthLevel(const std::string& aidl_name) const {
+    return core_->getTorchStrengthLevel(fromAidlDeviceName(aidl_name));
+}
+
+bool OpenCameraProviderService::isCameraPresent(const std::string& aidl_name) const {
+    return core_->isCameraPresent(fromAidlDeviceName(aidl_name));
+}
+
+#if defined(MINDONE_ANDROID_SOONG_BUILD)
 
 namespace ap = ::aidl::android::hardware::camera::provider;
 namespace ac = ::aidl::android::hardware::camera::common;
 namespace ad = ::aidl::android::hardware::camera::device;
+namespace agc = ::aidl::android::hardware::graphics::common;
 using ::aidl::android::hardware::common::fmq::SynchronizedReadWrite;
 using MetadataQueue = ::android::AidlMessageQueue<int8_t, SynchronizedReadWrite>;
 using MetadataQueueDesc =
@@ -35,6 +607,21 @@ using MetadataQueueDesc =
 using ndk::ScopedAStatus;
 
 namespace {
+
+constexpr uint16_t kCameraJpegBlobId = 0x00FFU;
+constexpr int32_t kAcquireFenceTimeoutMs = 3000;
+constexpr int32_t kHalPixelFormatBlob = 0x21;
+
+struct CameraJpegBlobTrailer {
+    uint16_t jpeg_blob_id = kCameraJpegBlobId;
+    uint16_t reserved = 0;
+    uint32_t jpeg_size = 0;
+};
+static_assert(sizeof(CameraJpegBlobTrailer) == OpenCameraProviderService::kCameraJpegBlobTrailerSize);
+static_assert(OpenCameraProviderService::kAidlDataspaceJpegR ==
+              static_cast<int32_t>(agc::Dataspace::JPEG_R));
+static_assert(OpenCameraProviderService::kSensorPixelModeMaxResolution ==
+              static_cast<uint8_t>(ANDROID_SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION));
 
 ScopedAStatus aidlStatus(ac::Status s) {
     if (s == ac::Status::OK) {
@@ -45,110 +632,656 @@ ScopedAStatus aidlStatus(ac::Status s) {
 
 ScopedAStatus toAidlStatus(const Status& st) {
     switch (st.code) {
-        case ErrorCode::Ok: return aidlStatus(ac::Status::OK);
-        case ErrorCode::InvalidArgument: return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
-        case ErrorCode::Busy: return aidlStatus(ac::Status::CAMERA_IN_USE);
-        case ErrorCode::UnsupportedFormat: return aidlStatus(ac::Status::OPERATION_NOT_SUPPORTED);
-        default: return aidlStatus(ac::Status::INTERNAL_ERROR);
+        case ErrorCode::Ok:
+            return aidlStatus(ac::Status::OK);
+        case ErrorCode::InvalidArgument:
+            return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
+        case ErrorCode::Busy:
+            return aidlStatus(ac::Status::CAMERA_IN_USE);
+        case ErrorCode::Disconnected:
+            return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
+        case ErrorCode::UnsupportedFormat:
+            return aidlStatus(ac::Status::OPERATION_NOT_SUPPORTED);
+        default:
+            return aidlStatus(ac::Status::INTERNAL_ERROR);
     }
 }
 
-void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::CameraMetadata* out) {
-    camera_metadata_t* meta = allocate_camera_metadata(128, 16384);
+::aidl::android::hardware::common::NativeHandle dupFdToAidl(int fd) {
+    ::aidl::android::hardware::common::NativeHandle out;
+    if (fd < 0) {
+        return out;
+    }
+    native_handle_t* nh = native_handle_create(1, 0);
+    if (nh) {
+        nh->data[0] = fd;
+        out = ::android::dupToAidl(nh);
+        native_handle_delete(nh);
+    }
+    return out;
+}
+
+ad::CaptureResult makeEmptyCaptureResult(int32_t frame_number) {
+    ad::CaptureResult res;
+    res.frameNumber = frame_number;
+    res.inputBuffer.streamId = -1;
+    res.inputBuffer.bufferId = 0;
+    res.partialResult = 0;
+    return res;
+}
+
+RequestTemplateKind fromAidlTemplate(ad::RequestTemplate tmpl) {
+    switch (tmpl) {
+        case ad::RequestTemplate::STILL_CAPTURE:
+            return RequestTemplateKind::StillCapture;
+        case ad::RequestTemplate::VIDEO_RECORD:
+            return RequestTemplateKind::VideoRecord;
+        case ad::RequestTemplate::VIDEO_SNAPSHOT:
+            return RequestTemplateKind::VideoSnapshot;
+        case ad::RequestTemplate::ZERO_SHUTTER_LAG:
+            return RequestTemplateKind::ZeroShutterLag;
+        case ad::RequestTemplate::MANUAL:
+            return RequestTemplateKind::Manual;
+        default:
+            return RequestTemplateKind::Preview;
+    }
+}
+
+void toRationalMatrix3x3(const Matrix3x3& m, camera_metadata_rational_t out[9]) {
+    for (size_t i = 0; i < 9; ++i) {
+        out[i].numerator = static_cast<int32_t>(std::lround(m.m[i] * 10000.0f));
+        out[i].denominator = 10000;
+    }
+}
+
+uint8_t mapCfaToAndroid(CfaPattern cfa) {
+    switch (cfa) {
+        case CfaPattern::Grbg:
+            return ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG;
+        case CfaPattern::Gbrg:
+            return ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG;
+        case CfaPattern::Bggr:
+            return ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR;
+        case CfaPattern::Rggb:
+        default:
+            return ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB;
+    }
+}
+
+uint8_t mapAeStateToAndroid(AeState s) {
+    switch (s) {
+        case AeState::Searching:
+            return ANDROID_CONTROL_AE_STATE_SEARCHING;
+        case AeState::Converged:
+            return ANDROID_CONTROL_AE_STATE_CONVERGED;
+        case AeState::Locked:
+            return ANDROID_CONTROL_AE_STATE_LOCKED;
+        case AeState::FlashRequired:
+            return ANDROID_CONTROL_AE_STATE_FLASH_REQUIRED;
+        default:
+            return ANDROID_CONTROL_AE_STATE_INACTIVE;
+    }
+}
+
+uint8_t mapAfStateToAndroid(AfState s) {
+    switch (s) {
+        case AfState::PassiveScan:
+            return ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
+        case AfState::PassiveFocused:
+            return ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED;
+        case AfState::ActiveScan:
+            return ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN;
+        case AfState::FocusedLocked:
+            return ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
+        case AfState::NotFocusedLocked:
+            return ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
+        case AfState::PassiveUnfocused:
+            return ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED;
+        default:
+            return ANDROID_CONTROL_AF_STATE_INACTIVE;
+    }
+}
+
+uint8_t mapAwbStateToAndroid(AwbState s) {
+    switch (s) {
+        case AwbState::Searching:
+            return ANDROID_CONTROL_AWB_STATE_SEARCHING;
+        case AwbState::Converged:
+            return ANDROID_CONTROL_AWB_STATE_CONVERGED;
+        case AwbState::Locked:
+            return ANDROID_CONTROL_AWB_STATE_LOCKED;
+        default:
+            return ANDROID_CONTROL_AWB_STATE_INACTIVE;
+    }
+}
+
+AfMode mapAndroidAfMode(uint8_t mode) {
+    switch (mode) {
+        case ANDROID_CONTROL_AF_MODE_OFF:
+            return AfMode::Off;
+        case ANDROID_CONTROL_AF_MODE_AUTO:
+            return AfMode::Auto;
+        case ANDROID_CONTROL_AF_MODE_MACRO:
+            return AfMode::Macro;
+        case ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO:
+            return AfMode::ContinuousVideo;
+        default:
+            return AfMode::ContinuousPicture;
+    }
+}
+
+uint8_t mapAfModeToAndroid(AfMode mode) {
+    switch (mode) {
+        case AfMode::Off:
+            return ANDROID_CONTROL_AF_MODE_OFF;
+        case AfMode::Auto:
+            return ANDROID_CONTROL_AF_MODE_AUTO;
+        case AfMode::Macro:
+            return ANDROID_CONTROL_AF_MODE_MACRO;
+        case AfMode::ContinuousVideo:
+            return ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO;
+        default:
+            return ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
+    }
+}
+
+StreamFormat mapAidlStreamFormat(const ad::Stream& s) {
+    if (s.format == agc::PixelFormat::BLOB && s.dataSpace == agc::Dataspace::JPEG_R) {
+        return StreamFormat::JpegR;
+    }
+    return OpenCameraProviderService::classifyStreamFormat(static_cast<uint32_t>(s.format),
+                                                           static_cast<int32_t>(s.dataSpace));
+}
+
+bool isAidlStreamMaxResolution(const ad::Stream& s, const StaticCameraCharacteristics& chars) {
+    std::vector<uint8_t> pixel_modes;
+    pixel_modes.reserve(s.sensorPixelModesUsed.size());
+    for (auto pm : s.sensorPixelModesUsed) {
+        pixel_modes.push_back(static_cast<uint8_t>(pm));
+    }
+    return OpenCameraProviderService::isMaxResolutionStream(
+        static_cast<uint32_t>(s.width), static_cast<uint32_t>(s.height),
+        chars.default_pixel_array_width, chars.default_pixel_array_height, pixel_modes);
+}
+
+StreamUseCase mapAidlUseCase(const ad::Stream& s) {
+    uint32_t raw_uc = static_cast<uint32_t>(s.useCase);
+    switch (raw_uc) {
+        case 1U:
+            return StreamUseCase::Preview;
+        case 2U:
+            return StreamUseCase::StillCapture;
+        case 3U:
+            return StreamUseCase::VideoRecord;
+        case 4U:
+            return StreamUseCase::PreviewVideoStill;
+        case 5U:
+            return StreamUseCase::VideoCall;
+        default:
+            break;
+    }
+    if ((static_cast<uint64_t>(s.usage) & static_cast<uint64_t>(agc::BufferUsage::VIDEO_ENCODER)) !=
+        0ULL) {
+        return StreamUseCase::VideoRecord;
+    }
+    if (s.format == agc::PixelFormat::BLOB || s.format == agc::PixelFormat::RAW16) {
+        return StreamUseCase::StillCapture;
+    }
+    return StreamUseCase::Preview;
+}
+
+uint32_t ahwbFormatForStream(StreamFormat fmt) {
+    switch (fmt) {
+        case StreamFormat::Blob:
+        case StreamFormat::JpegR:
+            return AHARDWAREBUFFER_FORMAT_BLOB;
+        case StreamFormat::Raw16:
+            return static_cast<uint32_t>(agc::PixelFormat::RAW16);
+        case StreamFormat::Ycbcr420888:
+        case StreamFormat::ImplementationDefined:
+            return AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420;
+    }
+    return AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420;
+}
+
+uint32_t defaultJpegMaxSizeBytes(const StaticCameraCharacteristics& chars) {
+    return chars.supports_ultra_high_res ? (32U * 1024U * 1024U) : (16U * 1024U * 1024U);
+}
+
+void serializeDefaultTemplate(const CaptureRequest& defaults, ad::RequestTemplate tmpl,
+                              ad::CameraMetadata* out) {
+    camera_metadata_t* meta = allocate_camera_metadata(48, 2048);
     if (!meta) {
         return;
     }
+    uint8_t ctrl_mode = defaults.ae_off ? ANDROID_CONTROL_MODE_OFF : ANDROID_CONTROL_MODE_AUTO;
+    uint8_t ae_mode = defaults.ae_off ? ANDROID_CONTROL_AE_MODE_OFF : ANDROID_CONTROL_AE_MODE_ON;
+    uint8_t af_mode = mapAfModeToAndroid(defaults.af_mode);
+    uint8_t awb_mode = defaults.ae_off ? ANDROID_CONTROL_AWB_MODE_OFF : ANDROID_CONTROL_AWB_MODE_AUTO;
+    uint8_t ois_mode = defaults.android_ois_mode == 1 ? ANDROID_LENS_OPTICAL_STABILIZATION_MODE_ON
+                                                      : ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF;
+    uint8_t eis_mode = defaults.enable_video_eis ? ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_ON
+                                                 : ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF;
+    uint8_t flash_mode = ANDROID_FLASH_MODE_OFF;
+    uint8_t scene_mode =
+        defaults.enable_hdr_plus ? ANDROID_CONTROL_SCENE_MODE_HDR : ANDROID_CONTROL_SCENE_MODE_DISABLED;
+    uint8_t antibanding = ANDROID_CONTROL_AE_ANTIBANDING_MODE_AUTO;
+    int32_t ae_comp = 0;
+    uint8_t ae_lock = ANDROID_CONTROL_AE_LOCK_OFF;
+    uint8_t awb_lock = ANDROID_CONTROL_AWB_LOCK_OFF;
+    uint8_t fd_mode = ANDROID_STATISTICS_FACE_DETECT_MODE_OFF;
+    uint8_t tm_mode = ANDROID_TONEMAP_MODE_HIGH_QUALITY;
+    float zoom_ratio = 1.0f;
+    int32_t fps_range[2] = {15, 30};
+    uint8_t intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
+    switch (tmpl) {
+        case ad::RequestTemplate::STILL_CAPTURE:
+            intent = ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE;
+            break;
+        case ad::RequestTemplate::VIDEO_RECORD:
+            intent = ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_RECORD;
+            fps_range[0] = 30;
+            fps_range[1] = 30;
+            break;
+        case ad::RequestTemplate::VIDEO_SNAPSHOT:
+            intent = ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT;
+            fps_range[0] = 30;
+            fps_range[1] = 30;
+            break;
+        case ad::RequestTemplate::ZERO_SHUTTER_LAG:
+            intent = ANDROID_CONTROL_CAPTURE_INTENT_ZERO_SHUTTER_LAG;
+            break;
+        case ad::RequestTemplate::MANUAL:
+            intent = ANDROID_CONTROL_CAPTURE_INTENT_MANUAL;
+            break;
+        default:
+            intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
+            break;
+    }
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_MODE, &ctrl_mode, 1);
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_CAPTURE_INTENT, &intent, 1);
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_MODE, &ae_mode, 1);
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_ANTIBANDING_MODE, &antibanding, 1);
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, &ae_comp, 1);
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_LOCK, &ae_lock, 1);
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, fps_range, 2);
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_AF_MODE, &af_mode, 1);
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_AWB_MODE, &awb_mode, 1);
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_AWB_LOCK, &awb_lock, 1);
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_ZOOM_RATIO, &zoom_ratio, 1);
+    add_camera_metadata_entry(meta, ANDROID_LENS_OPTICAL_STABILIZATION_MODE, &ois_mode, 1);
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_VIDEO_STABILIZATION_MODE, &eis_mode, 1);
+    add_camera_metadata_entry(meta, ANDROID_FLASH_MODE, &flash_mode, 1);
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_SCENE_MODE, &scene_mode, 1);
+    add_camera_metadata_entry(meta, ANDROID_STATISTICS_FACE_DETECT_MODE, &fd_mode, 1);
+    add_camera_metadata_entry(meta, ANDROID_TONEMAP_MODE, &tm_mode, 1);
+    sort_camera_metadata(meta);
+    size_t bytes = get_camera_metadata_size(meta);
+    out->metadata.resize(bytes);
+    std::memcpy(out->metadata.data(), meta, bytes);
+    free_camera_metadata(meta);
+}
+
+void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::CameraMetadata* out) {
+    camera_metadata_t* meta = allocate_camera_metadata(320, 65536);
+    if (!meta) {
+        return;
+    }
+
+    std::vector<int32_t> char_keys;
+    char_keys.reserve(128);
+    auto putEntry = [&](uint32_t tag, const void* data, size_t count) {
+        if (add_camera_metadata_entry(meta, tag, data, count) == 0) {
+            char_keys.push_back(static_cast<int32_t>(tag));
+        }
+    };
+
     uint8_t hw_level = chars.hardware_level;
-    add_camera_metadata_entry(meta, ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, &hw_level, 1);
+    putEntry(ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, &hw_level, 1);
 
     uint8_t facing = chars.facing_front ? ANDROID_LENS_FACING_FRONT : ANDROID_LENS_FACING_BACK;
-    add_camera_metadata_entry(meta, ANDROID_LENS_FACING, &facing, 1);
+    putEntry(ANDROID_LENS_FACING, &facing, 1);
 
     int32_t orient = chars.sensor_orientation;
-    add_camera_metadata_entry(meta, ANDROID_SENSOR_ORIENTATION, &orient, 1);
+    putEntry(ANDROID_SENSOR_ORIENTATION, &orient, 1);
 
     int32_t active_rect[4] = {0, 0, static_cast<int32_t>(chars.active_array_width),
                               static_cast<int32_t>(chars.active_array_height)};
-    add_camera_metadata_entry(meta, ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE, active_rect, 4);
+    putEntry(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE, active_rect, 4);
+
+    int32_t pre_corr_rect[4] = {static_cast<int32_t>(chars.pre_correction_active_array.x),
+                                static_cast<int32_t>(chars.pre_correction_active_array.y),
+                                static_cast<int32_t>(chars.pre_correction_active_array.width),
+                                static_cast<int32_t>(chars.pre_correction_active_array.height)};
+    putEntry(ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE, pre_corr_rect, 4);
 
     int32_t pixel_array[2] = {static_cast<int32_t>(chars.default_pixel_array_width),
                               static_cast<int32_t>(chars.default_pixel_array_height)};
-    add_camera_metadata_entry(meta, ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE, pixel_array, 2);
+    putEntry(ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE, pixel_array, 2);
+
+    if (chars.supports_ultra_high_res) {
+        int32_t mr_active_rect[4] = {0, 0, static_cast<int32_t>(chars.max_res_active_array_width),
+                                     static_cast<int32_t>(chars.max_res_active_array_height)};
+        putEntry(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE_MAXIMUM_RESOLUTION, mr_active_rect, 4);
+
+        int32_t mr_pre_corr[4] = {
+            static_cast<int32_t>(chars.max_res_pre_correction_active_array.x),
+            static_cast<int32_t>(chars.max_res_pre_correction_active_array.y),
+            static_cast<int32_t>(chars.max_res_pre_correction_active_array.width),
+            static_cast<int32_t>(chars.max_res_pre_correction_active_array.height)};
+        putEntry(ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE_MAXIMUM_RESOLUTION,
+                 mr_pre_corr, 4);
+
+        int32_t mr_pixel_array[2] = {static_cast<int32_t>(chars.max_res_pixel_array_width),
+                                     static_cast<int32_t>(chars.max_res_pixel_array_height)};
+        putEntry(ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION, mr_pixel_array, 2);
+
+        int32_t binning[2] = {chars.binning_factor[0], chars.binning_factor[1]};
+        putEntry(ANDROID_SENSOR_INFO_BINNING_FACTOR, binning, 2);
+    }
+
+    uint8_t cfa = mapCfaToAndroid(chars.color_filter_arrangement);
+    putEntry(ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT, &cfa, 1);
 
     float phys_size[2] = {chars.physical_width_mm, chars.physical_height_mm};
-    add_camera_metadata_entry(meta, ANDROID_SENSOR_INFO_PHYSICAL_SIZE, phys_size, 2);
+    putEntry(ANDROID_SENSOR_INFO_PHYSICAL_SIZE, phys_size, 2);
 
-    add_camera_metadata_entry(meta, ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, &chars.focal_length_mm, 1);
-    add_camera_metadata_entry(meta, ANDROID_LENS_INFO_AVAILABLE_APERTURES, &chars.aperture_f, 1);
-    add_camera_metadata_entry(meta, ANDROID_SENSOR_BLACK_LEVEL_PATTERN,
-                              chars.black_level_pattern.data(), 4);
-    add_camera_metadata_entry(meta, ANDROID_SENSOR_INFO_WHITE_LEVEL, &chars.white_level, 1);
+    putEntry(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, &chars.focal_length_mm, 1);
+    putEntry(ANDROID_LENS_INFO_AVAILABLE_APERTURES, &chars.aperture_f, 1);
+    putEntry(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE, &chars.min_focus_distance, 1);
+    putEntry(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE, &chars.hyperfocal_distance, 1);
+    uint8_t focus_cal = ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_APPROXIMATE;
+    putEntry(ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION, &focus_cal, 1);
+    if (!chars.available_ois_modes.empty()) {
+        putEntry(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
+                 chars.available_ois_modes.data(), chars.available_ois_modes.size());
+    }
+    uint8_t flash_avail = chars.has_flash_unit ? ANDROID_FLASH_INFO_AVAILABLE_TRUE
+                                               : ANDROID_FLASH_INFO_AVAILABLE_FALSE;
+    putEntry(ANDROID_FLASH_INFO_AVAILABLE, &flash_avail, 1);
+    if (chars.has_flash_unit) {
+        int32_t torch_max = 1;
+        int32_t torch_def = 1;
+        putEntry(ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL, &torch_max, 1);
+        putEntry(ANDROID_FLASH_INFO_STRENGTH_DEFAULT_LEVEL, &torch_def, 1);
+    }
+
+    putEntry(ANDROID_SENSOR_BLACK_LEVEL_PATTERN, chars.black_level_pattern.data(), 4);
+    putEntry(ANDROID_SENSOR_INFO_WHITE_LEVEL, &chars.white_level, 1);
 
     uint8_t ts_src = ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
-    add_camera_metadata_entry(meta, ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE, &ts_src, 1);
+    putEntry(ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE, &ts_src, 1);
+    uint8_t readout_ts = ANDROID_SENSOR_READOUT_TIMESTAMP_NOT_SUPPORTED;
+    putEntry(ANDROID_SENSOR_READOUT_TIMESTAMP, &readout_ts, 1);
 
     int32_t iso_range[2] = {chars.iso_min, chars.iso_max};
-    add_camera_metadata_entry(meta, ANDROID_SENSOR_INFO_SENSITIVITY_RANGE, iso_range, 2);
+    putEntry(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE, iso_range, 2);
+    int32_t max_analog_iso = chars.max_analog_sensitivity;
+    putEntry(ANDROID_SENSOR_MAX_ANALOG_SENSITIVITY, &max_analog_iso, 1);
 
     int64_t exp_range[2] = {chars.exposure_min_ns, chars.exposure_max_ns};
-    add_camera_metadata_entry(meta, ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE, exp_range, 2);
+    putEntry(ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE, exp_range, 2);
+    int64_t max_frame_dur = chars.max_frame_duration_ns;
+    putEntry(ANDROID_SENSOR_INFO_MAX_FRAME_DURATION, &max_frame_dur, 1);
 
-    std::vector<uint8_t> caps = {
-        ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE,
-        ANDROID_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR,
-        ANDROID_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING,
-        ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW,
-        ANDROID_REQUEST_AVAILABLE_CAPABILITIES_READ_SENSOR_SETTINGS,
-    };
-    if (chars.supports_ultra_high_res) {
-        caps.push_back(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR);
+    putEntry(ANDROID_REQUEST_AVAILABLE_CAPABILITIES, chars.available_capabilities.data(),
+             chars.available_capabilities.size());
+    int32_t max_out_streams[3] = {1, 3, 1};
+    putEntry(ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS, max_out_streams, 3);
+
+    uint8_t ctrl_modes[] = {ANDROID_CONTROL_MODE_OFF, ANDROID_CONTROL_MODE_AUTO,
+                            ANDROID_CONTROL_MODE_USE_SCENE_MODE};
+    putEntry(ANDROID_CONTROL_AVAILABLE_MODES, ctrl_modes, 3);
+    uint8_t scene_modes[] = {ANDROID_CONTROL_SCENE_MODE_DISABLED, ANDROID_CONTROL_SCENE_MODE_HDR};
+    putEntry(ANDROID_CONTROL_AVAILABLE_SCENE_MODES, scene_modes, 2);
+
+    std::vector<uint8_t> ae_modes = {ANDROID_CONTROL_AE_MODE_OFF, ANDROID_CONTROL_AE_MODE_ON};
+    if (chars.has_flash_unit) {
+        ae_modes.push_back(ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH);
+        ae_modes.push_back(ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH);
     }
-    add_camera_metadata_entry(meta, ANDROID_REQUEST_AVAILABLE_CAPABILITIES, caps.data(), caps.size());
+    putEntry(ANDROID_CONTROL_AE_AVAILABLE_MODES, ae_modes.data(), ae_modes.size());
 
-    uint8_t ae_modes[] = {ANDROID_CONTROL_AE_MODE_OFF, ANDROID_CONTROL_AE_MODE_ON};
-    add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_AVAILABLE_MODES, ae_modes, 2);
+    uint8_t antibanding_modes[] = {
+        ANDROID_CONTROL_AE_ANTIBANDING_MODE_OFF,
+        ANDROID_CONTROL_AE_ANTIBANDING_MODE_50HZ,
+        ANDROID_CONTROL_AE_ANTIBANDING_MODE_60HZ,
+        ANDROID_CONTROL_AE_ANTIBANDING_MODE_AUTO,
+    };
+    putEntry(ANDROID_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES, antibanding_modes, 4);
+
+    int32_t ae_comp_range[2] = {-12, 12};
+    putEntry(ANDROID_CONTROL_AE_COMPENSATION_RANGE, ae_comp_range, 2);
+    camera_metadata_rational_t ae_comp_step = {1, 3};
+    putEntry(ANDROID_CONTROL_AE_COMPENSATION_STEP, &ae_comp_step, 1);
+
+    uint8_t ae_lock_avail = ANDROID_CONTROL_AE_LOCK_AVAILABLE_TRUE;
+    uint8_t awb_lock_avail = ANDROID_CONTROL_AWB_LOCK_AVAILABLE_TRUE;
+    putEntry(ANDROID_CONTROL_AE_LOCK_AVAILABLE, &ae_lock_avail, 1);
+    putEntry(ANDROID_CONTROL_AWB_LOCK_AVAILABLE, &awb_lock_avail, 1);
+
+    std::vector<int32_t> fps_flat;
+    fps_flat.reserve(chars.available_ae_fps_ranges.size() * 2U);
+    for (const auto& r : chars.available_ae_fps_ranges) {
+        fps_flat.push_back(r[0]);
+        fps_flat.push_back(r[1]);
+    }
+    if (!fps_flat.empty()) {
+        putEntry(ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, fps_flat.data(), fps_flat.size());
+    }
     uint8_t af_modes[] = {
         ANDROID_CONTROL_AF_MODE_OFF,
         ANDROID_CONTROL_AF_MODE_AUTO,
+        ANDROID_CONTROL_AF_MODE_MACRO,
         ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO,
         ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE,
     };
-    add_camera_metadata_entry(meta, ANDROID_CONTROL_AF_AVAILABLE_MODES, af_modes, 4);
+    putEntry(ANDROID_CONTROL_AF_AVAILABLE_MODES, af_modes, 5);
     uint8_t awb_modes[] = {ANDROID_CONTROL_AWB_MODE_OFF, ANDROID_CONTROL_AWB_MODE_AUTO};
-    add_camera_metadata_entry(meta, ANDROID_CONTROL_AWB_AVAILABLE_MODES, awb_modes, 2);
+    putEntry(ANDROID_CONTROL_AWB_AVAILABLE_MODES, awb_modes, 2);
+    if (!chars.available_video_stabilization_modes.empty()) {
+        putEntry(ANDROID_CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
+                 chars.available_video_stabilization_modes.data(),
+                 chars.available_video_stabilization_modes.size());
+    }
+
     uint8_t pipe_depth = 4;
-    add_camera_metadata_entry(meta, ANDROID_REQUEST_PIPELINE_MAX_DEPTH, &pipe_depth, 1);
+    putEntry(ANDROID_REQUEST_PIPELINE_MAX_DEPTH, &pipe_depth, 1);
+    int32_t partial_cnt = 1;
+    putEntry(ANDROID_REQUEST_PARTIAL_RESULT_COUNT, &partial_cnt, 1);
     int32_t sync_lat = ANDROID_SYNC_MAX_LATENCY_PER_FRAME_CONTROL;
-    add_camera_metadata_entry(meta, ANDROID_SYNC_MAX_LATENCY, &sync_lat, 1);
+    putEntry(ANDROID_SYNC_MAX_LATENCY, &sync_lat, 1);
+    putEntry(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM, &chars.max_digital_zoom, 1);
+    float zoom_ratio_range[2] = {1.0f, std::max(1.0f, chars.max_digital_zoom)};
+    putEntry(ANDROID_CONTROL_ZOOM_RATIO_RANGE, zoom_ratio_range, 2);
+    uint8_t crop_type = ANDROID_SCALER_CROPPING_TYPE_FREEFORM;
+    putEntry(ANDROID_SCALER_CROPPING_TYPE, &crop_type, 1);
 
-    std::vector<int32_t> stream_cfgs;
-    std::vector<int64_t> min_durs;
-    std::vector<int64_t> stall_durs;
-    for (const auto& s : chars.default_streams) {
-        int32_t fmt = static_cast<int32_t>(s.format);
-        stream_cfgs.push_back(fmt);
-        stream_cfgs.push_back(static_cast<int32_t>(s.width));
-        stream_cfgs.push_back(static_cast<int32_t>(s.height));
-        stream_cfgs.push_back(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT);
+    int32_t max_faces = 0;
+    putEntry(ANDROID_STATISTICS_INFO_MAX_FACE_COUNT, &max_faces, 1);
+    uint8_t face_modes[] = {ANDROID_STATISTICS_FACE_DETECT_MODE_OFF};
+    putEntry(ANDROID_STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES, face_modes, 1);
 
-        min_durs.push_back(fmt);
-        min_durs.push_back(static_cast<int64_t>(s.width));
-        min_durs.push_back(static_cast<int64_t>(s.height));
-        min_durs.push_back(s.min_frame_duration_ns);
+    int32_t max_tonemap_pts = static_cast<int32_t>(chars.tonemap_max_curve_points);
+    putEntry(ANDROID_TONEMAP_MAX_CURVE_POINTS, &max_tonemap_pts, 1);
+    uint8_t tonemap_modes[] = {ANDROID_TONEMAP_MODE_CONTRAST_CURVE, ANDROID_TONEMAP_MODE_FAST,
+                               ANDROID_TONEMAP_MODE_HIGH_QUALITY};
+    putEntry(ANDROID_TONEMAP_AVAILABLE_TONE_MAP_MODES, tonemap_modes, 3);
 
-        stall_durs.push_back(fmt);
-        stall_durs.push_back(static_cast<int64_t>(s.width));
-        stall_durs.push_back(static_cast<int64_t>(s.height));
-        stall_durs.push_back(s.stall_duration_ns);
+    uint8_t ref_illum1 = ANDROID_SENSOR_REFERENCE_ILLUMINANT1_STANDARD_A;
+    uint8_t ref_illum2 = ANDROID_SENSOR_REFERENCE_ILLUMINANT1_D65;
+    putEntry(ANDROID_SENSOR_REFERENCE_ILLUMINANT1, &ref_illum1, 1);
+    putEntry(ANDROID_SENSOR_REFERENCE_ILLUMINANT2, &ref_illum2, 1);
+
+    camera_metadata_rational_t rat_mat[9];
+    toRationalMatrix3x3(chars.color_matrix1, rat_mat);
+    putEntry(ANDROID_SENSOR_COLOR_TRANSFORM1, rat_mat, 9);
+    toRationalMatrix3x3(chars.color_matrix2, rat_mat);
+    putEntry(ANDROID_SENSOR_COLOR_TRANSFORM2, rat_mat, 9);
+    toRationalMatrix3x3(chars.calibration_transform1, rat_mat);
+    putEntry(ANDROID_SENSOR_CALIBRATION_TRANSFORM1, rat_mat, 9);
+    toRationalMatrix3x3(chars.calibration_transform2, rat_mat);
+    putEntry(ANDROID_SENSOR_CALIBRATION_TRANSFORM2, rat_mat, 9);
+    toRationalMatrix3x3(chars.forward_matrix1, rat_mat);
+    putEntry(ANDROID_SENSOR_FORWARD_MATRIX1, rat_mat, 9);
+    toRationalMatrix3x3(chars.forward_matrix2, rat_mat);
+    putEntry(ANDROID_SENSOR_FORWARD_MATRIX2, rat_mat, 9);
+
+    auto appendScalerStreams = [&](const std::vector<StaticStreamEntry>& list, uint32_t cfg_tag,
+                                   uint32_t min_tag, uint32_t stall_tag, int32_t out_dir) {
+        std::vector<int32_t> cfgs;
+        std::vector<int64_t> mins;
+        std::vector<int64_t> stalls;
+        for (const auto& s : list) {
+            if (s.format == StreamFormat::JpegR) {
+                continue;
+            }
+            int32_t fmt = static_cast<int32_t>(s.format);
+            cfgs.push_back(fmt);
+            cfgs.push_back(static_cast<int32_t>(s.width));
+            cfgs.push_back(static_cast<int32_t>(s.height));
+            cfgs.push_back(out_dir);
+
+            mins.push_back(fmt);
+            mins.push_back(static_cast<int64_t>(s.width));
+            mins.push_back(static_cast<int64_t>(s.height));
+            mins.push_back(static_cast<int64_t>(s.min_frame_duration_ns));
+
+            stalls.push_back(fmt);
+            stalls.push_back(static_cast<int64_t>(s.width));
+            stalls.push_back(static_cast<int64_t>(s.height));
+            stalls.push_back(static_cast<int64_t>(s.stall_duration_ns));
+        }
+        if (!cfgs.empty()) {
+            putEntry(cfg_tag, cfgs.data(), cfgs.size());
+            putEntry(min_tag, mins.data(), mins.size());
+            putEntry(stall_tag, stalls.data(), stalls.size());
+        }
+    };
+
+    auto appendJpegRStreams = [&](const std::vector<StaticStreamEntry>& list, uint32_t cfg_tag,
+                                  uint32_t min_tag, uint32_t stall_tag, int32_t out_dir) {
+        std::vector<int32_t> cfgs;
+        std::vector<int64_t> mins;
+        std::vector<int64_t> stalls;
+        for (const auto& s : list) {
+            cfgs.push_back(kHalPixelFormatBlob);
+            cfgs.push_back(static_cast<int32_t>(s.width));
+            cfgs.push_back(static_cast<int32_t>(s.height));
+            cfgs.push_back(out_dir);
+
+            mins.push_back(kHalPixelFormatBlob);
+            mins.push_back(static_cast<int64_t>(s.width));
+            mins.push_back(static_cast<int64_t>(s.height));
+            mins.push_back(static_cast<int64_t>(s.min_frame_duration_ns));
+
+            stalls.push_back(kHalPixelFormatBlob);
+            stalls.push_back(static_cast<int64_t>(s.width));
+            stalls.push_back(static_cast<int64_t>(s.height));
+            stalls.push_back(static_cast<int64_t>(s.stall_duration_ns));
+        }
+        if (!cfgs.empty()) {
+            putEntry(cfg_tag, cfgs.data(), cfgs.size());
+            putEntry(min_tag, mins.data(), mins.size());
+            putEntry(stall_tag, stalls.data(), stalls.size());
+        }
+    };
+
+    appendScalerStreams(chars.default_streams, ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS,
+                        ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS,
+                        ANDROID_SCALER_AVAILABLE_STALL_DURATIONS,
+                        ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT);
+    if (chars.supports_ultra_hdr && !chars.jpegr_streams.empty()) {
+        appendJpegRStreams(chars.jpegr_streams, ANDROID_JPEGR_AVAILABLE_JPEG_R_STREAM_CONFIGURATIONS,
+                           ANDROID_JPEGR_AVAILABLE_JPEG_R_MIN_FRAME_DURATIONS,
+                           ANDROID_JPEGR_AVAILABLE_JPEG_R_STALL_DURATIONS,
+                           ANDROID_JPEGR_AVAILABLE_JPEG_R_STREAM_CONFIGURATIONS_OUTPUT);
     }
-    if (!stream_cfgs.empty()) {
-        add_camera_metadata_entry(meta, ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS,
-                                  stream_cfgs.data(), stream_cfgs.size());
-        add_camera_metadata_entry(meta, ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS,
-                                  min_durs.data(), min_durs.size());
-        add_camera_metadata_entry(meta, ANDROID_SCALER_AVAILABLE_STALL_DURATIONS,
-                                  stall_durs.data(), stall_durs.size());
+    if (chars.supports_ultra_high_res && !chars.max_res_streams.empty()) {
+        appendScalerStreams(
+            chars.max_res_streams, ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION,
+            ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS_MAXIMUM_RESOLUTION,
+            ANDROID_SCALER_AVAILABLE_STALL_DURATIONS_MAXIMUM_RESOLUTION,
+            ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION_OUTPUT);
+        if (chars.supports_ultra_hdr && !chars.max_res_jpegr_streams.empty()) {
+            appendJpegRStreams(
+                chars.max_res_jpegr_streams,
+                ANDROID_JPEGR_AVAILABLE_JPEG_R_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION,
+                ANDROID_JPEGR_AVAILABLE_JPEG_R_MIN_FRAME_DURATIONS_MAXIMUM_RESOLUTION,
+                ANDROID_JPEGR_AVAILABLE_JPEG_R_STALL_DURATIONS_MAXIMUM_RESOLUTION,
+                ANDROID_JPEGR_AVAILABLE_JPEG_R_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION_OUTPUT);
+        }
     }
+
+    if (!chars.available_stream_use_cases.empty()) {
+        std::vector<int64_t> use_cases;
+        use_cases.reserve(chars.available_stream_use_cases.size());
+        for (StreamUseCase uc : chars.available_stream_use_cases) {
+            use_cases.push_back(static_cast<int64_t>(uc));
+        }
+        putEntry(ANDROID_SCALER_AVAILABLE_STREAM_USE_CASES, use_cases.data(), use_cases.size());
+    }
+
+    int32_t jpeg_max_size = static_cast<int32_t>(defaultJpegMaxSizeBytes(chars));
+    putEntry(ANDROID_JPEG_MAX_SIZE, &jpeg_max_size, 1);
+    int32_t thumb_sizes[4] = {0, 0, 320, 240};
+    putEntry(ANDROID_JPEG_AVAILABLE_THUMBNAIL_SIZES, thumb_sizes, 4);
+
+    std::vector<int32_t> req_keys = {
+        ANDROID_CONTROL_MODE,
+        ANDROID_CONTROL_CAPTURE_INTENT,
+        ANDROID_CONTROL_SCENE_MODE,
+        ANDROID_CONTROL_AE_MODE,
+        ANDROID_CONTROL_AE_ANTIBANDING_MODE,
+        ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
+        ANDROID_CONTROL_AE_LOCK,
+        ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
+        ANDROID_CONTROL_AF_MODE,
+        ANDROID_CONTROL_AF_TRIGGER,
+        ANDROID_CONTROL_AWB_MODE,
+        ANDROID_CONTROL_AWB_LOCK,
+        ANDROID_CONTROL_VIDEO_STABILIZATION_MODE,
+        ANDROID_CONTROL_ZOOM_RATIO,
+        ANDROID_FLASH_MODE,
+        ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
+        ANDROID_SENSOR_EXPOSURE_TIME,
+        ANDROID_SENSOR_FRAME_DURATION,
+        ANDROID_SENSOR_SENSITIVITY,
+        ANDROID_STATISTICS_FACE_DETECT_MODE,
+        ANDROID_TONEMAP_MODE,
+    };
+    std::vector<int32_t> res_keys = {
+        ANDROID_SENSOR_TIMESTAMP,
+        ANDROID_SENSOR_EXPOSURE_TIME,
+        ANDROID_SENSOR_FRAME_DURATION,
+        ANDROID_SENSOR_ROLLING_SHUTTER_SKEW,
+        ANDROID_SENSOR_SENSITIVITY,
+        ANDROID_SENSOR_NEUTRAL_COLOR_POINT,
+        ANDROID_CONTROL_MODE,
+        ANDROID_CONTROL_AE_MODE,
+        ANDROID_CONTROL_AE_STATE,
+        ANDROID_CONTROL_AF_MODE,
+        ANDROID_CONTROL_AF_STATE,
+        ANDROID_CONTROL_AWB_MODE,
+        ANDROID_CONTROL_AWB_STATE,
+        ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
+        ANDROID_LENS_FOCUS_DISTANCE,
+        ANDROID_LENS_STATE,
+        ANDROID_FLASH_MODE,
+        ANDROID_FLASH_STATE,
+        ANDROID_COLOR_CORRECTION_TRANSFORM,
+        ANDROID_COLOR_CORRECTION_GAINS,
+    };
+    if (chars.supports_ultra_high_res) {
+        req_keys.push_back(ANDROID_SENSOR_PIXEL_MODE);
+        res_keys.push_back(ANDROID_SENSOR_PIXEL_MODE);
+    }
+
+    putEntry(ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, req_keys.data(), req_keys.size());
+    putEntry(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, res_keys.data(), res_keys.size());
+    char_keys.push_back(static_cast<int32_t>(ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS));
+    add_camera_metadata_entry(meta, ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS, char_keys.data(),
+                              char_keys.size());
 
     sort_camera_metadata(meta);
     size_t bytes = get_camera_metadata_size(meta);
@@ -157,43 +1290,190 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
     free_camera_metadata(meta);
 }
 
+void applyRequestMetadata(const std::vector<uint8_t>& raw_bytes, int32_t iso_base,
+                          CaptureRequest* req) {
+    if (!req || raw_bytes.size() < sizeof(camera_metadata_t*)) {
+        return;
+    }
+    const camera_metadata_t* meta = reinterpret_cast<const camera_metadata_t*>(raw_bytes.data());
+    size_t expected_size = raw_bytes.size();
+    if (validate_camera_metadata_structure(meta, &expected_size) != 0) {
+        return;
+    }
+    camera_metadata_ro_entry_t entry{};
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_MODE, &entry) == 0 &&
+        entry.count >= 1) {
+        req->android_control_mode = static_cast<int8_t>(entry.data.u8[0]);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_CAPTURE_INTENT, &entry) == 0 &&
+        entry.count >= 1) {
+        uint8_t intent = entry.data.u8[0];
+        req->is_still_capture = (intent == ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE ||
+                                 intent == ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_SCENE_MODE, &entry) == 0 &&
+        entry.count >= 1) {
+        if (entry.data.u8[0] == ANDROID_CONTROL_SCENE_MODE_HDR) {
+            req->enable_hdr_plus = true;
+        }
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AF_MODE, &entry) == 0 &&
+        entry.count >= 1) {
+        req->af_mode = mapAndroidAfMode(entry.data.u8[0]);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AF_TRIGGER, &entry) == 0 &&
+        entry.count >= 1) {
+        req->af_trigger = (entry.data.u8[0] == ANDROID_CONTROL_AF_TRIGGER_START);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AE_MODE, &entry) == 0 &&
+        entry.count >= 1) {
+        req->android_ae_mode = static_cast<int8_t>(entry.data.u8[0]);
+        req->ae_off = (entry.data.u8[0] == ANDROID_CONTROL_AE_MODE_OFF);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AWB_MODE, &entry) == 0 &&
+        entry.count >= 1) {
+        req->android_awb_mode = static_cast<int8_t>(entry.data.u8[0]);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AE_LOCK, &entry) == 0 &&
+        entry.count >= 1) {
+        req->ae_lock = (entry.data.u8[0] == ANDROID_CONTROL_AE_LOCK_ON);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AWB_LOCK, &entry) == 0 &&
+        entry.count >= 1) {
+        req->awb_lock = (entry.data.u8[0] == ANDROID_CONTROL_AWB_LOCK_ON);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_LENS_OPTICAL_STABILIZATION_MODE, &entry) == 0 &&
+        entry.count >= 1) {
+        req->android_ois_mode =
+            (entry.data.u8[0] == ANDROID_LENS_OPTICAL_STABILIZATION_MODE_ON) ? 1 : 0;
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_VIDEO_STABILIZATION_MODE, &entry) ==
+            0 &&
+        entry.count >= 1) {
+        req->enable_video_eis =
+            (entry.data.u8[0] != ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_FLASH_MODE, &entry) == 0 && entry.count >= 1) {
+        req->android_flash_mode = entry.data.u8[0];
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_SENSOR_EXPOSURE_TIME, &entry) == 0 &&
+        entry.count >= 1 && entry.data.i64[0] > 0) {
+        req->manual_exposure_ns = static_cast<uint64_t>(entry.data.i64[0]);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_SENSOR_SENSITIVITY, &entry) == 0 &&
+        entry.count >= 1 && entry.data.i32[0] > 0) {
+        req->manual_analog_gain =
+            static_cast<float>(entry.data.i32[0]) / static_cast<float>(std::max(iso_base, 1));
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_ZOOM_RATIO, &entry) == 0 &&
+        entry.count >= 1 && entry.data.f[0] >= 1.0f) {
+        req->zoom_ratio = entry.data.f[0];
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_SENSOR_PIXEL_MODE, &entry) == 0 &&
+        entry.count >= 1) {
+        req->request_max_resolution =
+            (entry.data.u8[0] == ANDROID_SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
+    }
+}
+
+template <typename RetT>
+void assignConfigureStreamsRet(RetT* ret, std::vector<ad::HalStream>&& streams) {
+    if constexpr (requires { ret->halStreams; }) {
+        ret->halStreams = std::move(streams);
+    } else if constexpr (requires { ret->results; }) {
+        ret->results = std::move(streams);
+    }
+    if constexpr (requires { ret->useHalBufManager; }) {
+        ret->useHalBufManager = false;
+    }
+}
+
 class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
   public:
-    OpenCameraDeviceSessionAidl(std::shared_ptr<CameraProviderCore> provider,
-                                std::string camera_id,
+    OpenCameraDeviceSessionAidl(std::shared_ptr<OpenCameraProviderService> service,
+                                std::string aidl_name,
                                 std::shared_ptr<CameraSessionCore> session,
                                 std::shared_ptr<ad::ICameraDeviceCallback> callback)
-        : provider_(std::move(provider)),
-          camera_id_(std::move(camera_id)),
+        : service_(std::move(service)),
+          aidl_name_(std::move(aidl_name)),
           session_(std::move(session)),
           callback_(std::move(callback)),
           req_queue_(1024 * 1024, false),
-          res_queue_(1024 * 1024, false) {}
-
-    ~OpenCameraDeviceSessionAidl() override {
-        close();
+          res_queue_(1024 * 1024, false),
+          chars_(session_ ? session_->characteristics() : StaticCameraCharacteristics{}) {
+        worker_ = std::thread(&OpenCameraDeviceSessionAidl::workerLoop, this);
     }
 
+    ~OpenCameraDeviceSessionAidl() override { close(); }
+
     ScopedAStatus close() override {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (session_) {
-            session_->close();
-            session_.reset();
+        if (closed_.exchange(true, std::memory_order_acq_rel)) {
+            return ScopedAStatus::ok();
         }
-        if (provider_) {
-            provider_->closeSession(camera_id_);
-            provider_.reset();
+        flushing_.store(true, std::memory_order_release);
+        std::shared_ptr<CameraSessionCore> sess_copy;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            sess_copy = session_;
+        }
+        if (sess_copy) {
+            sess_copy->requestFlushAbort();
+        }
+        std::deque<QueuedJob> drained;
+        {
+            std::lock_guard<std::mutex> qlock(queue_mu_);
+            stop_worker_ = true;
+            drained.swap(pending_jobs_);
+        }
+        queue_cv_.notify_all();
+        idle_cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+        for (auto& job : drained) {
+            deliverRequestError(job);
+        }
+        std::shared_ptr<OpenCameraProviderService> svc_copy;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            clearBufferCacheLocked();
+            sess_copy = std::move(session_);
+            svc_copy = std::move(service_);
+        }
+        if (sess_copy) {
+            sess_copy->close();
+        }
+        if (svc_copy) {
+            svc_copy->closeSession(aidl_name_);
         }
         return ScopedAStatus::ok();
     }
 
     ScopedAStatus configureStreams(const ad::StreamConfiguration& config,
                                    std::vector<ad::HalStream>* hal_streams) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!session_ || !hal_streams) {
-            return aidlStatus(ac::Status::INTERNAL_ERROR);
+        if (!hal_streams) {
+            return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
         }
-        namespace agc = ::aidl::android::hardware::graphics::common;
+        if (closed_.load(std::memory_order_acquire)) {
+            return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
+        }
+        {
+            std::unique_lock<std::mutex> qlock(queue_mu_);
+            idle_cv_.wait(qlock, [this]() {
+                return stop_worker_ || (pending_jobs_.empty() && !worker_busy_);
+            });
+        }
+        if (closed_.load(std::memory_order_acquire)) {
+            return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
+        }
+
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (!session_) {
+            return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
+        }
+        clearBufferCacheLocked();
+        stream_configs_.clear();
+        const uint32_t jpeg_max_size = defaultJpegMaxSizeBytes(chars_);
         std::vector<StreamConfig> internal;
         internal.reserve(config.streams.size());
         hal_streams->clear();
@@ -205,56 +1485,108 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
             sc.stream_id = s.id;
             sc.width = static_cast<uint32_t>(s.width);
             sc.height = static_cast<uint32_t>(s.height);
-            sc.format = static_cast<StreamFormat>(s.format);
-            sc.max_resolution =
-                sc.width > session_->characteristics().default_pixel_array_width;
+            sc.format = mapAidlStreamFormat(s);
+            sc.use_case = mapAidlUseCase(s);
+            sc.max_resolution = isAidlStreamMaxResolution(s, chars_);
+            sc.dynamic_range_hlg10 = (static_cast<uint64_t>(s.dynamicRangeProfile) > 1ULL);
             internal.push_back(sc);
 
             ad::HalStream hs;
             hs.id = s.id;
-            hs.overrideFormat =
-                (s.format == agc::PixelFormat::IMPLEMENTATION_DEFINED)
-                    ? agc::PixelFormat::YCBCR_420_888
-                    : s.format;
-            hs.producerUsage = agc::BufferUsage::CAMERA_OUTPUT;
-            hs.consumerUsage = static_cast<decltype(hs.consumerUsage)>(0);
+            hs.overrideFormat = (s.format == agc::PixelFormat::IMPLEMENTATION_DEFINED)
+                                    ? agc::PixelFormat::YCBCR_420_888
+                                    : s.format;
+            hs.producerUsage = static_cast<agc::BufferUsage>(
+                static_cast<uint64_t>(agc::BufferUsage::CAMERA_OUTPUT) |
+                static_cast<uint64_t>(agc::BufferUsage::CPU_WRITE_OFTEN));
+            hs.consumerUsage = static_cast<agc::BufferUsage>(0);
             hs.maxBuffers = 8;
             hs.overrideDataSpace = s.dataSpace;
             hs.physicalCameraId = "";
             hs.supportOffline = false;
             hal_streams->push_back(hs);
+
+            StreamMeta meta;
+            meta.config = sc;
+            meta.ahwb_format = (sc.format == StreamFormat::Blob || sc.format == StreamFormat::JpegR)
+                                   ? ahwbFormatForStream(sc.format)
+                                   : static_cast<uint32_t>(hs.overrideFormat);
+            meta.explicit_blob_size = s.bufferSize > 0 ? static_cast<size_t>(s.bufferSize) : 0U;
+            meta.blob_buffer_size =
+                s.bufferSize > 0 ? static_cast<uint32_t>(s.bufferSize) : jpeg_max_size;
+            meta.jpeg_max_size = jpeg_max_size;
+            meta.usage = static_cast<uint64_t>(s.usage) | static_cast<uint64_t>(hs.producerUsage);
+            stream_configs_[s.id] = meta;
         }
         return toAidlStatus(session_->configureStreams(internal));
     }
 
-    ScopedAStatus constructDefaultRequestSettings(ad::RequestTemplate,
-                                                  ad::CameraMetadata* metadata) override {
-        if (!metadata) {
+    ScopedAStatus configureStreamsV2(const ad::StreamConfiguration& config,
+                                     ad::ConfigureStreamsRet* ret) override {
+        if (!ret) {
             return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
         }
-        camera_metadata_t* meta = allocate_camera_metadata(16, 512);
-        if (!meta) {
-            return aidlStatus(ac::Status::INTERNAL_ERROR);
+        std::vector<ad::HalStream> streams;
+        ScopedAStatus st = configureStreams(config, &streams);
+        if (!st.isOk()) {
+            return st;
         }
-        uint8_t af_mode = ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
-        uint8_t ae_mode = ANDROID_CONTROL_AE_MODE_ON;
-        uint8_t awb_mode = ANDROID_CONTROL_AWB_MODE_AUTO;
-        add_camera_metadata_entry(meta, ANDROID_CONTROL_AF_MODE, &af_mode, 1);
-        add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_MODE, &ae_mode, 1);
-        add_camera_metadata_entry(meta, ANDROID_CONTROL_AWB_MODE, &awb_mode, 1);
-        size_t bytes = get_camera_metadata_size(meta);
-        metadata->metadata.resize(bytes);
-        std::memcpy(metadata->metadata.data(), meta, bytes);
-        free_camera_metadata(meta);
+        assignConfigureStreamsRet(ret, std::move(streams));
+        return ScopedAStatus::ok();
+    }
+
+    ScopedAStatus constructDefaultRequestSettings(ad::RequestTemplate tmpl,
+                                                  ad::CameraMetadata* metadata) override {
+        std::shared_ptr<OpenCameraProviderService> svc_copy;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            svc_copy = service_;
+        }
+        if (!metadata || !svc_copy) {
+            return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
+        }
+        CaptureRequest defaults = svc_copy->buildDefaultRequest(fromAidlTemplate(tmpl));
+        serializeDefaultTemplate(defaults, tmpl, metadata);
         return ScopedAStatus::ok();
     }
 
     ScopedAStatus flush() override {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!session_) {
-            return aidlStatus(ac::Status::INTERNAL_ERROR);
+        if (closed_.load(std::memory_order_acquire)) {
+            return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
         }
-        return toAidlStatus(session_->flush());
+        flushing_.store(true, std::memory_order_release);
+        std::shared_ptr<CameraSessionCore> sess_copy;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            sess_copy = session_;
+        }
+        if (!sess_copy) {
+            flushing_.store(false, std::memory_order_release);
+            return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
+        }
+        sess_copy->requestFlushAbort();
+
+        for (;;) {
+            std::deque<QueuedJob> drained;
+            {
+                std::unique_lock<std::mutex> qlock(queue_mu_);
+                drained.swap(pending_jobs_);
+                idle_cv_.wait(qlock, [this]() { return !worker_busy_; });
+                if (drained.empty() && pending_jobs_.empty()) {
+                    break;
+                }
+                while (!pending_jobs_.empty()) {
+                    drained.push_back(std::move(pending_jobs_.front()));
+                    pending_jobs_.pop_front();
+                }
+            }
+            for (auto& job : drained) {
+                deliverRequestError(job);
+            }
+        }
+        Status st = sess_copy->flush();
+        flushing_.store(false, std::memory_order_release);
+        return toAidlStatus(st);
     }
 
     ScopedAStatus getCaptureRequestMetadataQueue(MetadataQueueDesc* queue) override {
@@ -267,72 +1599,113 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         return ScopedAStatus::ok();
     }
 
-    ScopedAStatus isReconfigurationRequired(const ad::CameraMetadata&,
-                                            const ad::CameraMetadata&,
+    ScopedAStatus isReconfigurationRequired(const ad::CameraMetadata&, const ad::CameraMetadata&,
                                             bool* required) override {
-        *required = false;
+        if (required) {
+            *required = false;
+        }
         return ScopedAStatus::ok();
     }
 
     ScopedAStatus processCaptureRequest(const std::vector<ad::CaptureRequest>& requests,
-                                        const std::vector<ad::BufferCache>&,
+                                        const std::vector<ad::BufferCache>& caches_to_remove,
                                         int32_t* processed) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!session_ || !processed) {
-            return aidlStatus(ac::Status::INTERNAL_ERROR);
+        if (!processed) {
+            return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
         }
         *processed = 0;
-        for (const auto& req : requests) {
-            if (req.fmqSettingsSize > 0) {
-                std::vector<int8_t> settings_raw(static_cast<size_t>(req.fmqSettingsSize));
-                (void)req_queue_.read(settings_raw.data(), settings_raw.size());
-            }
-            CaptureRequest internal;
-            internal.frame_number = static_cast<uint32_t>(req.frameNumber);
-            for (const auto& ob : req.outputBuffers) {
-                internal.output_stream_ids.push_back(ob.streamId);
-            }
-            CaptureResult res;
-            Status st = session_->processCaptureRequest(internal, &res);
-            if (!st.ok()) {
-                return toAidlStatus(st);
-            }
-            if (callback_) {
-                ad::NotifyMsg shutter_msg;
-                ad::ShutterMsg shutter;
-                shutter.frameNumber = req.frameNumber;
-                shutter.timestamp = static_cast<int64_t>(res.sensor_timestamp_ns);
-                shutter_msg.set<ad::NotifyMsg::Tag::shutter>(shutter);
-                callback_->notify({shutter_msg});
-
-                ad::CaptureResult aidl_res;
-                aidl_res.frameNumber = req.frameNumber;
-                aidl_res.partialResult = 1;
-                camera_metadata_t* rmeta = allocate_camera_metadata(8, 256);
-                if (rmeta) {
-                    int64_t ts = static_cast<int64_t>(res.sensor_timestamp_ns);
-                    add_camera_metadata_entry(rmeta, ANDROID_SENSOR_TIMESTAMP, &ts, 1);
-                    sort_camera_metadata(rmeta);
-                    size_t rbytes = get_camera_metadata_size(rmeta);
-                    if (res_queue_.write(reinterpret_cast<const int8_t*>(rmeta), rbytes)) {
-                        aidl_res.fmqResultSize = static_cast<int64_t>(rbytes);
-                    } else {
-                        aidl_res.result.metadata.resize(rbytes);
-                        std::memcpy(aidl_res.result.metadata.data(), rmeta, rbytes);
-                    }
-                    free_camera_metadata(rmeta);
-                }
-                for (const auto& ob : req.outputBuffers) {
-                    ad::StreamBuffer sb;
-                    sb.streamId = ob.streamId;
-                    sb.bufferId = ob.bufferId;
-                    sb.status = ad::BufferStatus::OK;
-                    aidl_res.outputBuffers.push_back(std::move(sb));
-                }
-                callback_->processCaptureResult({std::move(aidl_res)});
-            }
-            (*processed)++;
+        if (closed_.load(std::memory_order_acquire)) {
+            return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
         }
+
+        std::vector<QueuedJob> to_enqueue;
+        to_enqueue.reserve(requests.size());
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            if (!session_) {
+                return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
+            }
+            for (const auto& c : caches_to_remove) {
+                uint64_t key = makeBufferKey(c.streamId, c.bufferId);
+                auto it = buffer_cache_.find(key);
+                if (it != buffer_cache_.end()) {
+                    if (it->second.ahwb) {
+                        AHardwareBuffer_release(it->second.ahwb);
+                    }
+                    buffer_cache_.erase(it);
+                }
+            }
+
+            const int32_t iso_base = chars_.iso_min;
+            for (const auto& req : requests) {
+                std::vector<uint8_t> settings_bytes;
+                if (req.fmqSettingsSize > 0) {
+                    settings_bytes.resize(static_cast<size_t>(req.fmqSettingsSize));
+                    if (!req_queue_.read(reinterpret_cast<int8_t*>(settings_bytes.data()),
+                                         settings_bytes.size())) {
+                        settings_bytes.clear();
+                    }
+                } else if (!req.settings.metadata.empty()) {
+                    settings_bytes = req.settings.metadata;
+                }
+                if (!settings_bytes.empty()) {
+                    last_settings_ = settings_bytes;
+                }
+
+                QueuedJob job;
+                job.frame_number = req.frameNumber;
+                job.iso_base = iso_base;
+                job.internal.frame_number = static_cast<uint32_t>(req.frameNumber);
+                if (!last_settings_.empty()) {
+                    applyRequestMetadata(last_settings_, iso_base, &job.internal);
+                }
+                job.output_buffers.reserve(req.outputBuffers.size());
+                for (const auto& ob : req.outputBuffers) {
+                    job.internal.output_stream_ids.push_back(ob.streamId);
+                    QueuedOutputBuffer qob;
+                    qob.stream_id = ob.streamId;
+                    qob.buffer_id = ob.bufferId;
+                    if (!ob.acquireFence.fds.empty()) {
+                        native_handle_t* fnh = ::android::makeFromAidl(ob.acquireFence);
+                        if (fnh) {
+                            if (fnh->numFds > 0 && fnh->data[0] >= 0) {
+                                qob.acquire_fence_fd = ::dup(fnh->data[0]);
+                            }
+                            native_handle_delete(fnh);
+                        }
+                    }
+                    auto sit = stream_configs_.find(ob.streamId);
+                    if (sit != stream_configs_.end()) {
+                        qob.has_meta = true;
+                        qob.meta = sit->second;
+                        CachedBuffer* cb = importOrLookupBufferLocked(ob, sit->second);
+                        if (cb && cb->ahwb) {
+                            AHardwareBuffer_acquire(cb->ahwb);
+                            qob.ahwb = cb->ahwb;
+                            qob.dmabuf_bytes = cb->dmabuf_bytes;
+                        }
+                    }
+                    job.output_buffers.push_back(std::move(qob));
+                }
+                to_enqueue.push_back(std::move(job));
+                (*processed)++;
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> qlock(queue_mu_);
+            if (stop_worker_) {
+                for (auto& job : to_enqueue) {
+                    releaseJobResources(job);
+                }
+                *processed = 0;
+                return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
+            }
+            for (auto& job : to_enqueue) {
+                pending_jobs_.push_back(std::move(job));
+            }
+        }
+        queue_cv_.notify_one();
         return ScopedAStatus::ok();
     }
 
@@ -350,26 +1723,531 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
     }
 
   private:
-    std::mutex mu_;
-    std::shared_ptr<CameraProviderCore> provider_;
-    std::string camera_id_;
+    struct StreamMeta {
+        StreamConfig config;
+        uint32_t ahwb_format = AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420;
+        uint32_t blob_buffer_size = 0;
+        size_t explicit_blob_size = 0;
+        size_t jpeg_max_size = 32U * 1024U * 1024U;
+        uint64_t usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+    };
+
+    struct CachedBuffer {
+        AHardwareBuffer* ahwb = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t format = 0;
+        size_t dmabuf_bytes = 0;
+    };
+
+    struct QueuedOutputBuffer {
+        int32_t stream_id = -1;
+        int64_t buffer_id = 0;
+        int acquire_fence_fd = -1;
+        AHardwareBuffer* ahwb = nullptr;
+        size_t dmabuf_bytes = 0;
+        bool has_meta = false;
+        StreamMeta meta;
+    };
+
+    struct QueuedJob {
+        int32_t frame_number = 0;
+        int32_t iso_base = 100;
+        CaptureRequest internal;
+        std::vector<QueuedOutputBuffer> output_buffers;
+    };
+
+    static uint64_t makeBufferKey(int32_t stream_id, int64_t buffer_id) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(stream_id)) << 32ULL) ^
+               static_cast<uint64_t>(buffer_id);
+    }
+
+    static void releaseJobResources(QueuedJob& job) {
+        for (auto& qob : job.output_buffers) {
+            if (qob.acquire_fence_fd >= 0) {
+                ::close(qob.acquire_fence_fd);
+                qob.acquire_fence_fd = -1;
+            }
+            if (qob.ahwb) {
+                AHardwareBuffer_release(qob.ahwb);
+                qob.ahwb = nullptr;
+            }
+        }
+    }
+
+    void clearBufferCacheLocked() {
+        for (auto& kv : buffer_cache_) {
+            if (kv.second.ahwb) {
+                AHardwareBuffer_release(kv.second.ahwb);
+            }
+        }
+        buffer_cache_.clear();
+    }
+
+    void deliverRequestError(QueuedJob& job) {
+        if (callback_) {
+            ad::ErrorMsg err;
+            err.frameNumber = job.frame_number;
+            err.errorStreamId = -1;
+            err.errorCode = ad::ErrorCode::ERROR_REQUEST;
+            ad::NotifyMsg msg = ad::NotifyMsg::make<ad::NotifyMsg::Tag::error>(err);
+            (void)callback_->notify({msg});
+
+            ad::CaptureResult aidl_res = makeEmptyCaptureResult(job.frame_number);
+            aidl_res.outputBuffers.reserve(job.output_buffers.size());
+            for (auto& qob : job.output_buffers) {
+                ad::StreamBuffer sb;
+                sb.streamId = qob.stream_id;
+                sb.bufferId = qob.buffer_id;
+                sb.status = ad::BufferStatus::ERROR;
+                if (qob.acquire_fence_fd >= 0) {
+                    sb.releaseFence = dupFdToAidl(qob.acquire_fence_fd);
+                    ::close(qob.acquire_fence_fd);
+                    qob.acquire_fence_fd = -1;
+                }
+                aidl_res.outputBuffers.push_back(std::move(sb));
+            }
+            (void)callback_->processCaptureResult({std::move(aidl_res)});
+        }
+        releaseJobResources(job);
+    }
+
+    void workerLoop() {
+        for (;;) {
+            QueuedJob job;
+            {
+                std::unique_lock<std::mutex> qlock(queue_mu_);
+                queue_cv_.wait(qlock, [this]() { return stop_worker_ || !pending_jobs_.empty(); });
+                if (stop_worker_ && pending_jobs_.empty()) {
+                    return;
+                }
+                job = std::move(pending_jobs_.front());
+                pending_jobs_.pop_front();
+                worker_busy_ = true;
+            }
+
+            if (flushing_.load(std::memory_order_acquire) ||
+                closed_.load(std::memory_order_acquire)) {
+                deliverRequestError(job);
+            } else {
+                std::shared_ptr<CameraSessionCore> sess_copy;
+                {
+                    std::lock_guard<std::mutex> lock(state_mu_);
+                    sess_copy = session_;
+                }
+                CaptureResult res;
+                Status st = sess_copy ? sess_copy->processCaptureRequest(job.internal, &res)
+                                      : Status::Error(ErrorCode::Disconnected, "session closed");
+                if (!st.ok() || flushing_.load(std::memory_order_acquire) ||
+                    closed_.load(std::memory_order_acquire)) {
+                    deliverRequestError(job);
+                } else {
+                    if (callback_) {
+                        ad::ShutterMsg shutter;
+                        shutter.frameNumber = job.frame_number;
+                        shutter.timestamp = static_cast<int64_t>(res.sensor_timestamp_ns);
+                        shutter.readoutTimestamp = 0;
+                        ad::NotifyMsg shutter_msg =
+                            ad::NotifyMsg::make<ad::NotifyMsg::Tag::shutter>(shutter);
+                        (void)callback_->notify({shutter_msg});
+
+                        ad::CaptureResult aidl_res = makeEmptyCaptureResult(job.frame_number);
+                        aidl_res.partialResult = 1;
+                        serializeResultMetadata(res, job.iso_base, &aidl_res);
+
+                        aidl_res.outputBuffers.reserve(job.output_buffers.size());
+                        for (auto& qob : job.output_buffers) {
+                            ad::StreamBuffer sb;
+                            sb.streamId = qob.stream_id;
+                            sb.bufferId = qob.buffer_id;
+                            sb.status = ad::BufferStatus::OK;
+
+                            if (qob.acquire_fence_fd >= 0) {
+                                int sw_rc = sync_wait(qob.acquire_fence_fd, kAcquireFenceTimeoutMs);
+                                if (sw_rc != 0) {
+                                    sb.status = ad::BufferStatus::ERROR;
+                                    sb.releaseFence = dupFdToAidl(qob.acquire_fence_fd);
+                                    ::close(qob.acquire_fence_fd);
+                                    qob.acquire_fence_fd = -1;
+                                    ad::ErrorMsg berr;
+                                    berr.frameNumber = job.frame_number;
+                                    berr.errorStreamId = qob.stream_id;
+                                    berr.errorCode = ad::ErrorCode::ERROR_BUFFER;
+                                    ad::NotifyMsg bmsg =
+                                        ad::NotifyMsg::make<ad::NotifyMsg::Tag::error>(berr);
+                                    (void)callback_->notify({bmsg});
+                                    aidl_res.outputBuffers.push_back(std::move(sb));
+                                    continue;
+                                }
+                                ::close(qob.acquire_fence_fd);
+                                qob.acquire_fence_fd = -1;
+                            }
+
+                            const OutputFrame* matched = nullptr;
+                            for (const auto& of : res.outputs) {
+                                if (of.stream_id == qob.stream_id) {
+                                    matched = &of;
+                                    break;
+                                }
+                            }
+
+                            int32_t release_fence_fd = -1;
+                            if (!writeOutputToHardwareBuffer(qob, matched, &release_fence_fd)) {
+                                sb.status = ad::BufferStatus::ERROR;
+                                ad::ErrorMsg berr;
+                                berr.frameNumber = job.frame_number;
+                                berr.errorStreamId = qob.stream_id;
+                                berr.errorCode = ad::ErrorCode::ERROR_BUFFER;
+                                ad::NotifyMsg bmsg =
+                                    ad::NotifyMsg::make<ad::NotifyMsg::Tag::error>(berr);
+                                (void)callback_->notify({bmsg});
+                            }
+                            if (release_fence_fd >= 0) {
+                                sb.releaseFence = dupFdToAidl(release_fence_fd);
+                                ::close(release_fence_fd);
+                            }
+                            aidl_res.outputBuffers.push_back(std::move(sb));
+                        }
+                        (void)callback_->processCaptureResult({std::move(aidl_res)});
+                    }
+                    releaseJobResources(job);
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> qlock(queue_mu_);
+                worker_busy_ = false;
+            }
+            idle_cv_.notify_all();
+        }
+    }
+
+    void serializeResultMetadata(const CaptureResult& res, int32_t iso_base,
+                                 ad::CaptureResult* aidl_res) {
+        camera_metadata_t* rmeta = allocate_camera_metadata(64, 2048);
+        if (!rmeta) {
+            return;
+        }
+        int64_t ts = static_cast<int64_t>(res.sensor_timestamp_ns);
+        int64_t exp = static_cast<int64_t>(res.applied_exposure_ns);
+        int64_t frame_dur = static_cast<int64_t>(res.applied_frame_duration_ns);
+        int64_t rs_skew = static_cast<int64_t>(res.rolling_shutter_skew_ns);
+        int32_t iso = static_cast<int32_t>(
+            std::max<long>(iso_base, std::lround(static_cast<double>(iso_base) *
+                                                 static_cast<double>(res.applied_analog_gain))));
+        uint8_t ctrl_mode = res.applied_control_mode;
+        uint8_t ae_mode = res.applied_ae_mode;
+        uint8_t af_mode = mapAfModeToAndroid(res.applied_af_mode);
+        uint8_t awb_mode = res.applied_awb_mode;
+        uint8_t ae_st = mapAeStateToAndroid(res.three_a.ae_state);
+        uint8_t af_st = mapAfStateToAndroid(res.three_a.af_state);
+        uint8_t awb_st = mapAwbStateToAndroid(res.three_a.awb_state);
+        uint8_t ois_m = res.reported_ois_mode;
+        uint8_t lens_state =
+            res.lens_moving ? ANDROID_LENS_STATE_MOVING : ANDROID_LENS_STATE_STATIONARY;
+        uint8_t flash_mode = res.applied_flash_mode;
+        uint8_t flash_state = ANDROID_FLASH_STATE_UNAVAILABLE;
+        if (chars_.has_flash_unit) {
+            flash_state = (flash_mode == ANDROID_FLASH_MODE_SINGLE ||
+                           flash_mode == ANDROID_FLASH_MODE_TORCH)
+                              ? ANDROID_FLASH_STATE_FIRED
+                              : ANDROID_FLASH_STATE_READY;
+        }
+        float focus_diopters =
+            static_cast<float>(res.applied_vcm_code) / 1023.0f * chars_.min_focus_distance;
+
+        const float g_gain = std::max(res.three_a.wb_gains[1], 1e-4f);
+        const float r_neutral = g_gain / std::max(res.three_a.wb_gains[0], 1e-4f);
+        const float b_neutral = g_gain / std::max(res.three_a.wb_gains[2], 1e-4f);
+        camera_metadata_rational_t neutral_pt[3] = {
+            {static_cast<int32_t>(std::lround(r_neutral * 10000.0f)), 10000},
+            {10000, 10000},
+            {static_cast<int32_t>(std::lround(b_neutral * 10000.0f)), 10000},
+        };
+
+        add_camera_metadata_entry(rmeta, ANDROID_SENSOR_TIMESTAMP, &ts, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_SENSOR_EXPOSURE_TIME, &exp, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_SENSOR_FRAME_DURATION, &frame_dur, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_SENSOR_ROLLING_SHUTTER_SKEW, &rs_skew, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_SENSOR_SENSITIVITY, &iso, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_SENSOR_NEUTRAL_COLOR_POINT, neutral_pt, 3);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_MODE, &ctrl_mode, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_MODE, &ae_mode, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_STATE, &ae_st, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AF_MODE, &af_mode, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AF_STATE, &af_st, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AWB_MODE, &awb_mode, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AWB_STATE, &awb_st, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_LENS_OPTICAL_STABILIZATION_MODE, &ois_m, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_LENS_FOCUS_DISTANCE, &focus_diopters, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_LENS_STATE, &lens_state, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_FLASH_MODE, &flash_mode, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_FLASH_STATE, &flash_state, 1);
+        if (chars_.supports_ultra_high_res) {
+            uint8_t pmode = res.used_max_resolution ? ANDROID_SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION
+                                                    : ANDROID_SENSOR_PIXEL_MODE_DEFAULT;
+            add_camera_metadata_entry(rmeta, ANDROID_SENSOR_PIXEL_MODE, &pmode, 1);
+        }
+
+        camera_metadata_rational_t ccm_rat[9];
+        toRationalMatrix3x3(res.color_correction_transform, ccm_rat);
+        add_camera_metadata_entry(rmeta, ANDROID_COLOR_CORRECTION_TRANSFORM, ccm_rat, 9);
+        add_camera_metadata_entry(rmeta, ANDROID_COLOR_CORRECTION_GAINS,
+                                  res.color_correction_gains.data(), 4);
+        sort_camera_metadata(rmeta);
+
+        size_t rbytes = get_camera_metadata_size(rmeta);
+        bool wrote_fmq = false;
+        {
+            std::lock_guard<std::mutex> flock(res_fmq_mu_);
+            wrote_fmq = res_queue_.write(reinterpret_cast<const int8_t*>(rmeta), rbytes);
+        }
+        if (wrote_fmq) {
+            aidl_res->fmqResultSize = static_cast<int64_t>(rbytes);
+        } else {
+            aidl_res->result.metadata.resize(rbytes);
+            std::memcpy(aidl_res->result.metadata.data(), rmeta, rbytes);
+        }
+        free_camera_metadata(rmeta);
+    }
+
+    CachedBuffer* importOrLookupBufferLocked(const ad::StreamBuffer& ob, const StreamMeta& sm) {
+        uint64_t key = makeBufferKey(ob.streamId, ob.bufferId);
+        auto it = buffer_cache_.find(key);
+        if (it != buffer_cache_.end() && it->second.ahwb) {
+            return &it->second;
+        }
+        if (ob.buffer.fds.empty() && ob.buffer.ints.empty()) {
+            return nullptr;
+        }
+        native_handle_t* nh = ::android::makeFromAidl(ob.buffer);
+        if (!nh) {
+            return nullptr;
+        }
+        size_t dmabuf_bytes = 0;
+        if (nh->numFds > 0 && nh->data[0] >= 0) {
+            struct stat st{};
+            if (::fstat(nh->data[0], &st) == 0 && st.st_size > 0) {
+                dmabuf_bytes = static_cast<size_t>(st.st_size);
+            }
+        }
+        const bool is_blob = (sm.config.format == StreamFormat::Blob ||
+                              sm.config.format == StreamFormat::JpegR);
+        uint32_t blob_w = sm.blob_buffer_size;
+        if (is_blob && dmabuf_bytes > 0U && blob_w > dmabuf_bytes) {
+            blob_w = static_cast<uint32_t>(dmabuf_bytes);
+        }
+        AHardwareBuffer_Desc desc{};
+        desc.width = is_blob ? blob_w : sm.config.width;
+        desc.height = is_blob ? 1U : sm.config.height;
+        desc.layers = 1;
+        desc.format = sm.ahwb_format;
+        desc.usage = sm.usage;
+        desc.stride = 0;
+        AHardwareBuffer* ahwb = nullptr;
+        int rc = AHardwareBuffer_createFromHandle(
+            &desc, nh, AHARDWAREBUFFER_CREATE_FROM_HANDLE_METHOD_CLONE, &ahwb);
+        if (rc != 0 || !ahwb) {
+            desc.stride = desc.width;
+            rc = AHardwareBuffer_createFromHandle(
+                &desc, nh, AHARDWAREBUFFER_CREATE_FROM_HANDLE_METHOD_CLONE, &ahwb);
+        }
+        native_handle_delete(nh);
+        if (rc != 0 || !ahwb) {
+            return nullptr;
+        }
+        auto [ins_it, _] =
+            buffer_cache_.insert_or_assign(key, CachedBuffer{ahwb, desc.width, desc.height,
+                                                             desc.format, dmabuf_bytes});
+        return &ins_it->second;
+    }
+
+    static bool writeOutputToHardwareBuffer(const QueuedOutputBuffer& qob, const OutputFrame* frame,
+                                            int32_t* out_release_fence) {
+        if (!frame || !qob.has_meta || !qob.ahwb) {
+            return false;
+        }
+        AHardwareBuffer* ahwb = qob.ahwb;
+        AHardwareBuffer_Desc desc{};
+        AHardwareBuffer_describe(ahwb, &desc);
+
+        if (frame->format == StreamFormat::Ycbcr420888 ||
+            frame->format == StreamFormat::ImplementationDefined) {
+            if (!frame->nv12.valid()) {
+                return false;
+            }
+            AHardwareBuffer_Planes planes{};
+            if (AHardwareBuffer_lockPlanes(ahwb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1,
+                                           nullptr, &planes) != 0) {
+                return false;
+            }
+            bool ok = false;
+            const uint32_t copy_w = std::min(frame->nv12.width, desc.width);
+            const uint32_t copy_h = std::min(frame->nv12.height, desc.height);
+            const uint32_t ch = copy_h / 2U;
+            const uint32_t cw = copy_w / 2U;
+            if (planes.planeCount >= 3U && planes.planes[0].data && planes.planes[1].data &&
+                planes.planes[2].data && planes.planes[0].rowStride >= copy_w) {
+                const uint32_t u_pstride = std::max<uint32_t>(1U, planes.planes[1].pixelStride);
+                const uint32_t v_pstride = std::max<uint32_t>(1U, planes.planes[2].pixelStride);
+                if (cw == 0U ||
+                    (planes.planes[1].rowStride >= (cw - 1U) * u_pstride + 1U &&
+                     planes.planes[2].rowStride >= (cw - 1U) * v_pstride + 1U)) {
+                    uint8_t* dst_y = static_cast<uint8_t*>(planes.planes[0].data);
+                    for (uint32_t y = 0; y < copy_h; ++y) {
+                        std::memcpy(dst_y + static_cast<size_t>(y) * planes.planes[0].rowStride,
+                                    frame->nv12.y_plane.data() +
+                                        static_cast<size_t>(y) * frame->nv12.width,
+                                    copy_w);
+                    }
+                    uint8_t* dst_u = static_cast<uint8_t*>(planes.planes[1].data);
+                    uint8_t* dst_v = static_cast<uint8_t*>(planes.planes[2].data);
+                    for (uint32_t y = 0; y < ch; ++y) {
+                        const uint8_t* src_uv = frame->nv12.uv_plane.data() +
+                                                static_cast<size_t>(y) * frame->nv12.width;
+                        uint8_t* row_u =
+                            dst_u + static_cast<size_t>(y) * planes.planes[1].rowStride;
+                        uint8_t* row_v =
+                            dst_v + static_cast<size_t>(y) * planes.planes[2].rowStride;
+                        for (uint32_t x = 0; x < cw; ++x) {
+                            row_u[static_cast<size_t>(x) * u_pstride] = src_uv[x * 2U];
+                            row_v[static_cast<size_t>(x) * v_pstride] = src_uv[x * 2U + 1U];
+                        }
+                    }
+                    ok = true;
+                }
+            }
+            int urc = AHardwareBuffer_unlock(ahwb, out_release_fence);
+            return ok && (urc == 0);
+        }
+
+        if (frame->format == StreamFormat::Raw16) {
+            if (!frame->raw_copy.valid()) {
+                return false;
+            }
+            const uint32_t copy_w = std::min(frame->raw_copy.width, desc.width);
+            const uint32_t copy_h = std::min(frame->raw_copy.height, desc.height);
+            const size_t row_bytes = static_cast<size_t>(copy_w) * sizeof(uint16_t);
+            uint8_t* dst = nullptr;
+            size_t stride_bytes = 0;
+            bool locked = false;
+
+            AHardwareBuffer_Planes planes{};
+            if (AHardwareBuffer_lockPlanes(ahwb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1,
+                                           nullptr, &planes) == 0) {
+                locked = true;
+                if (planes.planeCount >= 1U && planes.planes[0].data &&
+                    planes.planes[0].rowStride >= row_bytes) {
+                    dst = static_cast<uint8_t*>(planes.planes[0].data);
+                    stride_bytes = planes.planes[0].rowStride;
+                }
+            } else {
+                void* vaddr = nullptr;
+                int32_t bpp = 0;
+                int32_t bps = 0;
+                if (AHardwareBuffer_lockAndGetInfo(ahwb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1,
+                                                   nullptr, &vaddr, &bpp, &bps) == 0) {
+                    locked = true;
+                    if (vaddr && bps >= static_cast<int32_t>(row_bytes)) {
+                        dst = static_cast<uint8_t*>(vaddr);
+                        stride_bytes = static_cast<size_t>(bps);
+                    }
+                }
+            }
+            if (!locked) {
+                return false;
+            }
+            bool copied = false;
+            if (dst && stride_bytes >= row_bytes && copy_h > 0U) {
+                const size_t required_bytes =
+                    static_cast<size_t>(copy_h - 1U) * stride_bytes + row_bytes;
+                if (qob.dmabuf_bytes == 0U || required_bytes <= qob.dmabuf_bytes) {
+                    for (uint32_t y = 0; y < copy_h; ++y) {
+                        std::memcpy(dst + static_cast<size_t>(y) * stride_bytes,
+                                    frame->raw_copy.pixels.data() +
+                                        static_cast<size_t>(y) * frame->raw_copy.width,
+                                    row_bytes);
+                    }
+                    copied = true;
+                }
+            }
+            int urc = AHardwareBuffer_unlock(ahwb, out_release_fence);
+            return copied && (urc == 0);
+        }
+
+        if (frame->format == StreamFormat::Blob || frame->format == StreamFormat::JpegR) {
+            void* vaddr = nullptr;
+            int32_t bpp = 0;
+            int32_t bps = 0;
+            size_t mapped_cap = qob.dmabuf_bytes;
+            if (AHardwareBuffer_lockAndGetInfo(ahwb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1,
+                                               nullptr, &vaddr, &bpp, &bps) == 0 &&
+                vaddr) {
+                if (bps > 0) {
+                    const size_t mapper_cap = static_cast<size_t>(bps);
+                    mapped_cap = (mapped_cap > 0U) ? std::min(mapped_cap, mapper_cap) : mapper_cap;
+                }
+            } else if (AHardwareBuffer_lock(ahwb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1,
+                                            nullptr, &vaddr) != 0 ||
+                       !vaddr) {
+                return false;
+            }
+
+            size_t trailer_offset = 0;
+            bool copied = false;
+            if (OpenCameraProviderService::computeBlobTrailerLayout(
+                    frame->jpeg_bytes.size(), qob.meta.explicit_blob_size, qob.meta.jpeg_max_size,
+                    mapped_cap, &trailer_offset)) {
+                std::memcpy(vaddr, frame->jpeg_bytes.data(), frame->jpeg_bytes.size());
+                CameraJpegBlobTrailer trailer{};
+                trailer.jpeg_blob_id = kCameraJpegBlobId;
+                trailer.reserved = 0;
+                trailer.jpeg_size = static_cast<uint32_t>(frame->jpeg_bytes.size());
+                std::memcpy(static_cast<uint8_t*>(vaddr) + trailer_offset, &trailer,
+                            sizeof(trailer));
+                copied = true;
+            }
+            int urc = AHardwareBuffer_unlock(ahwb, out_release_fence);
+            return copied && (urc == 0);
+        }
+
+        return false;
+    }
+
+    std::mutex state_mu_;
+    std::mutex queue_mu_;
+    std::mutex res_fmq_mu_;
+    std::condition_variable queue_cv_;
+    std::condition_variable idle_cv_;
+    std::shared_ptr<OpenCameraProviderService> service_;
+    std::string aidl_name_;
     std::shared_ptr<CameraSessionCore> session_;
     std::shared_ptr<ad::ICameraDeviceCallback> callback_;
     MetadataQueue req_queue_;
     MetadataQueue res_queue_;
+    StaticCameraCharacteristics chars_;
+    std::unordered_map<int32_t, StreamMeta> stream_configs_;
+    std::unordered_map<uint64_t, CachedBuffer> buffer_cache_;
+    std::vector<uint8_t> last_settings_;
+    std::deque<QueuedJob> pending_jobs_;
+    bool worker_busy_ = false;
+    bool stop_worker_ = false;
+    std::atomic<bool> flushing_{false};
+    std::atomic<bool> closed_{false};
+    std::thread worker_;
 };
 
 class OpenCameraDeviceAidl : public ad::BnCameraDevice {
   public:
-    OpenCameraDeviceAidl(std::shared_ptr<CameraProviderCore> provider, std::string camera_id)
-        : provider_(std::move(provider)), camera_id_(std::move(camera_id)) {}
+    OpenCameraDeviceAidl(std::shared_ptr<OpenCameraProviderService> service, std::string aidl_name)
+        : service_(std::move(service)), aidl_name_(std::move(aidl_name)) {}
 
     ScopedAStatus getCameraCharacteristics(ad::CameraMetadata* metadata) override {
         if (!metadata) {
             return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
         }
         StaticCameraCharacteristics chars;
-        Status st = provider_->getCharacteristics(camera_id_, &chars);
+        Status st = service_->getCharacteristics(aidl_name_, &chars);
         if (!st.ok()) {
             return toAidlStatus(st);
         }
@@ -386,19 +2264,71 @@ class OpenCameraDeviceAidl : public ad::BnCameraDevice {
         if (!cost) {
             return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
         }
-        cost->resourceCost = 100;
-        cost->conflictingDevices.clear();
-        for (const auto& id : provider_->getCameraIdList()) {
-            if (id != camera_id_) {
-                cost->conflictingDevices.push_back("device@1.1/internal/" + id);
-            }
+        ProviderDeviceCost dev_cost;
+        Status st = service_->getResourceCost(aidl_name_, &dev_cost);
+        if (!st.ok()) {
+            return toAidlStatus(st);
         }
+        cost->resourceCost = dev_cost.resource_cost;
+        cost->conflictingDevices = std::move(dev_cost.conflicting_devices);
         return ScopedAStatus::ok();
     }
 
     ScopedAStatus isStreamCombinationSupported(const ad::StreamConfiguration& streams,
                                                bool* supported) override {
-        *supported = !streams.streams.empty();
+        if (!supported) {
+            return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
+        }
+        StaticCameraCharacteristics chars;
+        if (!service_->getCharacteristics(aidl_name_, &chars).ok()) {
+            *supported = false;
+            return ScopedAStatus::ok();
+        }
+        std::vector<StreamConfig> cfgs;
+        cfgs.reserve(streams.streams.size());
+        for (const auto& s : streams.streams) {
+            if (s.width <= 0 || s.height <= 0) {
+                *supported = false;
+                return ScopedAStatus::ok();
+            }
+            StreamConfig sc;
+            sc.stream_id = s.id;
+            sc.width = static_cast<uint32_t>(s.width);
+            sc.height = static_cast<uint32_t>(s.height);
+            sc.format = mapAidlStreamFormat(s);
+            sc.use_case = mapAidlUseCase(s);
+            sc.max_resolution = isAidlStreamMaxResolution(s, chars);
+            cfgs.push_back(sc);
+        }
+        *supported = service_->isStreamCombinationSupported(aidl_name_, cfgs);
+        return ScopedAStatus::ok();
+    }
+
+    ScopedAStatus isStreamCombinationWithSettingsSupported(const ad::StreamConfiguration& streams,
+                                                           bool* supported) override {
+        return isStreamCombinationSupported(streams, supported);
+    }
+
+    ScopedAStatus getSessionCharacteristics(const ad::StreamConfiguration& streams,
+                                            ad::CameraMetadata* metadata) override {
+        bool supported = false;
+        ScopedAStatus st = isStreamCombinationSupported(streams, &supported);
+        if (!st.isOk()) {
+            return st;
+        }
+        if (!supported) {
+            return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
+        }
+        return getCameraCharacteristics(metadata);
+    }
+
+    ScopedAStatus constructDefaultRequestSettings(ad::RequestTemplate tmpl,
+                                                  ad::CameraMetadata* metadata) override {
+        if (!metadata) {
+            return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
+        }
+        CaptureRequest defaults = service_->buildDefaultRequest(fromAidlTemplate(tmpl));
+        serializeDefaultTemplate(defaults, tmpl, metadata);
         return ScopedAStatus::ok();
     }
 
@@ -408,12 +2338,12 @@ class OpenCameraDeviceAidl : public ad::BnCameraDevice {
             return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
         }
         std::shared_ptr<CameraSessionCore> core_session;
-        Status st = provider_->openSession(camera_id_, &core_session);
+        Status st = service_->openSession(aidl_name_, &core_session);
         if (!st.ok()) {
             return toAidlStatus(st);
         }
         *session = ndk::SharedRefBase::make<OpenCameraDeviceSessionAidl>(
-            provider_, camera_id_, std::move(core_session), callback);
+            service_, aidl_name_, std::move(core_session), callback);
         return ScopedAStatus::ok();
     }
 
@@ -422,32 +2352,92 @@ class OpenCameraDeviceAidl : public ad::BnCameraDevice {
         return aidlStatus(ac::Status::OPERATION_NOT_SUPPORTED);
     }
 
-    ScopedAStatus setTorchMode(bool) override {
-        return aidlStatus(ac::Status::OPERATION_NOT_SUPPORTED);
+    ScopedAStatus setTorchMode(bool on) override {
+        return toAidlStatus(service_->setTorchMode(aidl_name_, on));
     }
 
-    ScopedAStatus turnOnTorchWithStrengthLevel(int32_t) override {
-        return aidlStatus(ac::Status::OPERATION_NOT_SUPPORTED);
+    ScopedAStatus turnOnTorchWithStrengthLevel(int32_t level) override {
+        return toAidlStatus(service_->turnOnTorchWithStrengthLevel(aidl_name_, level));
     }
 
-    ScopedAStatus getTorchStrengthLevel(int32_t*) override {
-        return aidlStatus(ac::Status::OPERATION_NOT_SUPPORTED);
+    ScopedAStatus getTorchStrengthLevel(int32_t* level) override {
+        if (!level) {
+            return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
+        }
+        *level = service_->getTorchStrengthLevel(aidl_name_);
+        return ScopedAStatus::ok();
     }
 
   private:
-    std::mutex mu_;
-    std::shared_ptr<CameraProviderCore> provider_;
-    std::string camera_id_;
+    std::shared_ptr<OpenCameraProviderService> service_;
+    std::string aidl_name_;
 };
 
 class OpenCameraProviderAidl : public ap::BnCameraProvider {
   public:
     explicit OpenCameraProviderAidl(std::shared_ptr<CameraProviderCore> core)
-        : core_(std::move(core)) {}
+        : service_(std::make_shared<OpenCameraProviderService>(std::move(core))),
+          cb_state_(std::make_shared<AidlCallbackState>()) {}
+
+    ~OpenCameraProviderAidl() override {
+        {
+            std::lock_guard<std::mutex> lock(cb_state_->mu);
+            cb_state_->callback.reset();
+        }
+        service_->setStatusCallback(nullptr);
+        service_->setTorchStatusCallback(nullptr);
+    }
 
     ScopedAStatus setCallback(const std::shared_ptr<ap::ICameraProviderCallback>& cb) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        callback_ = cb;
+        {
+            std::lock_guard<std::mutex> lock(cb_state_->mu);
+            cb_state_->callback = cb;
+        }
+        if (cb) {
+            std::weak_ptr<AidlCallbackState> weak_cb = cb_state_;
+            service_->setStatusCallback(
+                [weak_cb](const std::string& aidl_name, bool present) {
+                    auto st = weak_cb.lock();
+                    if (!st) {
+                        return;
+                    }
+                    std::shared_ptr<ap::ICameraProviderCallback> target;
+                    {
+                        std::lock_guard<std::mutex> lock(st->mu);
+                        target = st->callback;
+                    }
+                    if (target) {
+                        ac::CameraDeviceStatus status = present
+                                                            ? ac::CameraDeviceStatus::PRESENT
+                                                            : ac::CameraDeviceStatus::NOT_PRESENT;
+                        (void)target->cameraDeviceStatusChange(aidl_name, status);
+                    }
+                });
+            service_->setTorchStatusCallback(
+                [weak_cb](const std::string& aidl_name, TorchModeState tstate) {
+                    auto st = weak_cb.lock();
+                    if (!st) {
+                        return;
+                    }
+                    std::shared_ptr<ap::ICameraProviderCallback> target;
+                    {
+                        std::lock_guard<std::mutex> lock(st->mu);
+                        target = st->callback;
+                    }
+                    if (target) {
+                        ac::TorchModeStatus status = ac::TorchModeStatus::NOT_AVAILABLE;
+                        if (tstate == TorchModeState::AvailableOff) {
+                            status = ac::TorchModeStatus::AVAILABLE_OFF;
+                        } else if (tstate == TorchModeState::AvailableOn) {
+                            status = ac::TorchModeStatus::AVAILABLE_ON;
+                        }
+                        (void)target->torchModeStatusChange(aidl_name, status);
+                    }
+                });
+        } else {
+            service_->setStatusCallback(nullptr);
+            service_->setTorchStatusCallback(nullptr);
+        }
         return ScopedAStatus::ok();
     }
 
@@ -462,10 +2452,7 @@ class OpenCameraProviderAidl : public ap::BnCameraProvider {
         if (!names) {
             return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
         }
-        names->clear();
-        for (const auto& id : core_->getCameraIdList()) {
-            names->push_back("device@1.1/internal/" + id);
-        }
+        *names = service_->getCameraIdList();
         return ScopedAStatus::ok();
     }
 
@@ -474,23 +2461,17 @@ class OpenCameraProviderAidl : public ap::BnCameraProvider {
         if (!device) {
             return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
         }
-        std::string id = name;
-        size_t pos = name.rfind('/');
-        if (pos != std::string::npos) {
-            id = name.substr(pos + 1);
-        }
         StaticCameraCharacteristics chars;
-        Status st = core_->getCharacteristics(id, &chars);
+        Status st = service_->getCharacteristics(name, &chars);
         if (!st.ok()) {
             return toAidlStatus(st);
         }
-        *device = ndk::SharedRefBase::make<OpenCameraDeviceAidl>(core_, id);
+        *device = ndk::SharedRefBase::make<OpenCameraDeviceAidl>(
+            service_, OpenCameraProviderService::toAidlDeviceName(chars.camera_id));
         return ScopedAStatus::ok();
     }
 
-    ScopedAStatus notifyDeviceStateChange(int64_t) override {
-        return ScopedAStatus::ok();
-    }
+    ScopedAStatus notifyDeviceStateChange(int64_t) override { return ScopedAStatus::ok(); }
 
     ScopedAStatus getConcurrentCameraIds(
         std::vector<ap::ConcurrentCameraIdCombination>* combinations) override {
@@ -509,9 +2490,13 @@ class OpenCameraProviderAidl : public ap::BnCameraProvider {
     }
 
   private:
-    std::shared_ptr<CameraProviderCore> core_;
-    std::mutex mu_;
-    std::shared_ptr<ap::ICameraProviderCallback> callback_;
+    struct AidlCallbackState {
+        std::mutex mu;
+        std::shared_ptr<ap::ICameraProviderCallback> callback;
+    };
+
+    std::shared_ptr<OpenCameraProviderService> service_;
+    std::shared_ptr<AidlCallbackState> cb_state_;
 };
 
 }
@@ -521,6 +2506,6 @@ std::shared_ptr<ap::ICameraProvider> createOpenCameraProviderAidl(
     return ndk::SharedRefBase::make<OpenCameraProviderAidl>(std::move(core));
 }
 
-}
-
 #endif
+
+}

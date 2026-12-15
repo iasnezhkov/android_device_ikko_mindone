@@ -5,7 +5,8 @@ use crate::{proto, sample, store, transport};
 use proto::{Header, PtimSampleV1};
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use transport::mock::{MockIo, MockTransport};
@@ -1276,4 +1277,723 @@ fn shadow_store_unknown_learning_roundtrip_crc_and_atomic_replace() {
         state
     );
     assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+}
+
+struct TestRoot(PathBuf);
+
+impl TestRoot {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = option_env!("CARGO_MANIFEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = base.join("target").join(format!(
+            "{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn subdir(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn sysfs_nodes(root: &Path) {
+    for name in [
+        crate::learned::AGING_BP_NAME,
+        crate::learned::CYCLES_X100_NAME,
+    ] {
+        fs::write(root.join(name), "").unwrap();
+    }
+}
+
+fn chmod(path: &Path, mode: u32) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_mode(mode);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+fn car_tune_record(isvalid: i32, value: i32) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    bytes[0..4].copy_from_slice(&isvalid.to_le_bytes());
+    bytes[4..8].copy_from_slice(&value.to_le_bytes());
+    bytes
+}
+
+#[derive(Default)]
+struct FakeCarTune {
+    calls: Vec<[i32; 2]>,
+    fail: bool,
+}
+
+impl crate::calib::CarTune for FakeCarTune {
+    fn set(&mut self, payload: [i32; 2]) -> io::Result<()> {
+        self.calls.push(payload);
+        if self.fail {
+            return Err(io::Error::from_raw_os_error(14));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn calib_kernel_contract_constants_match_mt6358_gauge() {
+    assert_eq!(crate::calib::SET_CARTUNE_TO_KERNEL, 0x4004_6b0f);
+    assert_eq!(crate::calib::RECORD_LEN, 8);
+    assert_eq!(crate::calib::MIN_EXCLUSIVE, 500);
+    assert_eq!(crate::calib::MAX_EXCLUSIVE, 1500);
+    assert_eq!(crate::calib::DTS_DEFAULT, 1010);
+    assert_eq!(crate::calib::CACHE_PATH, "/mnt/vendor/nvcfg/fg/car_tune_value");
+    assert_eq!(crate::calib::DEVICE_PATH, "/dev/MT_pmic_adc_cali");
+}
+
+#[test]
+fn calib_payload_is_exactly_eight_bytes_of_zero_and_value() {
+    for value in [501, 1010, 1499] {
+        assert_eq!(crate::calib::payload(value), [0, value]);
+        let bytes = crate::calib::payload_bytes(value);
+        assert_eq!(bytes.len(), 8);
+        assert_eq!(&bytes[0..4], &0i32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &value.to_le_bytes());
+    }
+}
+
+#[test]
+fn calib_decode_accepts_only_the_exclusive_kernel_window() {
+    for value in [501, 502, 1010, 1498, 1499] {
+        assert_eq!(crate::calib::decode(&car_tune_record(1, value)), Ok(value));
+        assert!(crate::calib::in_kernel_range(value));
+    }
+    for value in [i32::MIN, -1, 0, 1, 499, 500, 1500, 1501, i32::MAX] {
+        assert_eq!(
+            crate::calib::decode(&car_tune_record(1, value)),
+            Err(crate::calib::Skip::OutOfRange(value))
+        );
+        assert!(!crate::calib::in_kernel_range(value));
+    }
+}
+
+#[test]
+fn calib_decode_rejects_invalid_flag_and_every_wrong_length() {
+    assert_eq!(
+        crate::calib::decode(&car_tune_record(0, 1010)),
+        Err(crate::calib::Skip::NotValid(1010))
+    );
+    assert_eq!(crate::calib::decode(&car_tune_record(-1, 1010)), Ok(1010));
+    let record = car_tune_record(1, 1010);
+    for length in 0..8 {
+        assert_eq!(
+            crate::calib::decode(&record[..length]),
+            Err(crate::calib::Skip::Length(length))
+        );
+    }
+    let mut longer = record.to_vec();
+    longer.push(0);
+    assert_eq!(
+        crate::calib::decode(&longer),
+        Err(crate::calib::Skip::Length(9))
+    );
+}
+
+#[test]
+fn calib_read_cache_reports_missing_short_and_oversized_records() {
+    let root = TestRoot::new("calib-read");
+    let path = root.join("car_tune_value");
+    assert_eq!(
+        crate::calib::read_cache(&path),
+        Err(crate::calib::Skip::Missing(2))
+    );
+    fs::write(&path, [0u8; 4]).unwrap();
+    assert_eq!(
+        crate::calib::read_cache(&path),
+        Err(crate::calib::Skip::Length(4))
+    );
+    fs::write(&path, [0u8; 16]).unwrap();
+    assert_eq!(
+        crate::calib::read_cache(&path),
+        Err(crate::calib::Skip::Length(9))
+    );
+    fs::write(&path, car_tune_record(1, 1234)).unwrap();
+    assert_eq!(crate::calib::read_cache(&path), Ok(1234));
+}
+
+#[test]
+fn calib_apply_sends_one_eight_byte_payload_and_skips_gracefully() {
+    let root = TestRoot::new("calib-apply");
+    let path = root.join("car_tune_value");
+
+    let mut sink = FakeCarTune::default();
+    assert_eq!(
+        crate::calib::apply(&path, &mut sink).unwrap(),
+        crate::calib::Outcome::Skipped(crate::calib::Skip::Missing(2))
+    );
+    assert!(sink.calls.is_empty());
+
+    fs::write(&path, car_tune_record(0, 1010)).unwrap();
+    assert_eq!(
+        crate::calib::apply(&path, &mut sink).unwrap(),
+        crate::calib::Outcome::Skipped(crate::calib::Skip::NotValid(1010))
+    );
+    assert!(sink.calls.is_empty());
+
+    fs::write(&path, car_tune_record(1, 500)).unwrap();
+    assert_eq!(
+        crate::calib::apply(&path, &mut sink).unwrap(),
+        crate::calib::Outcome::Skipped(crate::calib::Skip::OutOfRange(500))
+    );
+    assert!(sink.calls.is_empty());
+
+    fs::write(&path, car_tune_record(1, 1042)).unwrap();
+    assert_eq!(
+        crate::calib::apply(&path, &mut sink).unwrap(),
+        crate::calib::Outcome::Applied(1042)
+    );
+    assert_eq!(sink.calls, vec![[0, 1042]]);
+
+    sink.fail = true;
+    assert_eq!(
+        crate::calib::apply(&path, &mut sink)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(14)
+    );
+}
+
+fn pair(aging_bp: u32, cycles_x100: u32) -> crate::learned::Pair {
+    crate::learned::Pair::new(aging_bp, cycles_x100).unwrap()
+}
+
+#[test]
+fn calib_read_cache_separates_missing_from_permission_and_io_failures() {
+    let root = TestRoot::new("calib-errors");
+    let path = root.join("car_tune_value");
+
+    assert_eq!(
+        crate::calib::read_cache(&path),
+        Err(crate::calib::Skip::Missing(2))
+    );
+    assert!(!crate::calib::Skip::Missing(2).is_error());
+
+    let directory = root.subdir("car_tune_value_dir");
+    match crate::calib::read_cache(&directory) {
+        Err(crate::calib::Skip::Unreadable(errno)) => {
+            assert_ne!(errno, 2);
+            assert!(crate::calib::Skip::Unreadable(errno).is_error());
+        }
+        other => panic!("directory read classified as {other:?}"),
+    }
+
+    fs::write(&path, car_tune_record(1, 1042)).unwrap();
+    chmod(&path, 0o000);
+    let denied = fs::File::open(&path).is_err();
+    if denied {
+        assert_eq!(
+            crate::calib::read_cache(&path),
+            Err(crate::calib::Skip::Unreadable(13))
+        );
+        assert!(crate::calib::Skip::Unreadable(13).is_error());
+    }
+    chmod(&path, 0o600);
+    assert_eq!(crate::calib::read_cache(&path), Ok(1042));
+
+    for skip in [
+        crate::calib::Skip::Length(4),
+        crate::calib::Skip::NotValid(1010),
+        crate::calib::Skip::OutOfRange(1500),
+    ] {
+        assert!(!skip.is_error());
+    }
+}
+
+#[test]
+fn calib_apply_value_sends_the_decoded_value_without_a_second_read() {
+    let root = TestRoot::new("calib-single-read");
+    let path = root.join("car_tune_value");
+    fs::write(&path, car_tune_record(1, 1042)).unwrap();
+
+    let value = crate::calib::read_cache(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(
+        crate::calib::read_cache(&path),
+        Err(crate::calib::Skip::Missing(2))
+    );
+
+    let mut sink = FakeCarTune::default();
+    assert_eq!(
+        crate::calib::apply_value(value, &mut sink).unwrap(),
+        crate::calib::Outcome::Applied(1042)
+    );
+    assert_eq!(sink.calls, vec![[0, 1042]]);
+
+    sink.fail = true;
+    assert_eq!(
+        crate::calib::apply_value(value, &mut sink)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(14)
+    );
+    assert_eq!(sink.calls.len(), 2);
+}
+
+#[test]
+fn learned_write_field_never_creates_a_missing_sysfs_node() {
+    let root = TestRoot::new("learned-no-create");
+    let sysfs = root.subdir("battery");
+
+    assert_eq!(
+        crate::learned::write_sysfs(&sysfs, pair(9800, 777)),
+        Err(crate::learned::Unavailable::Errno(2))
+    );
+    assert_eq!(fs::read_dir(&sysfs).unwrap().count(), 0);
+
+    fs::write(sysfs.join(crate::learned::AGING_BP_NAME), "").unwrap();
+    assert_eq!(
+        crate::learned::write_sysfs(&sysfs, pair(9800, 777)),
+        Err(crate::learned::Unavailable::Errno(2))
+    );
+    assert_eq!(fs::read_dir(&sysfs).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_to_string(sysfs.join(crate::learned::AGING_BP_NAME)).unwrap(),
+        "9800\n"
+    );
+
+    fs::write(sysfs.join(crate::learned::CYCLES_X100_NAME), "").unwrap();
+    crate::learned::write_sysfs(&sysfs, pair(9800, 777)).unwrap();
+    assert_eq!(crate::learned::read_sysfs(&sysfs), Ok(pair(9800, 777)));
+
+    crate::learned::write_sysfs(&sysfs, pair(9800, 5)).unwrap();
+    assert_eq!(
+        fs::read_to_string(sysfs.join(crate::learned::CYCLES_X100_NAME)).unwrap(),
+        "5\n"
+    );
+}
+
+#[test]
+fn learned_companion_logs_only_gauge_unavailable_transitions() {
+    let root = TestRoot::new("learned-transitions");
+    let data = root.subdir("data");
+    let sysfs = root.subdir("battery");
+    let legacy = root.join("learned_state");
+
+    let mut companion = crate::learned::Companion::new(&data, &legacy, &sysfs);
+    assert_eq!(companion.reported(), None);
+    assert_eq!(
+        companion.save(),
+        crate::learned::Save::GaugeUnavailable(crate::learned::Unavailable::Errno(2))
+    );
+    assert_eq!(
+        companion.reported(),
+        Some(crate::learned::Unavailable::Errno(2))
+    );
+    for _ in 0..48 {
+        assert_eq!(
+            companion.save(),
+            crate::learned::Save::GaugeUnavailableRepeat(crate::learned::Unavailable::Errno(2))
+        );
+    }
+
+    sysfs_nodes(&sysfs);
+    fs::write(sysfs.join(crate::learned::AGING_BP_NAME), "0\n").unwrap();
+    fs::write(sysfs.join(crate::learned::CYCLES_X100_NAME), "0\n").unwrap();
+    assert_eq!(
+        companion.save(),
+        crate::learned::Save::GaugeUnavailable(crate::learned::Unavailable::Invalid)
+    );
+    assert_eq!(
+        companion.save(),
+        crate::learned::Save::GaugeUnavailableRepeat(crate::learned::Unavailable::Invalid)
+    );
+
+    crate::learned::write_sysfs(&sysfs, pair(9300, 5)).unwrap();
+    assert_eq!(companion.save(), crate::learned::Save::Saved(pair(9300, 5)));
+    assert_eq!(companion.reported(), None);
+    assert_eq!(
+        companion.save(),
+        crate::learned::Save::Unchanged(pair(9300, 5))
+    );
+
+    fs::remove_file(sysfs.join(crate::learned::AGING_BP_NAME)).unwrap();
+    assert_eq!(
+        companion.save(),
+        crate::learned::Save::GaugeUnavailable(crate::learned::Unavailable::Errno(2))
+    );
+    assert_eq!(
+        companion.save(),
+        crate::learned::Save::GaugeUnavailableRepeat(crate::learned::Unavailable::Errno(2))
+    );
+}
+
+#[test]
+fn learned_companion_logs_a_repeating_record_write_failure_once() {
+    let root = TestRoot::new("learned-write-failure");
+    let sysfs = root.subdir("battery");
+    let legacy = root.join("learned_state");
+    let missing = root.join("no-such-data-root");
+
+    sysfs_nodes(&sysfs);
+    crate::learned::write_sysfs(&sysfs, pair(9400, 11)).unwrap();
+
+    let mut companion = crate::learned::Companion::new(&missing, &legacy, &sysfs);
+    assert_eq!(
+        companion.save(),
+        crate::learned::Save::GaugeUnavailable(crate::learned::Unavailable::Errno(-1))
+    );
+    assert_eq!(
+        companion.reported(),
+        Some(crate::learned::Unavailable::Errno(-1))
+    );
+    assert!(crate::learned::report_save(crate::learned::Save::GaugeUnavailable(
+        crate::learned::Unavailable::Errno(-1)
+    ))
+    .is_some());
+    for _ in 0..64 {
+        assert_eq!(
+            companion.save(),
+            crate::learned::Save::GaugeUnavailableRepeat(crate::learned::Unavailable::Errno(-1))
+        );
+        assert_eq!(companion.saved(), None);
+    }
+    assert!(crate::learned::report_save(crate::learned::Save::GaugeUnavailableRepeat(
+        crate::learned::Unavailable::Errno(-1)
+    ))
+    .is_none());
+
+    let data = root.subdir("no-such-data-root");
+    assert_eq!(companion.save(), crate::learned::Save::Saved(pair(9400, 11)));
+    assert_eq!(companion.reported(), None);
+    assert_eq!(
+        crate::learned::read_record(&data.join(crate::learned::RECORD_NAME)).unwrap(),
+        pair(9400, 11)
+    );
+}
+
+#[test]
+fn learned_pair_enforces_the_kernel_accepted_ranges() {
+    assert_eq!(crate::learned::AGING_BP_MIN, 7000);
+    assert_eq!(crate::learned::AGING_BP_MAX, 10000);
+    assert_eq!(crate::learned::ENODATA, 61);
+    for aging_bp in [7000, 7001, 9500, 9999, 10000] {
+        assert!(crate::learned::Pair::new(aging_bp, 0).is_some());
+    }
+    for aging_bp in [0, 1, 6999, 10001, u32::MAX] {
+        assert!(crate::learned::Pair::new(aging_bp, 0).is_none());
+    }
+    assert!(crate::learned::Pair::new(9500, i32::MAX as u32).is_some());
+    assert!(crate::learned::Pair::new(9500, i32::MAX as u32 + 1).is_none());
+    assert!(crate::learned::Pair::new(9500, u32::MAX).is_none());
+}
+
+#[test]
+fn learned_record_roundtrip_and_header() {
+    let value = pair(9500, 12_345);
+    assert_eq!(crate::learned::Pair::decode(&value.encode()).unwrap(), value);
+    assert_eq!(&value.encode()[..16], b"M1GAUGE\0\x02\0\0\0\x08\0\0\0");
+    assert_eq!(value.encode().len(), 28);
+}
+
+#[test]
+fn learned_record_rejects_torn_length_magic_version_and_crc() {
+    let bytes = pair(9500, 12_345).encode();
+    for length in 0..crate::learned::RECORD_LEN {
+        assert!(matches!(
+            crate::learned::Pair::decode(&bytes[..length]),
+            Err(store::Error::Length)
+        ));
+    }
+    let mut bad_magic = bytes;
+    bad_magic[0] ^= 1;
+    assert!(matches!(
+        crate::learned::Pair::decode(&bad_magic),
+        Err(store::Error::Magic)
+    ));
+    let mut bad_version = bytes;
+    bad_version[8] = 9;
+    assert!(matches!(
+        crate::learned::Pair::decode(&bad_version),
+        Err(store::Error::Version(9))
+    ));
+    for index in 0..24 {
+        let mut flipped = bytes;
+        flipped[index] ^= 0x80;
+        assert!(crate::learned::Pair::decode(&flipped).is_err());
+    }
+    let mut out_of_range = bytes;
+    out_of_range[16..20].copy_from_slice(&6999u32.to_le_bytes());
+    let crc = store::crc32(&out_of_range[..24]);
+    out_of_range[24..].copy_from_slice(&crc.to_le_bytes());
+    assert!(matches!(
+        crate::learned::Pair::decode(&out_of_range),
+        Err(store::Error::Length)
+    ));
+}
+
+#[test]
+fn learned_legacy_text_parsing_matches_the_shell_format() {
+    assert_eq!(
+        crate::learned::parse_legacy("9500 12345\n"),
+        Some(pair(9500, 12_345))
+    );
+    assert_eq!(
+        crate::learned::parse_legacy("9500 12345"),
+        Some(pair(9500, 12_345))
+    );
+    assert_eq!(crate::learned::parse_legacy("10000 0\n"), Some(pair(10000, 0)));
+    for text in [
+        "",
+        "\n",
+        "9500\n",
+        "9500 12345 7\n",
+        "9500  12345\n",
+        " 9500 12345\n",
+        "9500 12345\n9500 12345\n",
+        "9500 -1\n",
+        "abc def\n",
+        "6999 0\n",
+        "10001 0\n",
+        "9500 2147483648\n",
+    ] {
+        assert_eq!(crate::learned::parse_legacy(text), None, "text={text:?}");
+    }
+}
+
+#[test]
+fn learned_errno_classification_separates_enodata_from_real_failures() {
+    assert_eq!(
+        crate::learned::classify_errno(Some(61)),
+        crate::learned::Unavailable::NoData
+    );
+    assert_eq!(
+        crate::learned::classify_errno(Some(13)),
+        crate::learned::Unavailable::Errno(13)
+    );
+    assert_eq!(
+        crate::learned::classify_errno(Some(2)),
+        crate::learned::Unavailable::Errno(2)
+    );
+    assert_eq!(
+        crate::learned::classify_errno(None),
+        crate::learned::Unavailable::Errno(-1)
+    );
+}
+
+#[test]
+fn learned_sysfs_roundtrip_and_invalid_contents() {
+    let root = TestRoot::new("learned-sysfs");
+    let sysfs = root.subdir("battery");
+    assert_eq!(
+        crate::learned::read_sysfs(&sysfs),
+        Err(crate::learned::Unavailable::Errno(2))
+    );
+    assert_eq!(
+        crate::learned::write_sysfs(&sysfs, pair(9800, 777)),
+        Err(crate::learned::Unavailable::Errno(2))
+    );
+    assert!(!sysfs.join(crate::learned::AGING_BP_NAME).exists());
+    assert!(!sysfs.join(crate::learned::CYCLES_X100_NAME).exists());
+    sysfs_nodes(&sysfs);
+    crate::learned::write_sysfs(&sysfs, pair(9800, 777)).unwrap();
+    assert_eq!(
+        fs::read_to_string(sysfs.join("learned_aging_bp")).unwrap(),
+        "9800\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sysfs.join("learned_cycles_x100")).unwrap(),
+        "777\n"
+    );
+    assert_eq!(crate::learned::read_sysfs(&sysfs), Ok(pair(9800, 777)));
+    fs::write(sysfs.join("learned_aging_bp"), "not-a-number\n").unwrap();
+    assert_eq!(
+        crate::learned::read_sysfs(&sysfs),
+        Err(crate::learned::Unavailable::Invalid)
+    );
+    fs::write(sysfs.join("learned_aging_bp"), "6999\n").unwrap();
+    assert_eq!(
+        crate::learned::read_sysfs(&sysfs),
+        Err(crate::learned::Unavailable::Invalid)
+    );
+}
+
+#[test]
+fn learned_companion_restores_record_migrates_legacy_and_tolerates_enodata() {
+    let root = TestRoot::new("learned-companion");
+    let data = root.subdir("data");
+    let sysfs = root.subdir("battery");
+    sysfs_nodes(&sysfs);
+    let legacy = root.join("learned_state");
+
+    let mut companion = crate::learned::Companion::new(&data, &legacy, &sysfs);
+    assert_eq!(companion.restore(), crate::learned::Restore::NoSavedState);
+    assert_eq!(companion.saved(), None);
+
+    fs::write(&legacy, "9600 4242\n").unwrap();
+    let mut companion = crate::learned::Companion::new(&data, &legacy, &sysfs);
+    assert_eq!(
+        companion.restore(),
+        crate::learned::Restore::Migrated(pair(9600, 4242))
+    );
+    assert_eq!(companion.saved(), Some(pair(9600, 4242)));
+    assert_eq!(crate::learned::read_sysfs(&sysfs), Ok(pair(9600, 4242)));
+    assert_eq!(
+        crate::learned::read_record(&data.join("learned_state.bin")).unwrap(),
+        pair(9600, 4242)
+    );
+
+    fs::remove_file(&legacy).unwrap();
+    let mut companion = crate::learned::Companion::new(&data, &legacy, &sysfs);
+    assert_eq!(
+        companion.restore(),
+        crate::learned::Restore::Restored(pair(9600, 4242))
+    );
+
+    let record = data.join("learned_state.bin");
+    let mut corrupt = fs::read(&record).unwrap();
+    corrupt[20] ^= 0xff;
+    fs::write(&record, &corrupt).unwrap();
+    fs::write(&legacy, "9700 10\n").unwrap();
+    let mut companion = crate::learned::Companion::new(&data, &legacy, &sysfs);
+    assert_eq!(
+        companion.restore(),
+        crate::learned::Restore::Migrated(pair(9700, 10))
+    );
+    assert_eq!(crate::learned::read_record(&record).unwrap(), pair(9700, 10));
+
+    let missing_sysfs = root.join("absent-battery");
+    let mut companion = crate::learned::Companion::new(&data, &legacy, &missing_sysfs);
+    assert_eq!(
+        companion.restore(),
+        crate::learned::Restore::GaugeUnavailable(crate::learned::Unavailable::Errno(2))
+    );
+    assert_eq!(companion.saved(), None);
+}
+
+#[test]
+fn learned_companion_saves_only_on_change_and_reports_missing_gauge() {
+    let root = TestRoot::new("learned-save");
+    let data = root.subdir("data");
+    let sysfs = root.subdir("battery");
+    let legacy = root.join("learned_state");
+
+    let mut companion = crate::learned::Companion::new(&data, &legacy, &sysfs);
+    assert_eq!(
+        companion.save(),
+        crate::learned::Save::GaugeUnavailable(crate::learned::Unavailable::Errno(2))
+    );
+
+    sysfs_nodes(&sysfs);
+    crate::learned::write_sysfs(&sysfs, pair(9300, 5)).unwrap();
+    assert_eq!(companion.save(), crate::learned::Save::Saved(pair(9300, 5)));
+    assert_eq!(companion.save(), crate::learned::Save::Unchanged(pair(9300, 5)));
+    assert_eq!(
+        crate::learned::read_record(&data.join("learned_state.bin")).unwrap(),
+        pair(9300, 5)
+    );
+
+    crate::learned::write_sysfs(&sysfs, pair(9300, 6)).unwrap();
+    assert_eq!(companion.save(), crate::learned::Save::Saved(pair(9300, 6)));
+    assert_eq!(
+        crate::learned::read_record(&data.join("learned_state.bin")).unwrap(),
+        pair(9300, 6)
+    );
+}
+
+#[test]
+fn calib_and_learned_reports_are_single_line_and_cover_every_outcome() {
+    for (outcome, expected) in [
+        (
+            crate::calib::Outcome::Applied(1042),
+            "calib:applied car_tune_value=1042",
+        ),
+        (
+            crate::calib::Outcome::Skipped(crate::calib::Skip::Missing(2)),
+            "calib:skipped Missing(2) keeping dts default 1010",
+        ),
+        (
+            crate::calib::Outcome::Skipped(crate::calib::Skip::NotValid(1010)),
+            "calib:skipped NotValid(1010) keeping dts default 1010",
+        ),
+        (
+            crate::calib::Outcome::Skipped(crate::calib::Skip::OutOfRange(1500)),
+            "calib:skipped OutOfRange(1500) keeping dts default 1010",
+        ),
+        (
+            crate::calib::Outcome::Skipped(crate::calib::Skip::Length(4)),
+            "calib:skipped Length(4) keeping dts default 1010",
+        ),
+        (
+            crate::calib::Outcome::Skipped(crate::calib::Skip::Unreadable(13)),
+            "calib:error Unreadable(13) keeping dts default 1010",
+        ),
+        (
+            crate::calib::Outcome::Skipped(crate::calib::Skip::Unreadable(5)),
+            "calib:error Unreadable(5) keeping dts default 1010",
+        ),
+    ] {
+        let line = crate::calib::report(outcome);
+        assert_eq!(line, expected);
+        assert!(!line.contains('\n'));
+    }
+
+    for (restore, expected) in [
+        (
+            crate::learned::Restore::Restored(pair(9500, 1)),
+            "learned:restored aging_bp=9500 cycles_x100=1",
+        ),
+        (
+            crate::learned::Restore::Migrated(pair(9500, 1)),
+            "learned:migrated aging_bp=9500 cycles_x100=1",
+        ),
+        (
+            crate::learned::Restore::NoSavedState,
+            "learned:no-saved-state",
+        ),
+        (
+            crate::learned::Restore::GaugeUnavailable(crate::learned::Unavailable::NoData),
+            "learned:gauge-unavailable NoData",
+        ),
+    ] {
+        let line = crate::learned::report_restore(restore);
+        assert_eq!(line, expected);
+        assert!(!line.contains('\n'));
+    }
+
+    assert_eq!(
+        crate::learned::report_save(crate::learned::Save::Saved(pair(9500, 2))).as_deref(),
+        Some("learned:saved aging_bp=9500 cycles_x100=2")
+    );
+    assert_eq!(
+        crate::learned::report_save(crate::learned::Save::Unchanged(pair(9500, 2))),
+        None
+    );
+    assert_eq!(
+        crate::learned::report_save(crate::learned::Save::GaugeUnavailable(
+            crate::learned::Unavailable::Errno(13)
+        ))
+        .as_deref(),
+        Some("learned:gauge-unavailable Errno(13)")
+    );
+    for reason in [
+        crate::learned::Unavailable::NoData,
+        crate::learned::Unavailable::Invalid,
+        crate::learned::Unavailable::Errno(13),
+    ] {
+        assert_eq!(
+            crate::learned::report_save(crate::learned::Save::GaugeUnavailableRepeat(reason)),
+            None
+        );
+    }
 }

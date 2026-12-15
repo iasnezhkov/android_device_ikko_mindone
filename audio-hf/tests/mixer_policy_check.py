@@ -86,6 +86,109 @@ ALLOWED_IMPLICIT_POLICY_DEVICES = set()
 
 PLAYBACK_SOURCES = {"primary output", "deep_buffer", "fast", "Voice Call In"}
 
+VENDORED_POLICY_INCLUDES = {
+    "audio_policy_volumes.xml",
+    "default_volume_tables.xml",
+    "usb_audio_policy_configuration.xml",
+    "r_submix_audio_policy_configuration.xml",
+}
+
+REQUIRED_VOLUME_STREAMS = {
+    "AUDIO_STREAM_VOICE_CALL",
+    "AUDIO_STREAM_SYSTEM",
+    "AUDIO_STREAM_RING",
+    "AUDIO_STREAM_MUSIC",
+    "AUDIO_STREAM_ALARM",
+    "AUDIO_STREAM_NOTIFICATION",
+    "AUDIO_STREAM_BLUETOOTH_SCO",
+    "AUDIO_STREAM_ENFORCED_AUDIBLE",
+    "AUDIO_STREAM_DTMF",
+    "AUDIO_STREAM_TTS",
+    "AUDIO_STREAM_ACCESSIBILITY",
+    "AUDIO_STREAM_REROUTING",
+    "AUDIO_STREAM_PATCH",
+}
+
+REQUIRED_VOLUME_DEVICE_CATEGORIES = {
+    "DEVICE_CATEGORY_HEADSET",
+    "DEVICE_CATEGORY_SPEAKER",
+    "DEVICE_CATEGORY_EARPIECE",
+    "DEVICE_CATEGORY_EXT_MEDIA",
+    "DEVICE_CATEGORY_HEARING_AID",
+}
+
+RETIRED_AUDIO_BLOBS = {
+    "vendor/etc/audio_policy_volumes.xml",
+    "vendor/etc/audio_device.xml",
+    "vendor/etc/audio_em.xml",
+    "vendor/etc/aurisys_config.xml",
+    "vendor/etc/aurisys_config_rv.xml",
+    "vendor/lib64/libMtkSpeechEnh.so",
+    "vendor/lib64/lib_iir.so",
+    "vendor/lib64/lib_speech_enh.so",
+    "vendor/lib64/libadpcmdec_mtk.so",
+    "vendor/lib64/libaudiocompensationfilter_vendor.so",
+    "vendor/lib64/libaudiocompensationfilterc.so",
+    "vendor/lib64/libaudiocomponentengine_vendor.so",
+    "vendor/lib64/libaudiocomponentenginec.so",
+    "vendor/lib64/libaudiodcrflt_vendor.so",
+    "vendor/lib64/libaudiofmtconv.so",
+    "vendor/lib64/libaudioloudc.so",
+    "vendor/lib64/libaudiotoolkit_vendor.so",
+    "vendor/lib64/libbessound_hd_mtk_vendor.so",
+    "vendor/lib64/libblisrc32_vendor.so",
+    "vendor/lib64/libcvsd_mtk.so",
+    "vendor/lib64/libfft_vendor.so",
+    "vendor/lib64/libmp3dec_mtk.so",
+    "vendor/lib64/libmsbc_mtk.so",
+    "vendor/lib64/libmtklimiter_vendor.so",
+    "vendor/lib64/libmtkshifter_vendor.so",
+    "vendor/lib64/libmtkspparser.so",
+    "vendor/lib64/librt_extamp_intf.so",
+    "vendor/lib64/libspeech_enh_lib.so",
+}
+
+RETIRED_EXTRACT_FIXUPS = {
+    "vendor/lib64/librt_extamp_intf.so",
+    "vendor/lib64/libspeech_enh_lib.so",
+}
+
+PRESERVED_AUDIO_BLOBS = {
+    "vendor/lib64/libspeechparser_vendor.so",
+    "vendor/lib64/libaudio_param_parser-vnd.so",
+    "vendor/lib64/libaudiocustparam_vendor.so",
+    "vendor/lib64/libaudioprimarydevicehalifclient.so",
+    "vendor/firmware/aw87xxx_acf.bin",
+    "vendor/etc/audio_param/AudioParamOptions_mgvi.xml",
+    "vendor/etc/audio_param/AudioParamOptions_vext.xml",
+    "vendor/etc/audio_param/Speech_AudioParam.xml",
+    "vendor/etc/audio_param/Speech_ParamTreeView.xml",
+    "vendor/etc/audio_param/Speech_ParamUnitDesc.xml",
+    "vendor/etc/audio_param/SpeechDMNR_AudioParam.xml",
+    "vendor/etc/audio_param/SpeechDMNR_ParamUnitDesc.xml",
+    "vendor/etc/audio_param/SpeechGeneral_AudioParam.xml",
+    "vendor/etc/audio_param/SpeechGeneral_ParamUnitDesc.xml",
+    "vendor/etc/audio_param/SpeechMagiClarity_AudioParam.xml",
+    "vendor/etc/audio_param/SpeechMagiClarity_ParamUnitDesc.xml",
+    "vendor/etc/audio_param/SpeechNetwork_AudioParam.xml",
+    "vendor/etc/audio_param/SpeechNetwork_ParamUnitDesc.xml",
+    "vendor/etc/audio_param/SpeechVol_AudioParam.xml",
+    "vendor/etc/audio_param/SpeechVol_ParamUnitDesc.xml",
+}
+
+RETIRED_AUDIO_PARAM_PREFIXES = (
+    "BtInfo", "CRSVol", "CRSVolUI", "HpImpedance", "MicInfo", "Playback",
+    "PlaybackACF", "PlaybackDRC", "PlaybackHCF", "PlaybackVolAna",
+    "PlaybackVolDigi", "PlaybackVolUI", "Record", "RecordDMNR", "RecordFIR",
+    "RecordUI", "RecordVol", "RecordVolUI", "RingbackVol", "RingbackVolUI",
+    "SmartPa", "SoundEnhancement", "SpeechEchoRef", "SpeechUI", "SpeechVolUI",
+    "USBCall", "USBDevice", "Ultrasound", "UplinkConfiguration", "VoIP",
+    "VoIPDMNR", "VoIPGeneral", "VoIPUI", "VoIPVol", "VoIPVolUI", "VoIPv2",
+    "VoIPv2DMNR", "VoIPv2General", "VoIPv2UI", "VoW", "VoWDspAec",
+    "VoWEngineFeature", "VoWHwVad", "VoWMicSetting", "VoWVoiceCommand",
+    "Volume", "VolumeGainMap", "VolumeGainMapUL",
+)
+
 
 def extract_function(source, signature):
     if source.count(signature) != 1:
@@ -333,6 +436,134 @@ def check_policy_consistency(device_root, errors):
                     )
 
 
+def parse_volume_curve_refs(volumes_root):
+    refs = set()
+    entries = set()
+    for volume in volumes_root.findall("./volume"):
+        stream = volume.attrib.get("stream", "")
+        category = volume.attrib.get("deviceCategory", "")
+        entries.add((stream, category))
+        ref = volume.attrib.get("ref")
+        if ref:
+            refs.add(ref)
+        elif volume.find("./point") is None:
+            raise ValueError(f"{stream}/{category} has neither ref nor inline points")
+    return entries, refs
+
+
+def check_open_volume_tables(device_root, errors):
+    audio_dir = device_root / "configs/audio"
+    policy_path = audio_dir / "audio_policy_configuration.xml"
+    volumes_path = audio_dir / "audio_policy_volumes.xml"
+    tables_path = audio_dir / "default_volume_tables.xml"
+    device_mk_path = device_root / "device.mk"
+
+    policy_text = policy_path.read_text(encoding="utf-8")
+    includes = set(re.findall(r'<xi:include\s+href="([^"]+)"', policy_text))
+    device_mk = device_mk_path.read_text(encoding="utf-8")
+
+    for name in sorted(includes & VENDORED_POLICY_INCLUDES):
+        local = audio_dir / name
+        if not local.is_file():
+            errors.append(
+                f"audio_policy: xi:include {name!r} has no open file at configs/audio/{name}"
+            )
+            continue
+        wanted = (
+            f"$(LOCAL_PATH)/configs/audio/{name}:"
+            f"$(TARGET_COPY_OUT_VENDOR)/etc/{name}"
+        )
+        if wanted not in device_mk:
+            errors.append(
+                f"device.mk: configs/audio/{name} is not wired via PRODUCT_COPY_FILES to "
+                f"$(TARGET_COPY_OUT_VENDOR)/etc/{name}"
+            )
+
+    if "audio_policy_volumes.xml" not in includes:
+        errors.append(
+            "audio_policy_configuration.xml: expected <xi:include href=\"audio_policy_volumes.xml\"/>"
+        )
+    if not volumes_path.is_file():
+        errors.append("configs/audio/audio_policy_volumes.xml: missing open volume curve table")
+        return
+
+    try:
+        entries, refs = parse_volume_curve_refs(ET.parse(volumes_path).getroot())
+    except ValueError as exc:
+        errors.append(f"configs/audio/audio_policy_volumes.xml: {exc}")
+        return
+
+    streams = {stream for stream, _ in entries}
+    categories = {category for _, category in entries}
+    for stream in sorted(REQUIRED_VOLUME_STREAMS - streams):
+        errors.append(f"audio_policy_volumes.xml: no volume curve for stream {stream!r}")
+    for category in sorted(REQUIRED_VOLUME_DEVICE_CATEGORIES - categories):
+        errors.append(f"audio_policy_volumes.xml: no volume curve for deviceCategory {category!r}")
+    for stream in sorted(REQUIRED_VOLUME_STREAMS & streams):
+        missing = REQUIRED_VOLUME_DEVICE_CATEGORIES - {c for s, c in entries if s == stream}
+        for category in sorted(missing):
+            errors.append(
+                f"audio_policy_volumes.xml: stream {stream!r} has no curve for deviceCategory {category!r}"
+            )
+
+    tables_text = tables_path.read_text(encoding="utf-8")
+    defined = set(re.findall(r'<reference\s+name="([^"]+)"', tables_text))
+    for ref in sorted(refs - defined):
+        errors.append(
+            f"audio_policy_volumes.xml: ref {ref!r} is not defined in default_volume_tables.xml"
+        )
+
+
+def check_retired_audio_blobs(device_root, errors):
+    blob_lists = sorted(device_root.glob("proprietary-files*.txt"))
+    if not blob_lists:
+        errors.append("device tree: no proprietary-files*.txt found")
+        return
+
+    listed = {}
+    for path in blob_lists:
+        for raw in path.read_text(encoding="utf-8").split("\n"):
+            line = raw.strip().lstrip("-")
+            if not line or line.startswith("#"):
+                continue
+            entry = line.split("|")[0].split(";")[0].split(":")[0].strip()
+            listed.setdefault(entry, []).append(path.name)
+
+    for blob in sorted(RETIRED_AUDIO_BLOBS):
+        if blob in listed:
+            errors.append(
+                f"proprietary-files: retired audio blob {blob!r} is still listed in "
+                f"{sorted(set(listed[blob]))}"
+            )
+
+    for blob in sorted(PRESERVED_AUDIO_BLOBS):
+        if blob not in listed:
+            errors.append(f"proprietary-files: still-required audio blob {blob!r} was dropped")
+
+    for entry in sorted(listed):
+        if not entry.startswith("vendor/etc/audio_param/"):
+            continue
+        if entry in PRESERVED_AUDIO_BLOBS:
+            continue
+        name = entry.rsplit("/", 1)[-1]
+        family = name.rsplit("_", 1)[0]
+        if family in RETIRED_AUDIO_PARAM_PREFIXES:
+            errors.append(
+                f"proprietary-files: retired audio_param XML {entry!r} is still listed in "
+                f"{sorted(set(listed[entry]))}"
+            )
+
+    extract_text = (device_root / "extract-files.py").read_text(encoding="utf-8")
+    for blob in sorted(RETIRED_EXTRACT_FIXUPS):
+        if f"'{blob}'" in extract_text or f'"{blob}"' in extract_text:
+            errors.append(f"extract-files.py: orphaned fixup for retired blob {blob!r} remains")
+    for name in sorted(n.rsplit("/", 1)[-1] for n in RETIRED_AUDIO_BLOBS if n.endswith(".so")):
+        if f"'{name}'" in extract_text or f'"{name}"' in extract_text:
+            errors.append(
+                f"extract-files.py: retired audio library {name!r} is still referenced by a fixup"
+            )
+
+
 def parse_bp_modules(bp_text):
     modules = {}
     pattern = re.compile(r'([a-zA-Z0-9_]+)\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}', re.S)
@@ -446,6 +677,8 @@ def main():
     if args.kernel_dir is not None:
         check_kernel_drivers(args.kernel_dir, used_controls, errors)
     check_policy_consistency(args.device_root, errors)
+    check_open_volume_tables(args.device_root, errors)
+    check_retired_audio_blobs(args.device_root, errors)
     check_bridge_and_rust_linkage(args.device_root, errors)
 
     if errors:
@@ -456,6 +689,9 @@ def main():
     print(
         f"PASS mixer/policy/bridge cross-check: {len(used_controls)} kcontrols, "
         f"{len(defined_paths)} mixer paths, policy devicePorts/routes, "
+        f"open audio_policy_volumes.xml wiring and curve coverage, "
+        f"{len(RETIRED_AUDIO_BLOBS)} retired audio blobs absent, "
+        f"{len(PRESERVED_AUDIO_BLOBS)} required audio blobs preserved, "
         f"mindone_audio_set_sco wiring, and Rust route-planner linkage"
     )
 

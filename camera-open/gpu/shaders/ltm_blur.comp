@@ -1,0 +1,210 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer CamRgbIn {
+    vec4 cam_rgb[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer SatMaskIn {
+    float sat_mask[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer PlaneIn {
+    float plane_in[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer PlaneOut {
+    float plane_out[];
+};
+
+layout(std430, set = 0, binding = 4) buffer SatRgbDs {
+    vec4 sat_rgb_ds[];
+};
+
+layout(std140, set = 0, binding = 5) uniform ToneParams {
+    vec4 ccm_row0;
+    vec4 ccm_row1;
+    vec4 ccm_row2;
+    vec4 color_params;
+    vec4 tone_params;
+    vec4 contrast_params;
+    uvec4 dims;
+    uvec4 blur_dims;
+} u;
+
+layout(push_constant) uniform PushParams {
+    uint full_w;
+    uint full_h;
+    uint ds_w;
+    uint ds_h;
+    uint ds;
+    uint mode;
+    int radius;
+} pc;
+
+shared float s_buf[768];
+
+vec3 srgbOetfVec3(vec3 lin) {
+    vec3 c = clamp(lin, 0.0, 1.0);
+    vec3 lo = 12.92 * c;
+    vec3 hi = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - vec3(0.055);
+    return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
+}
+
+vec4 ccmSatDespillAt(uint idx) {
+    vec3 cin = cam_rgb[idx].rgb;
+    vec3 c = max(vec3(dot(u.ccm_row0.rgb, cin), dot(u.ccm_row1.rgb, cin), dot(u.ccm_row2.rgb, cin)),
+                 vec3(0.0));
+    float y_lin = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float eff_sat = u.color_params.x * u.color_params.y;
+    vec3 sat_c = max(vec3(y_lin) + (c - vec3(y_lin)) * eff_sat, vec3(0.0));
+
+    float c_max = max(sat_c.r, max(sat_c.g, sat_c.b));
+    float c_min = min(sat_c.r, min(sat_c.g, sat_c.b));
+    float hi_shoulder = smoothstep(0.92, 1.38, c_max) * smoothstep(0.45, 0.85, c_min);
+    float sm = max(sat_mask[idx], hi_shoulder);
+    if (sm > 0.0) {
+        float neutral = max(y_lin, max(sat_c.g, c_min));
+        sat_c = mix(sat_c, vec3(neutral), sm);
+    }
+
+    float y_post = dot(sat_c, vec3(0.2126, 0.7152, 0.0722));
+    float mag_excess = min(sat_c.r, sat_c.b) - sat_c.g;
+    float despill_thresh = (u.color_params.z > 0.1) ? u.color_params.z : (190.0 / 255.0);
+    if (mag_excess > 0.0) {
+        float y_clamped = clamp(y_post, 0.0, 1.0);
+        float srgb_l = (y_clamped <= 0.0031308)
+                           ? (12.92 * y_clamped)
+                           : (1.055 * pow(max(y_clamped, 1e-6), 1.0 / 2.4) - 0.055);
+        if (srgb_l > despill_thresh) {
+            vec3 srgb_c = srgbOetfVec3(sat_c);
+            float smax = max(srgb_c.r, max(srgb_c.g, max(srgb_c.b, 1e-4)));
+            float smin = min(srgb_c.r, min(srgb_c.g, srgb_c.b));
+            float srgb_chroma = (smax - smin) / smax;
+            float luma_hi = max(0.83, despill_thresh + 0.02);
+            float luma_w = smoothstep(despill_thresh, luma_hi, srgb_l);
+            float neutral_w = 1.0 - smoothstep(0.22, 0.38, srgb_chroma);
+            sat_c = mix(sat_c, vec3(y_post), luma_w * neutral_w * 0.92);
+        }
+    }
+
+    return vec4(sat_c, max(dot(sat_c, vec3(0.2126, 0.7152, 0.0722)), 1e-6));
+}
+
+float loadPlaneClamped(int x, int y) {
+    int cx = clamp(x, 0, int(pc.full_w) - 1);
+    int cy = clamp(y, 0, int(pc.full_h) - 1);
+    return plane_in[uint(cy) * pc.full_w + uint(cx)];
+}
+
+void main() {
+    uint dx = gl_GlobalInvocationID.x;
+    uint dy = gl_GlobalInvocationID.y;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+
+    if (pc.mode == 0u) {
+        if (dx >= pc.ds_w || dy >= pc.ds_h) {
+            return;
+        }
+        vec4 acc;
+        if (pc.ds <= 1u) {
+            acc = ccmSatDespillAt(dy * pc.full_w + dx);
+        } else {
+            uint o1 = pc.ds - 1u;
+            uint x0 = min(dx * pc.ds, pc.full_w - 1u);
+            uint x1 = min(dx * pc.ds + o1, pc.full_w - 1u);
+            uint y0 = min(dy * pc.ds, pc.full_h - 1u);
+            uint y1 = min(dy * pc.ds + o1, pc.full_h - 1u);
+            acc = 0.25 * (ccmSatDespillAt(y0 * pc.full_w + x0) +
+                          ccmSatDespillAt(y0 * pc.full_w + x1) +
+                          ccmSatDespillAt(y1 * pc.full_w + x0) +
+                          ccmSatDespillAt(y1 * pc.full_w + x1));
+        }
+        plane_out[dy * pc.ds_w + dx] = max(acc.w, 1e-6);
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        int base_x = int(gl_WorkGroupID.x * 16u) - 2;
+        int base_y = int(gl_WorkGroupID.y * 16u) - 2;
+        for (uint sy = ly; sy < 20u; sy += 16u) {
+            for (uint sx = lx; sx < 20u; sx += 16u) {
+                s_buf[sy * 20u + sx] = loadPlaneClamped(base_x + int(sx), base_y + int(sy));
+            }
+        }
+        barrier();
+        if (dx >= pc.full_w || dy >= pc.full_h) {
+            return;
+        }
+        float acc = 0.0;
+        for (uint ky = 0u; ky < 5u; ++ky) {
+            uint row = (ly + ky) * 20u;
+            acc += s_buf[row + lx] + s_buf[row + lx + 1u] + s_buf[row + lx + 2u] +
+                   s_buf[row + lx + 3u] + s_buf[row + lx + 4u];
+        }
+        plane_out[dy * pc.full_w + dx] = acc * (1.0 / 25.0);
+        return;
+    }
+
+    if (pc.mode == 5u) {
+        if (dx >= pc.ds_w || dy >= pc.ds_h) {
+            return;
+        }
+        uint x0 = min(dx * 2u, pc.full_w - 1u);
+        uint x1 = min(dx * 2u + 1u, pc.full_w - 1u);
+        uint y0 = min(dy * 2u, pc.full_h - 1u);
+        uint y1 = min(dy * 2u + 1u, pc.full_h - 1u);
+        plane_out[dy * pc.ds_w + dx] =
+            0.25 * (plane_in[y0 * pc.full_w + x0] + plane_in[y0 * pc.full_w + x1] +
+                    plane_in[y1 * pc.full_w + x0] + plane_in[y1 * pc.full_w + x1]);
+        return;
+    }
+
+    int r = clamp(pc.radius, 1, 16);
+    float inv_span = 1.0 / float(2 * r + 1);
+
+    if (pc.mode == 1u) {
+        int base_x = int(gl_WorkGroupID.x * 16u) - 16;
+        int cy = clamp(int(dy), 0, int(pc.ds_h) - 1);
+        uint row_off = uint(cy) * pc.ds_w;
+        uint s_off = ly * 48u;
+        for (uint k = 0u; k < 48u; k += 16u) {
+            uint sx = lx + k;
+            int gx = clamp(base_x + int(sx), 0, int(pc.ds_w) - 1);
+            s_buf[s_off + sx] = plane_in[row_off + uint(gx)];
+        }
+        barrier();
+        if (dx >= pc.ds_w || dy >= pc.ds_h) {
+            return;
+        }
+        int cx = int(lx) + 16;
+        float acc = 0.0;
+        for (int d = -r; d <= r; ++d) {
+            acc += s_buf[s_off + uint(cx + d)];
+        }
+        plane_out[dy * pc.ds_w + dx] = acc * inv_span;
+        return;
+    }
+
+    int base_y = int(gl_WorkGroupID.y * 16u) - 16;
+    int cx = clamp(int(dx), 0, int(pc.ds_w) - 1);
+    for (uint k = 0u; k < 48u; k += 16u) {
+        uint sy = ly + k;
+        int gy = clamp(base_y + int(sy), 0, int(pc.ds_h) - 1);
+        s_buf[sy * 16u + lx] = plane_in[uint(gy) * pc.ds_w + uint(cx)];
+    }
+    barrier();
+    if (dx >= pc.ds_w || dy >= pc.ds_h) {
+        return;
+    }
+    int cy_l = int(ly) + 16;
+    float acc = 0.0;
+    for (int d = -r; d <= r; ++d) {
+        acc += s_buf[uint(cy_l + d) * 16u + lx];
+    }
+    plane_out[dy * pc.ds_w + dx] = acc * inv_span;
+}

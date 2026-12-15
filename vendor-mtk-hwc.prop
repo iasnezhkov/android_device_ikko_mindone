@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+debug.mediatek.disp_decompress=1
+ro.hardware.hwcomposer=mtk_common
