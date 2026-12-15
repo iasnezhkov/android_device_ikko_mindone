@@ -1,0 +1,563 @@
+/*
+ * SPDX-FileCopyrightText: 2026 The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "mindone/cam/WronskiMfsr.h"
+#include "mindone/cam/BurstAlignMerge.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+
+namespace mindone::cam {
+
+namespace {
+
+float smoothstep(float e0, float e1, float x) {
+    if (e1 <= e0) {
+        return x >= e1 ? 1.0f : 0.0f;
+    }
+    float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+float atClamped(const std::vector<float>& img, uint32_t w, uint32_t h, int32_t x, int32_t y) {
+    int32_t cx = std::clamp(x, 0, static_cast<int32_t>(w) - 1);
+    int32_t cy = std::clamp(y, 0, static_cast<int32_t>(h) - 1);
+    return img[static_cast<size_t>(cy) * w + static_cast<size_t>(cx)];
+}
+
+float sampleBilinear(const std::vector<float>& img, uint32_t w, uint32_t h, float fx, float fy) {
+    float cx = std::clamp(fx, 0.0f, static_cast<float>(w - 1U));
+    float cy = std::clamp(fy, 0.0f, static_cast<float>(h - 1U));
+    uint32_t x0 = static_cast<uint32_t>(cx);
+    uint32_t y0 = static_cast<uint32_t>(cy);
+    uint32_t x1 = std::min(x0 + 1U, w - 1U);
+    uint32_t y1 = std::min(y0 + 1U, h - 1U);
+    float tx = cx - static_cast<float>(x0);
+    float ty = cy - static_cast<float>(y0);
+    float p00 = img[static_cast<size_t>(y0) * w + x0];
+    float p10 = img[static_cast<size_t>(y0) * w + x1];
+    float p01 = img[static_cast<size_t>(y1) * w + x0];
+    float p11 = img[static_cast<size_t>(y1) * w + x1];
+    return (p00 * (1.0f - tx) + p10 * tx) * (1.0f - ty) +
+           (p01 * (1.0f - tx) + p11 * tx) * ty;
+}
+
+void buildNormalizedBayerAndLuma(const RawImage& raw, const SensorProfile& profile,
+                                 const LinearIspConfig& cfg, std::vector<float>* bayer_norm,
+                                 std::vector<float>* luma_full, std::vector<float>* sat_mask_out) {
+    uint32_t w = raw.width;
+    uint32_t h = raw.height;
+    size_t npix = static_cast<size_t>(w) * h;
+    bayer_norm->assign(npix, 0.0f);
+    luma_full->assign(npix, 0.0f);
+    if (sat_mask_out) {
+        sat_mask_out->assign(npix, 0.0f);
+    }
+
+    float ev_scale = std::pow(2.0f, cfg.exposure_ev_offset);
+    uint32_t full_w = raw.sensor_full_width >= w ? raw.sensor_full_width : w;
+    uint32_t full_h = raw.sensor_full_height >= h ? raw.sensor_full_height : h;
+    float inv_full_w = full_w > 1 ? 1.0f / static_cast<float>(full_w - 1U) : 0.0f;
+    float inv_full_h = full_h > 1 ? 1.0f / static_cast<float>(full_h - 1U) : 0.0f;
+    const LscTable& lsc = cfg.custom_lsc.valid() ? cfg.custom_lsc : profile.default_lsc;
+
+    float sat_lo = std::clamp(cfg.highlight_sat_threshold, 0.70f, 0.94f);
+    float sat_hi = std::min(sat_lo + 0.08f, 0.97f);
+    float wl = std::max(raw.white_level, 1.0f);
+
+    for (uint32_t y = 0; y < h; ++y) {
+        uint32_t qy0 = y & ~1U;
+        uint32_t qy1 = std::min(qy0 + 1U, h - 1U);
+        float ny = static_cast<float>(raw.sensor_crop_y + y) * inv_full_h;
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t idx = static_cast<size_t>(y) * w + x;
+            if (sat_mask_out) {
+                uint32_t qx0 = x & ~1U;
+                uint32_t qx1 = std::min(qx0 + 1U, w - 1U);
+                uint16_t max_q = std::max({
+                    raw.pixels[static_cast<size_t>(qy0) * w + qx0],
+                    raw.pixels[static_cast<size_t>(qy0) * w + qx1],
+                    raw.pixels[static_cast<size_t>(qy1) * w + qx0],
+                    raw.pixels[static_cast<size_t>(qy1) * w + qx1],
+                });
+                (*sat_mask_out)[idx] = smoothstep(sat_lo, sat_hi, static_cast<float>(max_q) / wl);
+            }
+            uint8_t quad_ch = cfaChannelAt(raw.cfa, x, y);
+            float bl = raw.black_level[quad_ch];
+            float denom = std::max(raw.white_level - bl, 1.0f);
+            float v = std::max(static_cast<float>(raw.pixels[idx]) - bl, 0.0f) / denom;
+            if (cfg.enable_lsc && lsc.valid()) {
+                float nx = static_cast<float>(raw.sensor_crop_x + x) * inv_full_w;
+                v *= lsc.sample(nx, ny, quad_ch);
+            }
+            uint8_t color = cfaColorAt(raw.cfa, x, y, false);
+            (*bayer_norm)[idx] = std::min(v * cfg.wb_gains[color] * ev_scale, 3.0f);
+        }
+    }
+
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            uint8_t color = cfaColorAt(raw.cfa, x, y, false);
+            size_t idx = static_cast<size_t>(y) * w + x;
+            if (color == 1) {
+                (*luma_full)[idx] = (*bayer_norm)[idx];
+            } else {
+                int32_t ix = static_cast<int32_t>(x);
+                int32_t iy = static_cast<int32_t>(y);
+                (*luma_full)[idx] = 0.25f * (atClamped(*bayer_norm, w, h, ix - 1, iy) +
+                                             atClamped(*bayer_norm, w, h, ix + 1, iy) +
+                                             atClamped(*bayer_norm, w, h, ix, iy - 1) +
+                                             atClamped(*bayer_norm, w, h, ix, iy + 1));
+            }
+        }
+    }
+}
+
+std::vector<float> smooth3x3(const std::vector<float>& src, uint32_t w, uint32_t h) {
+    std::vector<float> dst(src.size(), 0.0f);
+    for (uint32_t y = 0; y < h; ++y) {
+        int32_t iy = static_cast<int32_t>(y);
+        for (uint32_t x = 0; x < w; ++x) {
+            int32_t ix = static_cast<int32_t>(x);
+            float v = (atClamped(src, w, h, ix - 1, iy - 1) + 2.0f * atClamped(src, w, h, ix, iy - 1) +
+                       atClamped(src, w, h, ix + 1, iy - 1) + 2.0f * atClamped(src, w, h, ix - 1, iy) +
+                       4.0f * atClamped(src, w, h, ix, iy) + 2.0f * atClamped(src, w, h, ix + 1, iy) +
+                       atClamped(src, w, h, ix - 1, iy + 1) + 2.0f * atClamped(src, w, h, ix, iy + 1) +
+                       atClamped(src, w, h, ix + 1, iy + 1)) *
+                      (1.0f / 16.0f);
+            dst[static_cast<size_t>(y) * w + x] = v;
+        }
+    }
+    return dst;
+}
+
+float fullLumaShiftCost(const std::vector<float>& ref_luma, const std::vector<float>& alt_luma,
+                        uint32_t w, uint32_t h, float dx, float dy) {
+    uint32_t margin = 6U;
+    if (w <= margin * 2U || h <= margin * 2U) {
+        return 0.0f;
+    }
+    double sum = 0.0;
+    uint64_t cnt = 0;
+    for (uint32_t y = margin; y + margin < h; y += 2U) {
+        for (uint32_t x = margin; x + margin < w; x += 2U) {
+            float sx = static_cast<float>(x) + dx;
+            float sy = static_cast<float>(y) + dy;
+            if (sx < 1.0f || sx > static_cast<float>(w - 2U) || sy < 1.0f ||
+                sy > static_cast<float>(h - 2U)) {
+                continue;
+            }
+            sum += std::abs(sampleBilinear(alt_luma, w, h, sx, sy) -
+                            ref_luma[static_cast<size_t>(y) * w + x]);
+            cnt++;
+        }
+    }
+    return cnt > 0 ? static_cast<float>(sum / static_cast<double>(cnt)) : 1e6f;
+}
+
+std::array<float, 2> estimateSubpixelShiftLk(const std::vector<float>& ref_luma,
+                                             const std::vector<float>& alt_luma, uint32_t w,
+                                             uint32_t h, float init_dx, float init_dy,
+                                             uint32_t iterations) {
+    auto runPass = [&](const std::vector<float>& r_img, const std::vector<float>& a_img,
+                       float dx, float dy, uint32_t iters) -> std::array<float, 2> {
+        uint32_t margin = 4U;
+        if (w <= margin * 2U + 4U || h <= margin * 2U + 4U) {
+            return {dx, dy};
+        }
+        for (uint32_t it = 0; it < iters; ++it) {
+            double a00 = 0.0;
+            double a01 = 0.0;
+            double a11 = 0.0;
+            double b0 = 0.0;
+            double b1 = 0.0;
+            for (uint32_t y = margin; y + margin < h; ++y) {
+                for (uint32_t x = margin; x + margin < w; ++x) {
+                    float sx = static_cast<float>(x) + dx;
+                    float sy = static_cast<float>(y) + dy;
+                    if (sx < 2.0f || sx > static_cast<float>(w - 3U) || sy < 2.0f ||
+                        sy > static_cast<float>(h - 3U)) {
+                        continue;
+                    }
+                    float rgx = 0.5f * (r_img[static_cast<size_t>(y) * w + (x + 1U)] -
+                                        r_img[static_cast<size_t>(y) * w + (x - 1U)]);
+                    float rgy = 0.5f * (r_img[static_cast<size_t>(y + 1U) * w + x] -
+                                        r_img[static_cast<size_t>(y - 1U) * w + x]);
+                    float agx = 0.5f * (sampleBilinear(a_img, w, h, sx + 1.0f, sy) -
+                                        sampleBilinear(a_img, w, h, sx - 1.0f, sy));
+                    float agy = 0.5f * (sampleBilinear(a_img, w, h, sx, sy + 1.0f) -
+                                        sampleBilinear(a_img, w, h, sx, sy - 1.0f));
+                    float gx = 0.5f * (rgx + agx);
+                    float gy = 0.5f * (rgy + agy);
+                    float err = sampleBilinear(a_img, w, h, sx, sy) -
+                                r_img[static_cast<size_t>(y) * w + x];
+                    a00 += static_cast<double>(gx * gx);
+                    a01 += static_cast<double>(gx * gy);
+                    a11 += static_cast<double>(gy * gy);
+                    b0 += static_cast<double>(gx * err);
+                    b1 += static_cast<double>(gy * err);
+                }
+            }
+            double det = a00 * a11 - a01 * a01;
+            if (det < 1e-8) {
+                break;
+            }
+            float step_x = static_cast<float>(-(a11 * b0 - a01 * b1) / det);
+            float step_y = static_cast<float>(-(-a01 * b0 + a00 * b1) / det);
+            step_x = std::clamp(step_x, -1.0f, 1.0f);
+            step_y = std::clamp(step_y, -1.0f, 1.0f);
+            dx += step_x;
+            dy += step_y;
+            if (std::hypot(step_x, step_y) < 1e-3f) {
+                break;
+            }
+        }
+        return {dx, dy};
+    };
+
+    auto r_s1 = smooth3x3(ref_luma, w, h);
+    auto a_s1 = smooth3x3(alt_luma, w, h);
+    auto r_s2 = smooth3x3(r_s1, w, h);
+    auto a_s2 = smooth3x3(a_s1, w, h);
+    auto p1 = runPass(r_s2, a_s2, init_dx, init_dy, std::max(3U, iterations));
+    auto p2 = runPass(r_s1, a_s1, p1[0], p1[1], std::max(3U, iterations));
+    return runPass(ref_luma, alt_luma, p2[0], p2[1], iterations);
+}
+
+struct InvCov2x2 {
+    float o00 = 1.0f;
+    float o01 = 0.0f;
+    float o11 = 1.0f;
+};
+
+void computeStructureKernels(const std::vector<float>& ref_luma, uint32_t w, uint32_t h,
+                             const WronskiMfsrConfig& cfg, std::vector<InvCov2x2>* out_kernels,
+                             std::vector<float>* out_local_var) {
+    size_t npix = static_cast<size_t>(w) * h;
+    std::vector<float> jxx(npix, 0.0f);
+    std::vector<float> jxy(npix, 0.0f);
+    std::vector<float> jyy(npix, 0.0f);
+    out_local_var->assign(npix, 0.0f);
+
+    for (uint32_t y = 0; y < h; ++y) {
+        int32_t iy = static_cast<int32_t>(y);
+        for (uint32_t x = 0; x < w; ++x) {
+            int32_t ix = static_cast<int32_t>(x);
+            float gx = 0.5f * (atClamped(ref_luma, w, h, ix + 1, iy) -
+                               atClamped(ref_luma, w, h, ix - 1, iy));
+            float gy = 0.5f * (atClamped(ref_luma, w, h, ix, iy + 1) -
+                               atClamped(ref_luma, w, h, ix, iy - 1));
+            size_t idx = static_cast<size_t>(y) * w + x;
+            jxx[idx] = gx * gx;
+            jxy[idx] = gx * gy;
+            jyy[idx] = gy * gy;
+
+            float mean = 0.0f;
+            float sq = 0.0f;
+            for (int32_t dy = -1; dy <= 1; ++dy) {
+                for (int32_t dx = -1; dx <= 1; ++dx) {
+                    float v = atClamped(ref_luma, w, h, ix + dx, iy + dy);
+                    mean += v;
+                    sq += v * v;
+                }
+            }
+            mean *= (1.0f / 9.0f);
+            (*out_local_var)[idx] = std::max(sq * (1.0f / 9.0f) - mean * mean, 0.0f);
+        }
+    }
+
+    out_kernels->resize(npix);
+    float var_detail = std::max(cfg.k_detail * cfg.k_detail, 0.02f);
+    float var_stretch = std::max(cfg.k_stretch * cfg.k_stretch, var_detail);
+    float var_denoise = std::max(cfg.k_denoise * cfg.k_denoise, var_detail);
+
+    for (uint32_t y = 0; y < h; ++y) {
+        int32_t iy = static_cast<int32_t>(y);
+        for (uint32_t x = 0; x < w; ++x) {
+            int32_t ix = static_cast<int32_t>(x);
+            float sxx = 0.0f;
+            float sxy = 0.0f;
+            float syy = 0.0f;
+            for (int32_t dy = -1; dy <= 1; ++dy) {
+                float wy = (dy == 0) ? 0.5f : 0.25f;
+                for (int32_t dx = -1; dx <= 1; ++dx) {
+                    float wxy = wy * ((dx == 0) ? 0.5f : 0.25f);
+                    int32_t cx = std::clamp(ix + dx, 0, static_cast<int32_t>(w) - 1);
+                    int32_t cy = std::clamp(iy + dy, 0, static_cast<int32_t>(h) - 1);
+                    size_t nidx = static_cast<size_t>(cy) * w + static_cast<size_t>(cx);
+                    sxx += wxy * jxx[nidx];
+                    sxy += wxy * jxy[nidx];
+                    syy += wxy * jyy[nidx];
+                }
+            }
+
+            float tr = sxx + syy;
+            float diff = sxx - syy;
+            float disc = std::sqrt(diff * diff + 4.0f * sxy * sxy);
+            float lam1 = 0.5f * (tr + disc);
+            float lam2 = 0.5f * std::max(tr - disc, 0.0f);
+            float aniso = (lam1 + lam2 > 1e-6f) ? ((lam1 - lam2) / (lam1 + lam2 + 1e-5f)) : 0.0f;
+            float edge_strength = smoothstep(0.0005f, 0.015f, lam1);
+            float a = aniso * edge_strength;
+
+            float theta = 0.5f * std::atan2(2.0f * sxy, diff);
+            float c = std::cos(theta);
+            float s = std::sin(theta);
+
+            float v_perp = var_denoise * (1.0f - a) + var_detail * a;
+            float v_para = var_denoise * (1.0f - a) + var_stretch * a;
+            float inv_perp = 1.0f / v_perp;
+            float inv_para = 1.0f / v_para;
+
+            InvCov2x2 k;
+            k.o00 = inv_perp * c * c + inv_para * s * s;
+            k.o01 = (inv_perp - inv_para) * c * s;
+            k.o11 = inv_perp * s * s + inv_para * c * c;
+            (*out_kernels)[static_cast<size_t>(y) * w + x] = k;
+        }
+    }
+}
+
+}
+
+Status runWronskiMfsr(const std::vector<RawImage>& burst, const SensorProfile& profile,
+                      const LinearIspConfig& isp_cfg, const WronskiMfsrConfig& mfsr_cfg,
+                      WronskiMfsrResult* out_result) {
+    if (!out_result || burst.empty()) {
+        return Status::Error(ErrorCode::InvalidArgument, "invalid MFSR burst input");
+    }
+    const RawImage& first = burst[0];
+    if (!first.valid() || first.is_quad_bayer || !std::isfinite(mfsr_cfg.scale) ||
+        mfsr_cfg.scale < 1.0f || mfsr_cfg.scale > 4.0f) {
+        return Status::Error(ErrorCode::InvalidArgument,
+                             "invalid MFSR dimensions, scale, or quad-bayer input");
+    }
+    for (size_t i = 1; i < burst.size(); ++i) {
+        if (!burst[i].valid() || burst[i].is_quad_bayer || burst[i].width != first.width ||
+            burst[i].height != first.height) {
+            return Status::Error(ErrorCode::InvalidArgument, "mismatched MFSR burst frames");
+        }
+    }
+
+    uint32_t ref_idx = 0;
+    if (mfsr_cfg.ref_frame_index >= 0 &&
+        static_cast<size_t>(mfsr_cfg.ref_frame_index) < burst.size()) {
+        ref_idx = static_cast<uint32_t>(mfsr_cfg.ref_frame_index);
+    } else {
+        ref_idx = selectSharpestReferenceFrame(burst);
+    }
+
+    uint32_t w = first.width;
+    uint32_t h = first.height;
+    size_t nframes = burst.size();
+    uint32_t out_w = static_cast<uint32_t>(std::lround(static_cast<float>(w) * mfsr_cfg.scale));
+    uint32_t out_h = static_cast<uint32_t>(std::lround(static_cast<float>(h) * mfsr_cfg.scale));
+    out_w = std::max(out_w, 4U);
+    out_h = std::max(out_h, 4U);
+
+    std::vector<std::vector<float>> bayers(nframes);
+    std::vector<std::vector<float>> lumas(nframes);
+    std::vector<float> ref_sat_mask;
+    for (size_t i = 0; i < nframes; ++i) {
+        buildNormalizedBayerAndLuma(burst[i], profile, isp_cfg, &bayers[i], &lumas[i],
+                                    i == ref_idx ? &ref_sat_mask : nullptr);
+    }
+
+    std::vector<std::array<float, 2>> shifts(nframes, {0.0f, 0.0f});
+    for (size_t i = 0; i < nframes; ++i) {
+        if (i == ref_idx) {
+            shifts[i] = {0.0f, 0.0f};
+            continue;
+        }
+        if (mfsr_cfg.use_provided_shifts && i < mfsr_cfg.provided_shifts_px.size()) {
+            shifts[i] = mfsr_cfg.provided_shifts_px[i];
+            continue;
+        }
+        float init_dx = 0.0f;
+        float init_dy = 0.0f;
+        if (w >= 32U && h >= 32U) {
+            uint32_t qw = w / 2U;
+            uint32_t qh = h / 2U;
+            std::vector<float> rq(static_cast<size_t>(qw) * qh);
+            std::vector<float> aq(static_cast<size_t>(qw) * qh);
+            for (uint32_t y = 0; y < qh; ++y) {
+                for (uint32_t x = 0; x < qw; ++x) {
+                    size_t r0 = static_cast<size_t>(y * 2U) * w + x * 2U;
+                    size_t r1 = static_cast<size_t>(y * 2U + 1U) * w + x * 2U;
+                    rq[static_cast<size_t>(y) * qw + x] =
+                        0.25f * (lumas[ref_idx][r0] + lumas[ref_idx][r0 + 1U] +
+                                 lumas[ref_idx][r1] + lumas[ref_idx][r1 + 1U]);
+                    aq[static_cast<size_t>(y) * qw + x] =
+                        0.25f * (lumas[i][r0] + lumas[i][r0 + 1U] + lumas[i][r1] +
+                                 lumas[i][r1 + 1U]);
+                }
+            }
+            BurstAlignConfig acfg;
+            acfg.pyramid_levels = 4;
+            acfg.search_radius = 4;
+            TileMotionField field;
+            if (alignFramePyramid(rq, aq, qw, qh, acfg, &field).ok() && !field.shifts.empty()) {
+                double sx = 0.0;
+                double sy = 0.0;
+                for (const auto& s : field.shifts) {
+                    sx += s.dx;
+                    sy += s.dy;
+                }
+                float cand_dx =
+                    static_cast<float>(2.0 * sx / static_cast<double>(field.shifts.size()));
+                float cand_dy =
+                    static_cast<float>(2.0 * sy / static_cast<double>(field.shifts.size()));
+                float cost_zero = fullLumaShiftCost(lumas[ref_idx], lumas[i], w, h, 0.0f, 0.0f);
+                float cost_cand =
+                    fullLumaShiftCost(lumas[ref_idx], lumas[i], w, h, cand_dx, cand_dy);
+                if (cost_cand < cost_zero) {
+                    init_dx = cand_dx;
+                    init_dy = cand_dy;
+                }
+            }
+        }
+        shifts[i] = estimateSubpixelShiftLk(lumas[ref_idx], lumas[i], w, h, init_dx, init_dy,
+                                            std::clamp(mfsr_cfg.lk_iterations, 1U, 12U));
+    }
+
+    std::vector<InvCov2x2> kernels;
+    std::vector<float> local_var;
+    computeStructureKernels(lumas[ref_idx], w, h, mfsr_cfg, &kernels, &local_var);
+
+    size_t out_npix = static_cast<size_t>(out_w) * out_h;
+    std::vector<float> accum_num(out_npix * 3U, 0.0f);
+    std::vector<float> accum_den(out_npix * 3U, 0.0f);
+
+    float inv_scale = 1.0f / mfsr_cfg.scale;
+    float max_sigma = std::max({mfsr_cfg.k_stretch, mfsr_cfg.k_denoise, mfsr_cfg.k_detail});
+    int32_t splat_r = std::clamp(static_cast<int32_t>(std::ceil(2.4f * max_sigma * mfsr_cfg.scale)),
+                                 2, 5);
+    float rob_s = std::max(mfsr_cfg.robustness_s, 0.5f);
+    float rob_t = std::max(mfsr_cfg.robustness_t, 0.5f);
+
+    double rob_sum = 0.0;
+    uint64_t rob_cnt = 0;
+
+    for (size_t fi = 0; fi < nframes; ++fi) {
+        float dx = shifts[fi][0];
+        float dy = shifts[fi][1];
+        const auto& bayer = bayers[fi];
+        const auto& luma = lumas[fi];
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                float ref_x = static_cast<float>(x) - dx;
+                float ref_y = static_cast<float>(y) - dy;
+                if (ref_x < -1.0f || ref_x > static_cast<float>(w) || ref_y < -1.0f ||
+                    ref_y > static_cast<float>(h)) {
+                    continue;
+                }
+
+                uint32_t kx = static_cast<uint32_t>(
+                    std::clamp(std::lround(ref_x), 0L, static_cast<long>(w - 1U)));
+                uint32_t ky = static_cast<uint32_t>(
+                    std::clamp(std::lround(ref_y), 0L, static_cast<long>(h - 1U)));
+                size_t kidx = static_cast<size_t>(ky) * w + kx;
+
+                float r_w = 1.0f;
+                if (fi != ref_idx) {
+                    float ref_l = sampleBilinear(lumas[ref_idx], w, h, ref_x, ref_y);
+                    float alt_l = luma[static_cast<size_t>(y) * w + x];
+                    float diff = alt_l - ref_l;
+                    float noise_var = profile.noise_model.variance(
+                        ref_l, isp_cfg.analog_gain, isp_cfg.sensor_temp_c);
+                    float sig2 = noise_var + local_var[kidx] + 1e-4f;
+                    r_w = std::clamp(rob_s * std::exp(-(diff * diff) / (rob_t * sig2)), 0.0f, 1.0f);
+                    rob_sum += static_cast<double>(r_w);
+                    rob_cnt++;
+                    if (r_w < 1e-3f) {
+                        continue;
+                    }
+                }
+
+                uint8_t color = cfaColorAt(burst[fi].cfa, x, y, false);
+                float val = bayer[static_cast<size_t>(y) * w + x];
+                const InvCov2x2& cov = kernels[kidx];
+
+                float cx_out = ref_x * mfsr_cfg.scale;
+                float cy_out = ref_y * mfsr_cfg.scale;
+                int32_t ox_center = static_cast<int32_t>(std::floor(cx_out + 0.5f));
+                int32_t oy_center = static_cast<int32_t>(std::floor(cy_out + 0.5f));
+                int32_t ox0 = std::max(0, ox_center - splat_r);
+                int32_t ox1 = std::min(static_cast<int32_t>(out_w) - 1, ox_center + splat_r);
+                int32_t oy0 = std::max(0, oy_center - splat_r);
+                int32_t oy1 = std::min(static_cast<int32_t>(out_h) - 1, oy_center + splat_r);
+
+                for (int32_t oy = oy0; oy <= oy1; ++oy) {
+                    float uy = static_cast<float>(oy) * inv_scale - ref_y;
+                    size_t row_off = static_cast<size_t>(oy) * out_w;
+                    for (int32_t ox = ox0; ox <= ox1; ++ox) {
+                        float ux = static_cast<float>(ox) * inv_scale - ref_x;
+                        float m2 = cov.o00 * ux * ux + 2.0f * cov.o01 * ux * uy + cov.o11 * uy * uy;
+                        if (m2 > 9.0f) {
+                            continue;
+                        }
+                        float kw = r_w * std::exp(-0.5f * m2);
+                        size_t oidx = (row_off + static_cast<size_t>(ox)) * 3U + color;
+                        accum_num[oidx] += kw * val;
+                        accum_den[oidx] += kw;
+                    }
+                }
+            }
+        }
+    }
+
+    out_result->linear_camera_rgb.width = out_w;
+    out_result->linear_camera_rgb.height = out_h;
+    out_result->linear_camera_rgb.rgb.assign(out_npix * 3U, 0.0f);
+    out_result->sat_mask.assign(out_npix, 0.0f);
+
+    for (uint32_t oy = 0; oy < out_h; ++oy) {
+        float fy = static_cast<float>(oy) * inv_scale;
+        for (uint32_t ox = 0; ox < out_w; ++ox) {
+            float fx = static_cast<float>(ox) * inv_scale;
+            size_t pidx = static_cast<size_t>(oy) * out_w + ox;
+            out_result->sat_mask[pidx] = sampleBilinear(ref_sat_mask, w, h, fx, fy);
+            float fallback_l = sampleBilinear(lumas[ref_idx], w, h, fx, fy);
+            for (uint32_t c = 0; c < 3U; ++c) {
+                size_t idx = pidx * 3U + c;
+                if (accum_den[idx] > 1e-5f) {
+                    out_result->linear_camera_rgb.rgb[idx] = accum_num[idx] / accum_den[idx];
+                } else {
+                    out_result->linear_camera_rgb.rgb[idx] = fallback_l;
+                }
+            }
+        }
+    }
+
+    out_result->reference_index = ref_idx;
+    out_result->estimated_shifts_px = std::move(shifts);
+    out_result->mean_robustness =
+        rob_cnt > 0 ? static_cast<float>(rob_sum / static_cast<double>(rob_cnt)) : 1.0f;
+    return Status::Ok();
+}
+
+Status developWronskiMfsrBurst(const std::vector<RawImage>& burst, const SensorProfile& profile,
+                               const LinearIspConfig& isp_cfg, const WronskiMfsrConfig& mfsr_cfg,
+                               RgbImageF32* out_linear, RgbImageU8* out_srgb,
+                               WronskiMfsrResult* out_meta) {
+    WronskiMfsrResult mfsr;
+    Status st = runWronskiMfsr(burst, profile, isp_cfg, mfsr_cfg, &mfsr);
+    if (!st.ok()) {
+        return st;
+    }
+    LinearIspPipeline pipe;
+    st = pipe.finishLinearRgb(mfsr.linear_camera_rgb, mfsr.sat_mask, profile, isp_cfg, out_linear,
+                              out_srgb);
+    if (!st.ok()) {
+        return st;
+    }
+    if (out_meta) {
+        *out_meta = std::move(mfsr);
+    }
+    return Status::Ok();
+}
+
+}

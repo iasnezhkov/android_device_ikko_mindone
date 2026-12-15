@@ -429,7 +429,7 @@ void test_shipped_config() {
     for (size_t i = 0; i < 9; ++i) {
         CHECK(config.ccm.matrix[i] == (i % 4 == 0 ? 1.0 : 0.0));
     }
-    CHECK(config.ccm.saturation >= 1.07 && config.ccm.saturation <= 1.09);
+    CHECK(config.ccm.saturation >= 1.09 && config.ccm.saturation <= 1.11);
     CHECK(config.ccm.has_iso_desat);
     CHECK(config.ggm.mask == 0x20 && !camcolor::ggm_is_identity(config.ggm));
     CHECK(config.ggm.contrast == 0.0 && config.ggm.curve_points == 12);
@@ -745,14 +745,14 @@ void test_nvram_patch_isp() {
         CHECK(get_u32(row + 6 * 4) == 0x002000ffu);
         CHECK(get_u32(row + 9 * 4) == 0x00dcdcdcu);
     }
-    const uint32_t expected_ee_50mp_clips[4] = {8u, 8u, 7u, 7u};
+    const uint32_t expected_ee_50mp_clips[4] = {6u, 6u, 5u, 5u};
     for (size_t iso = 0; iso < 4; ++iso) {
         const size_t row = 0x109d14 + iso * 136;
         const uint32_t y1 = (get_u32(row + 7 * 4) >> 16) & 0xffu;
         const uint32_t y2 = (get_u32(row + 8 * 4) >> 16) & 0xffu;
         const uint32_t y3 = (get_u32(row + 9 * 4) >> 16) & 0xffu;
         const uint32_t y4 = (get_u32(row + 10 * 4) >> 16) & 0xffu;
-        CHECK(y1 <= 28u && y2 <= 64u && y3 <= 76u && y4 <= 60u);
+        CHECK(y1 <= 22u && y2 <= 48u && y3 <= 58u && y4 <= 44u);
         CHECK((get_u32(row + 14 * 4) & 0xffu) == expected_ee_50mp_clips[iso]);
     }
     CHECK((get_u32(0x109d14 + 14 * 4) & 0xffffff00u) == 0x4b4b4b00u);
@@ -767,7 +767,16 @@ void test_nvram_patch_isp() {
     }
 
     CHECK((get_u32(0x109054 + 14 * 4) & 0xffffff00u) == 0x4b4b4b00u);
-    CHECK((get_u32(0x109054 + 14 * 4) & 0xffu) == 16u);
+    const uint32_t expected_ee_cap_low_clips[4] = {8u, 8u, 7u, 7u};
+    for (size_t iso = 0; iso < 4; ++iso) {
+        const size_t row = 0x109054 + iso * 136;
+        const uint32_t y1 = (get_u32(row + 7 * 4) >> 16) & 0xffu;
+        const uint32_t y2 = (get_u32(row + 8 * 4) >> 16) & 0xffu;
+        const uint32_t y3 = (get_u32(row + 9 * 4) >> 16) & 0xffu;
+        const uint32_t y4 = (get_u32(row + 10 * 4) >> 16) & 0xffu;
+        CHECK(y1 <= 26u && y2 <= 58u && y3 <= 72u && y4 <= 56u);
+        CHECK((get_u32(row + 14 * 4) & 0xffu) == expected_ee_cap_low_clips[iso]);
+    }
     const uint32_t expected_ee_cap_clips[4] = {8u, 6u, 5u, 4u};
     for (size_t iso = 4; iso < 8; ++iso) {
         const uint32_t w7 = get_u32(0x109054 + iso * 136 + 7 * 4);

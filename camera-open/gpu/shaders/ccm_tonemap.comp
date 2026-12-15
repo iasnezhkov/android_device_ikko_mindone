@@ -1,0 +1,174 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer CamRgbIn {
+    vec4 cam_rgb[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer SatMaskIn {
+    float sat_mask[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer BaseLumIn {
+    float base_lum[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer FineLumIn {
+    float fine_lum[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer Lut3DBuf {
+    vec4 lut_table[];
+};
+
+layout(std430, set = 0, binding = 5) writeonly buffer SdrLinearOut {
+    vec4 sdr_out[];
+};
+
+layout(std430, set = 0, binding = 6) writeonly buffer HdrGainOut {
+    float hdr_gain_log2[];
+};
+
+layout(std430, set = 0, binding = 8) readonly buffer SrgbMidLumIn {
+    float srgb_mid_lum[];
+};
+
+layout(std140, set = 0, binding = 7) uniform ToneParams {
+    vec4 ccm_row0;
+    vec4 ccm_row1;
+    vec4 ccm_row2;
+    vec4 color_params;
+    vec4 tone_params;
+    vec4 contrast_params;
+    uvec4 dims;
+} u;
+
+vec3 sampleLutTrilinear(vec3 rgb, uint sz) {
+    float max_i = float(sz - 1u);
+    vec3 p = clamp(rgb, 0.0, 1.0) * max_i;
+    uvec3 p0 = uvec3(floor(p));
+    uvec3 p1 = min(p0 + uvec3(1u), uvec3(sz - 1u));
+    vec3 d = p - vec3(p0);
+
+    uint s2 = sz * sz;
+    vec3 c000 = lut_table[p0.z * s2 + p0.y * sz + p0.x].rgb;
+    vec3 c100 = lut_table[p0.z * s2 + p0.y * sz + p1.x].rgb;
+    vec3 c010 = lut_table[p0.z * s2 + p1.y * sz + p0.x].rgb;
+    vec3 c110 = lut_table[p0.z * s2 + p1.y * sz + p1.x].rgb;
+    vec3 c001 = lut_table[p1.z * s2 + p0.y * sz + p0.x].rgb;
+    vec3 c101 = lut_table[p1.z * s2 + p0.y * sz + p1.x].rgb;
+    vec3 c011 = lut_table[p1.z * s2 + p1.y * sz + p0.x].rgb;
+    vec3 c111 = lut_table[p1.z * s2 + p1.y * sz + p1.x].rgb;
+
+    vec3 c00 = mix(c000, c100, d.x);
+    vec3 c10 = mix(c010, c110, d.x);
+    vec3 c01 = mix(c001, c101, d.x);
+    vec3 c11 = mix(c011, c111, d.x);
+    return mix(mix(c00, c10, d.y), mix(c01, c11, d.y), d.z);
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= u.dims.x || y >= u.dims.y) {
+        return;
+    }
+
+    uint idx = y * u.dims.x + x;
+    vec3 cin = cam_rgb[idx].rgb;
+    vec3 c = max(vec3(dot(u.ccm_row0.rgb, cin), dot(u.ccm_row1.rgb, cin), dot(u.ccm_row2.rgb, cin)),
+                 vec3(0.0));
+
+    float y_lin = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float eff_sat = u.color_params.x * u.color_params.y;
+    vec3 sat_c = max(vec3(y_lin) + (c - vec3(y_lin)) * eff_sat, vec3(0.0));
+
+    float c_max = max(sat_c.r, max(sat_c.g, sat_c.b));
+    float c_min = min(sat_c.r, min(sat_c.g, sat_c.b));
+    float hi_shoulder = smoothstep(0.92, 1.38, c_max) * smoothstep(0.45, 0.85, c_min);
+    float sm = max(sat_mask[idx], hi_shoulder);
+    if (sm > 0.0) {
+        float neutral = max(y_lin, max(sat_c.g, c_min));
+        sat_c = mix(sat_c, vec3(neutral), sm);
+    }
+
+    float y_post = dot(sat_c, vec3(0.2126, 0.7152, 0.0722));
+    float y_clamped = clamp(y_post, 0.0, 1.0);
+    float srgb_l = (y_clamped <= 0.0031308) ? (12.92 * y_clamped)
+                                            : (1.055 * pow(max(y_clamped, 1e-6), 1.0 / 2.4) - 0.055);
+    float mag_excess = min(sat_c.r, sat_c.b) - sat_c.g;
+    float despill_thresh = (u.color_params.z > 0.1) ? u.color_params.z : (190.0 / 255.0);
+    if (srgb_l > despill_thresh && mag_excess > 0.0) {
+        vec3 sc = clamp(sat_c, 0.0, 1.0);
+        vec3 slo = 12.92 * sc;
+        vec3 shi = 1.055 * pow(max(sc, vec3(1e-6)), vec3(1.0 / 2.4)) - vec3(0.055);
+        vec3 srgb_c = mix(shi, slo, lessThanEqual(sc, vec3(0.0031308)));
+        float smax = max(srgb_c.r, max(srgb_c.g, max(srgb_c.b, 1e-4)));
+        float smin = min(srgb_c.r, min(srgb_c.g, srgb_c.b));
+        float srgb_chroma = (smax - smin) / smax;
+        float luma_hi = max(0.83, despill_thresh + 0.02);
+        float luma_w = smoothstep(despill_thresh, luma_hi, srgb_l);
+        float neutral_w = 1.0 - smoothstep(0.22, 0.38, srgb_chroma);
+        sat_c = mix(sat_c, vec3(y_post), luma_w * neutral_w * 0.92);
+    }
+
+    float hdr_y = max(dot(sat_c, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+    vec3 out_rgb = sat_c;
+
+    if (u.dims.z != 0u) {
+        float bl_raw = max(base_lum[idx], 1e-4);
+        float ae_gain = (u.tone_params.z > 0.1) ? u.tone_params.z : 1.0;
+        float shadow_lift = u.tone_params.x;
+        float knee = 0.62;
+        float w_span = max(u.tone_params.y * 2.2 - knee, 0.45);
+        float alpha = (1.0 - knee) / w_span;
+        float x = hdr_y * ae_gain * (1.0 + shadow_lift * 0.85 * exp(-bl_raw * ae_gain * 7.5));
+        float mapped = x;
+        if (x > knee) {
+            float t = (x - knee) / w_span;
+            mapped = knee + (1.0 - knee) * (t / (t + alpha));
+        }
+        float detail = clamp(hdr_y / bl_raw, 0.70, 1.40);
+        float out_l = clamp(mapped * pow(detail, 0.12), 0.0, 1.0);
+        vec3 scaled = out_rgb * (out_l / hdr_y);
+        float mn = min(scaled.r, min(scaled.g, scaled.b));
+        float hi_white = smoothstep(0.76, 0.92, out_l) * smoothstep(0.48, 0.72, mn);
+        if (hi_white > 0.0) {
+            scaled = mix(scaled, vec3(out_l), hi_white);
+        }
+        out_rgb = clamp(scaled, 0.0, 1.0);
+    }
+
+    float final_sdr_y = dot(out_rgb, vec3(0.2126, 0.7152, 0.0722));
+    float log2_gain = clamp(log2((hdr_y + 0.015625) / (final_sdr_y + 0.015625)), -2.0, 4.0);
+
+    vec3 lin_c = clamp(out_rgb, 0.0, 1.0);
+    vec3 oetf_lo = 12.92 * lin_c;
+    vec3 oetf_hi = 1.055 * pow(max(lin_c, vec3(1e-6)), vec3(1.0 / 2.4)) - vec3(0.055);
+    out_rgb = mix(oetf_hi, oetf_lo, lessThanEqual(lin_c, vec3(0.0031308)));
+
+    float sdr_y = dot(out_rgb, vec3(0.2126, 0.7152, 0.0722));
+    float fl = fine_lum[idx];
+    float ml = srgb_mid_lum[idx];
+    float d_fine = sdr_y - fl;
+    float d_mid = fl - ml;
+    float nf = max(u.contrast_params.z, 0.012);
+    float gate_f = smoothstep(nf, nf * 3.0, abs(d_fine));
+    float gate_m = smoothstep(nf * 0.8, nf * 2.4, abs(d_mid));
+    float hi_taper = 1.0 - smoothstep(0.86, 0.98, sdr_y);
+    float sh_taper = smoothstep(0.05, 0.16, sdr_y);
+    float delta = clamp((d_fine * u.contrast_params.x * gate_f +
+                         d_mid * u.contrast_params.y * gate_m) * hi_taper * sh_taper,
+                        -u.contrast_params.w, u.contrast_params.w);
+    out_rgb = clamp(out_rgb + vec3(delta), 0.0, 1.0);
+
+    if (u.dims.w >= 2u) {
+        out_rgb = sampleLutTrilinear(out_rgb, u.dims.w);
+    }
+
+    sdr_out[idx] = vec4(out_rgb, 1.0);
+    hdr_gain_log2[idx] = log2_gain;
+}

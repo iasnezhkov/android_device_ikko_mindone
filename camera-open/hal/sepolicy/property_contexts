@@ -1,0 +1,4 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+persist.vendor.camera.stack u:object_r:mindone_open_camera_prop:s0 exact string

@@ -1449,10 +1449,10 @@ void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats) {
             uint32_t clip;
         };
         constexpr EeCapFix kEeCapFixes[8] = {
-                {0x0030067fu, 0x00782822u, 0x00a0600bu, 0x008c96fau, 0x002000feu, 16u},
-                {0x002c0675u, 0x00702820u, 0x0098600bu, 0x008496fau, 0x002000feu, 16u},
-                {0x00280850u, 0x00682820u, 0x0090600bu, 0x007c96fau, 0x002000feu, 16u},
-                {0x00240848u, 0x0060281eu, 0x00806009u, 0x007096fbu, 0x002000feu, 15u},
+                {0x001a0645u, 0x003a280fu, 0x00486004u, 0x003896fbu, 0x002000ffu, 8u},
+                {0x00180640u, 0x0036280eu, 0x00446004u, 0x003496fbu, 0x002000ffu, 8u},
+                {0x0016082cu, 0x0032280eu, 0x003e6003u, 0x003096fcu, 0x002000ffu, 7u},
+                {0x00140828u, 0x002e280du, 0x00386003u, 0x002c96fcu, 0x002000ffu, 7u},
                 {0x00001000u, 0x0018300cu, 0x00206402u, 0x001896fdu, 0x002000ffu, 8u},
                 {0x00001200u, 0x00123408u, 0x00186802u, 0x001296feu, 0x002000ffu, 6u},
                 {0x00001400u, 0x000c3805u, 0x00106c01u, 0x000c96feu, 0x002000ffu, 5u},
@@ -1524,10 +1524,10 @@ void nvram_patch_isp(uint8_t* buf, size_t size, NvramPatchStats* stats) {
             uint32_t clip;
         };
         constexpr Ee50mpFix kEe50mpFixes[4] = {
-                {0x001c064bu, 0x00402811u, 0x004c6003u, 0x003c96fbu, 0x002000ffu, 8u},
-                {0x001a0645u, 0x003c2810u, 0x00486003u, 0x003896fbu, 0x002000ffu, 8u},
-                {0x00180830u, 0x00382810u, 0x00446003u, 0x003496fbu, 0x002000ffu, 7u},
-                {0x0016082cu, 0x0034280fu, 0x003e6003u, 0x003096fcu, 0x002000ffu, 7u},
+                {0x0016063bu, 0x0030280cu, 0x003a6003u, 0x002c96fcu, 0x002000ffu, 6u},
+                {0x00140635u, 0x002c280bu, 0x00366003u, 0x002896fcu, 0x002000ffu, 6u},
+                {0x00120824u, 0x0028280bu, 0x00306002u, 0x002496fcu, 0x002000ffu, 5u},
+                {0x00100820u, 0x0024280au, 0x002c6002u, 0x002296fdu, 0x002000ffu, 5u},
         };
         for (size_t iso = 0; iso < 4; ++iso) {
             uint8_t* row = ee_50mp + iso * kEeStride;

@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Tue, 15 Dec 2026 15:54:48 +0900
+Subject: [PATCH] mindone: finish SecureCameraActivity on screen off and bound
+ KEEP_SCREEN_ON idle
+
+Remove unconditional android:keepScreenOn from activity_camera.xml and manage WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON dynamically in CameraActivity with an idle timeout (45s on lockscreen/secure sessions, 120s unlocked, held continuously while recording or capturing). Finish SecureCameraActivity on ACTION_SCREEN_OFF so pressing Power cleanly un-occludes Keyguard and prevents accidental wakeups from reopening an indefinitely awake viewfinder in a pocket.
+---
+ .../org/lineageos/aperture/CameraActivity.kt  | 66 +++++++++++++++++++
+ app/src/main/res/layout/activity_camera.xml   |  1 -
+ 2 files changed, 66 insertions(+), 1 deletion(-)
+
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+index 7154df2..bfae3b7 100644
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -237,6 +237,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+     private var isCameraXBound = false
+     private var cameraXSeenActive = false
+     private var hardwareShutterConsumedOnDown = false
++    private var isResumedState = false
+     private var galleryGen = 0
+     private var lastMediaStoreUri: Uri? = null
+     private var galleryInSecureState = false
+@@ -248,6 +249,16 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+             }
+         }
+     }
++    private val screenOffReceiver = object : BroadcastReceiver() {
++        override fun onReceive(context: Context, intent: Intent) {
++            if (intent.action == Intent.ACTION_SCREEN_OFF &&
++                !isChangingConfigurations &&
++                !isFinishing
++            ) {
++                finish()
++            }
++        }
++    }
+     private val isSecureSession: Boolean
+         get() = this is SecureCameraActivity || keyguardManager.isKeyguardLocked
+     private val rawThumbnailDecoderFactory = BitmapFactoryDecoder.Factory(
+@@ -349,6 +360,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                 MSG_HIDE_EXPOSURE_SLIDER -> {
+                     exposureLevel.isVisible = false
+                 }
++
++                MSG_CLEAR_KEEP_SCREEN_ON -> {
++                    if (viewModel.cameraState.value == CameraState.IDLE) {
++                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++                    }
++                }
+             }
+         }
+     }
+@@ -497,6 +514,13 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                 IntentFilter(Intent.ACTION_USER_PRESENT),
+                 ContextCompat.RECEIVER_NOT_EXPORTED,
+             )
++        } else {
++            ContextCompat.registerReceiver(
++                this,
++                screenOffReceiver,
++                IntentFilter(Intent.ACTION_SCREEN_OFF),
++                ContextCompat.RECEIVER_NOT_EXPORTED,
++            )
+         }
+ 
+         // Handle intent
+@@ -903,6 +927,31 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         }
+     }
+ 
++    private fun clearKeepScreenOn() {
++        handler.removeMessages(MSG_CLEAR_KEEP_SCREEN_ON)
++        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++    }
++
++    private fun updateKeepScreenOn() {
++        handler.removeMessages(MSG_CLEAR_KEEP_SCREEN_ON)
++        if (!isResumedState) {
++            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++            return
++        }
++        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++        if (viewModel.cameraState.value == CameraState.IDLE) {
++            val timeoutMs = if (isSecureSession) {
++                KEEP_SCREEN_ON_SECURE_IDLE_MS
++            } else {
++                KEEP_SCREEN_ON_IDLE_MS
++            }
++            handler.sendMessageDelayed(
++                handler.obtainMessage(MSG_CLEAR_KEEP_SCREEN_ON),
++                timeoutMs,
++            )
++        }
++    }
++
+     override fun onStart() {
+         super.onStart()
+         syncCameraFlipFacing()
+@@ -927,18 +976,28 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+             }
+         }
+         syncCameraFlipFacing()
++        updateKeepScreenOn()
+     }
+ 
+     override fun onResume() {
+         super.onResume()
++        isResumedState = true
+         syncUnlockedGalleryState()
++        updateKeepScreenOn()
+     }
+ 
+     override fun onPause() {
++        isResumedState = false
+         hardwareShutterConsumedOnDown = false
++        clearKeepScreenOn()
+         super.onPause()
+     }
+ 
++    override fun onUserInteraction() {
++        super.onUserInteraction()
++        updateKeepScreenOn()
++    }
++
+     override fun onStop() {
+         super.onStop()
+         if (this is SecureCameraActivity && !isChangingConfigurations) {
+@@ -956,10 +1015,13 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+     }
+ 
+     override fun onDestroy() {
++        clearKeepScreenOn()
+         // mindone
+         unregisterReceiver(cameraFlipReceiver)
+         if (this !is SecureCameraActivity) {
+             unregisterReceiver(userPresentReceiver)
++        } else {
++            unregisterReceiver(screenOffReceiver)
+         }
+ 
+         // Detach CameraController from ScreenFlashView
+@@ -1310,6 +1372,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+ 
+                 // Update camera mode selector
+                 cameraModeSelectorLayout.setCameraState(cameraState)
++                updateKeepScreenOn()
+             }
+         }
+ 
+@@ -2820,6 +2883,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         private const val MSG_HIDE_FOCUS_RING = 1
+         private const val MSG_HIDE_EXPOSURE_SLIDER = 2
+         private const val MSG_ON_PINCH_TO_ZOOM = 3
++        private const val MSG_CLEAR_KEEP_SCREEN_ON = 4
++        private const val KEEP_SCREEN_ON_IDLE_MS = 120_000L
++        private const val KEEP_SCREEN_ON_SECURE_IDLE_MS = 45_000L
+ 
+         // We need to return something small enough so as not to overwhelm Binder. 1MB is the
+         // per-process limit across all transactions. Camera2 sets a max pixel count of 51200.
+diff --git a/app/src/main/res/layout/activity_camera.xml b/app/src/main/res/layout/activity_camera.xml
+index a36e930..66d3feb 100644
+--- a/app/src/main/res/layout/activity_camera.xml
++++ b/app/src/main/res/layout/activity_camera.xml
+@@ -10,7 +10,6 @@
+     android:layout_width="match_parent"
+     android:layout_height="match_parent"
+     android:background="@android:color/black"
+-    android:keepScreenOn="true"
+     tools:context=".CameraActivity">
+ 
+     <androidx.camera.view.PreviewView
+-- 
+2.54.0 (Apple Git-157)
+

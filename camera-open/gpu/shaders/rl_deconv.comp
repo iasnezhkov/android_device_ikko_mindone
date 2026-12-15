@@ -1,0 +1,103 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer RgbInBuf {
+    vec4 rgb_in[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer EstYInBuf {
+    float est_in[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer EstYOutBuf {
+    float est_out[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer RgbOutBuf {
+    vec4 rgb_out[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer PrevEstYBuf {
+    float prev_est[];
+};
+
+layout(push_constant) uniform PushParams {
+    uint width;
+    uint height;
+    uint pass_mode;
+    float psf_sigma;
+    float damping;
+    float strength;
+    float overshoot_limit;
+} pc;
+
+shared float s_tile[20][20];
+
+float loadEstClamped(int x, int y) {
+    int cx = clamp(x, 0, int(pc.width) - 1);
+    int cy = clamp(y, 0, int(pc.height) - 1);
+    return est_in[uint(cy) * pc.width + uint(cx)];
+}
+
+float convolve5x5(int lx, int ly, float sigma) {
+    float inv_2s2 = 0.5 / max(sigma * sigma, 0.0625);
+    float acc = 0.0;
+    float wsum = 0.0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            float w = exp(-float(dx * dx + dy * dy) * inv_2s2);
+            acc += w * s_tile[ly + dy][lx + dx];
+            wsum += w;
+        }
+    }
+    return acc / max(wsum, 1e-6);
+}
+
+void main() {
+    int base_x = int(gl_WorkGroupID.x * 16u) - 2;
+    int base_y = int(gl_WorkGroupID.y * 16u) - 2;
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    for (uint i = tid; i < 400u; i += 256u) {
+        uint ty = i / 20u;
+        uint tx = i % 20u;
+        s_tile[ty][tx] = loadEstClamped(base_x + int(tx), base_y + int(ty));
+    }
+    barrier();
+
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height) {
+        return;
+    }
+
+    uint idx = y * pc.width + x;
+    int lx = int(gl_LocalInvocationID.x) + 2;
+    int ly = int(gl_LocalInvocationID.y) + 2;
+
+    if (pc.pass_mode == 0u) {
+        vec3 c = rgb_in[idx].rgb;
+        float obs = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+        float est_blur = max(convolve5x5(lx, ly, pc.psf_sigma), 1e-4);
+        float diff = obs - est_blur;
+        float damp = max(pc.damping, 1e-4);
+        float gate = (diff * diff) / (diff * diff + damp * damp);
+        float ratio = 1.0 + gate * ((obs + 1e-4) / (est_blur + 1e-4) - 1.0);
+        est_out[idx] = clamp(ratio, 0.72, 1.38);
+    } else if (pc.pass_mode == 1u) {
+        float corr = convolve5x5(lx, ly, pc.psf_sigma);
+        float cur_y = prev_est[idx];
+        est_out[idx] = clamp(cur_y * corr, 0.0, 1.0);
+    } else {
+        vec3 c = rgb_in[idx].rgb;
+        float orig_y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        float rl_y = est_in[idx];
+        float hi_taper = 1.0 - smoothstep(0.88, 0.99, orig_y);
+        float lim = clamp(pc.overshoot_limit, 0.01, 0.08);
+        float delta = clamp((rl_y - orig_y) * pc.strength * hi_taper, -lim, lim);
+        vec3 sharp = clamp(c + vec3(delta), 0.0, 1.0);
+        rgb_out[idx] = vec4(sharp, 1.0);
+    }
+}

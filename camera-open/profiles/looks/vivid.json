@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "name": "vivid",
+  "description": "Richer color saturation with skin-tone protection and crisp microcontrast",
+  "lut_file": "vivid.cube",
+  "saturation": 1.22,
+  "shadow_lift": 0.44,
+  "highlight_rolloff": 0.88,
+  "local_contrast_fine": 0.16,
+  "local_contrast_mid": 0.12,
+  "rl_strength": 0.32,
+  "warmth_shift_k": -80.0,
+  "monochrome": false
+}

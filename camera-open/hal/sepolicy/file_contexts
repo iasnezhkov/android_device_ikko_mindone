@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+/vendor/bin/hw/android\.hardware\.camera\.provider-service\.mindone\.open u:object_r:mtk_hal_camera_exec:s0
+/data/vendor/camera/mindone(/.*)? u:object_r:mindone_open_camera_data_file:s0
+/dev/media[0-9]+ u:object_r:mindone_media_device:s0

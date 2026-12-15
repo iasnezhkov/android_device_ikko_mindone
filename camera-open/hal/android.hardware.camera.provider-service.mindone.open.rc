@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+service vendor.camera-provider-mindone-open /vendor/bin/hw/android.hardware.camera.provider-service.mindone.open
+    class hal
+    user cameraserver
+    group audio camera input drmrpc system media graphics
+    ioprio rt 4
+    capabilities SYS_NICE
+    task_profiles CameraServiceCapacity MaxPerformance
+    disabled
+
+on post-fs-data
+    mkdir /data/vendor/camera/mindone 0770 cameraserver camera
+    mkdir /data/vendor/camera/mindone/shaders 0770 cameraserver camera
+    mkdir /data/vendor/camera/mindone/luts 0770 cameraserver camera
+
+on property:persist.vendor.camera.stack=open
+    stop vendor.camera-provider-mindone
+    start vendor.camera-provider-mindone-open
+
+on property:persist.vendor.camera.stack=legacy
+    stop vendor.camera-provider-mindone-open
+    start vendor.camera-provider-mindone

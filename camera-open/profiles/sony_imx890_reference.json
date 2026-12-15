@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "sensor_id": "sony_imx890_reference",
+  "vendor": "Sony",
+  "model": "IMX890",
+  "platform": "generic_mobile_reference",
+  "cfa": {
+    "bayer_order": "RGGB",
+    "quad_bayer": true,
+    "bit_depth": 10
+  },
+  "geometry": {
+    "full_array": [8192, 6144],
+    "binned_array": [4096, 3072],
+    "focal_length_mm": 5.80,
+    "aperture_f": 1.80,
+    "pixel_pitch_um_full": 1.0,
+    "pixel_pitch_um_binned": 2.0
+  },
+  "radiometry": {
+    "black_level_10bit": [64, 64, 64, 64],
+    "white_level_10bit": 1023,
+    "iso_base": 100,
+    "analog_gain_range_binned": [1.0, 64.0],
+    "analog_gain_range_full": [1.0, 16.0],
+    "noise_model": {
+      "read_noise_var_base": 1.55e-7,
+      "shot_noise_slope": 1.92e-4,
+      "temp_dark_current_k": 0.035
+    }
+  },
+  "i2c_bus": {
+    "bus_index": 4,
+    "sensor_addr_7bit": "0x1A",
+    "sensor_chip_id": "0x0890",
+    "vcm_addr_7bit": "0x0E",
+    "ois_addr_7bit": "0x69",
+    "ois_chip_id": "0x5A30",
+    "eeprom_addr_7bit": "0x50"
+  },
+  "eeprom_map": {
+    "nvmem_path": "/sys/bus/nvmem/devices/4-0050/nvmem",
+    "lsc_table": {
+      "grid": [17, 13],
+      "channels": 4,
+      "max_gain_clamp": 3.5,
+      "corner_gain_rggb": [3.100, 2.780, 2.780, 2.620]
+    },
+    "af_otp": {
+      "infinity_code": 220,
+      "macro_code": 700
+    }
+  },
+  "vcm_gravity": {
+    "actuator": "ak7375c",
+    "code_range": [0, 1023],
+    "settle_ms": 12,
+    "gravity_sag_codes_per_g": 36.0
+  },
+  "modes": [
+    {
+      "id": 0,
+      "name": "binned_12mp",
+      "width": 4096,
+      "height": 3072,
+      "crop": [0, 0, 8192, 6144],
+      "quad_bayer": false,
+      "pclk_hz": 2208000000,
+      "line_length": 23424,
+      "frame_length": 3140,
+      "mipi_pixel_rate": 580000000,
+      "max_fps": 30.0,
+      "has_pdaf": true,
+      "pdaf_bytes_per_line": 2560,
+      "pdaf_lines": 768
+    },
+    {
+      "id": 1,
+      "name": "video_4k_width",
+      "width": 4096,
+      "height": 2304,
+      "crop": [0, 768, 8192, 4608],
+      "quad_bayer": false,
+      "pclk_hz": 2208000000,
+      "line_length": 23424,
+      "frame_length": 2937,
+      "mipi_pixel_rate": 580000000,
+      "max_fps": 30.0,
+      "has_pdaf": true,
+      "pdaf_bytes_per_line": 2560,
+      "pdaf_lines": 576
+    },
+    {
+      "id": 2,
+      "name": "video_60fps",
+      "width": 2048,
+      "height": 1152,
+      "crop": [0, 768, 8192, 4608],
+      "quad_bayer": false,
+      "pclk_hz": 2208000000,
+      "line_length": 14336,
+      "frame_length": 2560,
+      "mipi_pixel_rate": 580000000,
+      "max_fps": 60.0,
+      "has_pdaf": true,
+      "pdaf_bytes_per_line": 1280,
+      "pdaf_lines": 288
+    },
+    {
+      "id": 4,
+      "name": "full_50mp",
+      "width": 8192,
+      "height": 6144,
+      "crop": [0, 0, 8192, 6144],
+      "quad_bayer": true,
+      "pclk_hz": 1920000000,
+      "line_length": 27648,
+      "frame_length": 6458,
+      "mipi_pixel_rate": 780000000,
+      "max_fps": 10.7,
+      "has_pdaf": false,
+      "pdaf_bytes_per_line": 0,
+      "pdaf_lines": 0
+    }
+  ],
+  "color_calibration": {
+    "illuminants": [
+      {
+        "name": "StdA",
+        "cct": 2856,
+        "wb_rg_bg": [0.70, 0.45],
+        "ccm_srgb": [[1.410, -0.360, -0.050], [-0.460, 1.480, -0.020], [0.030, -0.890, 1.860]]
+      },
+      {
+        "name": "TL84",
+        "cct": 4000,
+        "wb_rg_bg": [0.58, 0.53],
+        "ccm_srgb": [[1.550, -0.500, -0.050], [-0.490, 1.540, -0.050], [0.050, -0.700, 1.650]]
+      },
+      {
+        "name": "D50",
+        "cct": 5000,
+        "wb_rg_bg": [0.53, 0.60],
+        "ccm_srgb": [[1.585, -0.560, -0.025], [-0.455, 1.520, -0.065], [0.050, -0.610, 1.560]]
+      },
+      {
+        "name": "D65",
+        "cct": 6500,
+        "wb_rg_bg": [0.50, 0.65],
+        "ccm_srgb": [[1.580, -0.580, 0.000], [-0.420, 1.485, -0.065], [0.055, -0.535, 1.480]]
+      }
+    ],
+    "default_look": "natural"
+  }
+}

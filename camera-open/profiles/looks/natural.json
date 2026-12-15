@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "name": "natural",
+  "description": "Calibrated neutral reference look with +2% richer natural saturation and gentle highlight rolloff",
+  "lut_file": "natural.cube",
+  "saturation": 1.10,
+  "shadow_lift": 0.42,
+  "highlight_rolloff": 0.88,
+  "local_contrast_fine": 0.14,
+  "local_contrast_mid": 0.10,
+  "rl_strength": 0.30,
+  "warmth_shift_k": 0.0,
+  "monochrome": false
+}

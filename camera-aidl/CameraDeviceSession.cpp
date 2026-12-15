@@ -95,7 +95,8 @@ static bool requestMtkZslMode(std::vector<uint8_t>* sessionParams, uint32_t zslM
     });
 }
 static bool applyZslToStillRequest(std::vector<uint8_t>* bytes, bool zslSession,
-                                   uint8_t lastAeState, bool hasInputBuffer) {
+                                   uint8_t lastAeState, uint8_t lastAfState, uint8_t lastLensState,
+                                   bool hasInputBuffer) {
     if (bytes->empty()) return false;
     const auto existing = peek<uint8_t>(*bytes, ANDROID_CONTROL_ENABLE_ZSL);
     if (existing.empty() || existing[0] == ANDROID_CONTROL_ENABLE_ZSL_FALSE) return false;
@@ -116,7 +117,8 @@ static bool applyZslToStillRequest(std::vector<uint8_t>* bytes, bool zslSession,
         const uint8_t pxMode =
                 pixelMode.empty() ? ANDROID_SENSOR_PIXEL_MODE_DEFAULT : pixelMode[0];
         return zslEligibleStillRequest(intent[0], mode, aeMode, flashMode, aeTrig, afTrig,
-                                       lastAeState, pxMode, hasInputBuffer);
+                                       lastAeState, pxMode, hasInputBuffer, lastAfState,
+                                       lastLensState);
     }();
     if (zslRequestAction(zslSession, true, existing[0], eligible) != ZslRequestAction::Disable) {
         return false;
@@ -232,6 +234,8 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
         mZslSession = false;
         mColorCorrection = {};
         mQueues->lastAeState.store(0, std::memory_order_relaxed);
+        mQueues->lastAfState.store(0, std::memory_order_relaxed);
+        mQueues->lastLensState.store(0, std::memory_order_relaxed);
         ad::StreamConfiguration adjusted;
         const ad::StreamConfiguration* target = &source;
         if (wantHighFps) {
@@ -531,15 +535,19 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
                 return status(hc::Status::ILLEGAL_ARGUMENT);
             }
             const uint8_t lastAeState = mQueues->lastAeState.load(std::memory_order_relaxed);
+            const uint8_t lastAfState = mQueues->lastAfState.load(std::memory_order_relaxed);
+            const uint8_t lastLensState = mQueues->lastLensState.load(std::memory_order_relaxed);
             for (size_t i = 0; i < full.size(); ++i) {
                 stripLegacyUnsupportedRequestTags(&settings[i]);
                 sanitizeColorCorrectionRequest(&settings[i], &mColorCorrection);
-                applyZslToStillRequest(&settings[i], mZslSession, lastAeState,
-                                       requests[i].inputBuffer.streamId != -1);
+                applyZslToStillRequest(&settings[i], mZslSession, lastAeState, lastAfState,
+                                       lastLensState, requests[i].inputBuffer.streamId != -1);
                 full[i].v3_4.v3_2.settings = settings[i];
             }
         } else {
             const uint8_t lastAeState = mQueues->lastAeState.load(std::memory_order_relaxed);
+            const uint8_t lastAfState = mQueues->lastAfState.load(std::memory_order_relaxed);
+            const uint8_t lastLensState = mQueues->lastLensState.load(std::memory_order_relaxed);
             for (size_t i = 0; i < full.size(); ++i) {
                 const auto& source = full[i].v3_4.v3_2.settings;
                 if (source.size() == 0) continue;
@@ -547,9 +555,9 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
                 stripLegacyUnsupportedRequestTags(&bytes);
                 const bool colorModified =
                         sanitizeColorCorrectionRequest(&bytes, &mColorCorrection);
-                const bool zslModified =
-                        applyZslToStillRequest(&bytes, mZslSession, lastAeState,
-                                               requests[i].inputBuffer.streamId != -1);
+                const bool zslModified = applyZslToStillRequest(
+                        &bytes, mZslSession, lastAeState, lastAfState, lastLensState,
+                        requests[i].inputBuffer.streamId != -1);
                 if (zslModified || colorModified || bytes.size() != source.size()) {
                     full[i].v3_4.v3_2.settings = bytes;
                 }

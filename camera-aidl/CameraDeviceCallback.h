@@ -37,6 +37,8 @@ struct MetadataQueues {
     PixelModes pixelModes;
     OisModes oisModes;
     std::atomic<uint8_t> lastAeState{0};
+    std::atomic<uint8_t> lastAfState{0};
+    std::atomic<uint8_t> lastLensState{0};
 };
 std::shared_ptr<MetadataQueues> getMetadataQueues(
         const ::android::sp<hd::V3_5::ICameraDeviceCallback>& callback);

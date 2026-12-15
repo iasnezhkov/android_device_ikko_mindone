@@ -1,0 +1,157 @@
+/*
+ * SPDX-FileCopyrightText: 2026 The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#pragma once
+
+#include "SensorProfile.h"
+#include "Types.h"
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace mindone::cam {
+
+enum class AfMode : uint8_t {
+    Off = 0,
+    Auto = 1,
+    ContinuousPicture = 2,
+    ContinuousVideo = 3,
+    Macro = 4,
+};
+
+enum class AfState : uint8_t {
+    Inactive = 0,
+    PassiveScan = 1,
+    PassiveFocused = 2,
+    ActiveScan = 3,
+    FocusedLocked = 4,
+    NotFocusedLocked = 5,
+    PassiveUnfocused = 6,
+};
+
+enum class AeState : uint8_t {
+    Inactive = 0,
+    Searching = 1,
+    Converged = 2,
+    Locked = 3,
+    FlashRequired = 4,
+};
+
+enum class AwbState : uint8_t {
+    Inactive = 0,
+    Searching = 1,
+    Converged = 2,
+    Locked = 3,
+};
+
+enum class OisRequestMode : uint8_t {
+    Off = 0,
+    Center = 1,
+    StabilizeStill = 2,
+    StabilizeVideo = 3,
+};
+
+struct PdafRoiSamples {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<float> left;
+    std::vector<float> right;
+    float dcc_coeff = 18.0f;
+
+    bool valid() const {
+        return width >= 16 && height >= 4 &&
+               left.size() == static_cast<size_t>(width) * height &&
+               right.size() == static_cast<size_t>(width) * height;
+    }
+};
+
+struct PdafResult {
+    bool valid = false;
+    float phase_shift_px = 0.0f;
+    float confidence = 0.0f;
+    float delta_vcm_code = 0.0f;
+};
+
+struct StatsGrid {
+    uint32_t cols = 0;
+    uint32_t rows = 0;
+    std::vector<Vec3f> linear_rgb;
+    std::vector<float> sharpness;
+    float highlight_clipped_fraction = 0.0f;
+
+    bool valid() const {
+        return cols > 0 && rows > 0 &&
+               linear_rgb.size() == static_cast<size_t>(cols) * rows;
+    }
+};
+
+struct ThreeAInput {
+    uint64_t frame_number = 0;
+    uint64_t sof_boottime_ns = 0;
+    AfMode af_mode = AfMode::ContinuousPicture;
+    bool af_trigger_start = false;
+    bool ae_lock = false;
+    bool awb_lock = false;
+    bool flipped_front = false;
+    uint32_t antiflicker_hz = 50;
+    uint16_t current_vcm_code = 240;
+    uint64_t current_exposure_ns = 10000000ULL;
+    float current_analog_gain = 1.0f;
+    Vec3f accel_mps2 = {0.0f, 9.81f, 0.0f};
+    Vec3f gyro_rps = {0.0f, 0.0f, 0.0f};
+    StatsGrid stats;
+    PdafRoiSamples pdaf;
+};
+
+struct ThreeAOutput {
+    AfState af_state = AfState::Inactive;
+    AeState ae_state = AeState::Inactive;
+    AwbState awb_state = AwbState::Inactive;
+    uint16_t target_vcm_code = 240;
+    uint16_t uncompensated_vcm_code = 240;
+    float pdaf_phase_px = 0.0f;
+    float pdaf_confidence = 0.0f;
+    OisRequestMode ois_mode = OisRequestMode::StabilizeStill;
+    uint64_t target_exposure_ns = 10000000ULL;
+    float target_analog_gain = 1.0f;
+    float exposure_ev_compensation = 0.0f;
+    std::array<float, 3> wb_gains = {1.96f, 1.0f, 1.56f};
+    float estimated_cct = 5200.0f;
+};
+
+class IThreeAEngine {
+  public:
+    virtual ~IThreeAEngine() = default;
+    virtual void reset(const SensorProfile& profile) = 0;
+    virtual ThreeAOutput process(const ThreeAInput& input) = 0;
+};
+
+class OpenThreeAEngine : public IThreeAEngine {
+  public:
+    explicit OpenThreeAEngine(const SensorProfile& profile);
+
+    void reset(const SensorProfile& profile) override;
+    ThreeAOutput process(const ThreeAInput& input) override;
+
+    static PdafResult solvePdafPhase(const PdafRoiSamples& samples, int32_t max_lag = 12);
+
+  private:
+    SensorProfile profile_;
+    AfState af_state_ = AfState::Inactive;
+    uint16_t horiz_vcm_code_ = 240;
+    int32_t cdaf_dir_ = 1;
+    int32_t cdaf_step_ = 24;
+    float cdaf_best_sharpness_ = -1.0f;
+    uint16_t cdaf_best_code_ = 240;
+    uint32_t af_stable_frames_ = 0;
+    float smooth_log_rg_ = 0.67f;
+    float smooth_log_bg_ = 0.44f;
+    bool awb_initialized_ = false;
+    float smooth_ev_ = 0.0f;
+    bool ae_initialized_ = false;
+};
+
+}

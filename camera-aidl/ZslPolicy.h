@@ -72,13 +72,19 @@ inline bool zslEligibleSession(bool normalMode, const std::vector<ZslStreamSumma
 inline bool zslEligibleStillRequest(uint8_t captureIntent, uint8_t controlMode, uint8_t aeMode,
                                     uint8_t flashMode, uint8_t aePrecaptureTrigger,
                                     uint8_t afTrigger, uint8_t lastAeState = 0,
-                                    uint8_t sensorPixelMode = 0, bool hasInputBuffer = false) {
+                                    uint8_t sensorPixelMode = 0, bool hasInputBuffer = false,
+                                    uint8_t lastAfState = 0, uint8_t lastLensState = 0) {
     constexpr uint8_t kIntentStillCapture = 2;
     constexpr uint8_t kControlModeAuto = 1;
     constexpr uint8_t kAeModeOn = 1;
     constexpr uint8_t kAeModeOnAutoFlash = 2;
     constexpr uint8_t kAeStateFlashRequired = 4;
     constexpr uint8_t kAeStatePrecapture = 5;
+    constexpr uint8_t kAfStatePassiveScan = 1;
+    constexpr uint8_t kAfStateActiveScan = 3;
+    constexpr uint8_t kAfStateNotFocusedLocked = 5;
+    constexpr uint8_t kAfStatePassiveUnfocused = 6;
+    constexpr uint8_t kLensStateMoving = 1;
     constexpr uint8_t kFlashOff = 0;
     constexpr uint8_t kTriggerIdle = 0;
     constexpr uint8_t kPixelModeMaxRes = 1;
@@ -88,6 +94,11 @@ inline bool zslEligibleStillRequest(uint8_t captureIntent, uint8_t controlMode, 
     if (aeMode != kAeModeOn && aeMode != kAeModeOnAutoFlash) return false;
     if (aeMode == kAeModeOnAutoFlash &&
         (lastAeState == kAeStateFlashRequired || lastAeState == kAeStatePrecapture)) {
+        return false;
+    }
+    if (lastLensState == kLensStateMoving) return false;
+    if (lastAfState == kAfStatePassiveScan || lastAfState == kAfStateActiveScan ||
+        lastAfState == kAfStateNotFocusedLocked || lastAfState == kAfStatePassiveUnfocused) {
         return false;
     }
     if (flashMode != kFlashOff) return false;

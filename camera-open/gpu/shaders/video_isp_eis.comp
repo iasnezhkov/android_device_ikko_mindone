@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer RawPlaneIn {
+    float raw_plane[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer HomographyBuf {
+    vec4 slice_h[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer VideoRgbOut {
+    vec4 rgb_out[];
+};
+
+layout(std140, set = 0, binding = 3) uniform VideoParams {
+    vec4 ccm_row0;
+    vec4 ccm_row1;
+    vec4 ccm_row2;
+    vec4 tone_sat;
+    uvec4 dims;
+    uvec4 meta;
+} u;
+
+float loadRaw(int x, int y) {
+    int cx = clamp(x, 0, int(u.dims.x) - 1);
+    int cy = clamp(y, 0, int(u.dims.y) - 1);
+    return raw_plane[uint(cy) * u.dims.x + uint(cx)];
+}
+
+vec3 sampleQuadRgb(int bx, int by) {
+    float p00 = loadRaw(bx, by);
+    float p10 = loadRaw(bx + 1, by);
+    float p01 = loadRaw(bx, by + 1);
+    float p11 = loadRaw(bx + 1, by + 1);
+    uint cfa = u.meta.y;
+    if (cfa == 1u) {
+        return vec3(p10, 0.5 * (p00 + p11), p01);
+    }
+    if (cfa == 2u) {
+        return vec3(p01, 0.5 * (p00 + p11), p10);
+    }
+    if (cfa == 3u) {
+        return vec3(p11, 0.5 * (p10 + p01), p00);
+    }
+    return vec3(p00, 0.5 * (p10 + p01), p11);
+}
+
+vec3 sampleBayerLinear(float fx, float fy) {
+    float qfx = clamp((fx - 0.5) * 0.5, 0.0, float(max(int(u.dims.x >> 1u) - 1, 0)));
+    float qfy = clamp((fy - 0.5) * 0.5, 0.0, float(max(int(u.dims.y >> 1u) - 1, 0)));
+    int qx0 = int(floor(qfx));
+    int qy0 = int(floor(qfy));
+    int max_qx = max(int(u.dims.x >> 1u) - 1, 0);
+    int max_qy = max(int(u.dims.y >> 1u) - 1, 0);
+    int qx1 = min(qx0 + 1, max_qx);
+    int qy1 = min(qy0 + 1, max_qy);
+    float tx = qfx - float(qx0);
+    float ty = qfy - float(qy0);
+    vec3 c00 = sampleQuadRgb(qx0 * 2, qy0 * 2);
+    vec3 c10 = sampleQuadRgb(qx1 * 2, qy0 * 2);
+    vec3 c01 = sampleQuadRgb(qx0 * 2, qy1 * 2);
+    vec3 c11 = sampleQuadRgb(qx1 * 2, qy1 * 2);
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+vec3 srgbOetf(vec3 lin) {
+    vec3 c = clamp(lin, 0.0, 1.0);
+    vec3 lo = 12.92 * c;
+    vec3 hi = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - vec3(0.055);
+    return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
+}
+
+void main() {
+    uint ox = gl_GlobalInvocationID.x;
+    uint oy = gl_GlobalInvocationID.y;
+    uint out_w = u.dims.z;
+    uint out_h = u.dims.w;
+    if (ox >= out_w || oy >= out_h) {
+        return;
+    }
+
+    uint num_slices = max(u.meta.x, 1u);
+    uint slice_idx = min((oy * num_slices) / max(out_h, 1u), num_slices - 1u);
+    vec4 h0 = slice_h[slice_idx * 3u + 0u];
+    vec4 h1 = slice_h[slice_idx * 3u + 1u];
+    vec4 h2 = slice_h[slice_idx * 3u + 2u];
+
+    float fx = float(ox);
+    float fy = float(oy);
+    float den = h2.x * fx + h2.y * fy + h2.z;
+    float inv_den = (abs(den) > 1e-6) ? (1.0 / den) : 1.0;
+    float sx = (h0.x * fx + h0.y * fy + h0.z) * inv_den;
+    float sy = (h1.x * fx + h1.y * fy + h1.z) * inv_den;
+
+    float scale_x = float(u.dims.x) / float(max(out_w, 1u));
+    float scale_y = float(u.dims.y) / float(max(out_h, 1u));
+    vec3 cam = sampleBayerLinear(sx * scale_x, sy * scale_y);
+
+    vec3 c = max(vec3(dot(u.ccm_row0.rgb, cam), dot(u.ccm_row1.rgb, cam), dot(u.ccm_row2.rgb, cam)),
+                 vec3(0.0));
+    float y_lin = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    vec3 sat_c = max(vec3(y_lin) + (c - vec3(y_lin)) * u.tone_sat.x, vec3(0.0));
+
+    float knee = 0.62;
+    float w_span = max(u.tone_sat.z * 2.2 - knee, 0.45);
+    float alpha = (1.0 - knee) / w_span;
+    float x = y_lin * (1.0 + u.tone_sat.y * 0.85 * exp(-y_lin * 7.5));
+    float mapped = x;
+    if (x > knee) {
+        float t = (x - knee) / w_span;
+        mapped = knee + (1.0 - knee) * (t / (t + alpha));
+    }
+    vec3 tonemapped = (y_lin > 1e-6) ? clamp(sat_c * (mapped / y_lin), 0.0, 1.0) : vec3(0.0);
+
+    rgb_out[oy * out_w + ox] = vec4(srgbOetf(tonemapped), 1.0);
+}

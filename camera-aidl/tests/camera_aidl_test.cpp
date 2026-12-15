@@ -230,6 +230,14 @@ int main() {
         assert(!zslEligibleStillRequest(2, 1, 2, 2, 0, 0));
         assert(!zslEligibleStillRequest(2, 1, 1, 0, 1, 0));
         assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 1));
+        assert(zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 2, 0));
+        assert(zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 4, 0));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 1, 0));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 3, 0));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 5, 0));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 6, 0));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 2, 1));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 4, 1));
 
         assert(zslRequestAction(true, true, 1, true) == ZslRequestAction::Keep);
         assert(zslRequestAction(true, true, 1, false) == ZslRequestAction::Disable);

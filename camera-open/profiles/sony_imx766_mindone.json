@@ -1,0 +1,203 @@
+{
+  "schema_version": 1,
+  "sensor_id": "sony_imx766_mindone",
+  "vendor": "Sony",
+  "model": "IMX766",
+  "platform": "mt6789_mindone",
+  "cfa": {
+    "bayer_order": "RGGB",
+    "quad_bayer": true,
+    "bit_depth": 10
+  },
+  "geometry": {
+    "full_array": [8192, 6144],
+    "binned_array": [4096, 3072],
+    "focal_length_mm": 5.59,
+    "aperture_f": 1.88,
+    "pixel_pitch_um_full": 1.0,
+    "pixel_pitch_um_binned": 2.0,
+    "flip_hinge": {
+      "hall_sysfs": "/sys/devices/platform/soc/10010000.kp/hall_position",
+      "rear_orient": 90,
+      "front_orient": 270
+    }
+  },
+  "radiometry": {
+    "black_level_10bit": [64, 64, 64, 64],
+    "white_level_10bit": 1023,
+    "iso_base": 100,
+    "analog_gain_range_binned": [1.0, 64.0],
+    "analog_gain_range_full": [1.0, 16.0],
+    "noise_model": {
+      "read_noise_var_base": 1.85e-7,
+      "shot_noise_slope": 2.12e-4,
+      "temp_dark_current_k": 0.04
+    }
+  },
+  "i2c_bus": {
+    "bus_index": 4,
+    "sensor_addr_7bit": "0x10",
+    "sensor_chip_id": "0x0766",
+    "vcm_addr_7bit": "0x0C",
+    "ois_addr_7bit": "0x69",
+    "ois_chip_id": "0x5A30",
+    "eeprom_addr_7bit": "0x50"
+  },
+  "eeprom_map": {
+    "nvmem_path": "/sys/bus/nvmem/devices/4-0050/nvmem",
+    "legacy_dev": "/dev/CAM_CAL_DRV",
+    "qsc": {
+      "offset": "0x109B",
+      "size": 3072,
+      "checksum_offset": "0x1C9B",
+      "sensor_reg_base": "0xC800",
+      "checksum": "sum_mod_255_plus_1"
+    },
+    "pdaf_lrc": {
+      "mtk_offset": "0x14FE",
+      "op_offset": "0x0700",
+      "size": 140
+    },
+    "pdaf_dcc": {
+      "mtk_offset": "0x0763",
+      "op_offset": "0x0B06",
+      "size": 96,
+      "grid": [8, 6]
+    },
+    "lsc_table": {
+      "grid": [17, 17],
+      "channels": 4,
+      "max_gain_clamp": 4.0,
+      "corner_gain_rggb": [3.663, 3.217, 3.217, 2.974]
+    },
+    "af_otp": {
+      "infinity_code": 240,
+      "macro_code": 680
+    }
+  },
+  "vcm_gravity": {
+    "actuator": "dw9800waf",
+    "code_range": [0, 1023],
+    "settle_ms": 14,
+    "gravity_sag_codes_per_g": 42.0,
+    "hinge_axis_sign": {
+      "rear": 1.0,
+      "front": -1.0
+    }
+  },
+  "modes": [
+    {
+      "id": 0,
+      "name": "binned_12mp",
+      "width": 4096,
+      "height": 3072,
+      "crop": [0, 0, 8192, 6144],
+      "quad_bayer": false,
+      "pclk_hz": 2064000000,
+      "line_length": 23424,
+      "frame_length": 3164,
+      "mipi_pixel_rate": 512000000,
+      "max_fps": 27.8,
+      "has_pdaf": true,
+      "pdaf_bytes_per_line": 2560,
+      "pdaf_lines": 768
+    },
+    {
+      "id": 1,
+      "name": "video_4k_width",
+      "width": 4096,
+      "height": 2304,
+      "crop": [0, 768, 8192, 4608],
+      "quad_bayer": false,
+      "pclk_hz": 2064000000,
+      "line_length": 23424,
+      "frame_length": 2937,
+      "mipi_pixel_rate": 512000000,
+      "max_fps": 30.0,
+      "has_pdaf": true,
+      "pdaf_bytes_per_line": 2560,
+      "pdaf_lines": 576
+    },
+    {
+      "id": 2,
+      "name": "video_60fps",
+      "width": 2048,
+      "height": 1152,
+      "crop": [0, 768, 8192, 4608],
+      "quad_bayer": false,
+      "pclk_hz": 2064000000,
+      "line_length": 14336,
+      "frame_length": 2400,
+      "mipi_pixel_rate": 512000000,
+      "max_fps": 60.0,
+      "has_pdaf": true,
+      "pdaf_bytes_per_line": 1280,
+      "pdaf_lines": 288
+    },
+    {
+      "id": 3,
+      "name": "video_120fps",
+      "width": 2048,
+      "height": 1152,
+      "crop": [0, 768, 8192, 4608],
+      "quad_bayer": false,
+      "pclk_hz": 2064000000,
+      "line_length": 14336,
+      "frame_length": 1200,
+      "mipi_pixel_rate": 512000000,
+      "max_fps": 120.0,
+      "has_pdaf": true,
+      "pdaf_bytes_per_line": 1280,
+      "pdaf_lines": 288
+    },
+    {
+      "id": 4,
+      "name": "full_50mp",
+      "width": 8192,
+      "height": 6144,
+      "crop": [0, 0, 8192, 6144],
+      "quad_bayer": true,
+      "pclk_hz": 1785600000,
+      "line_length": 27648,
+      "frame_length": 6458,
+      "mipi_pixel_rate": 742400000,
+      "max_fps": 10.0,
+      "has_pdaf": false,
+      "pdaf_bytes_per_line": 0,
+      "pdaf_lines": 0
+    }
+  ],
+  "color_calibration": {
+    "illuminants": [
+      {
+        "name": "StdA",
+        "cct": 2856,
+        "wb_rg_bg": [0.71, 0.44],
+        "ccm_srgb": [[1.380, -0.340, -0.040], [-0.480, 1.490, -0.010], [0.020, -0.920, 1.900]]
+      },
+      {
+        "name": "TL84",
+        "cct": 4000,
+        "wb_rg_bg": [0.59, 0.52],
+        "ccm_srgb": [[1.540, -0.490, -0.050], [-0.510, 1.560, -0.050], [0.060, -0.720, 1.660]]
+      },
+      {
+        "name": "D50",
+        "cct": 5000,
+        "wb_rg_bg": [0.54, 0.59],
+        "ccm_srgb": [[1.600, -0.575, -0.025], [-0.470, 1.540, -0.070], [0.055, -0.635, 1.580]]
+      },
+      {
+        "name": "D65",
+        "cct": 6500,
+        "wb_rg_bg": [0.51, 0.64],
+        "ccm_srgb": [[1.595, -0.595, 0.000], [-0.435, 1.500, -0.065], [0.060, -0.555, 1.495]]
+      }
+    ],
+    "mtk_as_shot_neutral_daylight_correction": [1.05, 1.00, 0.90],
+    "highlight_bayer_sat_threshold": 0.88,
+    "default_saturation": 1.10,
+    "highlight_magenta_despill_luma_u8": 190,
+    "default_look": "natural"
+  }
+}

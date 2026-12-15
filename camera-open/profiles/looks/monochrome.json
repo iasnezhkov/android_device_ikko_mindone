@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "name": "monochrome",
+  "description": "Classic photographic monochrome with warm yellow-orange channel filter and filmic S-curve",
+  "lut_file": "monochrome.cube",
+  "saturation": 0.0,
+  "shadow_lift": 0.36,
+  "highlight_rolloff": 0.86,
+  "local_contrast_fine": 0.18,
+  "local_contrast_mid": 0.15,
+  "rl_strength": 0.34,
+  "warmth_shift_k": 0.0,
+  "monochrome": true
+}

@@ -1,0 +1,559 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Tue, 15 Dec 2026 15:54:07 +0900
+Subject: [PATCH] mindone: force CONTROL_AF_MODE_AUTO scan, 2-frame lock guard,
+ and auto antibanding on 50MP capture
+
+Always execute a CONTROL_AF_MODE_AUTO + CONTROL_AF_TRIGGER_START focus sweep before 50MP capture unless an explicit tap-to-focus lock is already stationary at FOCUSED_LOCKED, avoiding stale MediaTek CONTINUOUS_PICTURE PASSIVE_FOCUSED misses. Require sawActiveScan or 2-frame HAL pipeline lag plus LENS_STATE_STATIONARY before accepting AF lock, keep CONTROL_AF_MODE_AUTO on locked still requests, restore CONTINUOUS_PICTURE on cancel, and set CONTROL_AE_ANTIBANDING_MODE_AUTO when supported.
+---
+ .../aperture/MindOneMaxResCapturer.kt         | 272 +++++++++++++-----
+ 1 file changed, 208 insertions(+), 64 deletions(-)
+
+diff --git a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+index 56b2831..a9d5734 100644
+--- a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
++++ b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+@@ -70,6 +70,7 @@ object MindOneMaxResCapturer {
+     private const val PREVIEW_MIN_FRAMES = 3
+     private const val AF_PASSIVE_SETTLE_TIMEOUT_MS = 1200L
+     private const val AF_ACTIVE_SETTLE_TIMEOUT_MS = 1800L
++    private const val AF_LOCK_MIN_SKIP_FRAMES = 2L
+     private const val AE_PRECAPTURE_TIMEOUT_MS = 2500L
+     private const val AE_PRECAPTURE_MIN_SKIP_FRAMES = 2L
+     private const val CAPTURE_TIMEOUT_MS = 8000L
+@@ -92,6 +93,7 @@ object MindOneMaxResCapturer {
+         val deferred: CompletableDeferred<Unit>,
+         val requireLock: Boolean,
+         val minFrame: AtomicLong = AtomicLong(0L),
++        val sawActiveScan: AtomicBoolean = AtomicBoolean(false),
+     )
+ 
+     private suspend fun closeResourcesBounded(
+@@ -192,6 +194,8 @@ object MindOneMaxResCapturer {
+         @Volatile
+         private var supportsOis = false
+         @Volatile
++        private var supportsAutoAntibanding = false
++        @Volatile
+         private var sensorOrientation = 90
+         @Volatile
+         private var isFront = false
+@@ -211,6 +215,7 @@ object MindOneMaxResCapturer {
+         private var isCapturing = false
+ 
+         private val lastAfState = AtomicInteger(CaptureResult.CONTROL_AF_STATE_INACTIVE)
++        private val lastLensState = AtomicInteger(CaptureResult.LENS_STATE_STATIONARY)
+         private val afStateMinFrame = AtomicLong(0L)
+         private val lastAeState = AtomicInteger(CaptureResult.CONTROL_AE_STATE_INACTIVE)
+         private val waitingForAePrecapture = AtomicBoolean(false)
+@@ -246,19 +251,34 @@ object MindOneMaxResCapturer {
+                 }
+                 val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+                     ?: CaptureResult.CONTROL_AF_STATE_INACTIVE
++                val lensState = result.get(CaptureResult.LENS_STATE)
++                    ?: CaptureResult.LENS_STATE_STATIONARY
+                 val afFrameValid = result.frameNumber >= afStateMinFrame.get()
+                 if (afFrameValid) {
+                     lastAfState.set(afState)
++                    lastLensState.set(lensState)
+                 }
+                 val waiter = afWaiter.get()
+                 if (waiter != null) {
+                     val settled = if (waiter.requireLock) {
+-                        result.frameNumber >= waiter.minFrame.get() && (
+-                            afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+-                                afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+-                            )
++                        val minFrame = waiter.minFrame.get()
++                        if (result.frameNumber >= minFrame) {
++                            if (afState == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN) {
++                                waiter.sawActiveScan.set(true)
++                            }
++                            val scanConfirmed = waiter.sawActiveScan.get() ||
++                                result.frameNumber >= minFrame + AF_LOCK_MIN_SKIP_FRAMES
++                            scanConfirmed &&
++                                lensState != CaptureResult.LENS_STATE_MOVING && (
++                                afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
++                                    afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
++                                )
++                        } else {
++                            false
++                        }
+                     } else {
+                         afFrameValid &&
++                            lensState != CaptureResult.LENS_STATE_MOVING &&
+                             afState != CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN &&
+                             afState != CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
+                     }
+@@ -354,6 +374,12 @@ object MindOneMaxResCapturer {
+             supportsOis = availableOis.contains(
+                 CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+             )
++            val availableAntibanding = characteristics.get(
++                CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES
++            ) ?: IntArray(0)
++            supportsAutoAntibanding = availableAntibanding.contains(
++                CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO
++            )
+             sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+             isFront = characteristics.get(CameraCharacteristics.LENS_FACING) ==
+                 CameraCharacteristics.LENS_FACING_FRONT
+@@ -364,6 +390,7 @@ object MindOneMaxResCapturer {
+             currentEvIndex = evIndex
+             meteringRegion = null
+             lastAfState.set(CaptureResult.CONTROL_AF_STATE_INACTIVE)
++            lastLensState.set(CaptureResult.LENS_STATE_STATIONARY)
+             afStateMinFrame.set(0L)
+             lastAeState.set(CaptureResult.CONTROL_AE_STATE_INACTIVE)
+             afWaiter.getAndSet(null)?.deferred?.complete(Unit)
+@@ -432,6 +459,7 @@ object MindOneMaxResCapturer {
+                                 onFirstFrameCallback = null
+                                 firstFrameDelivered.set(false)
+                                 meteringRegion = null
++                                lastLensState.set(CaptureResult.LENS_STATE_STATIONARY)
+                                 afStateMinFrame.set(0L)
+                                 waitingForAePrecapture.set(false)
+                                 aePrecaptureStarted.set(false)
+@@ -475,6 +503,7 @@ object MindOneMaxResCapturer {
+                                 onFirstFrameCallback = null
+                                 firstFrameDelivered.set(false)
+                                 meteringRegion = null
++                                lastLensState.set(CaptureResult.LENS_STATE_STATIONARY)
+                                 afStateMinFrame.set(0L)
+                                 waitingForAePrecapture.set(false)
+                                 aePrecaptureStarted.set(false)
+@@ -717,18 +746,19 @@ object MindOneMaxResCapturer {
+             snap.handler.post {
+                 if (isCapturing || active !== snap) return@post
+                 runCatching {
+-                    val triggerReq = buildPreviewRequestBuilder(snap).apply {
++                    val autoMode = CaptureRequest.CONTROL_AF_MODE_AUTO
++                    snap.session.setRepeatingRequest(
++                        buildPreviewRequest(snap, autoMode),
++                        repeatingCallback,
++                        snap.handler,
++                    )
++                    val triggerReq = buildPreviewRequestBuilder(snap, autoMode).apply {
+                         set(
+                             CaptureRequest.CONTROL_AF_TRIGGER,
+                             CaptureRequest.CONTROL_AF_TRIGGER_START,
+                         )
+                     }.build()
+                     snap.session.capture(triggerReq, repeatingCallback, snap.handler)
+-                    snap.session.setRepeatingRequest(
+-                        buildPreviewRequest(snap),
+-                        repeatingCallback,
+-                        snap.handler,
+-                    )
+                 }
+             }
+             snap.handler.postDelayed(resetFocusRunnable, TAP_FOCUS_RESET_MS)
+@@ -849,8 +879,10 @@ object MindOneMaxResCapturer {
+                     var waitedActiveScan = false
+                     if (hasAf) {
+                         val curAf = lastAfState.get()
++                        val curMoving = lastLensState.get() == CaptureResult.LENS_STATE_MOVING
+                         if (curAf == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN ||
+-                            curAf == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
++                            curAf == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN ||
++                            curMoving
+                         ) {
+                             waitedActiveScan = curAf == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN
+                             val scanTimeoutMs = if (waitedActiveScan) {
+@@ -862,9 +894,12 @@ object MindOneMaxResCapturer {
+                             activeAfWaiter = waiter
+                             afWaiter.set(waiter)
+                             val recheck = lastAfState.get()
++                            val recheckMoving =
++                                lastLensState.get() == CaptureResult.LENS_STATE_MOVING
+                             if (active === snap &&
+                                 (recheck == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN ||
+-                                    recheck == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN)
++                                    recheck == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN ||
++                                    recheckMoving)
+                             ) {
+                                 withTimeoutOrNull(scanTimeoutMs) { waiter.deferred.await() }
+                             }
+@@ -896,11 +931,14 @@ object MindOneMaxResCapturer {
+                     }
+ 
+                     val postScanAf = lastAfState.get()
++                    val postLensMoving = lastLensState.get() == CaptureResult.LENS_STATE_MOVING
++                    val alreadyTapLocked = hadTapFocus &&
++                        !postLensMoving &&
++                        postScanAf == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+                     val needsAfTrigger = hasAf &&
+-                        postScanAf != CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED &&
+-                        postScanAf != CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED &&
++                        !alreadyTapLocked &&
+                         !(postScanAf == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN &&
+-                            waitedActiveScan)
++                            waitedActiveScan && !postLensMoving)
+                     val needsAePrecapture = shouldRunAePrecapture(
+                         hasFlash = hasFlash,
+                         flashMode = request.flashMode,
+@@ -935,20 +973,33 @@ object MindOneMaxResCapturer {
+                         }
+                         val submitted = if (active === snap) {
+                             runCatching {
+-                                val triggerReq = buildPreviewRequestBuilder(snap).apply {
+-                                    if (needsAfTrigger) {
+-                                        set(
+-                                            CaptureRequest.CONTROL_AF_TRIGGER,
+-                                            CaptureRequest.CONTROL_AF_TRIGGER_START,
+-                                        )
+-                                    }
+-                                    if (needsAePrecapture) {
+-                                        set(
+-                                            CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+-                                            CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START,
+-                                        )
+-                                    }
+-                                }.build()
++                                val triggerAfMode = if (needsAfTrigger) {
++                                    CaptureRequest.CONTROL_AF_MODE_AUTO
++                                } else {
++                                    defaultPreviewAfMode()
++                                }
++                                if (needsAfTrigger) {
++                                    snap.session.setRepeatingRequest(
++                                        buildPreviewRequest(snap, triggerAfMode),
++                                        repeatingCallback,
++                                        snap.handler,
++                                    )
++                                }
++                                val triggerReq =
++                                    buildPreviewRequestBuilder(snap, triggerAfMode).apply {
++                                        if (needsAfTrigger) {
++                                            set(
++                                                CaptureRequest.CONTROL_AF_TRIGGER,
++                                                CaptureRequest.CONTROL_AF_TRIGGER_START,
++                                            )
++                                        }
++                                        if (needsAePrecapture) {
++                                            set(
++                                                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
++                                                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START,
++                                            )
++                                        }
++                                    }.build()
+                                 snap.session.capture(
+                                     triggerReq,
+                                     object : CameraCaptureSession.CaptureCallback() {
+@@ -1058,9 +1109,19 @@ object MindOneMaxResCapturer {
+                         set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                         set(
+                             CaptureRequest.CONTROL_AF_MODE,
+-                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
++                            if (triggeredAfForCapture || hadTapFocus) {
++                                CaptureRequest.CONTROL_AF_MODE_AUTO
++                            } else {
++                                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
++                            },
+                         )
+                         set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, request.evIndex)
++                        if (supportsAutoAntibanding) {
++                            set(
++                                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
++                                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO,
++                            )
++                        }
+                         applyFlash(this, request.flashMode, hasFlash)
+                         captureMetering?.let { region ->
+                             if (maxAfRegions > 0) {
+@@ -1108,6 +1169,7 @@ object MindOneMaxResCapturer {
+                     stoppedRepeating = true
+                     afStateMinFrame.set(Long.MAX_VALUE)
+                     lastAfState.set(CaptureResult.CONTROL_AF_STATE_INACTIVE)
++                    lastLensState.set(CaptureResult.LENS_STATE_STATIONARY)
+                     snap.session.stopRepeating()
+                     snap.session.capture(
+                         stillRequest,
+@@ -1121,6 +1183,7 @@ object MindOneMaxResCapturer {
+                                 stillStarted.set(true)
+                                 afStateMinFrame.set(frameNumber + 1L)
+                                 lastAfState.set(CaptureResult.CONTROL_AF_STATE_INACTIVE)
++                                lastLensState.set(CaptureResult.LENS_STATE_STATIONARY)
+                                 onCaptureStarted()
+                                 if (active === snap && repeatingResumed.compareAndSet(false, true)) {
+                                     resumeRepeatingAfterCapture(
+@@ -1140,6 +1203,7 @@ object MindOneMaxResCapturer {
+                                 if (stillStarted.compareAndSet(false, true)) {
+                                     afStateMinFrame.set(result.frameNumber + 1L)
+                                     lastAfState.set(CaptureResult.CONTROL_AF_STATE_INACTIVE)
++                                    lastLensState.set(CaptureResult.LENS_STATE_STATIONARY)
+                                 }
+                                 if (wantRaw) {
+                                     pendingCaptureResult.getAndSet(null)?.complete(result)
+@@ -1252,6 +1316,7 @@ object MindOneMaxResCapturer {
+             onFirstFrameCallback = null
+             firstFrameDelivered.set(false)
+             meteringRegion = null
++            lastLensState.set(CaptureResult.LENS_STATE_STATIONARY)
+             afStateMinFrame.set(0L)
+             waitingForAePrecapture.set(false)
+             aePrecaptureStarted.set(false)
+@@ -1340,7 +1405,12 @@ object MindOneMaxResCapturer {
+         ) {
+             if (active !== snap) return
+             runCatching {
+-                val cancelReq = buildPreviewRequestBuilder(snap).apply {
++                val resumeAfMode = if (cancelAf) {
++                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
++                } else {
++                    defaultPreviewAfMode()
++                }
++                val cancelReq = buildPreviewRequestBuilder(snap, resumeAfMode).apply {
+                     if (cancelAf) {
+                         set(
+                             CaptureRequest.CONTROL_AF_TRIGGER,
+@@ -1356,25 +1426,37 @@ object MindOneMaxResCapturer {
+                 }.build()
+                 snap.session.capture(cancelReq, repeatingCallback, snap.handler)
+                 snap.session.setRepeatingRequest(
+-                    buildPreviewRequest(snap),
++                    buildPreviewRequest(snap, resumeAfMode),
+                     repeatingCallback,
+                     snap.handler,
+                 )
+             }
+         }
+ 
+-        private fun submitRepeating(snap: ActiveSession) {
++        private fun defaultPreviewAfMode(): Int = if (meteringRegion != null) {
++            CaptureRequest.CONTROL_AF_MODE_AUTO
++        } else {
++            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
++        }
++
++        private fun submitRepeating(
++            snap: ActiveSession,
++            afMode: Int = defaultPreviewAfMode(),
++        ) {
+             if (active !== snap) return
+             runCatching {
+                 snap.session.setRepeatingRequest(
+-                    buildPreviewRequest(snap),
++                    buildPreviewRequest(snap, afMode),
+                     repeatingCallback,
+                     snap.handler,
+                 )
+             }
+         }
+ 
+-        private fun buildPreviewRequestBuilder(snap: ActiveSession): CaptureRequest.Builder =
++        private fun buildPreviewRequestBuilder(
++            snap: ActiveSession,
++            afMode: Int = defaultPreviewAfMode(),
++        ): CaptureRequest.Builder =
+             snap.device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                 addTarget(snap.previewSurface)
+                 set(
+@@ -1382,11 +1464,14 @@ object MindOneMaxResCapturer {
+                     CameraMetadata.SENSOR_PIXEL_MODE_DEFAULT,
+                 )
+                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+-                set(
+-                    CaptureRequest.CONTROL_AF_MODE,
+-                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+-                )
++                set(CaptureRequest.CONTROL_AF_MODE, afMode)
+                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentEvIndex)
++                if (supportsAutoAntibanding) {
++                    set(
++                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
++                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO,
++                    )
++                }
+                 applyFlash(this, currentFlashMode, hasFlash)
+                 meteringRegion?.let { region ->
+                     if (maxAfRegions > 0) {
+@@ -1404,8 +1489,10 @@ object MindOneMaxResCapturer {
+                 }
+             }
+ 
+-        private fun buildPreviewRequest(snap: ActiveSession): CaptureRequest =
+-            buildPreviewRequestBuilder(snap).build()
++        private fun buildPreviewRequest(
++            snap: ActiveSession,
++            afMode: Int = defaultPreviewAfMode(),
++        ): CaptureRequest = buildPreviewRequestBuilder(snap, afMode).build()
+     }
+ 
+     @SuppressLint("MissingPermission")
+@@ -1431,6 +1518,12 @@ object MindOneMaxResCapturer {
+         val supportsOis = availableOis.contains(
+             CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+         )
++        val availableAntibanding = characteristics.get(
++            CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES
++        ) ?: IntArray(0)
++        val supportsAutoAntibanding = availableAntibanding.contains(
++            CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO
++        )
+ 
+         val thread = HandlerThread("ApertureMaxRes").apply { start() }
+         val handler = Handler(thread.looper)
+@@ -1558,16 +1651,19 @@ object MindOneMaxResCapturer {
+             val session = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { sessionDeferred.await() }
+                 ?: throw IllegalStateException("Timed out configuring 50MP capture session")
+ 
+-            val buildStandalonePreviewRequest: (Boolean, Boolean) -> CaptureRequest =
+-                { startAfTrigger, startAePrecapture ->
++            val buildStandalonePreviewRequest: (Int, Boolean, Boolean) -> CaptureRequest =
++                { afMode, startAfTrigger, startAePrecapture ->
+                     device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                         addTarget(pReader.surface)
+                         set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+-                        set(
+-                            CaptureRequest.CONTROL_AF_MODE,
+-                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+-                        )
++                        set(CaptureRequest.CONTROL_AF_MODE, afMode)
+                         set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, request.evIndex)
++                        if (supportsAutoAntibanding) {
++                            set(
++                                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
++                                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO,
++                            )
++                        }
+                         applyFlash(this, request.flashMode, hasFlash)
+                         if (startAfTrigger) {
+                             set(
+@@ -1591,6 +1687,7 @@ object MindOneMaxResCapturer {
+                 }
+ 
+             val lastAfState = AtomicInteger(CaptureResult.CONTROL_AF_STATE_INACTIVE)
++            val lastLensState = AtomicInteger(CaptureResult.LENS_STATE_STATIONARY)
+             val lastAeState = AtomicInteger(CaptureResult.CONTROL_AE_STATE_INACTIVE)
+             val waitingForAePrecapture = AtomicBoolean(false)
+             val aePrecaptureStarted = AtomicBoolean(false)
+@@ -1607,14 +1704,28 @@ object MindOneMaxResCapturer {
+                     if (afState != null) {
+                         lastAfState.set(afState)
+                     }
++                    val lensState = result.get(CaptureResult.LENS_STATE)
++                        ?: CaptureResult.LENS_STATE_STATIONARY
++                    lastLensState.set(lensState)
+                     val waiter = afWaiter.get()
+-                    if (waiter != null && result.frameNumber >= waiter.minFrame.get()) {
+-                        val resolvedAf = afState ?: CaptureResult.CONTROL_AF_STATE_INACTIVE
+-                        if (resolvedAf == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+-                            resolvedAf == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+-                        ) {
+-                            if (afWaiter.compareAndSet(waiter, null)) {
+-                                waiter.deferred.complete(Unit)
++                    if (waiter != null) {
++                        val minFrame = waiter.minFrame.get()
++                        if (result.frameNumber >= minFrame) {
++                            val resolvedAf = afState ?: CaptureResult.CONTROL_AF_STATE_INACTIVE
++                            if (resolvedAf == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN) {
++                                waiter.sawActiveScan.set(true)
++                            }
++                            val scanConfirmed = waiter.sawActiveScan.get() ||
++                                result.frameNumber >= minFrame + AF_LOCK_MIN_SKIP_FRAMES
++                            if (scanConfirmed &&
++                                lensState != CaptureResult.LENS_STATE_MOVING && (
++                                resolvedAf == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
++                                    resolvedAf == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
++                                )
++                            ) {
++                                if (afWaiter.compareAndSet(waiter, null)) {
++                                    waiter.deferred.complete(Unit)
++                                }
+                             }
+                         }
+                     }
+@@ -1646,16 +1757,23 @@ object MindOneMaxResCapturer {
+                         aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                         aeState == CaptureResult.CONTROL_AE_STATE_LOCKED ||
+                         aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+-                    val afOk = !hasAf ||
+-                        afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
+-                        afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
++                    val afOk = !hasAf || (
++                        lensState != CaptureResult.LENS_STATE_MOVING && (
++                            afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
++                                afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
++                            )
++                        )
+                     if (aeOk && afOk) {
+                         convergedDeferred.complete(Unit)
+                     }
+                 }
+             }
+             session.setRepeatingRequest(
+-                buildStandalonePreviewRequest(false, false),
++                buildStandalonePreviewRequest(
++                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
++                    false,
++                    false,
++                ),
+                 previewCallback,
+                 handler,
+             )
+@@ -1665,10 +1783,10 @@ object MindOneMaxResCapturer {
+             }
+ 
+             val postAf = lastAfState.get()
+-            val needStandaloneAf = hasAf &&
+-                postAf != CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED &&
+-                postAf != CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED &&
+-                postAf != CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN
++            val postMoving = lastLensState.get() == CaptureResult.LENS_STATE_MOVING
++            val needStandaloneAf = hasAf && !(
++                postAf == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED && !postMoving
++                )
+             val needStandaloneAe = shouldRunAePrecapture(
+                 hasFlash = hasFlash,
+                 flashMode = request.flashMode,
+@@ -1697,8 +1815,24 @@ object MindOneMaxResCapturer {
+                 }
+                 try {
+                     val submitted = runCatching {
++                        val standaloneAfMode = if (needStandaloneAf) {
++                            CaptureRequest.CONTROL_AF_MODE_AUTO
++                        } else {
++                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
++                        }
++                        if (needStandaloneAf) {
++                            session.setRepeatingRequest(
++                                buildStandalonePreviewRequest(standaloneAfMode, false, false),
++                                previewCallback,
++                                handler,
++                            )
++                        }
+                         session.capture(
+-                            buildStandalonePreviewRequest(needStandaloneAf, needStandaloneAe),
++                            buildStandalonePreviewRequest(
++                                standaloneAfMode,
++                                needStandaloneAf,
++                                needStandaloneAe,
++                            ),
+                             object : CameraCaptureSession.CaptureCallback() {
+                                 override fun onCaptureStarted(
+                                     session: CameraCaptureSession,
+@@ -1777,9 +1911,19 @@ object MindOneMaxResCapturer {
+                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                 set(
+                     CaptureRequest.CONTROL_AF_MODE,
+-                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
++                    if (needStandaloneAf) {
++                        CaptureRequest.CONTROL_AF_MODE_AUTO
++                    } else {
++                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
++                    },
+                 )
+                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, request.evIndex)
++                if (supportsAutoAntibanding) {
++                    set(
++                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
++                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO,
++                    )
++                }
+                 applyFlash(this, request.flashMode, hasFlash)
+                 set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY)
+                 set(CaptureRequest.JPEG_THUMBNAIL_SIZE, Size(0, 0))
+-- 
+2.54.0 (Apple Git-157)
+

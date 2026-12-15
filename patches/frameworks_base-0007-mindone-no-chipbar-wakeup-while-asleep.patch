@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Tue, 15 Dec 2026 15:55:48 +0900
+Subject: [PATCH] mindone: suppress occluded keyguard fingerprint chipbar while
+ asleep
+
+Gate OccludingAppDeviceEntryInteractor.message on powerInteractor.isInteractive so failed power-button fingerprint touches immediately after screen off cannot trigger KeyguardChipbar (FULL_WAKE_LOCK | ACQUIRE_CAUSES_WAKEUP) and wake an occluded lockscreen activity back up in a pocket.
+---
+ .../interactor/OccludingAppDeviceEntryInteractor.kt  | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/packages/SystemUI/src/com/android/systemui/deviceentry/domain/interactor/OccludingAppDeviceEntryInteractor.kt b/packages/SystemUI/src/com/android/systemui/deviceentry/domain/interactor/OccludingAppDeviceEntryInteractor.kt
+index fa0b8b9..621df6c 100644
+--- a/packages/SystemUI/src/com/android/systemui/deviceentry/domain/interactor/OccludingAppDeviceEntryInteractor.kt
++++ b/packages/SystemUI/src/com/android/systemui/deviceentry/domain/interactor/OccludingAppDeviceEntryInteractor.kt
+@@ -118,7 +118,17 @@ constructor(
+                 // before the transition or else it'll look flickery.
+                 fingerprintMessage is FingerprintLockoutMessage
+             }
+-            .ifKeyguardOccludedByAppOrDreaming(/* elseFlow */ flowOf(null))
++            .let { messages ->
++                combine(keyguardOccludedByAppOrDreaming, powerInteractor.isInteractive) {
++                        occluded,
++                        interactive ->
++                        occluded && interactive
++                    }
++                    .distinctUntilChanged()
++                    .flatMapLatest { showMessage ->
++                        if (showMessage) messages else flowOf(null)
++                    }
++            }
+ 
+     init {
+         // This seems undesirable in most cases, except when a video is playing and can PiP when
+-- 
+2.54.0 (Apple Git-157)
+

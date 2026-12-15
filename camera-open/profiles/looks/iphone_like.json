@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "name": "iphone_like",
+  "description": "Warm golden skin tone, elevated mid-tone microcontrast, and clean sky blues",
+  "lut_file": "iphone_like.cube",
+  "saturation": 1.10,
+  "shadow_lift": 0.48,
+  "highlight_rolloff": 0.92,
+  "local_contrast_fine": 0.16,
+  "local_contrast_mid": 0.14,
+  "rl_strength": 0.30,
+  "warmth_shift_k": -80.0,
+  "monochrome": false
+}

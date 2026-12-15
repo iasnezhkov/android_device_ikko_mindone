@@ -1,0 +1,921 @@
+/*
+ * SPDX-FileCopyrightText: 2026 The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "mindone/cam/RawUnpacker.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <unordered_map>
+
+namespace mindone::cam {
+
+namespace {
+
+uint16_t readU16(const uint8_t* p, bool le) {
+    if (le) {
+        return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8U);
+    }
+    return (static_cast<uint16_t>(p[0]) << 8U) | static_cast<uint16_t>(p[1]);
+}
+
+uint32_t readU32(const uint8_t* p, bool le) {
+    if (le) {
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U) |
+               (static_cast<uint32_t>(p[2]) << 16U) | (static_cast<uint32_t>(p[3]) << 24U);
+    }
+    return (static_cast<uint32_t>(p[0]) << 24U) | (static_cast<uint32_t>(p[1]) << 16U) |
+           (static_cast<uint32_t>(p[2]) << 8U) | static_cast<uint32_t>(p[3]);
+}
+
+int32_t readS32(const uint8_t* p, bool le) {
+    return static_cast<int32_t>(readU32(p, le));
+}
+
+void appendU16LE(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+}
+
+void appendU32LE(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+}
+
+void appendS32LE(std::vector<uint8_t>& out, int32_t v) {
+    appendU32LE(out, static_cast<uint32_t>(v));
+}
+
+struct TiffTag {
+    uint16_t tag = 0;
+    uint16_t type = 0;
+    uint32_t count = 0;
+    uint32_t value_or_offset = 0;
+    std::array<uint8_t, 4> inline_bytes{};
+};
+
+size_t tiffTypeSize(uint16_t type) {
+    switch (type) {
+        case 1:
+        case 2:
+        case 6:
+        case 7:
+            return 1;
+        case 3:
+        case 8:
+            return 2;
+        case 4:
+        case 9:
+        case 11:
+            return 4;
+        case 5:
+        case 10:
+        case 12:
+            return 8;
+        default:
+            return 0;
+    }
+}
+
+bool readFileSlice(std::ifstream& f, uint64_t offset, uint8_t* dst, size_t len) {
+    f.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (!f.good()) {
+        return false;
+    }
+    f.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(len));
+    return f.gcount() == static_cast<std::streamsize>(len);
+}
+
+bool parseIfd(std::ifstream& f, uint64_t file_size, uint64_t ifd_offset, bool le,
+              std::unordered_map<uint16_t, TiffTag>* out_tags) {
+    if (ifd_offset + 2 > file_size) {
+        return false;
+    }
+    uint8_t cnt_buf[2];
+    if (!readFileSlice(f, ifd_offset, cnt_buf, 2)) {
+        return false;
+    }
+    uint16_t num_entries = readU16(cnt_buf, le);
+    if (ifd_offset + 2 + static_cast<uint64_t>(num_entries) * 12 > file_size) {
+        return false;
+    }
+    std::vector<uint8_t> raw_entries(static_cast<size_t>(num_entries) * 12);
+    if (!readFileSlice(f, ifd_offset + 2, raw_entries.data(), raw_entries.size())) {
+        return false;
+    }
+    out_tags->clear();
+    for (uint16_t i = 0; i < num_entries; ++i) {
+        const uint8_t* e = raw_entries.data() + static_cast<size_t>(i) * 12;
+        TiffTag t;
+        t.tag = readU16(e, le);
+        t.type = readU16(e + 2, le);
+        t.count = readU32(e + 4, le);
+        t.value_or_offset = readU32(e + 8, le);
+        std::memcpy(t.inline_bytes.data(), e + 8, 4);
+        (*out_tags)[t.tag] = t;
+    }
+    return true;
+}
+
+bool readTagBytes(std::ifstream& f, uint64_t file_size, const TiffTag& tag,
+                  std::vector<uint8_t>* out) {
+    size_t elem = tiffTypeSize(tag.type);
+    if (elem == 0 || tag.count == 0) {
+        return false;
+    }
+    uint64_t total = static_cast<uint64_t>(elem) * tag.count;
+    if (total > 64ULL * 1024ULL * 1024ULL) {
+        return false;
+    }
+    out->resize(static_cast<size_t>(total));
+    if (total <= 4) {
+        std::memcpy(out->data(), tag.inline_bytes.data(), static_cast<size_t>(total));
+        return true;
+    }
+    if (static_cast<uint64_t>(tag.value_or_offset) + total > file_size) {
+        return false;
+    }
+    return readFileSlice(f, tag.value_or_offset, out->data(), static_cast<size_t>(total));
+}
+
+bool readTagU32Vector(std::ifstream& f, uint64_t file_size, const TiffTag& tag, bool le,
+                      std::vector<uint32_t>* out) {
+    std::vector<uint8_t> bytes;
+    if (!readTagBytes(f, file_size, tag, &bytes)) {
+        return false;
+    }
+    out->resize(tag.count);
+    for (uint32_t i = 0; i < tag.count; ++i) {
+        if (tag.type == 3) {
+            (*out)[i] = readU16(bytes.data() + static_cast<size_t>(i) * 2, le);
+        } else if (tag.type == 4) {
+            (*out)[i] = readU32(bytes.data() + static_cast<size_t>(i) * 4, le);
+        } else if (tag.type == 1) {
+            (*out)[i] = bytes[i];
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool readTagFloatVector(std::ifstream& f, uint64_t file_size, const TiffTag& tag, bool le,
+                        std::vector<float>* out) {
+    std::vector<uint8_t> bytes;
+    if (!readTagBytes(f, file_size, tag, &bytes)) {
+        return false;
+    }
+    out->resize(tag.count);
+    for (uint32_t i = 0; i < tag.count; ++i) {
+        if (tag.type == 5) {
+            uint32_t num = readU32(bytes.data() + static_cast<size_t>(i) * 8, le);
+            uint32_t den = readU32(bytes.data() + static_cast<size_t>(i) * 8 + 4, le);
+            (*out)[i] = den != 0 ? static_cast<float>(num) / static_cast<float>(den) : 0.0f;
+        } else if (tag.type == 10) {
+            int32_t num = readS32(bytes.data() + static_cast<size_t>(i) * 8, le);
+            int32_t den = readS32(bytes.data() + static_cast<size_t>(i) * 8 + 4, le);
+            (*out)[i] = den != 0 ? static_cast<float>(num) / static_cast<float>(den) : 0.0f;
+        } else if (tag.type == 3) {
+            (*out)[i] = static_cast<float>(readU16(bytes.data() + static_cast<size_t>(i) * 2, le));
+        } else if (tag.type == 4) {
+            (*out)[i] = static_cast<float>(readU32(bytes.data() + static_cast<size_t>(i) * 4, le));
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+float readBeF32(const uint8_t* p) {
+    uint32_t bits = readU32(p, false);
+    float val = 0.0f;
+    std::memcpy(&val, &bits, sizeof(float));
+    return val;
+}
+
+void parseOpcodeList2GainMap(const std::vector<uint8_t>& bytes, DngMetadata* meta) {
+    if (!meta || bytes.size() < 4) {
+        return;
+    }
+    uint32_t count = readU32(bytes.data(), false);
+    size_t off = 4;
+    uint32_t grid_w = 0;
+    uint32_t grid_h = 0;
+    std::vector<float> table;
+    uint8_t mask = 0;
+
+    for (uint32_t i = 0; i < count && off + 16 <= bytes.size(); ++i) {
+        uint32_t op_id = readU32(bytes.data() + off, false);
+        uint32_t param_bytes = readU32(bytes.data() + off + 12, false);
+        off += 16;
+        if (off + param_bytes > bytes.size()) {
+            break;
+        }
+        if (op_id == 9U && param_bytes >= 76U) {
+            const uint8_t* p = bytes.data() + off;
+            uint32_t top = readU32(p + 0, false);
+            uint32_t left = readU32(p + 4, false);
+            uint32_t row_pitch = readU32(p + 24, false);
+            uint32_t col_pitch = readU32(p + 28, false);
+            uint32_t map_v = readU32(p + 32, false);
+            uint32_t map_h = readU32(p + 36, false);
+            uint32_t map_planes = readU32(p + 72, false);
+            if (row_pitch == 2U && col_pitch == 2U && map_planes == 1U &&
+                map_v >= 2U && map_h >= 2U && map_v <= 256U && map_h <= 256U) {
+                uint64_t need =
+                    76ULL + static_cast<uint64_t>(map_v) * static_cast<uint64_t>(map_h) * 4ULL;
+                if (static_cast<uint64_t>(param_bytes) >= need) {
+                    uint8_t ch = static_cast<uint8_t>(((top & 1U) << 1U) | (left & 1U));
+                    if (grid_w == 0 && grid_h == 0) {
+                        grid_w = map_h;
+                        grid_h = map_v;
+                        table.assign(static_cast<size_t>(grid_w) * grid_h * 4U, 1.0f);
+                    }
+                    if (grid_w == map_h && grid_h == map_v) {
+                        const uint8_t* fp = p + 76;
+                        for (uint32_t gy = 0; gy < grid_h; ++gy) {
+                            for (uint32_t gx = 0; gx < grid_w; ++gx) {
+                                size_t src_i = static_cast<size_t>(gy) * grid_w + gx;
+                                float g = readBeF32(fp + src_i * 4U);
+                                table[src_i * 4U + ch] =
+                                    std::isfinite(g) ? std::clamp(g, 1.0f, 4.5f) : 1.0f;
+                            }
+                        }
+                        mask |= static_cast<uint8_t>(1U << ch);
+                    }
+                }
+            }
+        }
+        off += param_bytes;
+    }
+
+    if (mask == 0x0FU && grid_w >= 2U && grid_h >= 2U) {
+        meta->has_gain_map = true;
+        meta->gain_map_width = grid_w;
+        meta->gain_map_height = grid_h;
+        meta->gain_map_gains = std::move(table);
+    }
+}
+
+uint32_t tagSingleU32(const TiffTag& tag, bool le) {
+    if (tag.type == 3) {
+        return readU16(tag.inline_bytes.data(), le);
+    }
+    if (tag.type == 4) {
+        return readU32(tag.inline_bytes.data(), le);
+    }
+    if (tag.type == 1) {
+        return tag.inline_bytes[0];
+    }
+    return tag.value_or_offset;
+}
+
+CfaPattern decodeCfaPattern(const std::vector<uint8_t>& bytes) {
+    if (bytes.size() < 4) {
+        return CfaPattern::Rggb;
+    }
+    if (bytes[0] == 0 && bytes[1] == 1 && bytes[2] == 1 && bytes[3] == 2) return CfaPattern::Rggb;
+    if (bytes[0] == 1 && bytes[1] == 0 && bytes[2] == 2 && bytes[3] == 1) return CfaPattern::Grbg;
+    if (bytes[0] == 1 && bytes[1] == 2 && bytes[2] == 0 && bytes[3] == 1) return CfaPattern::Gbrg;
+    if (bytes[0] == 2 && bytes[1] == 1 && bytes[2] == 1 && bytes[3] == 0) return CfaPattern::Bggr;
+    return CfaPattern::Rggb;
+}
+
+std::array<uint8_t, 4> encodeCfaPattern(CfaPattern pat) {
+    switch (pat) {
+        case CfaPattern::Rggb: return {0, 1, 1, 2};
+        case CfaPattern::Grbg: return {1, 0, 2, 1};
+        case CfaPattern::Gbrg: return {1, 2, 0, 1};
+        case CfaPattern::Bggr: return {2, 1, 1, 0};
+    }
+    return {0, 1, 1, 2};
+}
+
+Status readDngImpl(const std::string& path, bool use_crop, Rect crop, RawImage* out_raw,
+                   DngMetadata* out_meta) {
+    if (!out_raw) {
+        return Status::Error(ErrorCode::InvalidArgument, "out_raw is null");
+    }
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f.is_open()) {
+        return Status::Error(ErrorCode::NotFound, "failed to open DNG file: " + path);
+    }
+    std::streamoff end_pos = f.tellg();
+    if (end_pos < 16) {
+        return Status::Error(ErrorCode::UnsupportedFormat, "DNG file too small");
+    }
+    uint64_t file_size = static_cast<uint64_t>(end_pos);
+
+    uint8_t hdr[8];
+    if (!readFileSlice(f, 0, hdr, 8)) {
+        return Status::Error(ErrorCode::IoError, "failed reading TIFF header");
+    }
+    bool le = false;
+    if (hdr[0] == 'I' && hdr[1] == 'I') {
+        le = true;
+    } else if (hdr[0] == 'M' && hdr[1] == 'M') {
+        le = false;
+    } else {
+        return Status::Error(ErrorCode::UnsupportedFormat, "invalid TIFF byte order");
+    }
+    if (readU16(hdr + 2, le) != 42) {
+        return Status::Error(ErrorCode::UnsupportedFormat, "invalid TIFF magic");
+    }
+    uint32_t ifd0_offset = readU32(hdr + 4, le);
+
+    std::unordered_map<uint16_t, TiffTag> ifd0;
+    if (!parseIfd(f, file_size, ifd0_offset, le, &ifd0)) {
+        return Status::Error(ErrorCode::UnsupportedFormat, "failed parsing IFD0");
+    }
+
+    std::unordered_map<uint16_t, TiffTag> raw_ifd = ifd0;
+    auto isCfaIfd = [&](const std::unordered_map<uint16_t, TiffTag>& tags) {
+        auto it = tags.find(0x0106);
+        return it != tags.end() && tagSingleU32(it->second, le) == 32803U;
+    };
+
+    if (!isCfaIfd(raw_ifd)) {
+        auto sub_it = ifd0.find(0x014A);
+        if (sub_it != ifd0.end()) {
+            std::vector<uint32_t> sub_offsets;
+            if (readTagU32Vector(f, file_size, sub_it->second, le, &sub_offsets)) {
+                for (uint32_t off : sub_offsets) {
+                    std::unordered_map<uint16_t, TiffTag> cand;
+                    if (parseIfd(f, file_size, off, le, &cand) && isCfaIfd(cand)) {
+                        raw_ifd = std::move(cand);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!isCfaIfd(raw_ifd)) {
+        return Status::Error(ErrorCode::UnsupportedFormat, "no CFA raw IFD found in DNG");
+    }
+
+    auto w_it = raw_ifd.find(0x0100);
+    auto h_it = raw_ifd.find(0x0101);
+    auto bps_it = raw_ifd.find(0x0102);
+    auto comp_it = raw_ifd.find(0x0103);
+    auto soff_it = raw_ifd.find(0x0111);
+    auto rps_it = raw_ifd.find(0x0116);
+    auto sbc_it = raw_ifd.find(0x0117);
+
+    if (w_it == raw_ifd.end() || h_it == raw_ifd.end() || bps_it == raw_ifd.end() ||
+        soff_it == raw_ifd.end() || sbc_it == raw_ifd.end()) {
+        return Status::Error(ErrorCode::UnsupportedFormat, "missing mandatory TIFF raw tags");
+    }
+
+    uint32_t full_w = tagSingleU32(w_it->second, le);
+    uint32_t full_h = tagSingleU32(h_it->second, le);
+    uint32_t bps = tagSingleU32(bps_it->second, le);
+    uint32_t compression = comp_it != raw_ifd.end() ? tagSingleU32(comp_it->second, le) : 1U;
+    uint32_t rows_per_strip =
+        rps_it != raw_ifd.end() ? tagSingleU32(rps_it->second, le) : full_h;
+
+    if (compression != 1U || bps != 16U) {
+        return Status::Error(ErrorCode::UnsupportedFormat,
+                             "only uncompressed 16-bit DNG strips are supported");
+    }
+    if (full_w < 4 || full_h < 4 || rows_per_strip == 0) {
+        return Status::Error(ErrorCode::UnsupportedFormat, "invalid DNG dimensions");
+    }
+
+    std::vector<uint32_t> strip_offsets;
+    std::vector<uint32_t> strip_counts;
+    if (!readTagU32Vector(f, file_size, soff_it->second, le, &strip_offsets) ||
+        !readTagU32Vector(f, file_size, sbc_it->second, le, &strip_counts) ||
+        strip_offsets.size() != strip_counts.size()) {
+        return Status::Error(ErrorCode::UnsupportedFormat, "invalid strip offset/byte count table");
+    }
+
+    DngMetadata meta;
+    meta.width = full_w;
+    meta.height = full_h;
+    meta.bit_depth = 10;
+
+    auto findTag = [&](uint16_t id) -> const TiffTag* {
+        auto it = raw_ifd.find(id);
+        if (it != raw_ifd.end()) return &it->second;
+        auto it0 = ifd0.find(id);
+        if (it0 != ifd0.end()) return &it0->second;
+        return nullptr;
+    };
+
+    bool is_quad_bayer = false;
+    if (const TiffTag* cfa_dim_tag = findTag(0x828D)) {
+        std::vector<uint32_t> dims;
+        if (readTagU32Vector(f, file_size, *cfa_dim_tag, le, &dims) && dims.size() >= 2) {
+            is_quad_bayer = (dims[0] == 4U && dims[1] == 4U);
+        }
+    }
+    if (const TiffTag* cfa_tag = findTag(0x828E)) {
+        std::vector<uint8_t> cfa_bytes;
+        if (readTagBytes(f, file_size, *cfa_tag, &cfa_bytes)) {
+            meta.cfa = decodeCfaPattern(cfa_bytes);
+        }
+    }
+    if (const TiffTag* bl_tag = findTag(0xC61A)) {
+        std::vector<float> bl;
+        if (readTagFloatVector(f, file_size, *bl_tag, le, &bl) && !bl.empty()) {
+            for (size_t i = 0; i < 4; ++i) {
+                meta.black_level[i] = bl[std::min(i, bl.size() - 1)];
+            }
+        }
+    }
+    if (const TiffTag* wl_tag = findTag(0xC61D)) {
+        std::vector<float> wl;
+        if (readTagFloatVector(f, file_size, *wl_tag, le, &wl) && !wl.empty()) {
+            meta.white_level = wl[0];
+            if (meta.white_level > 4095.0f) {
+                meta.bit_depth = 14;
+            } else if (meta.white_level > 1023.0f) {
+                meta.bit_depth = 12;
+            } else {
+                meta.bit_depth = 10;
+            }
+        }
+    }
+    if (const TiffTag* asn_tag = findTag(0xC628)) {
+        std::vector<float> asn;
+        if (readTagFloatVector(f, file_size, *asn_tag, le, &asn) && asn.size() >= 3) {
+            meta.as_shot_neutral = {asn[0], asn[1], asn[2]};
+            meta.has_as_shot_neutral = true;
+        }
+    }
+    auto loadMat = [&](uint16_t id, Matrix3x3* dst, bool* flag) {
+        if (const TiffTag* mt = findTag(id)) {
+            std::vector<float> vals;
+            if (readTagFloatVector(f, file_size, *mt, le, &vals) && vals.size() >= 9) {
+                for (size_t i = 0; i < 9; ++i) {
+                    dst->m[i] = vals[i];
+                }
+                if (flag) *flag = true;
+            }
+        }
+    };
+    loadMat(0xC621, &meta.color_matrix1, &meta.has_color_matrix1);
+    loadMat(0xC622, &meta.color_matrix2, nullptr);
+    loadMat(0xC714, &meta.forward_matrix1, nullptr);
+    loadMat(0xC715, &meta.forward_matrix2, nullptr);
+
+    if (const TiffTag* be_tag = findTag(0xC62A)) {
+        std::vector<float> be;
+        if (readTagFloatVector(f, file_size, *be_tag, le, &be) && !be.empty()) {
+            meta.baseline_exposure = be[0];
+        }
+    }
+    if (const TiffTag* op2_tag = findTag(0xC741)) {
+        std::vector<uint8_t> op2_bytes;
+        if (readTagBytes(f, file_size, *op2_tag, &op2_bytes)) {
+            parseOpcodeList2GainMap(op2_bytes, &meta);
+        }
+    }
+
+    Rect region = {0, 0, full_w, full_h};
+    if (use_crop) {
+        uint32_t align = is_quad_bayer ? 4U : 2U;
+        uint32_t rx = (crop.x / align) * align;
+        uint32_t ry = (crop.y / align) * align;
+        if (rx >= full_w || ry >= full_h) {
+            return Status::Error(ErrorCode::InvalidArgument, "crop origin outside DNG bounds");
+        }
+        uint32_t rw = std::min(crop.width, full_w - rx);
+        uint32_t rh = std::min(crop.height, full_h - ry);
+        rw = (rw / align) * align;
+        rh = (rh / align) * align;
+        if (rw < 4 || rh < 4) {
+            return Status::Error(ErrorCode::InvalidArgument, "crop dimensions too small");
+        }
+        region = {rx, ry, rw, rh};
+    }
+
+    out_raw->width = region.width;
+    out_raw->height = region.height;
+    out_raw->sensor_full_width = full_w;
+    out_raw->sensor_full_height = full_h;
+    out_raw->sensor_crop_x = region.x;
+    out_raw->sensor_crop_y = region.y;
+    out_raw->bit_depth = meta.bit_depth;
+    out_raw->cfa = meta.cfa;
+    out_raw->is_quad_bayer = is_quad_bayer;
+    out_raw->black_level = meta.black_level;
+    out_raw->white_level = meta.white_level;
+    out_raw->pixels.resize(static_cast<size_t>(region.width) * region.height);
+
+    std::vector<uint8_t> row_buf(static_cast<size_t>(region.width) * 2);
+    uint64_t full_row_bytes = static_cast<uint64_t>(full_w) * 2;
+
+    for (uint32_t y = 0; y < region.height; ++y) {
+        uint32_t src_y = region.y + y;
+        uint32_t strip_idx = src_y / rows_per_strip;
+        uint32_t row_in_strip = src_y % rows_per_strip;
+        if (strip_idx >= strip_offsets.size()) {
+            return Status::Error(ErrorCode::UnsupportedFormat, "strip index out of bounds");
+        }
+        uint64_t row_rel = static_cast<uint64_t>(row_in_strip) * full_row_bytes +
+                           static_cast<uint64_t>(region.x) * 2;
+        if (strip_idx < strip_counts.size() &&
+            row_rel + row_buf.size() > static_cast<uint64_t>(strip_counts[strip_idx])) {
+            return Status::Error(ErrorCode::IoError, "DNG pixel row exceeds strip byte count");
+        }
+        uint64_t row_off = static_cast<uint64_t>(strip_offsets[strip_idx]) + row_rel;
+        if (row_off + row_buf.size() > file_size) {
+            return Status::Error(ErrorCode::IoError, "DNG pixel strip truncated");
+        }
+        if (!readFileSlice(f, row_off, row_buf.data(), row_buf.size())) {
+            return Status::Error(ErrorCode::IoError, "failed reading DNG pixel row");
+        }
+        uint16_t* dst_row = out_raw->pixels.data() + static_cast<size_t>(y) * region.width;
+        if (le) {
+            std::memcpy(dst_row, row_buf.data(), row_buf.size());
+        } else {
+            for (uint32_t x = 0; x < region.width; ++x) {
+                dst_row[x] = readU16(row_buf.data() + static_cast<size_t>(x) * 2, false);
+            }
+        }
+    }
+
+    if (out_meta) {
+        *out_meta = meta;
+    }
+    return Status::Ok();
+}
+
+}
+
+Status unpackMipiRaw10(const uint8_t* src, size_t src_bytes, uint32_t width, uint32_t height,
+                       uint32_t stride_bytes, std::vector<uint16_t>* out_pixels) {
+    if (!src || !out_pixels || width == 0 || height == 0 || (width % 4U) != 0) {
+        return Status::Error(ErrorCode::InvalidArgument, "invalid RAW10 unpack arguments");
+    }
+    size_t min_stride = static_cast<size_t>(width / 4U) * 5U;
+    size_t stride = stride_bytes == 0 ? min_stride : static_cast<size_t>(stride_bytes);
+    if (stride < min_stride) {
+        return Status::Error(ErrorCode::InvalidArgument, "RAW10 stride smaller than row bytes");
+    }
+    if (static_cast<size_t>(height) > 0 && stride > src_bytes / static_cast<size_t>(height)) {
+        return Status::Error(ErrorCode::InvalidArgument, "RAW10 buffer too small");
+    }
+
+    out_pixels->resize(static_cast<size_t>(width) * height);
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t* row = src + static_cast<size_t>(y) * stride;
+        uint16_t* dst = out_pixels->data() + static_cast<size_t>(y) * width;
+        for (uint32_t x = 0, bx = 0; x < width; x += 4, bx += 5) {
+            uint8_t lsbs = row[bx + 4];
+            dst[x + 0] = (static_cast<uint16_t>(row[bx + 0]) << 2U) | (lsbs & 0x03U);
+            dst[x + 1] = (static_cast<uint16_t>(row[bx + 1]) << 2U) | ((lsbs >> 2U) & 0x03U);
+            dst[x + 2] = (static_cast<uint16_t>(row[bx + 2]) << 2U) | ((lsbs >> 4U) & 0x03U);
+            dst[x + 3] = (static_cast<uint16_t>(row[bx + 3]) << 2U) | ((lsbs >> 6U) & 0x03U);
+        }
+    }
+    return Status::Ok();
+}
+
+Status packMipiRaw10(const uint16_t* src, uint32_t width, uint32_t height,
+                     std::vector<uint8_t>* out_packed) {
+    if (!src || !out_packed || width == 0 || height == 0 || (width % 4U) != 0) {
+        return Status::Error(ErrorCode::InvalidArgument, "invalid RAW10 pack arguments");
+    }
+    size_t row_bytes = static_cast<size_t>(width / 4U) * 5U;
+    out_packed->resize(row_bytes * height);
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint16_t* row = src + static_cast<size_t>(y) * width;
+        uint8_t* dst = out_packed->data() + static_cast<size_t>(y) * row_bytes;
+        for (uint32_t x = 0, bx = 0; x < width; x += 4, bx += 5) {
+            uint16_t p0 = row[x + 0] & 0x03FFU;
+            uint16_t p1 = row[x + 1] & 0x03FFU;
+            uint16_t p2 = row[x + 2] & 0x03FFU;
+            uint16_t p3 = row[x + 3] & 0x03FFU;
+            dst[bx + 0] = static_cast<uint8_t>(p0 >> 2U);
+            dst[bx + 1] = static_cast<uint8_t>(p1 >> 2U);
+            dst[bx + 2] = static_cast<uint8_t>(p2 >> 2U);
+            dst[bx + 3] = static_cast<uint8_t>(p3 >> 2U);
+            dst[bx + 4] = static_cast<uint8_t>((p0 & 3U) | ((p1 & 3U) << 2U) |
+                                               ((p2 & 3U) << 4U) | ((p3 & 3U) << 6U));
+        }
+    }
+    return Status::Ok();
+}
+
+Status readDngFile(const std::string& path, RawImage* out_raw, DngMetadata* out_meta) {
+    return readDngImpl(path, false, {}, out_raw, out_meta);
+}
+
+Status readDngCrop(const std::string& path, Rect crop, RawImage* out_raw, DngMetadata* out_meta) {
+    return readDngImpl(path, true, crop, out_raw, out_meta);
+}
+
+Status writeDngFile(const std::string& path, const RawImage& raw, const DngMetadata& meta) {
+    if (!raw.valid()) {
+        return Status::Error(ErrorCode::InvalidArgument, "invalid raw image for DNG write");
+    }
+
+    struct OutTag {
+        uint16_t tag;
+        uint16_t type;
+        uint32_t count;
+        std::vector<uint8_t> data;
+    };
+
+    auto makeU32 = [](uint16_t tag, uint32_t v) {
+        OutTag t{tag, 4, 1, {}};
+        appendU32LE(t.data, v);
+        return t;
+    };
+    auto makeU16 = [](uint16_t tag, uint16_t v) {
+        OutTag t{tag, 3, 1, {}};
+        appendU16LE(t.data, v);
+        return t;
+    };
+    auto makeMat = [](uint16_t tag, const Matrix3x3& m) {
+        OutTag t{tag, 10, 9, {}};
+        for (float v : m.m) {
+            appendS32LE(t.data, static_cast<int32_t>(std::lround(v * 65536.0f)));
+            appendS32LE(t.data, 65536);
+        }
+        return t;
+    };
+
+    uint64_t strip_bytes_64 = static_cast<uint64_t>(raw.width) * static_cast<uint64_t>(raw.height) * 2ULL;
+    if (strip_bytes_64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        return Status::Error(ErrorCode::InvalidArgument, "DNG strip exceeds 32-bit TIFF limit");
+    }
+    uint32_t strip_bytes = static_cast<uint32_t>(strip_bytes_64);
+
+    OutTag cfa_dim{0x828D, 3, 2, {}};
+    uint16_t repeat_dim = raw.is_quad_bayer ? 4U : 2U;
+    appendU16LE(cfa_dim.data, repeat_dim);
+    appendU16LE(cfa_dim.data, repeat_dim);
+
+    auto pat = encodeCfaPattern(raw.cfa);
+    OutTag cfa_pat{0x828E, 1, raw.is_quad_bayer ? 16U : 4U, {}};
+    if (raw.is_quad_bayer) {
+        cfa_pat.data.resize(16U);
+        for (uint32_t y = 0; y < 4U; ++y) {
+            for (uint32_t x = 0; x < 4U; ++x) {
+                cfa_pat.data[y * 4U + x] = pat[(y >> 1U) * 2U + (x >> 1U)];
+            }
+        }
+    } else {
+        cfa_pat.data = {pat[0], pat[1], pat[2], pat[3]};
+    }
+
+    OutTag dng_ver{0xC612, 1, 4, {1, 6, 0, 0}};
+    OutTag dng_back{0xC613, 1, 4, {1, 4, 0, 0}};
+
+    OutTag bl_dim{0xC619, 3, 2, {}};
+    appendU16LE(bl_dim.data, 2);
+    appendU16LE(bl_dim.data, 2);
+
+    OutTag bl_tag{0xC61A, 5, 4, {}};
+    for (float bl : raw.black_level) {
+        appendU32LE(bl_tag.data, static_cast<uint32_t>(std::lround(std::max(bl, 0.0f) * 100.0f)));
+        appendU32LE(bl_tag.data, 100U);
+    }
+
+    OutTag asn_tag{0xC628, 5, 3, {}};
+    for (float n : meta.as_shot_neutral) {
+        appendU32LE(asn_tag.data,
+                    static_cast<uint32_t>(std::lround(std::clamp(n, 0.01f, 10.0f) * 65536.0f)));
+        appendU32LE(asn_tag.data, 65536U);
+    }
+
+    OutTag base_exp{0xC62A, 10, 1, {}};
+    appendS32LE(base_exp.data, static_cast<int32_t>(std::lround(meta.baseline_exposure * 1000.0f)));
+    appendS32LE(base_exp.data, 1000);
+
+    std::vector<OutTag> tags = {
+        makeU32(0x00FE, 0),
+        makeU32(0x0100, raw.width),
+        makeU32(0x0101, raw.height),
+        makeU16(0x0102, 16),
+        makeU16(0x0103, 1),
+        makeU16(0x0106, 32803),
+        makeU32(0x0111, 0),
+        makeU16(0x0115, 1),
+        makeU32(0x0116, raw.height),
+        makeU32(0x0117, strip_bytes),
+        cfa_dim,
+        cfa_pat,
+        dng_ver,
+        dng_back,
+        bl_dim,
+        bl_tag,
+        makeU32(0xC61D, static_cast<uint32_t>(std::lround(raw.white_level))),
+        makeMat(0xC621, meta.color_matrix1),
+        makeMat(0xC622, meta.color_matrix2),
+        asn_tag,
+        base_exp,
+        makeU16(0xC65A, 17),
+        makeU16(0xC65B, 21),
+        makeMat(0xC714, meta.forward_matrix1),
+        makeMat(0xC715, meta.forward_matrix2),
+    };
+
+    std::sort(tags.begin(), tags.end(),
+              [](const OutTag& a, const OutTag& b) { return a.tag < b.tag; });
+
+    uint32_t ifd_offset = 8;
+    uint32_t ifd_size = 2 + static_cast<uint32_t>(tags.size()) * 12 + 4;
+    uint32_t extra_offset = ifd_offset + ifd_size;
+
+    std::vector<uint8_t> extra_data;
+    std::vector<uint32_t> tag_offsets(tags.size(), 0);
+    for (size_t i = 0; i < tags.size(); ++i) {
+        if (tags[i].data.size() > 4) {
+            tag_offsets[i] = extra_offset + static_cast<uint32_t>(extra_data.size());
+            extra_data.insert(extra_data.end(), tags[i].data.begin(), tags[i].data.end());
+            if (extra_data.size() & 1U) {
+                extra_data.push_back(0);
+            }
+        }
+    }
+
+    uint32_t pixel_offset = extra_offset + static_cast<uint32_t>(extra_data.size());
+    for (size_t i = 0; i < tags.size(); ++i) {
+        if (tags[i].tag == 0x0111) {
+            tags[i].data.clear();
+            appendU32LE(tags[i].data, pixel_offset);
+        }
+    }
+
+    std::vector<uint8_t> file_hdr;
+    file_hdr.reserve(pixel_offset);
+    file_hdr.push_back('I');
+    file_hdr.push_back('I');
+    appendU16LE(file_hdr, 42);
+    appendU32LE(file_hdr, ifd_offset);
+    appendU16LE(file_hdr, static_cast<uint16_t>(tags.size()));
+    for (size_t i = 0; i < tags.size(); ++i) {
+        appendU16LE(file_hdr, tags[i].tag);
+        appendU16LE(file_hdr, tags[i].type);
+        appendU32LE(file_hdr, tags[i].count);
+        if (tags[i].data.size() <= 4) {
+            for (size_t b = 0; b < 4; ++b) {
+                file_hdr.push_back(b < tags[i].data.size() ? tags[i].data[b] : 0);
+            }
+        } else {
+            appendU32LE(file_hdr, tag_offsets[i]);
+        }
+    }
+    appendU32LE(file_hdr, 0);
+    file_hdr.insert(file_hdr.end(), extra_data.begin(), extra_data.end());
+
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) {
+        return Status::Error(ErrorCode::IoError, "failed to create DNG file: " + path);
+    }
+    f.write(reinterpret_cast<const char*>(file_hdr.data()),
+            static_cast<std::streamsize>(file_hdr.size()));
+    f.write(reinterpret_cast<const char*>(raw.pixels.data()),
+            static_cast<std::streamsize>(raw.pixels.size() * sizeof(uint16_t)));
+    if (!f.good()) {
+        return Status::Error(ErrorCode::IoError, "failed writing DNG bytes");
+    }
+    return Status::Ok();
+}
+
+Status writePpmFile(const std::string& path, const RgbImageU8& img) {
+    if (!img.valid()) {
+        return Status::Error(ErrorCode::InvalidArgument, "invalid RGB image for PPM write");
+    }
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) {
+        return Status::Error(ErrorCode::IoError, "failed to create PPM file: " + path);
+    }
+    std::string header =
+        "P6\n" + std::to_string(img.width) + " " + std::to_string(img.height) + "\n255\n";
+    f.write(header.data(), static_cast<std::streamsize>(header.size()));
+    f.write(reinterpret_cast<const char*>(img.rgb.data()),
+            static_cast<std::streamsize>(img.rgb.size()));
+    if (!f.good()) {
+        return Status::Error(ErrorCode::IoError, "failed writing PPM data");
+    }
+    return Status::Ok();
+}
+
+Status writePngFile(const std::string& path, const RgbImageU8& img) {
+    if (!img.valid()) {
+        return Status::Error(ErrorCode::InvalidArgument, "invalid RGB image for PNG write");
+    }
+
+    auto crc32Update = [](uint32_t crc, const uint8_t* data, size_t len) -> uint32_t {
+        static const std::array<uint32_t, 256> kTable = []() {
+            std::array<uint32_t, 256> t{};
+            for (uint32_t i = 0; i < 256U; ++i) {
+                uint32_t c = i;
+                for (int k = 0; k < 8; ++k) {
+                    c = (c & 1U) ? (0xEDB88320U ^ (c >> 1U)) : (c >> 1U);
+                }
+                t[i] = c;
+            }
+            return t;
+        }();
+        uint32_t c = crc;
+        for (size_t i = 0; i < len; ++i) {
+            c = kTable[(c ^ data[i]) & 0xFFU] ^ (c >> 8U);
+        }
+        return c;
+    };
+
+    auto pushU32BE = [](std::vector<uint8_t>& dst, uint32_t v) {
+        dst.push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+        dst.push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+        dst.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+        dst.push_back(static_cast<uint8_t>(v & 0xFFU));
+    };
+
+    auto appendChunk = [&](std::vector<uint8_t>& out, const char type[4],
+                           const uint8_t* data, size_t len) {
+        pushU32BE(out, static_cast<uint32_t>(len));
+        size_t type_pos = out.size();
+        out.insert(out.end(), type, type + 4);
+        if (len > 0) {
+            out.insert(out.end(), data, data + len);
+        }
+        uint32_t crc = crc32Update(0xFFFFFFFFU, out.data() + type_pos, 4 + len) ^ 0xFFFFFFFFU;
+        pushU32BE(out, crc);
+    };
+
+    size_t row_bytes = static_cast<size_t>(img.width) * 3U;
+    size_t raw_size = static_cast<size_t>(img.height) * (1U + row_bytes);
+    std::vector<uint8_t> scanlines;
+    scanlines.reserve(raw_size);
+    uint32_t adler_s1 = 1U;
+    uint32_t adler_s2 = 0U;
+    for (uint32_t y = 0; y < img.height; ++y) {
+        scanlines.push_back(0U);
+        adler_s1 = (adler_s1 + 0U) % 65521U;
+        adler_s2 = (adler_s2 + adler_s1) % 65521U;
+        const uint8_t* row = img.rgb.data() + static_cast<size_t>(y) * row_bytes;
+        scanlines.insert(scanlines.end(), row, row + row_bytes);
+        for (size_t i = 0; i < row_bytes; ++i) {
+            adler_s1 += row[i];
+            if (adler_s1 >= 65521U) adler_s1 -= 65521U;
+            adler_s2 += adler_s1;
+            if (adler_s2 >= 65521U) adler_s2 -= 65521U;
+        }
+    }
+
+    std::vector<uint8_t> zlib_data;
+    size_t num_blocks = (scanlines.size() + 65534U) / 65535U;
+    zlib_data.reserve(2U + scanlines.size() + num_blocks * 5U + 4U);
+    zlib_data.push_back(0x78U);
+    zlib_data.push_back(0x01U);
+
+    size_t offset = 0;
+    while (offset < scanlines.size()) {
+        size_t chunk = std::min<size_t>(65535U, scanlines.size() - offset);
+        uint8_t bfinal = (offset + chunk >= scanlines.size()) ? 1U : 0U;
+        zlib_data.push_back(bfinal);
+        uint16_t len16 = static_cast<uint16_t>(chunk);
+        uint16_t nlen16 = static_cast<uint16_t>(~len16);
+        zlib_data.push_back(static_cast<uint8_t>(len16 & 0xFFU));
+        zlib_data.push_back(static_cast<uint8_t>((len16 >> 8U) & 0xFFU));
+        zlib_data.push_back(static_cast<uint8_t>(nlen16 & 0xFFU));
+        zlib_data.push_back(static_cast<uint8_t>((nlen16 >> 8U) & 0xFFU));
+        zlib_data.insert(zlib_data.end(), scanlines.begin() + static_cast<std::ptrdiff_t>(offset),
+                         scanlines.begin() + static_cast<std::ptrdiff_t>(offset + chunk));
+        offset += chunk;
+    }
+    pushU32BE(zlib_data, (adler_s2 << 16U) | adler_s1);
+
+    std::vector<uint8_t> png;
+    png.reserve(64U + zlib_data.size());
+    static constexpr uint8_t kSig[8] = {0x89U, 0x50U, 0x4EU, 0x47U, 0x0DU, 0x0AU, 0x1AU, 0x0AU};
+    png.insert(png.end(), kSig, kSig + 8);
+
+    std::vector<uint8_t> ihdr;
+    ihdr.reserve(13);
+    pushU32BE(ihdr, img.width);
+    pushU32BE(ihdr, img.height);
+    ihdr.push_back(8U);
+    ihdr.push_back(2U);
+    ihdr.push_back(0U);
+    ihdr.push_back(0U);
+    ihdr.push_back(0U);
+    appendChunk(png, "IHDR", ihdr.data(), ihdr.size());
+    appendChunk(png, "IDAT", zlib_data.data(), zlib_data.size());
+    appendChunk(png, "IEND", nullptr, 0);
+
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) {
+        return Status::Error(ErrorCode::IoError, "failed to create PNG file: " + path);
+    }
+    f.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+    if (!f.good()) {
+        return Status::Error(ErrorCode::IoError, "failed writing PNG data");
+    }
+    return Status::Ok();
+}
+
+}

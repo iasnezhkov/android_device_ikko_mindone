@@ -1,0 +1,306 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library {
+    name: "libmindone_isp_core",
+    vendor: true,
+    host_supported: true,
+    compile_multilib: "64",
+    export_include_dirs: ["core/include"],
+    srcs: [
+        "core/src/SensorProfile.cpp",
+        "core/src/Imx766Profile.cpp",
+        "core/src/RawUnpacker.cpp",
+        "core/src/IspPipeline.cpp",
+        "core/src/LookPreset.cpp",
+        "core/src/ThreeAEngine.cpp",
+        "core/src/BurstAlignMerge.cpp",
+        "core/src/WronskiMfsr.cpp",
+        "core/src/UltraHdrGainmap.cpp",
+        "core/src/VideoEisPipeline.cpp",
+        "core/src/MrawContainer.cpp",
+    ],
+    cpp_std: "c++20",
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+    ],
+}
+
+cc_library {
+    name: "libmindone_isp_gpu",
+    vendor: true,
+    host_supported: true,
+    compile_multilib: "64",
+    export_include_dirs: ["gpu/include"],
+    srcs: [
+        "gpu/src/VulkanIspPipeline.cpp",
+    ],
+    shared_libs: [
+        "libmindone_isp_core",
+    ],
+    target: {
+        android: {
+            shared_libs: ["libdl"],
+        },
+        host: {
+            host_ldlibs: ["-ldl"],
+        },
+    },
+    cpp_std: "c++20",
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+    ],
+}
+
+cc_library {
+    name: "libmindone_open_camera_hal",
+    vendor: true,
+    host_supported: true,
+    compile_multilib: "64",
+    export_include_dirs: ["hal/include"],
+    srcs: [
+        "hal/src/V4l2CaptureBackend.cpp",
+        "hal/src/MtkIsp6sLegacyBackend.cpp",
+        "hal/src/StaticMetadataBuilder.cpp",
+        "hal/src/CameraSessionCore.cpp",
+    ],
+    shared_libs: [
+        "libmindone_isp_core",
+        "libmindone_isp_gpu",
+    ],
+    cpp_std: "c++20",
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+    ],
+}
+
+cc_binary {
+    name: "android.hardware.camera.provider-service.mindone.open",
+    vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["hal/android.hardware.camera.provider-service.mindone.open.rc"],
+    compile_multilib: "64",
+    srcs: [
+        "hal/src/CameraProviderAidl.cpp",
+        "hal/src/main.cpp",
+    ],
+    shared_libs: [
+        "libmindone_isp_core",
+        "libmindone_isp_gpu",
+        "libmindone_open_camera_hal",
+        "android.hardware.camera.provider-V1-ndk",
+        "android.hardware.camera.device-V1-ndk",
+        "android.hardware.camera.common-V1-ndk",
+        "libfmq",
+        "libbinder_ndk",
+        "liblog",
+        "libutils",
+        "libcutils",
+        "libbase",
+        "libcamera_metadata",
+    ],
+    header_libs: ["libsystem_headers"],
+    cpp_std: "c++20",
+    cflags: [
+        "-DMINDONE_AOSP_AIDL_BUILD",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+cc_binary {
+    name: "mindone-cam-cli",
+    vendor: true,
+    host_supported: true,
+    compile_multilib: "64",
+    srcs: ["tools/mindone_cam_cli.cpp"],
+    shared_libs: [
+        "libmindone_isp_core",
+        "libmindone_isp_gpu",
+        "libmindone_open_camera_hal",
+    ],
+    cpp_std: "c++20",
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+    ],
+}
+
+cc_binary_host {
+    name: "mindone_sim",
+    srcs: ["tools/mindone_sim.cpp"],
+    shared_libs: ["libmindone_isp_core"],
+    cpp_std: "c++20",
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+    ],
+}
+
+genrule {
+    name: "mindone_isp_shaders_spv",
+    tools: ["glslangValidator"],
+    srcs: [
+        "gpu/shaders/black_lsc.comp",
+        "gpu/shaders/demosaic_ahd.comp",
+        "gpu/shaders/ccm_tonemap.comp",
+        "gpu/shaders/rl_deconv.comp",
+        "gpu/shaders/hdr_align_merge.comp",
+        "gpu/shaders/video_isp_eis.comp",
+    ],
+    out: [
+        "black_lsc.spv",
+        "demosaic_ahd.spv",
+        "ccm_tonemap.spv",
+        "rl_deconv.spv",
+        "hdr_align_merge.spv",
+        "video_isp_eis.spv",
+    ],
+    cmd: "for f in $(in); do base=$$(basename $$f .comp); $(location glslangValidator) -V --target-env vulkan1.3 $$f -o $(genDir)/$$base.spv; done",
+}
+
+prebuilt_etc {
+    name: "mindone_isp_shader_black_lsc",
+    vendor: true,
+    sub_dir: "camera/mindone/shaders",
+    src: ":mindone_isp_shaders_spv{black_lsc.spv}",
+    filename: "black_lsc.spv",
+}
+
+prebuilt_etc {
+    name: "mindone_isp_shader_demosaic_ahd",
+    vendor: true,
+    sub_dir: "camera/mindone/shaders",
+    src: ":mindone_isp_shaders_spv{demosaic_ahd.spv}",
+    filename: "demosaic_ahd.spv",
+}
+
+prebuilt_etc {
+    name: "mindone_isp_shader_ccm_tonemap",
+    vendor: true,
+    sub_dir: "camera/mindone/shaders",
+    src: ":mindone_isp_shaders_spv{ccm_tonemap.spv}",
+    filename: "ccm_tonemap.spv",
+}
+
+prebuilt_etc {
+    name: "mindone_isp_shader_rl_deconv",
+    vendor: true,
+    sub_dir: "camera/mindone/shaders",
+    src: ":mindone_isp_shaders_spv{rl_deconv.spv}",
+    filename: "rl_deconv.spv",
+}
+
+prebuilt_etc {
+    name: "mindone_isp_shader_hdr_align_merge",
+    vendor: true,
+    sub_dir: "camera/mindone/shaders",
+    src: ":mindone_isp_shaders_spv{hdr_align_merge.spv}",
+    filename: "hdr_align_merge.spv",
+}
+
+prebuilt_etc {
+    name: "mindone_isp_shader_video_isp_eis",
+    vendor: true,
+    sub_dir: "camera/mindone/shaders",
+    src: ":mindone_isp_shaders_spv{video_isp_eis.spv}",
+    filename: "video_isp_eis.spv",
+}
+
+prebuilt_etc {
+    name: "mindone_camera_profile_imx766",
+    vendor: true,
+    sub_dir: "camera/mindone",
+    src: "profiles/sony_imx766_mindone.json",
+    filename: "sony_imx766_mindone.json",
+}
+
+prebuilt_etc {
+    name: "mindone_camera_profile_imx890_ref",
+    vendor: true,
+    sub_dir: "camera/mindone",
+    src: "profiles/sony_imx890_reference.json",
+    filename: "sony_imx890_reference.json",
+}
+
+prebuilt_etc {
+    name: "mindone_camera_look_natural_json",
+    vendor: true,
+    sub_dir: "camera/mindone/looks",
+    src: "profiles/looks/natural.json",
+    filename: "natural.json",
+}
+
+prebuilt_etc {
+    name: "mindone_camera_look_natural_cube",
+    vendor: true,
+    sub_dir: "camera/mindone/looks",
+    src: "profiles/looks/natural.cube",
+    filename: "natural.cube",
+}
+
+prebuilt_etc {
+    name: "mindone_camera_look_iphone_json",
+    vendor: true,
+    sub_dir: "camera/mindone/looks",
+    src: "profiles/looks/iphone_like.json",
+    filename: "iphone_like.json",
+}
+
+prebuilt_etc {
+    name: "mindone_camera_look_iphone_cube",
+    vendor: true,
+    sub_dir: "camera/mindone/looks",
+    src: "profiles/looks/iphone_like.cube",
+    filename: "iphone_like.cube",
+}
+
+prebuilt_etc {
+    name: "mindone_camera_look_vivid_json",
+    vendor: true,
+    sub_dir: "camera/mindone/looks",
+    src: "profiles/looks/vivid.json",
+    filename: "vivid.json",
+}
+
+prebuilt_etc {
+    name: "mindone_camera_look_vivid_cube",
+    vendor: true,
+    sub_dir: "camera/mindone/looks",
+    src: "profiles/looks/vivid.cube",
+    filename: "vivid.cube",
+}
+
+prebuilt_etc {
+    name: "mindone_camera_look_mono_json",
+    vendor: true,
+    sub_dir: "camera/mindone/looks",
+    src: "profiles/looks/monochrome.json",
+    filename: "monochrome.json",
+}
+
+prebuilt_etc {
+    name: "mindone_camera_look_mono_cube",
+    vendor: true,
+    sub_dir: "camera/mindone/looks",
+    src: "profiles/looks/monochrome.cube",
+    filename: "monochrome.cube",
+}

@@ -1,0 +1,135 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer RawInBuffer {
+    uint raw_packed[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer LscTableBuffer {
+    float lsc_gains[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer PlaneOutBuffer {
+    float plane_out[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer SatMaskOutBuffer {
+    float sat_mask_out[];
+};
+
+layout(push_constant) uniform PushParams {
+    uint width;
+    uint height;
+    uint full_w;
+    uint full_h;
+    uint crop_x;
+    uint crop_y;
+    uint cfa_pattern;
+    uint is_quad_bayer;
+    uint lsc_w;
+    uint lsc_h;
+    uint enable_lsc;
+    uint enable_dpc;
+    vec4 black_level;
+    vec4 wb_ev;
+    vec4 white_sat;
+} pc;
+
+float readRawPixel(uint x, uint y) {
+    uint idx = y * pc.width + x;
+    uint word = raw_packed[idx >> 1u];
+    uint val = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+    return float(val);
+}
+
+uint cfaChannelAt(uint pat, uint x, uint y) {
+    uint q = ((y & 1u) << 1u) | (x & 1u);
+    if (pat == 0u) return q;
+    if (pat == 1u) return q ^ 1u;
+    if (pat == 2u) return q ^ 2u;
+    return q ^ 3u;
+}
+
+uint cfaColorFromChannel(uint ch) {
+    if (ch == 0u) return 0u;
+    if (ch == 3u) return 2u;
+    return 1u;
+}
+
+float sampleLsc(float nx, float ny, uint ch) {
+    if (pc.lsc_w < 2u || pc.lsc_h < 2u) {
+        return 1.0;
+    }
+    float fx = clamp(nx, 0.0, 1.0) * float(pc.lsc_w - 1u);
+    float fy = clamp(ny, 0.0, 1.0) * float(pc.lsc_h - 1u);
+    uint x0 = uint(fx);
+    uint y0 = uint(fy);
+    uint x1 = min(x0 + 1u, pc.lsc_w - 1u);
+    uint y1 = min(y0 + 1u, pc.lsc_h - 1u);
+    float tx = fx - float(x0);
+    float ty = fy - float(y0);
+    float g00 = lsc_gains[(y0 * pc.lsc_w + x0) * 4u + ch];
+    float g10 = lsc_gains[(y0 * pc.lsc_w + x1) * 4u + ch];
+    float g01 = lsc_gains[(y1 * pc.lsc_w + x0) * 4u + ch];
+    float g11 = lsc_gains[(y1 * pc.lsc_w + x1) * 4u + ch];
+    float top = mix(g00, g10, tx);
+    float bot = mix(g01, g11, tx);
+    return clamp(mix(top, bot, ty), 1.0, pc.white_sat.w);
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height) {
+        return;
+    }
+
+    uint qx0 = x & ~1u;
+    uint qy0 = y & ~1u;
+    uint qx1 = min(qx0 + 1u, pc.width - 1u);
+    uint qy1 = min(qy0 + 1u, pc.height - 1u);
+    float max_q = max(max(readRawPixel(qx0, qy0), readRawPixel(qx1, qy0)),
+                      max(readRawPixel(qx0, qy1), readRawPixel(qx1, qy1)));
+    float wl = max(pc.white_sat.x, 1.0);
+    float sat_hi = max(pc.white_sat.z, pc.white_sat.y + 1e-4);
+    float sat = smoothstep(pc.white_sat.y, sat_hi, max_q / wl);
+
+    uint cx = (pc.is_quad_bayer != 0u) ? (x >> 1u) : x;
+    uint cy = (pc.is_quad_bayer != 0u) ? (y >> 1u) : y;
+    uint ch = cfaChannelAt(pc.cfa_pattern, cx, cy);
+    float bl = pc.black_level[ch];
+    float denom = max(wl - bl, 1.0);
+
+    float raw_val = readRawPixel(x, y);
+    if (pc.enable_dpc != 0u) {
+        uint step_px = (pc.is_quad_bayer != 0u) ? 4u : 2u;
+        if (x >= step_px && x + step_px < pc.width && y >= step_px && y + step_px < pc.height) {
+            float n0 = readRawPixel(x - step_px, y);
+            float n1 = readRawPixel(x + step_px, y);
+            float n2 = readRawPixel(x, y - step_px);
+            float n3 = readRawPixel(x, y + step_px);
+            float nmin = min(min(n0, n1), min(n2, n3));
+            float nmax = max(max(n0, n1), max(n2, n3));
+            float span = max(nmax - nmin, 0.08 * denom);
+            if (raw_val > nmax + 1.5 * span || raw_val < nmin - 1.5 * span) {
+                raw_val = 0.25 * (n0 + n1 + n2 + n3);
+            }
+        }
+    }
+
+    float v = max(raw_val - bl, 0.0) / denom;
+    if (pc.enable_lsc != 0u) {
+        float nx = (pc.full_w > 1u) ? float(pc.crop_x + x) / float(pc.full_w - 1u) : 0.0;
+        float ny = (pc.full_h > 1u) ? float(pc.crop_y + y) / float(pc.full_h - 1u) : 0.0;
+        v *= sampleLsc(nx, ny, ch);
+    }
+
+    uint color = cfaColorFromChannel(ch);
+    float wb = (color == 0u) ? pc.wb_ev.x : ((color == 2u) ? pc.wb_ev.z : pc.wb_ev.y);
+    uint out_idx = y * pc.width + x;
+    plane_out[out_idx] = min(v * wb * pc.wb_ev.w, 3.0);
+    sat_mask_out[out_idx] = sat;
+}

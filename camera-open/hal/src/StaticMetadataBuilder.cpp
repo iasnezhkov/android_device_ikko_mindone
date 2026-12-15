@@ -1,0 +1,132 @@
+/*
+ * SPDX-FileCopyrightText: 2026 The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "mindone/cam/hal/StaticMetadataBuilder.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace mindone::cam::hal {
+
+StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& profile,
+                                                         const LogicalCameraInfo& logical) {
+    StaticCameraCharacteristics c;
+    c.camera_id = logical.camera_id;
+    c.sensor_id = profile.sensor_id;
+    c.hardware_level = 3;
+    c.facing_front = logical.facing_front;
+    c.sensor_orientation = logical.orientation_deg;
+
+    c.active_array_width = profile.full_width;
+    c.active_array_height = profile.full_height;
+    c.default_pixel_array_width = profile.binned_width;
+    c.default_pixel_array_height = profile.binned_height;
+    c.focal_length_mm = profile.focal_length_mm;
+    c.aperture_f = profile.aperture_f;
+    c.physical_width_mm =
+        static_cast<float>(profile.full_width) * profile.pixel_pitch_um_full * 1e-3f;
+    c.physical_height_mm =
+        static_cast<float>(profile.full_height) * profile.pixel_pitch_um_full * 1e-3f;
+
+    for (size_t i = 0; i < 4; ++i) {
+        c.black_level_pattern[i] = static_cast<int32_t>(std::lround(profile.black_level[i]));
+    }
+    c.white_level = static_cast<int32_t>(std::lround(profile.white_level));
+    c.iso_min = static_cast<int32_t>(profile.iso_base);
+    c.iso_max = static_cast<int32_t>(
+        std::lround(static_cast<float>(profile.iso_base) * profile.max_analog_gain_binned));
+    c.exposure_min_ns = 50000LL;
+    c.exposure_max_ns = 2000000000LL;
+    c.lsc_map_width = profile.default_lsc.grid_w;
+    c.lsc_map_height = profile.default_lsc.grid_h;
+    c.color_matrix1 = profile.dng_color_matrix1;
+    c.color_matrix2 = profile.dng_color_matrix2;
+    c.forward_matrix1 = profile.dng_forward_matrix1;
+    c.forward_matrix2 = profile.dng_forward_matrix2;
+
+    c.supports_raw = true;
+    c.supports_ultra_high_res =
+        profile.quad_bayer && profile.full_width > profile.binned_width;
+    c.supports_ultra_hdr = true;
+    c.supports_hlg10 = true;
+    c.supports_ois = true;
+
+    auto addDefault = [&](StreamFormat fmt, uint32_t w, uint32_t h, uint64_t min_dur,
+                          uint64_t stall) {
+        c.default_streams.push_back({fmt, w, h, min_dur, stall, false});
+    };
+
+    const uint32_t bw = profile.binned_width;
+    const uint32_t bh = profile.binned_height;
+    addDefault(StreamFormat::ImplementationDefined, 1440, 1080, 33333333ULL, 0);
+    addDefault(StreamFormat::ImplementationDefined, 1920, 1080, 16666667ULL, 0);
+    addDefault(StreamFormat::ImplementationDefined, 2560, 1440, 33333333ULL, 0);
+    addDefault(StreamFormat::Ycbcr420888, 1440, 1080, 33333333ULL, 0);
+    addDefault(StreamFormat::Ycbcr420888, 1920, 1080, 16666667ULL, 0);
+    addDefault(StreamFormat::Ycbcr420888, bw, bh, 35971223ULL, 0);
+    addDefault(StreamFormat::Blob, bw, bh, 35971223ULL, 250000000ULL);
+    addDefault(StreamFormat::JpegR, bw, bh, 35971223ULL, 290000000ULL);
+    addDefault(StreamFormat::Raw16, bw, bh, 35971223ULL, 0);
+
+    if (c.supports_ultra_high_res) {
+        const uint32_t fw = profile.full_width;
+        const uint32_t fh = profile.full_height;
+        c.max_res_streams.push_back(
+            {StreamFormat::Blob, fw, fh, 100000000ULL, 650000000ULL, true});
+        c.max_res_streams.push_back(
+            {StreamFormat::JpegR, fw, fh, 100000000ULL, 750000000ULL, true});
+        c.max_res_streams.push_back(
+            {StreamFormat::Ycbcr420888, fw, fh, 100000000ULL, 400000000ULL, true});
+        c.max_res_streams.push_back(
+            {StreamFormat::Raw16, fw, fh, 100000000ULL, 0, true});
+    }
+
+    return c;
+}
+
+bool StaticMetadataBuilder::validate(const StaticCameraCharacteristics& chars,
+                                     std::string* reason) {
+    auto fail = [&](const char* msg) {
+        if (reason) *reason = msg;
+        return false;
+    };
+    if (chars.camera_id.empty() || chars.sensor_id.empty()) {
+        return fail("camera_id or sensor_id empty");
+    }
+    if (chars.active_array_width < 640 || chars.active_array_height < 480) {
+        return fail("active array dimensions invalid");
+    }
+    if (chars.sensor_orientation != 0 && chars.sensor_orientation != 90 &&
+        chars.sensor_orientation != 180 && chars.sensor_orientation != 270) {
+        return fail("sensor orientation must be multiple of 90");
+    }
+    if (chars.white_level <= chars.black_level_pattern[0]) {
+        return fail("white_level must exceed black_level");
+    }
+    if (chars.iso_min <= 0 || chars.iso_max < chars.iso_min) {
+        return fail("invalid ISO range");
+    }
+    if (chars.default_streams.empty()) {
+        return fail("no default stream configurations declared");
+    }
+    if (chars.supports_ultra_high_res && chars.max_res_streams.empty()) {
+        return fail("ultra high resolution enabled without max_res_streams");
+    }
+    double det = static_cast<double>(chars.color_matrix1.at(0, 0)) *
+                     (chars.color_matrix1.at(1, 1) * chars.color_matrix1.at(2, 2) -
+                      chars.color_matrix1.at(1, 2) * chars.color_matrix1.at(2, 1)) -
+                 static_cast<double>(chars.color_matrix1.at(0, 1)) *
+                     (chars.color_matrix1.at(1, 0) * chars.color_matrix1.at(2, 2) -
+                      chars.color_matrix1.at(1, 2) * chars.color_matrix1.at(2, 0)) +
+                 static_cast<double>(chars.color_matrix1.at(0, 2)) *
+                     (chars.color_matrix1.at(1, 0) * chars.color_matrix1.at(2, 1) -
+                      chars.color_matrix1.at(1, 1) * chars.color_matrix1.at(2, 0));
+    if (std::abs(det) < 1e-4) {
+        return fail("color_matrix1 is singular");
+    }
+    return true;
+}
+
+}

@@ -31,6 +31,8 @@ class CameraDeviceCallback : public hd::V3_5::ICameraDeviceCallback {
                     queues->pixelModes.clear();
                     queues->oisModes.clear();
                     queues->lastAeState.store(0, std::memory_order_relaxed);
+                    queues->lastAfState.store(0, std::memory_order_relaxed);
+                    queues->lastLensState.store(0, std::memory_order_relaxed);
                 } else if (code == hd::V3_2::ErrorCode::ERROR_REQUEST ||
                            code == hd::V3_2::ErrorCode::ERROR_RESULT) {
                     queues->pixelModes.forget(message.msg.error.frameNumber);
@@ -96,6 +98,14 @@ class CameraDeviceCallback : public hd::V3_5::ICameraDeviceCallback {
                 const auto aeState = peek<uint8_t>(*bytes, ANDROID_CONTROL_AE_STATE);
                 if (!aeState.empty()) {
                     queues->lastAeState.store(aeState[0], std::memory_order_relaxed);
+                }
+                const auto afState = peek<uint8_t>(*bytes, ANDROID_CONTROL_AF_STATE);
+                if (!afState.empty()) {
+                    queues->lastAfState.store(afState[0], std::memory_order_relaxed);
+                }
+                const auto lensState = peek<uint8_t>(*bytes, ANDROID_LENS_STATE);
+                if (!lensState.empty()) {
+                    queues->lastLensState.store(lensState[0], std::memory_order_relaxed);
                 }
                 return queues->pixelModes.mapResult(s.frameNumber, s.partialResult, bytes) &&
                        queues->oisModes.mapResult(s.frameNumber, s.partialResult, bytes);
