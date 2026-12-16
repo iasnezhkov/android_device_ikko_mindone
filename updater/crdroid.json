@@ -1,6 +1,23 @@
 {
   "response": [
     {
+      "maintainer": "Ilia Snezhkov",
+      "oem": "iKKO",
+      "device": "mindone",
+      "filename": "crDroidAndroid-17.0-20261216-mindone-v13.2.zip",
+      "download": "https://dl.nonbiri.dev/releases/crdroid-13.2-20261216-2/crDroidAndroid-17.0-20261216-mindone-v13.2.zip",
+      "timestamp": 1797424804,
+      "md5": "e71d5ef05716a2126f5ac8ede1e3e260",
+      "sha256": "1387d110939bdd5b0bfa1ac4d998e599ae501de89927c2745561933a4c924778",
+      "size": 1079258132,
+      "version": "13.2",
+      "buildtype": "UNOFFICIAL",
+      "forum": "https://github.com/iasnezhkov/android_device_ikko_mindone",
+      "os_patch_level": "2026-12-01",
+      "os_sdk_level": 37,
+      "ota_property_files": "payload_metadata.bin:5083:110653,payload.bin:5083:1079249957,payload_properties.txt:1079255098:156,apex_info.pb:2280:1511,care_map.pb:3838:1198,metadata:69:677,metadata.pb:814:1418"
+    },
+    {
       "maintainer": "nonbiri",
       "oem": "iKKO",
       "device": "mindone",
