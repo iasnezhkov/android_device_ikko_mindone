@@ -1,0 +1,59 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libmindone_gatekeeper_core",
+    crate_name: "mindone_gatekeeper_core",
+    vendor: true,
+    compile_multilib: "64",
+    edition: "2021",
+    srcs: ["core/src/lib.rs"],
+    prefer_rlib: true,
+    lints: "vendor",
+    clippy_lints: "vendor",
+}
+
+cc_binary {
+    name: "android.hardware.gatekeeper-service.mindone.open",
+    overrides: ["android.hardware.gatekeeper-service.mindone"],
+    vendor: true,
+    compile_multilib: "64",
+    relative_install_path: "hw",
+    init_rc: ["gatekeeper_open.rc"],
+    vintf_fragments: ["android.hardware.gatekeeper-service.mindone.open.xml"],
+    srcs: [
+        "src/MindOneGatekeeper.cpp",
+        "src/service.cpp",
+    ],
+    local_include_dirs: ["src"],
+    static_libs: ["libmindone_gatekeeper_core"],
+    shared_libs: [
+        "android.hardware.gatekeeper-V1-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "liblog",
+        "libteec_open",
+        "libutils",
+    ],
+    cflags: [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+rust_test_host {
+    name: "mindone_gatekeeper_core_host_test",
+    crate_name: "mindone_gatekeeper_core",
+    edition: "2021",
+    srcs: ["core/src/lib.rs"],
+    prefer_rlib: true,
+    test_suites: ["general-tests"],
+    lints: "vendor",
+    clippy_lints: "vendor",
+}

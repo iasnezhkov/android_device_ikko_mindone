@@ -78,12 +78,13 @@ void main() {
             return;
         }
         float lim = clamp(pc.overshoot_limit, 0.01, 0.08);
+        uint row_base = y * pc.width;
         for (uint k = 0u; k < 4u; ++k) {
             uint x = x0 + k;
             if (x >= pc.width) {
                 break;
             }
-            uint idx = y * pc.width + x;
+            uint idx = row_base + x;
             writeSharpened(idx, est_in[idx], obs_y_in[idx], pc.strength, lim, false);
         }
         return;
@@ -92,9 +93,20 @@ void main() {
     if (pc.pass_mode == 5u) {
         int base_x = int(gl_WorkGroupID.x * 32u) - 1;
         int base_y = int(gl_WorkGroupID.y * 8u) - 1;
-        for (uint sy = ly; sy < 10u; sy += 8u) {
-            for (uint sx = lx; sx < 34u; sx += 8u) {
-                s_sharp[sy][sx] = loadObsClamped(base_x + int(sx), base_y + int(sy));
+        bool interior = (base_x >= 0) && (base_x + 34 <= int(pc.width)) &&
+                        (base_y >= 0) && (base_y + 10 <= int(pc.height));
+        if (interior) {
+            for (uint sy = ly; sy < 10u; sy += 8u) {
+                uint row_base = uint(base_y + int(sy)) * pc.width + uint(base_x);
+                for (uint sx = lx; sx < 34u; sx += 8u) {
+                    s_sharp[sy][sx] = obs_y_in[row_base + sx];
+                }
+            }
+        } else {
+            for (uint sy = ly; sy < 10u; sy += 8u) {
+                for (uint sx = lx; sx < 34u; sx += 8u) {
+                    s_sharp[sy][sx] = loadObsClamped(base_x + int(sx), base_y + int(sy));
+                }
             }
         }
         barrier();
@@ -102,19 +114,19 @@ void main() {
             return;
         }
         float lim = clamp(pc.overshoot_limit, 0.01, 0.08);
+        uint row_base = y * pc.width;
         for (uint k = 0u; k < 4u; ++k) {
             uint x = x0 + k;
             if (x >= pc.width) {
                 break;
             }
             uint sx = lx * 4u + k + 1u;
-            float acc = 0.0;
-            for (uint ky = 0u; ky < 3u; ++ky) {
-                acc += s_sharp[ly + ky][sx - 1u] + s_sharp[ly + ky][sx] + s_sharp[ly + ky][sx + 1u];
-            }
+            float acc = s_sharp[ly][sx - 1u] + s_sharp[ly][sx] + s_sharp[ly][sx + 1u] +
+                        s_sharp[ly + 1u][sx - 1u] + s_sharp[ly + 1u][sx] + s_sharp[ly + 1u][sx + 1u] +
+                        s_sharp[ly + 2u][sx - 1u] + s_sharp[ly + 2u][sx] + s_sharp[ly + 2u][sx + 1u];
             float blur = acc * (1.0 / 9.0);
             float center = s_sharp[ly + 1u][sx];
-            uint idx = y * pc.width + x;
+            uint idx = row_base + x;
             vec3 c = unpackUnorm4x8(rgb_in[idx]).rgb;
             float delta = clamp((center - blur) * pc.strength, -lim, lim);
             rgb_out[idx] = packUnorm4x8(vec4(clamp(c + vec3(delta), 0.0, 1.0), 1.0));
@@ -124,17 +136,39 @@ void main() {
 
     int base_x = int(gl_WorkGroupID.x * 32u) - 2;
     int base_y = int(gl_WorkGroupID.y * 8u) - 2;
+    int gx = base_x + int(lx * 4u);
+    bool x_in = (gx >= 0) && (gx + 8 <= int(pc.width));
     for (uint row = ly; row < 12u; row += 8u) {
         int gy = base_y + int(row);
-        int gx = base_x + int(lx * 4u);
-        float v0 = loadEstClamped(gx, gy);
-        float v1 = loadEstClamped(gx + 1, gy);
-        float v2 = loadEstClamped(gx + 2, gy);
-        float v3 = loadEstClamped(gx + 3, gy);
-        float v4 = loadEstClamped(gx + 4, gy);
-        float v5 = loadEstClamped(gx + 5, gy);
-        float v6 = loadEstClamped(gx + 6, gy);
-        float v7 = loadEstClamped(gx + 7, gy);
+        uint row_off = uint(clamp(gy, 0, int(pc.height) - 1)) * pc.width;
+        float v0;
+        float v1;
+        float v2;
+        float v3;
+        float v4;
+        float v5;
+        float v6;
+        float v7;
+        if (x_in) {
+            uint off = row_off + uint(gx);
+            v0 = est_in[off];
+            v1 = est_in[off + 1u];
+            v2 = est_in[off + 2u];
+            v3 = est_in[off + 3u];
+            v4 = est_in[off + 4u];
+            v5 = est_in[off + 5u];
+            v6 = est_in[off + 6u];
+            v7 = est_in[off + 7u];
+        } else {
+            v0 = est_in[row_off + uint(clamp(gx, 0, int(pc.width) - 1))];
+            v1 = est_in[row_off + uint(clamp(gx + 1, 0, int(pc.width) - 1))];
+            v2 = est_in[row_off + uint(clamp(gx + 2, 0, int(pc.width) - 1))];
+            v3 = est_in[row_off + uint(clamp(gx + 3, 0, int(pc.width) - 1))];
+            v4 = est_in[row_off + uint(clamp(gx + 4, 0, int(pc.width) - 1))];
+            v5 = est_in[row_off + uint(clamp(gx + 5, 0, int(pc.width) - 1))];
+            v6 = est_in[row_off + uint(clamp(gx + 6, 0, int(pc.width) - 1))];
+            v7 = est_in[row_off + uint(clamp(gx + 7, 0, int(pc.width) - 1))];
+        }
         s_h[row][lx] = vec4(
             pc.w0 * v2 + pc.w1 * (v1 + v3) + pc.w2 * (v0 + v4),
             pc.w0 * v3 + pc.w1 * (v2 + v4) + pc.w2 * (v1 + v5),
@@ -152,12 +186,13 @@ void main() {
                 pc.w2 * (s_h[ly][lx] + s_h[ly + 4u][lx]);
 
     float lim = clamp(pc.overshoot_limit, 0.01, 0.08);
+    uint row_base = y * pc.width;
     for (uint k = 0u; k < 4u; ++k) {
         uint x = x0 + k;
         if (x >= pc.width) {
             break;
         }
-        uint idx = y * pc.width + x;
+        uint idx = row_base + x;
         float cv = conv[k];
         if (pc.pass_mode == 0u) {
             float obs = obs_y_in[idx];

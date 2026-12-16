@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+Date: Thu, 17 Dec 2026 06:41:26 +0900
+Subject: [PATCH] LatinIME: cycle enabled subtypes within LatinIME on language
+ switch key
+
+When multiple LatinIME language subtypes are enabled and a second non-auxiliary IME (such as Kumi Strip) is active, shouldSwitchToOtherInputMethods() forces switchToNextInputMethod(token, false), bouncing out of LatinIME on every globe press instead of switching languages.
+
+Cycle subtypes within LatinIME first when hasMultipleEnabledSubtypesInThisIme(false) is true, while falling back to switching IMEs when only a single LatinIME subtype is enabled and keeping the navbar/long-press IME picker untouched.
+---
+ java/src/com/android/inputmethod/latin/LatinIME.java | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/java/src/com/android/inputmethod/latin/LatinIME.java b/java/src/com/android/inputmethod/latin/LatinIME.java
+index dd13879..88ce592 100644
+--- a/java/src/com/android/inputmethod/latin/LatinIME.java
++++ b/java/src/com/android/inputmethod/latin/LatinIME.java
+@@ -1635,6 +1635,10 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+     // TODO: Revise the language switch key behavior to make it much smarter and more reasonable.
+     public void switchToNextSubtype() {
+         final IBinder token = getWindow().getWindow().getAttributes().token;
++        if (mRichImm.hasMultipleEnabledSubtypesInThisIme(false)) {
++            mSubtypeState.switchSubtype(token, mRichImm);
++            return;
++        }
+         if (shouldSwitchToOtherInputMethods()) {
+             mRichImm.switchToNextInputMethod(token, false /* onlyCurrentIme */);
+             return;
+-- 
+2.54.0 (Apple Git-157)
+

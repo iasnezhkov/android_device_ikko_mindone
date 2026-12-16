@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+
+on post-fs-data
+    mkdir /data/vendor/radio 0771 radio radio
+
+on property:vendor.ril.mtk.restart=1
+    restart vendor.mindone-radio
+
+service vendor.mindone-radio /vendor/bin/hw/android.hardware.radio-service.mindone
+    class hal
+    user radio
+    group radio wakelock
+    capabilities BLOCK_SUSPEND
+    restart_period 5
+    interface aidl android.hardware.radio.config.IRadioConfig/default
+    interface aidl android.hardware.radio.data.IRadioData/slot1
+    interface aidl android.hardware.radio.messaging.IRadioMessaging/slot1
+    interface aidl android.hardware.radio.modem.IRadioModem/slot1
+    interface aidl android.hardware.radio.modem.IRadioModem/imsSlot1
+    interface aidl android.hardware.radio.modem.IRadioModem/se1
+    interface aidl android.hardware.radio.network.IRadioNetwork/slot1
+    interface aidl android.hardware.radio.network.IRadioNetwork/imsSlot1
+    interface aidl android.hardware.radio.sim.IRadioSim/slot1
+    interface aidl android.hardware.radio.sim.IRadioSim/imsSlot1
+    interface aidl android.hardware.radio.sim.IRadioSim/se1
+    interface aidl android.hardware.radio.voice.IRadioVoice/slot1
+    interface aidl android.hardware.radio.voice.IRadioVoice/imsSlot1
+    interface aidl android.hardware.radio.ims.IRadioIms/slot1
+    interface aidl android.hardware.radio.sap.ISap/slot1
+    interface aidl vendor.mediatek.hardware.mtkradioex.ims.IMtkRadioExIms/slot1
+    interface aidl vendor.mediatek.hardware.mtkradioex.voice.IMtkRadioExVoice/slot1
+    interface aidl vendor.mediatek.hardware.mtkradioex.modem.IMtkRadioExModem/slot1

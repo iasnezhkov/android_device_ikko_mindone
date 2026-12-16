@@ -31,18 +31,23 @@
 #include <v4l2_codec2/common/KeyFrameConfig.h>
 #include <v4l2_codec2/common/VideoPixelFormat.h>
 #include <v4l2_codec2/components/VideoFramePool.h>
+#include <v4l2_codec2/v4l2/MdpDirectBlit.h>
 #include <v4l2_codec2/v4l2/MdpReplay.h>
 
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 
 namespace android {
 
@@ -611,6 +616,579 @@ void testVideoFramePoolSurfaceSwitch() {
     clientThread.Stop();
 }
 
+mdpdirect::BlitParams makeValidBlitParams(int32_t codedW, int32_t codedH, int32_t cropX,
+                                          int32_t cropY, int32_t cropW, int32_t cropH,
+                                          mdpdirect::OutputFormat fmt) {
+    mdpdirect::BlitParams p{};
+    p.codedWidth = codedW;
+    p.codedHeight = codedH;
+    p.cropX = cropX;
+    p.cropY = cropY;
+    p.cropWidth = cropW;
+    p.cropHeight = cropH;
+    p.srcFd = 11;
+    p.srcStrideY = static_cast<uint32_t>(codedW);
+    p.srcStrideUV = static_cast<uint32_t>(codedW);
+    const size_t srcYBytes = static_cast<size_t>(codedW) * static_cast<size_t>(codedH);
+    const size_t srcUvBytes = static_cast<size_t>(codedW) * static_cast<size_t>(codedH / 2);
+    p.srcOffsetY = 0;
+    p.srcOffsetUV = srcYBytes;
+    p.srcDmaBufSize = srcYBytes + srcUvBytes;
+
+    const uint32_t visW = (cropW == 0 && cropH == 0) ? static_cast<uint32_t>(codedW)
+                                                     : static_cast<uint32_t>(cropW);
+    const uint32_t visH = (cropW == 0 && cropH == 0) ? static_cast<uint32_t>(codedH)
+                                                     : static_cast<uint32_t>(cropH);
+    const uint32_t chromaW = (visW + 1u) / 2u;
+    const uint32_t chromaH = (visH + 1u) / 2u;
+    const bool threePlane = mdpdirect::IsThreePlaneFormat(fmt);
+
+    p.dstFd = 22;
+    p.dstFormat = fmt;
+    p.dstStrideY = visW;
+    p.dstStrideUV = threePlane ? chromaW : (chromaW * 2u);
+    const size_t dstYBytes = static_cast<size_t>(p.dstStrideY) * visH;
+    const size_t dstCBytes = static_cast<size_t>(p.dstStrideUV) * chromaH;
+    p.dstOffsetY = 0;
+    if (!threePlane) {
+        p.dstOffsetC = dstYBytes;
+        p.dstOffsetV = 0;
+        p.dstDmaBufSize = dstYBytes + dstCBytes;
+    } else if (fmt == mdpdirect::OutputFormat::kI420) {
+        p.dstOffsetC = dstYBytes;
+        p.dstOffsetV = dstYBytes + dstCBytes;
+        p.dstDmaBufSize = dstYBytes + dstCBytes * 2u;
+    } else {
+        p.dstOffsetV = dstYBytes;
+        p.dstOffsetC = dstYBytes + dstCBytes;
+        p.dstDmaBufSize = dstYBytes + dstCBytes * 2u;
+    }
+    return p;
+}
+
+void assertWriteOp(const mdpreplay::OpMeta& op, uint16_t engine, uint16_t offset, uint32_t value,
+                   uint32_t mask) {
+    assert(op.op == mdpreplay::kOpWrite);
+    assert(op.engine == engine);
+    assert(op.offset == offset);
+    assert(op.value == value);
+    assert(op.mask == mask);
+}
+
+void assertWriteFdOp(const mdpreplay::OpMeta& op, uint16_t engine, uint16_t offset, int fd,
+                     uint32_t fdOffset) {
+    assert(op.op == mdpreplay::kOpWriteFd);
+    assert(op.engine == engine);
+    assert(op.offset == offset);
+    assert(op.fd == static_cast<uint32_t>(fd));
+    assert(op.fd_offset == fdOffset);
+}
+
+void assertEventOp(const mdpreplay::OpMeta& op, uint8_t opCode, uint16_t eventId) {
+    assert(op.op == opCode);
+    assert(op.engine == 0);
+    assert(op.event == eventId);
+    assert(op.value == 0);
+    assert(op.mask == 0);
+}
+
+void testMdpDirectBlitFormatsAndExactOps() {
+    assert(mdpdirect::ComputeWrotCtrl(mdpdirect::OutputFormat::kNV12) == 0x0000500cu);
+    assert(mdpdirect::ComputeWrotCtrl(mdpdirect::OutputFormat::kNV21) == 0x0000510cu);
+    assert(mdpdirect::ComputeWrotCtrl(mdpdirect::OutputFormat::kI420) == 0x00005008u);
+    assert(mdpdirect::ComputeWrotCtrl(mdpdirect::OutputFormat::kYV12) == 0x00005108u);
+
+    assert(mdpdirect::ComputeWrotMainBufHeight(0) == 0u);
+    assert(mdpdirect::ComputeWrotMainBufHeight(641) == 0u);
+    assert(mdpdirect::ComputeWrotMainBufHeight(1) == 4u);
+    assert(mdpdirect::ComputeWrotMainBufHeight(4) == 4u);
+    assert(mdpdirect::ComputeWrotMainBufHeight(16) == 16u);
+    assert(mdpdirect::ComputeWrotMainBufHeight(214) == 64u);
+    assert(mdpdirect::ComputeWrotMainBufHeight(320) == 64u);
+    assert(mdpdirect::ComputeWrotMainBufHeight(440) == 64u);
+    assert(mdpdirect::ComputeWrotMainBufHeight(639) == 48u);
+    assert(mdpdirect::ComputeWrotMainBufHeight(640) == 48u);
+
+    const mdpdirect::OutputFormat formats[] = {
+            mdpdirect::OutputFormat::kNV12,
+            mdpdirect::OutputFormat::kNV21,
+            mdpdirect::OutputFormat::kI420,
+            mdpdirect::OutputFormat::kYV12,
+    };
+
+    for (mdpdirect::OutputFormat fmt : formats) {
+        const mdpdirect::BlitParams params =
+                makeValidBlitParams(1280, 736, 0, 0, 1280, 720, fmt);
+        mdpdirect::BlitPlan plan;
+        assert(mdpdirect::BuildBlitPlan(params, &plan));
+        assert(plan.tiles.size() == 2u);
+        assert(plan.ops.size() == mdpdirect::kFrameOpCount + 2u * mdpdirect::kTileOpCount);
+
+        assert(plan.submit.meta_count == plan.ops.size());
+        assert(plan.submit.metas == reinterpret_cast<uintptr_t>(plan.ops.data()));
+        assert(plan.submit.priority == 0u);
+        assert(plan.submit.engine_flag == 0x4100ULL);
+        assert(plan.submit.prop_addr == 0u && plan.submit.prop_size == 0u);
+        assert(plan.submit.read_count_v1 == 0u && plan.submit.hw_metas_read_v1 == 0u);
+        assert(plan.submit.readback_ext == 0u);
+        assert(!plan.submit.secData.is_secure && plan.submit.secData.addrMetadataCount == 0u);
+
+        assertWriteOp(plan.ops[0], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaDummyReg, 0u, 0x7u);
+        assertWriteOp(plan.ops[1], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaGmcifCon,
+                      0x00010371u, 0x00030071u);
+        assertWriteOp(plan.ops[2], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaSrcCon,
+                      0x0002860cu, 0x038cfe0fu);
+        assertWriteOp(plan.ops[3], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaCompCon,
+                      0x060b0800u, 0xb0000000u);
+        assertWriteOp(plan.ops[4], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaCon,
+                      0x00000030u, 0xffffffffu);
+        assertWriteFdOp(plan.ops[5], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaSrcBase0, 11, 0u);
+        assertWriteFdOp(plan.ops[6], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaSrcBase1, 11,
+                        1280u * 736u);
+        assertWriteOp(plan.ops[7], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaSrcBase2, 0u,
+                      0xffffffffu);
+        assertWriteOp(plan.ops[8], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaMfBkgdSizeInByte,
+                      1280u * 32u, 0x001fffffu);
+        assertWriteOp(plan.ops[9], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaSfBkgdSizeInByte,
+                      1280u * 16u, 0x001fffffu);
+        assertWriteOp(plan.ops[10], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaTransform0, 0u,
+                      0x0f810000u);
+        assertWriteOp(plan.ops[11], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaDmabufCon0,
+                      0x03000020u, 0x07ff007fu);
+        assertWriteOp(plan.ops[12], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaDmabufCon1,
+                      0x01000010u, 0x077f003fu);
+        assertWriteOp(plan.ops[13], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaDmabufCon2, 0u,
+                      0x073f003fu);
+        assertWriteOp(plan.ops[14], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaDmabufCon3, 0u,
+                      0x073f003fu);
+
+        assertWriteFdOp(plan.ops[15], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotBaseAddr, 22, 0u);
+        assertWriteFdOp(plan.ops[16], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotBaseAddrC, 22,
+                        static_cast<uint32_t>(params.dstOffsetC));
+        if (mdpdirect::IsThreePlaneFormat(fmt)) {
+            assertWriteFdOp(plan.ops[17], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotBaseAddrV,
+                            22, static_cast<uint32_t>(params.dstOffsetV));
+            if (fmt == mdpdirect::OutputFormat::kYV12) {
+                assert(plan.ops[16].fd_offset > plan.ops[17].fd_offset);
+            } else {
+                assert(plan.ops[16].fd_offset < plan.ops[17].fd_offset);
+            }
+        } else {
+            assertWriteOp(plan.ops[17], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotBaseAddrV, 0u,
+                          0xffffffffu);
+        }
+        assertWriteOp(plan.ops[18], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotCtrl,
+                      mdpdirect::ComputeWrotCtrl(fmt), 0xf131510fu);
+        assertWriteOp(plan.ops[19], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotDummyRegDc, 0u,
+                      0xffffffffu);
+        assertWriteOp(plan.ops[20], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotDummyRegE0, 0u,
+                      0xffffffffu);
+        assertWriteOp(plan.ops[21], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotDummyReg48, 0u,
+                      0x7u);
+        assertWriteOp(plan.ops[22], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotDmaPreultra,
+                      0x000d80c4u, 0xffffffffu);
+        assertWriteOp(plan.ops[23], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotStride,
+                      params.dstStrideY, 0xffffffffu);
+        assertWriteOp(plan.ops[24], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotStrideC,
+                      params.dstStrideUV, 0xffffffffu);
+        assertWriteOp(plan.ops[25], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotStrideV,
+                      params.dstStrideUV, 0xffffffffu);
+        assertWriteOp(plan.ops[26], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotDitherCon, 0u,
+                      0xffffffffu);
+        assertWriteOp(plan.ops[27], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotMatCtrl,
+                      0x000000f1u, 0xffffffffu);
+        assertWriteOp(plan.ops[28], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotDither,
+                      0xff000000u, 0xffffffffu);
+        assertWriteOp(plan.ops[29], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotEol,
+                      0x80000000u, 0x80000000u);
+        assertWriteOp(plan.ops[30], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotFifoTest,
+                      0x00000100u, 0xffffffffu);
+        assertWriteOp(plan.ops[31], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotMainBufSize, 0u,
+                      0x00000077u);
+        assertWriteOp(plan.ops[32], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotRotEn,
+                      0x00900000u, 0x00900000u);
+
+        const uint32_t expectedChromaStep = mdpdirect::IsThreePlaneFormat(fmt) ? 320u : 640u;
+        for (size_t t = 0; t < 2u; ++t) {
+            const size_t base = mdpdirect::kFrameOpCount + t * mdpdirect::kTileOpCount;
+            const uint32_t outX = static_cast<uint32_t>(t * 640u);
+            const uint32_t outCOff = static_cast<uint32_t>(t * expectedChromaStep);
+            assertWriteOp(plan.ops[base + 0], mdpdirect::kEngineMmsysMutex,
+                          mdpdirect::kMutex3Mod0, 0x00000081u, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 1], mdpdirect::kEngineMmsysMutex,
+                          mdpdirect::kMutex3Mod1, 0u, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 2], mdpdirect::kEngineMmsysMutex,
+                          mdpdirect::kMutex3Sof, 0u, 0x7u);
+            assertWriteOp(plan.ops[base + 3], mdpdirect::kEngineMmsysConfig,
+                          mdpdirect::kMmsysRdma0MoutEn, 0x2u, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 4], mdpdirect::kEngineMmsysConfig,
+                          mdpdirect::kMmsysWrot0SelIn, 0u, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 5], mdpdirect::kEngineMdpWrot0,
+                          mdpdirect::kWrotOfstAddr, outX, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 6], mdpdirect::kEngineMdpWrot0,
+                          mdpdirect::kWrotOfstAddrC, outCOff, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 7], mdpdirect::kEngineMdpWrot0,
+                          mdpdirect::kWrotOfstAddrV, outCOff, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 8], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotInSize,
+                          (720u << 16) | 640u, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 9], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotTarSize,
+                          (720u << 16) | 640u, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 10], mdpdirect::kEngineMdpWrot0,
+                          mdpdirect::kWrotCropOfst, 0u, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 11], mdpdirect::kEngineMdpWrot0,
+                          mdpdirect::kWrotMainBufSize, (640u << 16) | (48u << 8), 0xffff7f00u);
+            assertWriteOp(plan.ops[base + 12], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotIntEn,
+                          1u, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 13], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotRotEn,
+                          1u, 1u);
+            assertWriteOp(plan.ops[base + 14], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaEn,
+                          1u, 1u);
+            assertWriteOp(plan.ops[base + 15], mdpdirect::kEngineMdpRdma0,
+                          mdpdirect::kRdmaSrcOffset0, outX * 32u, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 16], mdpdirect::kEngineMdpRdma0,
+                          mdpdirect::kRdmaSrcOffset1, outX * 16u, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 17], mdpdirect::kEngineMdpRdma0,
+                          mdpdirect::kRdmaSrcOffset2, outX * 16u, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 18], mdpdirect::kEngineMdpRdma0,
+                          mdpdirect::kRdmaMfSrcSize, (736u << 16) | 640u, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 19], mdpdirect::kEngineMdpRdma0,
+                          mdpdirect::kRdmaMfClipSize, (720u << 16) | 640u, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 20], mdpdirect::kEngineMdpRdma0,
+                          mdpdirect::kRdmaMfOffset1, 0u, 0xffffffffu);
+            assertEventOp(plan.ops[base + 21], mdpreplay::kOpClear, mdpdirect::kEventRdma0Sof);
+            assertEventOp(plan.ops[base + 22], mdpreplay::kOpClear, mdpdirect::kEventWrot0Sof);
+            assertWriteOp(plan.ops[base + 23], mdpdirect::kEngineMmsysMutex,
+                          mdpdirect::kMutex3En, 1u, 0xffffffffu);
+            assertEventOp(plan.ops[base + 24], mdpreplay::kOpWait, mdpdirect::kEventRdma0Sof);
+            assertEventOp(plan.ops[base + 25], mdpreplay::kOpWait, mdpdirect::kEventWrot0Sof);
+            assertEventOp(plan.ops[base + 26], mdpreplay::kOpWait, mdpdirect::kEventRdma0Eof);
+            assertEventOp(plan.ops[base + 27], mdpreplay::kOpWait,
+                          mdpdirect::kEventWrot0WriteEof);
+            assertWriteOp(plan.ops[base + 28], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotRotEn,
+                          0u, 1u);
+            assertWriteOp(plan.ops[base + 29], mdpdirect::kEngineMmsysConfig,
+                          mdpdirect::kMmsysRdma0MoutEn, 0u, 0xffffffffu);
+            assertWriteOp(plan.ops[base + 30], mdpdirect::kEngineMmsysConfig,
+                          mdpdirect::kMmsysWrot0SelIn, 0u, 0xffffffffu);
+        }
+
+        mdpdirect::BlitPlan plan2;
+        assert(mdpdirect::BuildBlitPlan(params, &plan2));
+        assert(plan.ops.size() == plan2.ops.size());
+        assert(std::memcmp(plan.ops.data(), plan2.ops.data(),
+                           plan.ops.size() * sizeof(mdpreplay::OpMeta)) == 0);
+        assert(plan.submit.meta_count == plan2.submit.meta_count);
+        assert(plan.submit.engine_flag == plan2.submit.engine_flag);
+        assert(plan.submit.priority == plan2.submit.priority);
+    }
+}
+
+void testMdpDirectBlitResolutionsAndCropping() {
+    struct ResolutionCase {
+        int32_t codedW;
+        int32_t codedH;
+        int32_t cropW;
+        int32_t cropH;
+        size_t expectedTiles;
+        uint32_t lastTileW;
+        uint32_t lastRdmaW;
+        uint32_t lastMainBlkH;
+    };
+
+    const ResolutionCase cases[] = {
+            {320, 256, 320, 240, 1u, 320u, 320u, 64u},
+            {864, 480, 854, 480, 2u, 214u, 224u, 64u},
+            {1088, 1248, 1080, 1240, 2u, 440u, 448u, 64u},
+            {1280, 736, 1280, 720, 2u, 640u, 640u, 48u},
+            {1920, 1088, 1920, 1080, 3u, 640u, 640u, 48u},
+            {1920, 1088, 0, 0, 3u, 640u, 640u, 48u},
+    };
+
+    for (const ResolutionCase& c : cases) {
+        const mdpdirect::BlitParams params = makeValidBlitParams(
+                c.codedW, c.codedH, 0, 0, c.cropW, c.cropH, mdpdirect::OutputFormat::kNV12);
+        mdpdirect::BlitPlan plan;
+        assert(mdpdirect::BuildBlitPlan(params, &plan));
+        assert(plan.tiles.size() == c.expectedTiles);
+        assert(plan.ops.size() ==
+               mdpdirect::kFrameOpCount + c.expectedTiles * mdpdirect::kTileOpCount);
+
+        uint32_t sumWidth = 0;
+        for (size_t i = 0; i < plan.tiles.size(); ++i) {
+            const mdpdirect::TileRect& tile = plan.tiles[i];
+            assert(tile.rdmaInWidth <= mdpdirect::kMaxTileWidth);
+            assert((tile.rdmaInWidth % mdpdirect::kBlockWidth) == 0);
+            assert((tile.rdmaInHeight % mdpdirect::kBlockHeight) == 0);
+            assert(tile.outX == sumWidth);
+            sumWidth += tile.width;
+        }
+        const uint32_t expectedVisW = c.cropW == 0 ? static_cast<uint32_t>(c.codedW)
+                                                   : static_cast<uint32_t>(c.cropW);
+        assert(sumWidth == expectedVisW);
+        const mdpdirect::TileRect& last = plan.tiles.back();
+        assert(last.width == c.lastTileW);
+        assert(last.rdmaInWidth == c.lastRdmaW);
+        const size_t lastBase =
+                mdpdirect::kFrameOpCount + (c.expectedTiles - 1u) * mdpdirect::kTileOpCount;
+        assertWriteOp(plan.ops[lastBase + 11], mdpdirect::kEngineMdpWrot0,
+                      mdpdirect::kWrotMainBufSize, (c.lastTileW << 16) | (c.lastMainBlkH << 8),
+                      0xffff7f00u);
+    }
+
+    {
+        const mdpdirect::BlitParams params = makeValidBlitParams(
+                1280, 736, 16, 32, 638, 358, mdpdirect::OutputFormat::kI420);
+        mdpdirect::BlitPlan plan;
+        assert(mdpdirect::BuildBlitPlan(params, &plan));
+        assert(plan.tiles.size() == 1u);
+        const mdpdirect::TileRect& t = plan.tiles[0];
+        assert(t.rdmaInLeft == 16u && t.rdmaInTop == 32u);
+        assert(t.rdmaInWidth == 640u && t.rdmaInHeight == 384u);
+        assert(t.clipOffX == 0u && t.clipOffY == 0u);
+        assert(t.width == 638u && t.height == 358u);
+        const size_t base = mdpdirect::kFrameOpCount;
+        assertWriteOp(plan.ops[base + 15], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaSrcOffset0,
+                      1280u * 32u + 16u * 32u, 0xffffffffu);
+        assertWriteOp(plan.ops[base + 16], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaSrcOffset1,
+                      1280u * 16u + 16u * 16u, 0xffffffffu);
+        assertWriteOp(plan.ops[base + 18], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaMfSrcSize,
+                      (384u << 16) | 640u, 0xffffffffu);
+        assertWriteOp(plan.ops[base + 19], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaMfClipSize,
+                      (358u << 16) | 638u, 0xffffffffu);
+        assertWriteOp(plan.ops[base + 20], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaMfOffset1,
+                      0u, 0xffffffffu);
+    }
+
+    {
+        const mdpdirect::BlitParams params = makeValidBlitParams(
+                800, 256, 6, 10, 700, 200, mdpdirect::OutputFormat::kNV21);
+        mdpdirect::BlitPlan plan;
+        assert(mdpdirect::BuildBlitPlan(params, &plan));
+        assert(plan.tiles.size() == 2u);
+        assert(plan.tiles[0].rdmaInLeft == 0u && plan.tiles[0].rdmaInWidth == 640u);
+        assert(plan.tiles[0].clipOffX == 6u && plan.tiles[0].clipOffY == 10u);
+        assert(plan.tiles[0].outX == 0u && plan.tiles[0].width == 634u);
+        assert(plan.tiles[1].rdmaInLeft == 640u && plan.tiles[1].rdmaInWidth == 80u);
+        assert(plan.tiles[1].clipOffX == 0u && plan.tiles[1].clipOffY == 10u);
+        assert(plan.tiles[1].outX == 634u && plan.tiles[1].width == 66u);
+        const size_t base0 = mdpdirect::kFrameOpCount;
+        assertWriteOp(plan.ops[base0 + 20], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaMfOffset1,
+                      (10u << 16) | 6u, 0xffffffffu);
+    }
+
+    {
+        const mdpdirect::BlitParams params = makeValidBlitParams(
+                800, 256, 6, 8, 700, 198, mdpdirect::OutputFormat::kYV12);
+        mdpdirect::BlitPlan plan;
+        assert(mdpdirect::BuildBlitPlan(params, &plan));
+        assert(plan.tiles.size() == 2u);
+        assert(plan.tiles[0].outX == 0u && plan.tiles[0].width == 634u);
+        assert((plan.tiles[1].outX % 2u) == 0u);
+        assert(plan.tiles[1].outX == 634u && plan.tiles[1].width == 66u);
+        assert(plan.tiles[1].rdmaInLeft == 640u && plan.tiles[1].rdmaInWidth == 80u);
+        assert(plan.tiles[1].clipOffX == 0u && plan.tiles[1].clipOffY == 8u);
+        const size_t base1 = mdpdirect::kFrameOpCount + mdpdirect::kTileOpCount;
+        assertWriteOp(plan.ops[base1 + 6], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotOfstAddrC,
+                      317u, 0xffffffffu);
+        assertWriteOp(plan.ops[base1 + 20], mdpdirect::kEngineMdpRdma0, mdpdirect::kRdmaMfOffset1,
+                      (8u << 16) | 0u, 0xffffffffu);
+    }
+}
+
+void testMdpDirectBlitValidationRejectsBadInputs() {
+    const mdpdirect::BlitParams good = makeValidBlitParams(
+            1280, 736, 0, 0, 1280, 720, mdpdirect::OutputFormat::kNV12);
+    mdpdirect::BlitPlan plan;
+    assert(mdpdirect::ValidateParams(good));
+    assert(!mdpdirect::BuildBlitPlan(good, nullptr));
+
+    auto expectInvalid = [&](auto mutator) {
+        mdpdirect::BlitParams p = good;
+        mutator(p);
+        assert(!mdpdirect::ValidateParams(p));
+        assert(!mdpdirect::BuildBlitPlan(p, &plan));
+    };
+
+    expectInvalid([](auto& p) { p.dstFormat = static_cast<mdpdirect::OutputFormat>(0xdeadbeefu); });
+    expectInvalid([](auto& p) { p.srcFd = -1; });
+    expectInvalid([](auto& p) { p.dstFd = -1; });
+    expectInvalid([](auto& p) { p.codedWidth = 0; });
+    expectInvalid([](auto& p) { p.codedHeight = 0; });
+    expectInvalid([](auto& p) { p.codedWidth = -16; });
+    expectInvalid([](auto& p) { p.codedHeight = -32; });
+    expectInvalid([](auto& p) { p.codedWidth = 1278; });
+    expectInvalid([](auto& p) { p.codedHeight = 720; });
+    expectInvalid([](auto& p) { p.codedWidth = 16016; });
+    expectInvalid([](auto& p) { p.codedHeight = 16032; });
+    expectInvalid([](auto& p) { p.cropX = -1; });
+    expectInvalid([](auto& p) { p.cropY = -1; });
+    expectInvalid([](auto& p) { p.cropWidth = 0; });
+    expectInvalid([](auto& p) { p.cropHeight = 0; });
+    expectInvalid([](auto& p) {
+        p.cropX = 16;
+        p.cropWidth = 0;
+        p.cropHeight = 0;
+    });
+    expectInvalid([](auto& p) { p.cropX = 16; });
+    expectInvalid([](auto& p) { p.cropY = 32; });
+    expectInvalid([](auto& p) { p.cropWidth = std::numeric_limits<int32_t>::max(); });
+    expectInvalid([](auto& p) { p.srcStrideY = 1264; });
+    expectInvalid([](auto& p) { p.srcStrideY = 1288; });
+    expectInvalid([](auto& p) { p.srcStrideY = mdpdirect::kMaxRdmaYStride + 16u; });
+    expectInvalid([](auto& p) { p.srcStrideUV = 1264; });
+    expectInvalid([](auto& p) { p.srcStrideUV = 1288; });
+    expectInvalid([](auto& p) { p.srcStrideUV = mdpdirect::kMaxRdmaUVStride + 16u; });
+    expectInvalid([](auto& p) { p.srcDmaBufSize = 0; });
+    expectInvalid([](auto& p) { p.srcDmaBufSize -= 1u; });
+    expectInvalid([](auto& p) { p.srcOffsetUV = 16u; });
+    expectInvalid([](auto& p) {
+        p.srcOffsetY = static_cast<size_t>(UINT32_MAX) + 1u;
+        p.srcDmaBufSize = static_cast<size_t>(1ULL << 34);
+    });
+    expectInvalid([](auto& p) {
+        p.srcOffsetUV = static_cast<size_t>(UINT32_MAX) + 1u;
+        p.srcDmaBufSize = static_cast<size_t>(1ULL << 34);
+    });
+    expectInvalid([](auto& p) {
+        p.srcOffsetUV = static_cast<size_t>(UINT32_MAX) - 16u;
+        p.srcDmaBufSize = static_cast<size_t>(1ULL << 34);
+    });
+    expectInvalid([](auto& p) {
+        p.dstOffsetY = static_cast<size_t>(UINT32_MAX) + 1u;
+        p.dstDmaBufSize = static_cast<size_t>(1ULL << 34);
+    });
+    expectInvalid([](auto& p) {
+        p.dstOffsetC = static_cast<size_t>(UINT32_MAX) + 1u;
+        p.dstDmaBufSize = static_cast<size_t>(1ULL << 34);
+    });
+    expectInvalid([](auto& p) {
+        p.dstOffsetC = static_cast<size_t>(UINT32_MAX) - 16u;
+        p.dstDmaBufSize = static_cast<size_t>(1ULL << 34);
+    });
+    expectInvalid([](auto& p) { p.dstStrideY = 1279; });
+    expectInvalid([](auto& p) { p.dstStrideUV = 1278; });
+    expectInvalid([](auto& p) {
+        p.dstStrideY = static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) + 1u;
+    });
+    expectInvalid([](auto& p) {
+        p.dstStrideY = 0x1000000u;
+        p.dstDmaBufSize = static_cast<size_t>(1ULL << 36);
+    });
+    expectInvalid([](auto& p) { p.dstDmaBufSize = 0; });
+    expectInvalid([](auto& p) { p.dstDmaBufSize -= 1u; });
+    expectInvalid([](auto& p) { p.dstOffsetC = 64u; });
+    expectInvalid([](auto& p) { p.dstOffsetV = 1280u * 720u; });
+
+    assert(!mdpdirect::ValidateParams(
+            makeValidBlitParams(1280, 736, 1, 0, 640, 360, mdpdirect::OutputFormat::kNV12)));
+    assert(!mdpdirect::ValidateParams(
+            makeValidBlitParams(1280, 736, 0, 1, 640, 360, mdpdirect::OutputFormat::kNV12)));
+    assert(!mdpdirect::ValidateParams(
+            makeValidBlitParams(1280, 736, 16, 32, 639, 360, mdpdirect::OutputFormat::kI420)));
+    assert(!mdpdirect::ValidateParams(
+            makeValidBlitParams(1280, 736, 16, 32, 640, 359, mdpdirect::OutputFormat::kI420)));
+
+    const mdpdirect::BlitParams goodI420 = makeValidBlitParams(
+            1280, 736, 0, 0, 1280, 720, mdpdirect::OutputFormat::kI420);
+    assert(mdpdirect::ValidateParams(goodI420));
+    {
+        mdpdirect::BlitParams bad = goodI420;
+        bad.dstStrideUV = 639;
+        assert(!mdpdirect::ValidateParams(bad));
+    }
+    {
+        mdpdirect::BlitParams bad = goodI420;
+        bad.dstOffsetV = bad.dstOffsetC + 100u;
+        assert(!mdpdirect::ValidateParams(bad));
+    }
+    {
+        mdpdirect::BlitParams bad = goodI420;
+        bad.dstDmaBufSize -= 1u;
+        assert(!mdpdirect::ValidateParams(bad));
+    }
+    {
+        mdpdirect::BlitParams bad = goodI420;
+        bad.dstOffsetV = static_cast<size_t>(UINT32_MAX) + 1u;
+        bad.dstDmaBufSize = static_cast<size_t>(1ULL << 34);
+        assert(!mdpdirect::ValidateParams(bad));
+    }
+}
+
+void testMdpDirectBlitIovaCacheTracker() {
+    mdpdirect::IovaCacheTracker tracker;
+    assert(tracker.capacity() == mdpdirect::kMaxIovaCacheEntries);
+    assert(tracker.size() == 0u);
+
+    std::vector<std::pair<dev_t, ino_t>> unmappedInodes;
+    std::vector<int> unmappedFds;
+    auto unmapCb = [&](int fd) {
+        struct stat st {};
+        assert(fstat(fd, &st) == 0);
+        unmappedInodes.emplace_back(st.st_dev, st.st_ino);
+        unmappedFds.push_back(fd);
+    };
+
+    assert(!tracker.Track(-1, unmapCb));
+    assert(unmappedFds.empty());
+
+    std::vector<int> pipes;
+    std::vector<std::pair<dev_t, ino_t>> inodes;
+    const size_t totalPipes = mdpdirect::kMaxIovaCacheEntries + 4u;
+    for (size_t i = 0; i < totalPipes; ++i) {
+        int fds[2] = {-1, -1};
+        assert(pipe(fds) == 0);
+        close(fds[1]);
+        struct stat st {};
+        assert(fstat(fds[0], &st) == 0);
+        pipes.push_back(fds[0]);
+        inodes.emplace_back(st.st_dev, st.st_ino);
+    }
+
+    for (size_t i = 0; i < mdpdirect::kMaxIovaCacheEntries; ++i) {
+        assert(tracker.Track(pipes[i], unmapCb));
+    }
+    assert(tracker.size() == mdpdirect::kMaxIovaCacheEntries);
+    assert(unmappedInodes.empty());
+
+    const int dupZero = dup(pipes[0]);
+    assert(dupZero >= 0);
+    assert(tracker.Track(dupZero, unmapCb));
+    close(dupZero);
+    assert(tracker.size() == mdpdirect::kMaxIovaCacheEntries);
+    assert(unmappedInodes.empty());
+
+    close(pipes[1]);
+    pipes[1] = -1;
+
+    assert(tracker.Track(pipes[mdpdirect::kMaxIovaCacheEntries], unmapCb));
+    assert(tracker.size() == mdpdirect::kMaxIovaCacheEntries);
+    assert(unmappedInodes.size() == 1u);
+    assert(unmappedInodes[0] == inodes[1]);
+    assert(fcntl(unmappedFds[0], F_GETFD) == -1 && errno == EBADF);
+
+    for (size_t i = mdpdirect::kMaxIovaCacheEntries + 1u; i < totalPipes; ++i) {
+        assert(tracker.Track(pipes[i], unmapCb));
+    }
+    assert(tracker.size() == mdpdirect::kMaxIovaCacheEntries);
+    assert(unmappedInodes.size() == 4u);
+    assert(unmappedInodes[1] == inodes[2]);
+    assert(unmappedInodes[2] == inodes[3]);
+    assert(unmappedInodes[3] == inodes[4]);
+
+    tracker.Clear(unmapCb);
+    assert(tracker.size() == 0u);
+    assert(unmappedInodes.size() == totalPipes);
+    for (int closedFd : unmappedFds) {
+        assert(fcntl(closedFd, F_GETFD) == -1 && errno == EBADF);
+    }
+
+    for (int fd : pipes) {
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+}
+
 }
 
 int main() {
@@ -619,5 +1197,9 @@ int main() {
     testMdpReplayStateMachine();
     testKeyFrameConfig();
     testVideoFramePoolSurfaceSwitch();
+    testMdpDirectBlitFormatsAndExactOps();
+    testMdpDirectBlitResolutionsAndCropping();
+    testMdpDirectBlitValidationRejectsBadInputs();
+    testMdpDirectBlitIovaCacheTracker();
     return 0;
 }

@@ -5,7 +5,7 @@
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer CamRgbIn {
-    vec4 cam_rgb[];
+    uvec2 cam_rgb[];
 };
 
 layout(std430, set = 0, binding = 1) readonly buffer SatMaskIn {
@@ -59,8 +59,7 @@ layout(push_constant) uniform PushParams {
     uint pass_mode;
 } pc;
 
-shared float s_cb[400];
-shared float s_cr[400];
+shared uint s_cbcr[400];
 
 const vec3 kBt709 = vec3(0.2126, 0.7152, 0.0722);
 const vec3 kBt601 = vec3(0.299, 0.587, 0.114);
@@ -157,13 +156,14 @@ vec3 sampleLutTetrahedral(vec3 rgb, uint sz) {
 vec3 srgbOetfVec3(vec3 lin) {
     vec3 c = clamp(lin, 0.0, 1.0);
     vec3 lo = 12.92 * c;
-    vec3 hi = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - vec3(0.055);
+    vec3 hi = 1.055 * exp2(log2(max(c, vec3(1e-6))) * (1.0 / 2.4)) - vec3(0.055);
     return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
 }
 
 void tonemapPass(uint x, uint y) {
     uint idx = y * u.dims.x + x;
-    vec3 cin = cam_rgb[idx].rgb;
+    uvec2 packed_rgb = cam_rgb[idx];
+    vec3 cin = vec3(unpackHalf2x16(packed_rgb.x), unpackHalf2x16(packed_rgb.y).x);
     vec3 c = max(vec3(dot(u.ccm_row0.rgb, cin), dot(u.ccm_row1.rgb, cin), dot(u.ccm_row2.rgb, cin)),
                  vec3(0.0));
 
@@ -183,7 +183,8 @@ void tonemapPass(uint x, uint y) {
     float y_post = dot(sat_c, kBt709);
     float mag_excess = min(sat_c.r, sat_c.b) - sat_c.g;
     float despill_thresh = (u.color_params.z > 0.1) ? u.color_params.z : (190.0 / 255.0);
-    if (mag_excess > 0.0) {
+    if (mag_excess > 0.0 && despill_thresh < 1.0 &&
+        y_post > despill_thresh * despill_thresh * 0.78) {
         float y_clamped = clamp(y_post, 0.0, 1.0);
         float srgb_l = (y_clamped <= 0.0031308)
                            ? (12.92 * y_clamped)
@@ -237,7 +238,7 @@ void tonemapPass(uint x, uint y) {
             mapped = knee + (1.0 - knee) * (t / (t + alpha));
         }
         float detail = clamp(hdr_y / bl_raw, 0.70, 1.40);
-        float out_l = clamp(mapped * pow(detail, 0.12), 0.0, 1.0);
+        float out_l = clamp(mapped * exp2(log2(detail) * 0.12), 0.0, 1.0);
         vec3 scaled = out_rgb * (out_l / hdr_y);
         float mn = min(scaled.r, min(scaled.g, scaled.b));
         float hi_white = smoothstep(0.76, 0.92, out_l) * smoothstep(0.48, 0.72, mn);
@@ -247,8 +248,10 @@ void tonemapPass(uint x, uint y) {
         out_rgb = clamp(scaled, 0.0, 1.0);
     }
 
-    float final_sdr_y = dot(out_rgb, kBt709);
-    hdr_gain_log2[idx] = clamp(log2((hdr_y + 0.015625) / (final_sdr_y + 0.015625)), -2.0, 4.0);
+    if ((u.blur_dims.w & 4u) != 0u) {
+        float final_sdr_y = dot(out_rgb, kBt709);
+        hdr_gain_log2[idx] = clamp(log2((hdr_y + 0.015625) / (final_sdr_y + 0.015625)), -2.0, 4.0);
+    }
 
     out_rgb = srgbOetfVec3(out_rgb);
     if (u.contrast_params.w <= 0.0 && u.dims.w >= 2u) {
@@ -322,38 +325,65 @@ void main() {
     if (pc.pass_mode == 2u) {
         int base_x = int(gl_WorkGroupID.x * 16u) - 2;
         int base_y = int(gl_WorkGroupID.y * 16u) - 2;
-        for (uint sy = ly; sy < 20u; sy += 16u) {
-            for (uint sx = lx; sx < 20u; sx += 16u) {
-                vec3 rgb = chromaSourceRgb(base_x + int(sx), base_y + int(sy));
-                float yv = dot(rgb, kBt601);
-                s_cb[sy * 20u + sx] = (rgb.b - yv) * 0.564;
-                s_cr[sy * 20u + sx] = (rgb.r - yv) * 0.713;
+        bool interior = (base_x >= 0) && (base_x + 20 <= int(u.dims.x)) &&
+                        (base_y >= 0) && (base_y + 20 <= int(u.dims.y));
+        if (interior) {
+            for (uint sy = ly; sy < 20u; sy += 16u) {
+                uint row_base = uint(base_y + int(sy)) * u.dims.x + uint(base_x);
+                for (uint sx = lx; sx < 20u; sx += 16u) {
+                    vec3 rgb = unpackUnorm4x8(final_rgba8[row_base + sx]).rgb;
+                    float yv = dot(rgb, kBt601);
+                    s_cbcr[sy * 20u + sx] =
+                        packHalf2x16(vec2((rgb.b - yv) * 0.564, (rgb.r - yv) * 0.713));
+                }
             }
+        } else {
+            for (uint sy = ly; sy < 20u; sy += 16u) {
+                for (uint sx = lx; sx < 20u; sx += 16u) {
+                    vec3 rgb = chromaSourceRgb(base_x + int(sx), base_y + int(sy));
+                    float yv = dot(rgb, kBt601);
+                    s_cbcr[sy * 20u + sx] =
+                        packHalf2x16(vec2((rgb.b - yv) * 0.564, (rgb.r - yv) * 0.713));
+                }
+            }
+        }
+        barrier();
+        vec2 cbcr_c = unpackHalf2x16(s_cbcr[(ly + 2u) * 20u + lx + 2u]);
+        uint r0 = ly * 20u + lx;
+        vec2 h0 = (unpackHalf2x16(s_cbcr[r0]) + unpackHalf2x16(s_cbcr[r0 + 1u]) +
+                   unpackHalf2x16(s_cbcr[r0 + 2u]) + unpackHalf2x16(s_cbcr[r0 + 3u]) +
+                   unpackHalf2x16(s_cbcr[r0 + 4u])) *
+                  0.2;
+        vec2 h1 = vec2(0.0);
+        if (ly < 4u) {
+            uint r1 = (ly + 16u) * 20u + lx;
+            h1 = (unpackHalf2x16(s_cbcr[r1]) + unpackHalf2x16(s_cbcr[r1 + 1u]) +
+                  unpackHalf2x16(s_cbcr[r1 + 2u]) + unpackHalf2x16(s_cbcr[r1 + 3u]) +
+                  unpackHalf2x16(s_cbcr[r1 + 4u])) *
+                 0.2;
+        }
+        barrier();
+        s_cbcr[ly * 16u + lx] = packHalf2x16(h0);
+        if (ly < 4u) {
+            s_cbcr[(ly + 16u) * 16u + lx] = packHalf2x16(h1);
         }
         barrier();
         if (x >= u.dims.x || y >= u.dims.y) {
             return;
         }
-        float acc_cb = 0.0;
-        float acc_cr = 0.0;
-        for (uint ky = 0u; ky < 5u; ++ky) {
-            uint row = (ly + ky) * 20u;
-            for (uint kx = 0u; kx < 5u; ++kx) {
-                acc_cb += s_cb[row + lx + kx];
-                acc_cr += s_cr[row + lx + kx];
-            }
-        }
-        float cb_b = acc_cb * (1.0 / 25.0);
-        float cr_b = acc_cr * (1.0 / 25.0);
-        float cb_c = s_cb[(ly + 2u) * 20u + lx + 2u];
-        float cr_c = s_cr[(ly + 2u) * 20u + lx + 2u];
+        vec2 cbcr_b = (unpackHalf2x16(s_cbcr[ly * 16u + lx]) +
+                       unpackHalf2x16(s_cbcr[(ly + 1u) * 16u + lx]) +
+                       unpackHalf2x16(s_cbcr[(ly + 2u) * 16u + lx]) +
+                       unpackHalf2x16(s_cbcr[(ly + 3u) * 16u + lx]) +
+                       unpackHalf2x16(s_cbcr[(ly + 4u) * 16u + lx])) *
+                      0.2;
         uint idx = y * u.dims.x + x;
         vec3 src = unpackUnorm4x8(final_rgba8[idx]).rgb;
         float yv = dot(src, kBt601);
         float k = clamp(u.ccm_row2.w, 0.0, 1.0);
-        float inv_k = 1.0 - k;
-        float cb = cb_c * inv_k + cb_b * k;
-        float cr = cr_c * inv_k + cr_b * k;
+        vec2 cbcr = mix(cbcr_c, cbcr_b, k);
+        float cb = cbcr.x;
+        float cr = cbcr.y;
         vec3 out_rgb = clamp(vec3(yv + 1.402 * cr, yv - 0.344136 * cb - 0.714136 * cr,
                                   yv + 1.772 * cb),
                              0.0, 1.0);

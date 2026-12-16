@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_static {
+    name: "libmindone_netdagent_core",
+    vendor: true,
+    host_supported: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    srcs: [
+        "CommandHandler.cpp",
+    ],
+}
+
+cc_binary {
+    name: "netdagent_open",
+    stem: "netdagent",
+    overrides: ["netdagent"],
+    vendor: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    init_rc: ["netdagent.open.rc"],
+    vintf_fragments: ["vendor.mediatek.hardware.netdagent.open.xml"],
+    srcs: [
+        "NetdagentService.cpp",
+        "main.cpp",
+    ],
+    static_libs: [
+        "libmindone_netdagent_core",
+    ],
+    shared_libs: [
+        "libbinder_ndk",
+        "liblog",
+    ],
+}
+
+cc_test_host {
+    name: "netdagent_open_test",
+    gtest: false,
+    cpp_std: "c++20",
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    srcs: [
+        "tests/netdagent_test.cpp",
+    ],
+    static_libs: [
+        "libmindone_netdagent_core",
+    ],
+}

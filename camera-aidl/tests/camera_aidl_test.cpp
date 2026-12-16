@@ -4,6 +4,7 @@
 #include "CameraPolicy.h"
 #include "ColorCorrectionPolicy.h"
 #include "FlushWatchdog.h"
+#include "HighFpsPolicy.h"
 #include "SensorOwner.h"
 #include "ZslPolicy.h"
 
@@ -372,6 +373,82 @@ int main() {
         assert(act.dropTransform && !act.dropGains);
         act = colorCorrectionRequestAction(&session, true, kColorCorrectionModeFast, false, true);
         assert(!act.dropTransform && act.dropGains);
+    }
+
+    {
+        using mindone::camera::FpsRange;
+        using mindone::camera::HighFpsSessionState;
+        using mindone::camera::clampAeTargetFpsRange;
+        using mindone::camera::highFpsSessionActive;
+        using mindone::camera::kHighFps;
+        using mindone::camera::kNormalMaxFps;
+
+        FpsRange out{};
+        assert(clampAeTargetFpsRange(false, 60, 60, &out));
+        assert(out == (FpsRange{kNormalMaxFps, kNormalMaxFps}));
+
+        assert(clampAeTargetFpsRange(false, 30, 60, &out));
+        assert(out == (FpsRange{kNormalMaxFps, kNormalMaxFps}));
+
+        assert(clampAeTargetFpsRange(false, 15, 60, &out));
+        assert(out == (FpsRange{15, kNormalMaxFps}));
+
+        assert(clampAeTargetFpsRange(false, 5, 120, &out));
+        assert(out == (FpsRange{5, kNormalMaxFps}));
+
+        assert(!clampAeTargetFpsRange(false, 15, 30, &out));
+        assert(out == (FpsRange{15, 30}));
+
+        assert(!clampAeTargetFpsRange(false, 30, 30, &out));
+        assert(out == (FpsRange{30, 30}));
+
+        assert(!clampAeTargetFpsRange(false, 10, 24, &out));
+        assert(out == (FpsRange{10, 24}));
+
+        assert(!clampAeTargetFpsRange(true, 60, 60, &out));
+        assert(out == (FpsRange{kHighFps, kHighFps}));
+
+        assert(!clampAeTargetFpsRange(true, 30, 60, &out));
+        assert(out == (FpsRange{30, kHighFps}));
+
+        assert(!clampAeTargetFpsRange(true, 15, 30, &out));
+        assert(out == (FpsRange{15, 30}));
+
+        assert(highFpsSessionActive(true, true, true, false, 0, false));
+        assert(!highFpsSessionActive(false, true, false, false, 0, false));
+        assert(!highFpsSessionActive(true, false, false, false, 0, false));
+        assert(!highFpsSessionActive(true, true, false, false, 0, false));
+        assert(highFpsSessionActive(true, true, false, true, 1, false));
+        assert(!highFpsSessionActive(true, true, false, true, 0, false));
+        assert(highFpsSessionActive(false, false, false, false, 0, true));
+
+        HighFpsSessionState hfps;
+        assert(!hfps.active);
+        assert(hfps.clampRange(60, 60, &out));
+        assert(out == (FpsRange{30, 30}));
+
+        hfps.configure(highFpsSessionActive(true, true, true, false, 0));
+        assert(hfps.active);
+        assert(!hfps.clampRange(60, 60, &out));
+        assert(out == (FpsRange{60, 60}));
+        assert(!hfps.clampRange(30, 60, &out));
+        assert(out == (FpsRange{30, 60}));
+
+        hfps.configure(highFpsSessionActive(false, true, false, false, 0));
+        assert(!hfps.active);
+        assert(hfps.clampRange(60, 60, &out));
+        assert(out == (FpsRange{30, 30}));
+        assert(hfps.clampRange(15, 60, &out));
+        assert(out == (FpsRange{15, 30}));
+        assert(!hfps.clampRange(15, 30, &out));
+        assert(out == (FpsRange{15, 30}));
+
+        hfps.configure(true);
+        assert(hfps.active);
+        hfps.reset();
+        assert(!hfps.active);
+        assert(hfps.clampRange(60, 60, &out));
+        assert(out == (FpsRange{30, 30}));
     }
 
     return 0;

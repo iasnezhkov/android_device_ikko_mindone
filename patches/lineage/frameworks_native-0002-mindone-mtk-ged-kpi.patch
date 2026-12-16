@@ -1,5 +1,5 @@
 From aa09e30e647d12f3ff7d3959cdad981a8a4a9027 Mon Sep 17 00:00:00 2001
-From: Ilia Snezhkov <iasnezhkov@gmail.com>
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
 Date: Sun, 13 Dec 2026 16:06:43 +0900
 Subject: [PATCH] libgui: wire runtime-gated MediaTek GED KPI timestamps in
  Surface

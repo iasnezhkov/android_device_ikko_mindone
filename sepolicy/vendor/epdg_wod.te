@@ -2,4 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 allowxperm epdg_wod self:udp_socket ioctl { SIOCSIFFLAGS SIOCSIFADDR SIOCSIFMTU };
 allow epdg_wod self:netlink_route_socket nlmsg;
-allowxperm epdg_wod self:netlink_route_socket nlmsg { RTM_NEWLINK RTM_DELLINK };
+allowxperm epdg_wod self:netlink_route_socket nlmsg { RTM_NEWLINK RTM_DELLINK RTM_NEWADDR RTM_DELADDR RTM_NEWROUTE RTM_DELROUTE RTM_NEWRULE RTM_DELRULE };
+allow epdg_wod ipsec:unix_stream_socket connectto;
+allow epdg_wod wod_ipsec_conf_file:sock_file write;

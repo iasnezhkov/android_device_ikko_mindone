@@ -426,10 +426,13 @@ def check_donor_split(errors):
         errors.append(f'extract-files.py drops donor paths the graphics list never installs: '
                       f'{unknown}')
     source = EXTRACT_FILES.read_text(encoding='utf-8')
-    if "os.environ.get('MINDONE_OPEN_HWC'" not in source:
+    if ("os.environ.get('MINDONE_OPEN_HWC'" not in source
+            and "_env_flag('MINDONE_OPEN_HWC')" not in source):
         errors.append('extract-files.py never reads MINDONE_OPEN_HWC from the environment')
-    if 'Partial MINDONE_OPEN_HWC donor drop' not in source or \
-            'did not drop every donor composer path' not in source:
+    if ('Partial open-HAL donor drop' not in source
+            and 'Partial MINDONE_OPEN_HWC donor drop' not in source) or (
+            'did not drop every expected donor path' not in source
+            and 'did not drop every donor composer path' not in source):
         errors.append('extract-files.py does not fail loudly on an incomplete donor drop')
     return len(dropped)
 

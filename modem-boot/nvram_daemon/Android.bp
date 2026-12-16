@@ -1,0 +1,49 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_library_rlib {
+    name: "libmindone_nvram_daemon_core",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    crate_name: "mindone_nvram_daemon_core",
+    vendor: true,
+    host_supported: true,
+    compile_multilib: "64",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    prefer_rlib: true,
+}
+
+rust_test_host {
+    name: "nvram_daemon_open_test",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    crate_name: "nvram_daemon_open_test",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    test_suites: ["general-tests"],
+}
+
+rust_binary {
+    name: "nvram_daemon_open",
+    stem: "nvram_daemon",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    crate_name: "nvram_daemon_open",
+    vendor: true,
+    compile_multilib: "64",
+    edition: "2021",
+    srcs: ["src/main.rs"],
+    rustlibs: [
+        "liblibc",
+        "libmindone_nvram_daemon_core",
+    ],
+    shared_libs: ["liblog"],
+    init_rc: ["nvram_daemon.open.rc"],
+    overrides: ["nvram_daemon"],
+    prefer_rlib: true,
+}

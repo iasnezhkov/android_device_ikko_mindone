@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "mindone_teec"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "mindone_teec"
+crate-type = ["rlib", "staticlib"]
+path = "src/lib.rs"

@@ -100,6 +100,113 @@ PACKAGE_BASE_URL="$(meta package_base_url "https://github.com/iasnezhkov/android
 PACKAGE_BASE_URL_LINEAGE="$(meta package_base_url_lineage "")"
 PACKAGE_BASE_URL_CRDROID="$(meta package_base_url_crdroid "")"
 USE_CCACHE="$(meta use_ccache "1")"
+HAL_PROFILE="$(meta hal_profile "stable")"
+OPEN_HAL_FLAGS_RAW="$(meta open_hal_flags "")"
+KERNEL_OPTIN_MODULES_RAW="$(meta kernel_optin_modules "")"
+CREATE_DRAFT_RELEASE="$(meta create_draft_release "false")"
+MIRROR_TO_R2="$(meta mirror_to_r2 "false")"
+
+case "$HAL_PROFILE" in
+  stable|experimental) ;;
+  *) echo "FATAL: unsupported hal_profile $HAL_PROFILE" >&2; exit 1 ;;
+esac
+if [[ "$OPEN_HAL_FLAGS_RAW" == *$'\n'* || "$OPEN_HAL_FLAGS_RAW" == *$'\r'* ]]; then
+  echo "FATAL: open_hal_flags must not contain newlines" >&2
+  exit 1
+fi
+if [[ "$KERNEL_OPTIN_MODULES_RAW" == *$'\n'* || "$KERNEL_OPTIN_MODULES_RAW" == *$'\r'* ]]; then
+  echo "FATAL: kernel_optin_modules must not contain newlines" >&2
+  exit 1
+fi
+
+OPEN_HAL_PAIR_LIST=()
+OPEN_HAL_SEEN_KEYS=" "
+OPEN_CAMERA_MODE="vendor"
+if [ -n "$OPEN_HAL_FLAGS_RAW" ]; then
+  OPEN_HAL_RAW_TOKS=()
+  IFS=$' \t' read -r -a OPEN_HAL_RAW_TOKS <<< "$OPEN_HAL_FLAGS_RAW" || true
+  if [ "${#OPEN_HAL_RAW_TOKS[@]}" -gt 0 ]; then
+    for tok in "${OPEN_HAL_RAW_TOKS[@]}"; do
+      [ -n "$tok" ] || continue
+      if [[ "$tok" != *=* ]]; then
+        echo "FATAL: invalid open_hal_flags token (expected KEY=VALUE): $tok" >&2
+        exit 1
+      fi
+      k="${tok%%=*}"
+      v="${tok#*=}"
+      case "$k" in
+        MINDONE_OPEN_HWC|MINDONE_OPEN_MDP_DIRECT|MINDONE_OPEN_FINGERPRINT|MINDONE_OPEN_TEE_REE|MINDONE_OPEN_GNSS_DIRECT|MINDONE_OPEN_CONNSYS_WMT|MINDONE_OPEN_MODEM_PLUMBING|MINDONE_OPEN_MODEM_BOOT|MINDONE_OPEN_RADIO|MINDONE_OPEN_VOWIFI)
+          case "$v" in
+            true|false) ;;
+            *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
+          esac
+          ;;
+        MINDONE_OPEN_GRALLOC)
+          case "$v" in
+            vendor|minigbm) ;;
+            *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
+          esac
+          ;;
+        MINDONE_OPEN_GPU)
+          case "$v" in
+            mali_ddk|panfrost) ;;
+            *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
+          esac
+          ;;
+        MINDONE_OPEN_CAMERA)
+          case "$v" in
+            vendor|open) OPEN_CAMERA_MODE="$v" ;;
+            *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
+          esac
+          ;;
+        *)
+          echo "FATAL: disallowed open_hal_flags key: ${k}" >&2
+          exit 1
+          ;;
+      esac
+      if [[ "$OPEN_HAL_SEEN_KEYS" == *" ${k} "* ]]; then
+        echo "FATAL: duplicate open_hal_flags key: ${k}" >&2
+        exit 1
+      fi
+      OPEN_HAL_SEEN_KEYS="${OPEN_HAL_SEEN_KEYS}${k} "
+      OPEN_HAL_PAIR_LIST+=("${k}=${v}")
+    done
+  fi
+fi
+OPEN_HAL_FLAGS="${OPEN_HAL_PAIR_LIST[*]:-}"
+
+KERNEL_OPTIN_LIST=()
+KERNEL_OPTIN_SEEN=" "
+if [ -n "$KERNEL_OPTIN_MODULES_RAW" ]; then
+  KERNEL_OPTIN_RAW_TOKS=()
+  IFS=$' \t' read -r -a KERNEL_OPTIN_RAW_TOKS <<< "$KERNEL_OPTIN_MODULES_RAW" || true
+  if [ "${#KERNEL_OPTIN_RAW_TOKS[@]}" -gt 0 ]; then
+    for tok in "${KERNEL_OPTIN_RAW_TOKS[@]}"; do
+      [ -n "$tok" ] || continue
+      case "$tok" in
+        mindone_cam_v4l2|panfrost_mt6789) ;;
+        *) echo "FATAL: disallowed kernel_optin_modules token: ${tok}" >&2; exit 1 ;;
+      esac
+      if [[ "$KERNEL_OPTIN_SEEN" == *" ${tok} "* ]]; then
+        echo "FATAL: duplicate kernel_optin_modules token: ${tok}" >&2
+        exit 1
+      fi
+      KERNEL_OPTIN_SEEN="${KERNEL_OPTIN_SEEN}${tok} "
+      KERNEL_OPTIN_LIST+=("$tok")
+    done
+  fi
+fi
+KERNEL_OPTIN_MODULES="${KERNEL_OPTIN_LIST[*]:-}"
+
+if [ "$HAL_PROFILE" = "stable" ] && { [ -n "$OPEN_HAL_FLAGS" ] || [ -n "$KERNEL_OPTIN_MODULES" ]; }; then
+  echo "FATAL: open_hal_flags and kernel_optin_modules require hal_profile=experimental" >&2
+  exit 1
+fi
+if [ "$HAL_PROFILE" = "experimental" ] || [ -n "$OPEN_HAL_FLAGS" ] || [ -n "$KERNEL_OPTIN_MODULES" ]; then
+  PROMOTE_KERNEL_LATEST="false"
+  CREATE_DRAFT_RELEASE="false"
+  MIRROR_TO_R2="false"
+fi
 
 BUILD_ROOT="/mnt/build"
 SHM_KEYS="/dev/shm/mindone-keys"
@@ -207,7 +314,7 @@ if [ "${MINDONE_AS_BUILDER:-0}" != "1" ]; then
   chmod 700 "$SHM_KEYS"
   df -h / "$BUILD_ROOT"
   T_SETUP_DONE="$(date +%s)"
-  echo "[timing] root_setup=$((T_SETUP_DONE - T_BOOT))s mode=${BUILD_MODE}"
+  echo "[timing] root_setup=$((T_SETUP_DONE - T_BOOT))s mode=${BUILD_MODE} hal_profile=${HAL_PROFILE}"
 
   su -s /bin/bash builder -c "export HOME='${BUILDER_HOME}' USER='builder' MINDONE_AS_BUILDER=1 T_BOOT='${T_BOOT}'; bash '${BUILD_ROOT}/run-as-builder.sh'"
   exit $?
@@ -565,6 +672,90 @@ PY
     bazel-bin/common/mindone/mindone/mindone.dtb \
     bazel-bin/common/mindone/mindone/mindone-overlay.dtbo
 
+  if [ "${#KERNEL_OPTIN_LIST[@]}" -gt 0 ]; then
+    local optin_bazel_targets=()
+    local optin_work="$kleaf_root/optin-work"
+    local grp grp_target dtso_src dtbo_name grp_dir dt_cc ko_path ko_name found_ko
+    rm -rf "$optin_work"
+    mkdir -p "$optin_work" "$kit/optin"
+    for grp in "${KERNEL_OPTIN_LIST[@]}"; do
+      case "$grp" in
+        mindone_cam_v4l2) optin_bazel_targets+=("//common/mindone/modules:mindone_open_camera_modules") ;;
+        panfrost_mt6789) optin_bazel_targets+=("//common/mindone/modules:mindone_open_gpu_modules") ;;
+        *) echo "FATAL: unsupported opt-in kernel group: $grp" >&2; exit 1 ;;
+      esac
+    done
+    tools/bazel --output_user_root="$kleaf_root/bazel-cache" build \
+      --config=stamp \
+      "${optin_bazel_targets[@]}"
+
+    dt_cc="$(ls -1 prebuilts/clang/host/linux-x86/clang-*/bin/clang 2>/dev/null | head -n 1 || true)"
+    if [ -z "$dt_cc" ] || [ ! -x "$dt_cc" ]; then
+      dt_cc="$(command -v clang || command -v gcc || command -v cpp || true)"
+    fi
+    if [ -z "$dt_cc" ]; then
+      echo "FATAL: no C preprocessor available for opt-in DTBO compilation" >&2
+      exit 1
+    fi
+
+    for grp in "${KERNEL_OPTIN_LIST[@]}"; do
+      local expected_kos=()
+      case "$grp" in
+        mindone_cam_v4l2)
+          grp_target="//common/mindone/modules:mindone_open_camera_modules"
+          expected_kos=(mindone_imx766.ko dw9800w_vcm.ko mtk_seninf_isp6s.ko mtk_isp6s_v4l2.ko mindone_flash_gpio.ko)
+          dtso_src="common/mindone/dts/mindone-camera-open.dtso"
+          dtbo_name="mindone-camera-open.dtbo"
+          ;;
+        panfrost_mt6789)
+          grp_target="//common/mindone/modules:mindone_open_gpu_modules"
+          expected_kos=(gpu-sched.ko panfrost_mt6789.ko mtk_regulator_coupler_mt6789.ko)
+          dtso_src="common/mindone/dts/mindone-panfrost.dtso"
+          dtbo_name="mindone-panfrost.dtbo"
+          ;;
+      esac
+      grp_dir="$kit/optin/$grp"
+      mkdir -p "$grp_dir"
+      while IFS= read -r ko_path; do
+        [ -n "$ko_path" ] || continue
+        case "$ko_path" in
+          *.ko)
+            case "$ko_path" in
+              */unstripped/*) continue ;;
+            esac
+            [ -f "$ko_path" ] && cp -Lf "$ko_path" "$grp_dir/"
+            ;;
+        esac
+      done < <(tools/bazel --output_user_root="$kleaf_root/bazel-cache" cquery --config=stamp --output=files "$grp_target")
+      for ko_name in "${expected_kos[@]}"; do
+        if [ ! -f "$grp_dir/$ko_name" ]; then
+          found_ko="$(find -L bazel-bin/common/mindone/modules -name "$ko_name" -type f -not -path '*/unstripped/*' | head -n 1 || true)"
+          if [ -n "$found_ko" ]; then
+            cp -Lf "$found_ko" "$grp_dir/$ko_name"
+          else
+            echo "FATAL: opt-in kernel module ${ko_name} not produced for ${grp}" >&2
+            exit 1
+          fi
+        fi
+      done
+      if [ ! -f "$dtso_src" ]; then
+        echo "FATAL: missing opt-in DTBO source ${dtso_src} for ${grp}" >&2
+        exit 1
+      fi
+      "$dt_cc" -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
+        -I common/mindone/dts \
+        -I common/mindone/dts/include \
+        -I common/include \
+        "$dtso_src" -o "$optin_work/${grp}.pp"
+      dtc -@ -I dts -O dtb -o "$grp_dir/$dtbo_name" "$optin_work/${grp}.pp"
+      if command -v fdtoverlay >/dev/null 2>&1; then
+        fdtoverlay -i "$kit/dtb/mindone.dtb" -o "$optin_work/merged-${grp}.dtb" \
+          bazel-bin/common/mindone/mindone/mindone-overlay.dtbo "$grp_dir/$dtbo_name"
+      fi
+    done
+    rm -rf "$optin_work"
+  fi
+
   local src_commit krel
   src_commit="$(git -C common rev-parse HEAD 2>/dev/null || true)"
   if [ -z "$src_commit" ] && [ -n "$gcs_src_commit" ]; then
@@ -596,7 +787,28 @@ PY
   fi
   rm -rf "$depmod_stage"
 
-  python3 -B - "$kit" "$krel" "$out_tag" "$src_commit" "$ack_tag" "$ack_commit" "$gki_build_id" <<'PY'
+  if [ "${#KERNEL_OPTIN_LIST[@]}" -gt 0 ]; then
+    local optin_depmod_stage="$kleaf_root/depmod-optin-stage"
+    local optin_depmod_log="$kleaf_root/depmod-optin.log"
+    rm -rf "$optin_depmod_stage"
+    mkdir -p "$optin_depmod_stage/lib/modules/$krel"
+    cp -f "$kit/modules"/*.ko "$optin_depmod_stage/lib/modules/$krel/"
+    find "$kit/optin" -name '*.ko' -type f -exec cp -f {} "$optin_depmod_stage/lib/modules/$krel/" \;
+    cp -f "$kit/modules.builtin" "$kit/modules.builtin.modinfo" "$optin_depmod_stage/lib/modules/$krel/"
+    : > "$optin_depmod_stage/lib/modules/$krel/modules.order"
+    if ! "$depmod_bin" -b "$optin_depmod_stage" -e -E "$kit/vmlinux.symvers" -F "$kit/System.map" "$krel" >"$optin_depmod_log" 2>&1; then
+      cat "$optin_depmod_log" >&2
+      exit 1
+    fi
+    if grep -vE 'rust_binder\.ko disagrees about version of symbol _R[A-Za-z0-9_]+' "$optin_depmod_log" \
+      | grep -iE 'unknown[[:space:]]+symbol|unresolved[[:space:]]+symbol|needs[[:space:]]+unknown|disagrees|disagreement|version[[:space:]]+(mismatch|conflict)'; then
+      cat "$optin_depmod_log" >&2
+      exit 1
+    fi
+    rm -rf "$optin_depmod_stage"
+  fi
+
+  python3 -B - "$kit" "$krel" "$out_tag" "$src_commit" "$ack_tag" "$ack_commit" "$gki_build_id" "$KERNEL_OPTIN_MODULES" <<'PY'
 import hashlib
 import json
 import re
@@ -607,6 +819,7 @@ from pathlib import Path
 kit = Path(sys.argv[1])
 krel = sys.argv[2]
 tag, src_commit, ack_tag, ack_commit, gki_build_id = sys.argv[3:8]
+optin_groups = sys.argv[8].split() if len(sys.argv) > 8 and sys.argv[8].strip() else []
 
 m_kmi = re.match(r"^(\d+\.\d+\.\d+-android\d+-\d+)-.*(-4k)$", krel)
 if not m_kmi:
@@ -678,9 +891,61 @@ manifest = {
         "dtbo.img": sha256_of(kit / "dtbo.img"),
     },
 }
+if optin_groups:
+    optin_targets = {
+        "mindone_cam_v4l2": "//common/mindone/modules:mindone_open_camera_modules",
+        "panfrost_mt6789": "//common/mindone/modules:mindone_open_gpu_modules",
+    }
+    optin_summary = {}
+    for grp in optin_groups:
+        gdir = kit / "optin" / grp
+        assert gdir.is_dir(), f"missing optin dir for {grp}"
+        g_kos = sorted(gdir.glob("*.ko"))
+        g_dtbos = sorted(gdir.glob("*.dtbo"))
+        assert g_kos, f"no opt-in .ko staged for {grp}"
+        assert g_dtbos, f"no opt-in .dtbo staged for {grp}"
+        mod_entries = []
+        dtbo_entries = []
+        sum_lines = []
+        for ko in g_kos:
+            vm = subprocess.check_output(["modinfo", "-F", "vermagic", str(ko)], text=True).strip()
+            if not vendor_vm_re.match(vm):
+                raise SystemExit(f"opt-in vermagic mismatch in {grp}/{ko.name}: {vm!r}")
+            digest = sha256_of(ko)
+            mod_entries.append({"file": ko.name, "vermagic": vm, "sha256": digest})
+            sum_lines.append(f"{digest}  {ko.name}")
+        for dtbo in g_dtbos:
+            digest = sha256_of(dtbo)
+            dtbo_entries.append({"file": dtbo.name, "sha256": digest})
+            sum_lines.append(f"{digest}  {dtbo.name}")
+        g_manifest = {
+            "schema": "mindone-kernel-optin-v1",
+            "group": grp,
+            "bazel_target": optin_targets[grp],
+            "tag": tag,
+            "kernel_release": krel,
+            "modules": mod_entries,
+            "dtbos": dtbo_entries,
+        }
+        (gdir / "manifest.json").write_text(json.dumps(g_manifest, indent=2) + "\n", encoding="utf-8")
+        sum_lines.append(f"{sha256_of(gdir / 'manifest.json')}  manifest.json")
+        (gdir / "SHA256SUMS").write_text("\n".join(sorted(sum_lines)) + "\n", encoding="utf-8")
+        optin_summary[grp] = {
+            "bazel_target": optin_targets[grp],
+            "modules": [m["file"] for m in mod_entries],
+            "dtbos": [d["file"] for d in dtbo_entries],
+            "manifest_sha256": sha256_of(gdir / "manifest.json"),
+        }
+    manifest["optin_modules"] = optin_summary
 (kit / "build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 print(json.dumps(manifest, indent=2))
 PY
+
+  if [ -d "$kit/optin" ]; then
+    for grp in "${KERNEL_OPTIN_LIST[@]}"; do
+      (cd "$kit/optin/$grp" && sha256sum -c SHA256SUMS)
+    done
+  fi
 
   tar -I 'zstd -T0 -3' -C "$kit" -cf "$rel_dir/${kit_name}.tar.zst" .
   cp -f "$kit/Image.gz" "$rel_dir/Image.gz"
@@ -699,7 +964,10 @@ PY
   gcloud storage cp "$rel_dir/${kit_name}.tar.zst" "${dest}/${kit_name}.tar.zst"
   gcloud storage cp "$rel_dir/build-manifest.json" "${dest}/build-manifest.json"
   gcloud storage cp "$rel_dir/SHA256SUMS" "${dest}/SHA256SUMS"
-  if [ "$PROMOTE_KERNEL_LATEST" = "true" ]; then
+  if [ -d "$kit/optin" ]; then
+    gcloud storage cp -r "$kit/optin" "${dest}/"
+  fi
+  if [ "$PROMOTE_KERNEL_LATEST" = "true" ] && [ "$HAL_PROFILE" = "stable" ] && [ -z "$OPEN_HAL_FLAGS" ] && [ -z "$KERNEL_OPTIN_MODULES" ]; then
     printf '%s  mindone-kernel-6.18.tar.zst\n' "$zst_sha" > "$rel_dir/mindone-kernel-6.18.tar.zst.sha256"
     gcloud storage cp "$rel_dir/${kit_name}.tar.zst" "gs://${ASSETS_BUCKET}/kernel/mindone-kernel-6.18.tar.zst"
     gcloud storage cp "$rel_dir/mindone-kernel-6.18.tar.zst.sha256" "gs://${ASSETS_BUCKET}/kernel/mindone-kernel-6.18.tar.zst.sha256"
@@ -791,7 +1059,7 @@ fi
 gcloud secrets versions access latest --secret="$KEY_SECRET" --project="$PROJECT_ID" --out-file="$SHM_KEYS/keys.tgz"
 tar -tzf "$SHM_KEYS/keys.tgz" | grep -q 'releasekey\.x509\.pem'
 shred -u "$SHM_KEYS/keys.tgz"
-echo "Pre-flight GCS and Secret Manager checks passed as builder (HOME=$HOME flavors=${BUILD_FLAVORS[*]})"
+echo "Pre-flight GCS and Secret Manager checks passed as builder (HOME=$HOME flavors=${BUILD_FLAVORS[*]} hal_profile=${HAL_PROFILE})"
 
 if [ "$USE_CCACHE" = "1" ]; then
   export USE_CCACHE=1
@@ -951,13 +1219,28 @@ EOF
   rm -rf vendor/ikko/mindone
   mkdir -p vendor/ikko/mindone
   cp -a "$VENDOR_STAGE/." vendor/ikko/mindone/
-  if [ -f device/ikko/mindone/camera_metastore_fixup.py ]; then
-    if [ ! -f vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so ]; then
-      echo "FATAL: missing vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so for camera_metastore_fixup.py" >&2
+  if [ -n "$OPEN_HAL_FLAGS" ]; then
+    if [ ! -f device/ikko/mindone/ci/gcp/prune-open-hal-vendor.py ]; then
+      echo "FATAL: missing device/ikko/mindone/ci/gcp/prune-open-hal-vendor.py for open_hal_flags" >&2
       exit 1
     fi
-    python3 device/ikko/mindone/camera_metastore_fixup.py vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so
-    echo "Verified libmtkcam_metastore.so v2 fixup"
+    python3 device/ikko/mindone/ci/gcp/prune-open-hal-vendor.py \
+      --vendor-dir vendor/ikko/mindone \
+      --extract-files device/ikko/mindone/extract-files.py \
+      --flags "$OPEN_HAL_FLAGS"
+  fi
+  if [ -f device/ikko/mindone/camera_metastore_fixup.py ]; then
+    if [ ! -f vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so ]; then
+      if [ "$OPEN_CAMERA_MODE" = "open" ]; then
+        echo "Skipping camera_metastore_fixup.py: libmtkcam_metastore.so pruned by MINDONE_OPEN_CAMERA=open"
+      else
+        echo "FATAL: missing vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so for camera_metastore_fixup.py" >&2
+        exit 1
+      fi
+    else
+      python3 device/ikko/mindone/camera_metastore_fixup.py vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so
+      echo "Verified libmtkcam_metastore.so v2 fixup"
+    fi
   fi
   if [ -f device/ikko/mindone/volte_ua_fixup.py ]; then
     if [ ! -f vendor/ikko/mindone/donor-x6853/ims/vendor/bin/volte_ua ]; then
@@ -969,19 +1252,29 @@ EOF
   fi
   if [ -f device/ikko/mindone/camera_4cell_threshold_fixup.py ]; then
     if [ ! -f vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_3rdparty.mtk.so ]; then
-      echo "FATAL: missing vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_3rdparty.mtk.so for camera_4cell_threshold_fixup.py" >&2
-      exit 1
+      if [ "$OPEN_CAMERA_MODE" = "open" ]; then
+        echo "Skipping camera_4cell_threshold_fixup.py: libmtkcam_3rdparty.mtk.so pruned by MINDONE_OPEN_CAMERA=open"
+      else
+        echo "FATAL: missing vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_3rdparty.mtk.so for camera_4cell_threshold_fixup.py" >&2
+        exit 1
+      fi
+    else
+      python3 device/ikko/mindone/camera_4cell_threshold_fixup.py vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_3rdparty.mtk.so
+      echo "Verified libmtkcam_3rdparty.mtk.so 4Cell ISO 400 fixup"
     fi
-    python3 device/ikko/mindone/camera_4cell_threshold_fixup.py vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_3rdparty.mtk.so
-    echo "Verified libmtkcam_3rdparty.mtk.so 4Cell ISO 400 fixup"
   fi
   if [ -f device/ikko/mindone/camera_af_assist_fixup.py ]; then
     if [ ! -f vendor/ikko/mindone/proprietary/vendor/lib64/lib3a.af.assist.so ]; then
-      echo "FATAL: missing vendor/ikko/mindone/proprietary/vendor/lib64/lib3a.af.assist.so for camera_af_assist_fixup.py" >&2
-      exit 1
+      if [ "$OPEN_CAMERA_MODE" = "open" ]; then
+        echo "Skipping camera_af_assist_fixup.py: lib3a.af.assist.so pruned by MINDONE_OPEN_CAMERA=open"
+      else
+        echo "FATAL: missing vendor/ikko/mindone/proprietary/vendor/lib64/lib3a.af.assist.so for camera_af_assist_fixup.py" >&2
+        exit 1
+      fi
+    else
+      python3 device/ikko/mindone/camera_af_assist_fixup.py vendor/ikko/mindone/proprietary/vendor/lib64/lib3a.af.assist.so
+      echo "Verified lib3a.af.assist.so PDAF ROI bounds fixup"
     fi
-    python3 device/ikko/mindone/camera_af_assist_fixup.py vendor/ikko/mindone/proprietary/vendor/lib64/lib3a.af.assist.so
-    echo "Verified lib3a.af.assist.so PDAF ROI bounds fixup"
   fi
 
   if [ -d "$BUILD_ROOT/tools/lineage-extra" ]; then
@@ -1008,6 +1301,11 @@ EOF
     export MINDONE_PERSONAL_BUILD="false"
     export MINDONE_UPDATER_URI="$CUR_UPDATER_URI"
     export SKIP_KERNEL_BUILD="1"
+    if [ "${#OPEN_HAL_PAIR_LIST[@]}" -gt 0 ]; then
+      for pair in "${OPEN_HAL_PAIR_LIST[@]}"; do
+        export "${pair%%=*}=${pair#*=}"
+      done
+    fi
     unset WITH_ADB_INSECURE
     set +u
     source build/envsetup.sh
@@ -1015,7 +1313,11 @@ EOF
     export LINEAGE_BUILD="mindone"
     lunch "lineage_mindone-${aosp_target_release}-${BUILD_VARIANT}"
     set -u
-    mka -j"$(nproc)" target-files-package otatools signapk
+    if [ "${#OPEN_HAL_PAIR_LIST[@]}" -gt 0 ]; then
+      mka -j"$(nproc)" "${OPEN_HAL_PAIR_LIST[@]}" target-files-package otatools signapk
+    else
+      mka -j"$(nproc)" target-files-package otatools signapk
+    fi
   )
   T_FL_MKA_END="$(date +%s)"
   T_MKA_SEC=$((T_MKA_SEC + T_FL_MKA_END - T_FL_MKA_START))

@@ -13,3 +13,4 @@ set_prop(hal_fingerprint_default, vendor_silead_fp_prop)
 type fingerprint_mindone_data_file, file_type, data_file_type;
 allow hal_fingerprint_default fingerprint_mindone_data_file:dir { search open read write add_name remove_name };
 allow hal_fingerprint_default fingerprint_mindone_data_file:file { create open read write rename unlink };
+allow hal_fingerprint_default tkcore_admin_device:chr_file { read write open ioctl };

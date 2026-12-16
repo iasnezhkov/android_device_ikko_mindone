@@ -1,0 +1,65 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_static {
+    name: "libmindone_ccci_abi_check",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["sys/ccci_abi_check.c"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-std=c11",
+    ],
+}
+
+rust_library_rlib {
+    name: "libmindone_ccci_mdinit_core",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    crate_name: "mindone_ccci_mdinit_core",
+    vendor: true,
+    host_supported: true,
+    compile_multilib: "64",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    rustlibs: ["liblibc"],
+    prefer_rlib: true,
+}
+
+rust_test_host {
+    name: "ccci_mdinit_open_test",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    crate_name: "ccci_mdinit_open_test",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    rustlibs: ["liblibc"],
+    test_suites: ["general-tests"],
+}
+
+rust_binary {
+    name: "ccci_mdinit_open",
+    stem: "ccci_mdinit",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    crate_name: "ccci_mdinit_open",
+    vendor: true,
+    compile_multilib: "64",
+    edition: "2021",
+    srcs: ["src/main.rs"],
+    rustlibs: [
+        "liblibc",
+        "libmindone_ccci_mdinit_core",
+    ],
+    static_libs: ["libmindone_ccci_abi_check"],
+    shared_libs: ["liblog"],
+    init_rc: ["init.cccimdinit.open.rc"],
+    overrides: ["ccci_mdinit"],
+    prefer_rlib: true,
+}

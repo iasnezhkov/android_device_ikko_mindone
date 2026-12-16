@@ -5,7 +5,7 @@
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer CamRgbIn {
-    vec4 cam_rgb[];
+    uvec2 cam_rgb[];
 };
 
 layout(std430, set = 0, binding = 1) readonly buffer SatMaskIn {
@@ -55,7 +55,8 @@ vec3 srgbOetfVec3(vec3 lin) {
 }
 
 vec4 ccmSatDespillAt(uint idx) {
-    vec3 cin = cam_rgb[idx].rgb;
+    uvec2 packed_rgb = cam_rgb[idx];
+    vec3 cin = vec3(unpackHalf2x16(packed_rgb.x), unpackHalf2x16(packed_rgb.y).x);
     vec3 c = max(vec3(dot(u.ccm_row0.rgb, cin), dot(u.ccm_row1.rgb, cin), dot(u.ccm_row2.rgb, cin)),
                  vec3(0.0));
     float y_lin = dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -131,21 +132,42 @@ void main() {
     if (pc.mode == 4u) {
         int base_x = int(gl_WorkGroupID.x * 16u) - 2;
         int base_y = int(gl_WorkGroupID.y * 16u) - 2;
-        for (uint sy = ly; sy < 20u; sy += 16u) {
-            for (uint sx = lx; sx < 20u; sx += 16u) {
-                s_buf[sy * 20u + sx] = loadPlaneClamped(base_x + int(sx), base_y + int(sy));
+        bool interior = (base_x >= 0) && (base_x + 20 <= int(pc.full_w)) &&
+                        (base_y >= 0) && (base_y + 20 <= int(pc.full_h));
+        if (interior) {
+            for (uint sy = ly; sy < 20u; sy += 16u) {
+                uint row_base = uint(base_y + int(sy)) * pc.full_w + uint(base_x);
+                for (uint sx = lx; sx < 20u; sx += 16u) {
+                    s_buf[sy * 20u + sx] = plane_in[row_base + sx];
+                }
             }
+        } else {
+            for (uint sy = ly; sy < 20u; sy += 16u) {
+                for (uint sx = lx; sx < 20u; sx += 16u) {
+                    s_buf[sy * 20u + sx] = loadPlaneClamped(base_x + int(sx), base_y + int(sy));
+                }
+            }
+        }
+        barrier();
+        uint r0 = ly * 20u + lx;
+        float h0 = s_buf[r0] + s_buf[r0 + 1u] + s_buf[r0 + 2u] + s_buf[r0 + 3u] + s_buf[r0 + 4u];
+        float h1 = 0.0;
+        if (ly < 4u) {
+            uint r1 = (ly + 16u) * 20u + lx;
+            h1 = s_buf[r1] + s_buf[r1 + 1u] + s_buf[r1 + 2u] + s_buf[r1 + 3u] + s_buf[r1 + 4u];
+        }
+        barrier();
+        s_buf[ly * 16u + lx] = h0;
+        if (ly < 4u) {
+            s_buf[(ly + 16u) * 16u + lx] = h1;
         }
         barrier();
         if (dx >= pc.full_w || dy >= pc.full_h) {
             return;
         }
-        float acc = 0.0;
-        for (uint ky = 0u; ky < 5u; ++ky) {
-            uint row = (ly + ky) * 20u;
-            acc += s_buf[row + lx] + s_buf[row + lx + 1u] + s_buf[row + lx + 2u] +
-                   s_buf[row + lx + 3u] + s_buf[row + lx + 4u];
-        }
+        float acc = s_buf[ly * 16u + lx] + s_buf[(ly + 1u) * 16u + lx] +
+                    s_buf[(ly + 2u) * 16u + lx] + s_buf[(ly + 3u) * 16u + lx] +
+                    s_buf[(ly + 4u) * 16u + lx];
         plane_out[dy * pc.full_w + dx] = acc * (1.0 / 25.0);
         return;
     }

@@ -120,9 +120,8 @@ cc_library {
     ],
 }
 
-cc_library {
-    name: "libmindone_codec2_v4l2",
-    stem: "libv4l2_codec2_v4l2",
+cc_defaults {
+    name: "mindone_codec2_v4l2_defaults",
     vendor: true,
     defaults: ["libcodec2-hidl-defaults", "mindone_codec2_library_defaults"],
     srcs: [
@@ -137,7 +136,7 @@ cc_library {
         "v4l2/V4L2EncodeComponent.cpp",
         "v4l2/TiledCaptureBuffer.cpp",
         "v4l2/MdpImageConverter.cpp",
-        "v4l2/MdpReplay.cpp",
+        "v4l2/MdpDirectBlit.cpp",
     ],
     export_include_dirs: ["v4l2/include"],
     header_libs: ["libcodec2_internal"],
@@ -154,6 +153,21 @@ cc_library {
         "libmindone_codec2_common",
         "libmindone_codec2_components",
     ],
+}
+
+cc_library {
+    name: "libmindone_codec2_v4l2",
+    stem: "libv4l2_codec2_v4l2",
+    defaults: ["mindone_codec2_v4l2_defaults"],
+    srcs: [
+        "v4l2/MdpReplay.cpp",
+    ],
+}
+
+cc_library {
+    name: "libmindone_codec2_v4l2_direct",
+    defaults: ["mindone_codec2_v4l2_defaults"],
+    cflags: ["-DMINDONE_CODEC2_NO_DPFRAMEWORK=1"],
 }
 
 cc_binary {
@@ -182,6 +196,40 @@ cc_binary {
     ],
     cflags: ["-DV4L2_CODEC2_SERVICE_V4L2_STORE"],
     ldflags: ["-Wl,--export-dynamic"],
+    init_rc: ["//device/ikko/mindone:mindone_codec2_init_rc"],
+    vintf_fragments: ["service/android.hardware.media.c2-service-v4l2.xml"],
+}
+
+cc_binary {
+    name: "android.hardware.media.c2-service-v4l2.direct",
+    stem: "android.hardware.media.c2-service-v4l2",
+    vendor: true,
+    relative_install_path: "hw",
+    overrides: [
+        "android.hardware.media.c2-service-v4l2",
+        "android.hardware.media.c2-service.mindone",
+    ],
+    defaults: ["libcodec2-aidl-defaults"],
+    srcs: [
+        "service/service.cpp",
+    ],
+    header_libs: ["libmindone_codec2_base_compat"],
+    shared_libs: [
+        "libmindone_codec2_v4l2_direct",
+        "libmindone_codec2_components",
+        "libavservices_minijail",
+        "libcutils",
+        "liblog",
+        "libutils",
+    ],
+    required: [
+        "android.hardware.media.c2-default-seccomp_policy",
+        "android.hardware.media.c2-v4l2-extended-seccomp_policy",
+    ],
+    cflags: [
+        "-DV4L2_CODEC2_SERVICE_V4L2_STORE",
+        "-DMINDONE_CODEC2_NO_DPFRAMEWORK=1",
+    ],
     init_rc: ["//device/ikko/mindone:mindone_codec2_init_rc"],
     vintf_fragments: ["service/android.hardware.media.c2-service-v4l2.xml"],
 }

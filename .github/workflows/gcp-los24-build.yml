@@ -40,6 +40,24 @@ on:
         options:
           - userdebug
           - user
+      hal_profile:
+        description: HAL profile (stable for community releases; experimental disables GitHub Releases, R2 OTA mirroring, and kernel latest promotion)
+        required: true
+        default: stable
+        type: choice
+        options:
+          - stable
+          - experimental
+      open_hal_flags:
+        description: Optional whitespace-separated allow-listed MINDONE_OPEN_*=VALUE pairs (requires hal_profile=experimental)
+        required: false
+        default: ""
+        type: string
+      kernel_optin_modules:
+        description: Optional whitespace-separated opt-in kernel module groups (mindone_cam_v4l2, panfrost_mt6789; requires hal_profile=experimental)
+        required: false
+        default: ""
+        type: string
       machine_type:
         description: GCE machine profile matching project CPU quotas (CPUS_ALL_REGIONS<=32, C3<=24)
         required: true
@@ -152,6 +170,10 @@ jobs:
       selected_provisioning: ${{ steps.advisor.outputs.selected_provisioning }}
       release_tag_lineage: ${{ steps.validate.outputs.release_tag_lineage }}
       release_tag_crdroid: ${{ steps.validate.outputs.release_tag_crdroid }}
+      effective_hal_profile: ${{ steps.validate.outputs.effective_hal_profile }}
+      effective_create_draft_release: ${{ steps.validate.outputs.effective_create_draft_release }}
+      effective_mirror_to_r2: ${{ steps.validate.outputs.effective_mirror_to_r2 }}
+      effective_promote_kernel_latest: ${{ steps.validate.outputs.effective_promote_kernel_latest }}
     env:
       GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
       GCP_REGION: us-central1
@@ -164,6 +186,9 @@ jobs:
       ROM_FLAVOR: ${{ inputs.rom_flavor }}
       BUILD_MODE: ${{ inputs.build_mode }}
       BUILD_VARIANT: ${{ inputs.build_variant }}
+      HAL_PROFILE: ${{ inputs.hal_profile }}
+      OPEN_HAL_FLAGS: ${{ inputs.open_hal_flags }}
+      KERNEL_OPTIN_MODULES: ${{ inputs.kernel_optin_modules }}
       MACHINE_TYPE: ${{ inputs.machine_type }}
       PROVISIONING_MODEL: ${{ inputs.provisioning_model }}
       URGENCY: ${{ inputs.urgency }}
@@ -173,6 +198,7 @@ jobs:
       KERNEL_SOURCE_GCS: ${{ inputs.kernel_source_gcs }}
       KERNEL_REF: ${{ inputs.kernel_ref }}
       PROMOTE_KERNEL_LATEST: ${{ inputs.promote_kernel_latest }}
+      CREATE_DRAFT_RELEASE: ${{ inputs.create_draft_release }}
       MAX_MONTHLY_RUNS: ${{ inputs.max_monthly_runs }}
       PACKAGE_BASE_URL: ${{ inputs.package_base_url }}
       MIRROR_TO_R2: ${{ inputs.mirror_to_r2 }}
@@ -182,6 +208,7 @@ jobs:
       R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
       RUNNER_SCRIPT: ci/gcp/build-vm-runner.sh
       ADVISOR_SCRIPT: ci/gcp/spot-advisor.py
+      PRUNE_SCRIPT: ci/gcp/prune-open-hal-vendor.py
 
     steps:
       - name: Checkout repository
@@ -220,6 +247,118 @@ jobs:
           fi
           check_re "$MAX_MONTHLY_RUNS" '^[1-9][0-9]{0,2}$' "max_monthly_runs"
           check_re "$R2_KEEP_LATEST" '^[1-9][0-9]{0,2}$' "r2_keep_latest"
+          case "$HAL_PROFILE" in
+            stable|experimental) ;;
+            *)
+              echo "FATAL: invalid hal_profile: ${HAL_PROFILE}" >&2
+              exit 1
+              ;;
+          esac
+          if [[ "$OPEN_HAL_FLAGS" == *$'\n'* || "$OPEN_HAL_FLAGS" == *$'\r'* ]]; then
+            echo "FATAL: open_hal_flags must not contain newlines" >&2
+            exit 1
+          fi
+          if [[ "$KERNEL_OPTIN_MODULES" == *$'\n'* || "$KERNEL_OPTIN_MODULES" == *$'\r'* ]]; then
+            echo "FATAL: kernel_optin_modules must not contain newlines" >&2
+            exit 1
+          fi
+
+          OPEN_HAL_PAIR_LIST=()
+          OPEN_HAL_SEEN_KEYS=" "
+          if [ -n "$OPEN_HAL_FLAGS" ]; then
+            OPEN_HAL_RAW_TOKS=()
+            IFS=$' \t' read -r -a OPEN_HAL_RAW_TOKS <<< "$OPEN_HAL_FLAGS" || true
+            if [ "${#OPEN_HAL_RAW_TOKS[@]}" -gt 0 ]; then
+              for tok in "${OPEN_HAL_RAW_TOKS[@]}"; do
+                [ -n "$tok" ] || continue
+                if [[ "$tok" != *=* ]]; then
+                  echo "FATAL: invalid open_hal_flags token (expected KEY=VALUE): ${tok}" >&2
+                  exit 1
+                fi
+                k="${tok%%=*}"
+                v="${tok#*=}"
+                case "$k" in
+                  MINDONE_OPEN_HWC|MINDONE_OPEN_MDP_DIRECT|MINDONE_OPEN_FINGERPRINT|MINDONE_OPEN_TEE_REE|MINDONE_OPEN_GNSS_DIRECT|MINDONE_OPEN_CONNSYS_WMT|MINDONE_OPEN_MODEM_PLUMBING|MINDONE_OPEN_MODEM_BOOT|MINDONE_OPEN_RADIO|MINDONE_OPEN_VOWIFI)
+                    case "$v" in
+                      true|false) ;;
+                      *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
+                    esac
+                    ;;
+                  MINDONE_OPEN_GRALLOC)
+                    case "$v" in
+                      vendor|minigbm) ;;
+                      *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
+                    esac
+                    ;;
+                  MINDONE_OPEN_GPU)
+                    case "$v" in
+                      mali_ddk|panfrost) ;;
+                      *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
+                    esac
+                    ;;
+                  MINDONE_OPEN_CAMERA)
+                    case "$v" in
+                      vendor|open) ;;
+                      *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
+                    esac
+                    ;;
+                  *)
+                    echo "FATAL: disallowed open_hal_flags key: ${k}" >&2
+                    exit 1
+                    ;;
+                esac
+                if [[ "$OPEN_HAL_SEEN_KEYS" == *" ${k} "* ]]; then
+                  echo "FATAL: duplicate open_hal_flags key: ${k}" >&2
+                  exit 1
+                fi
+                OPEN_HAL_SEEN_KEYS="${OPEN_HAL_SEEN_KEYS}${k} "
+                OPEN_HAL_PAIR_LIST+=("${k}=${v}")
+              done
+            fi
+          fi
+          NORM_OPEN_HAL_FLAGS="${OPEN_HAL_PAIR_LIST[*]:-}"
+
+          KERNEL_OPTIN_LIST=()
+          KERNEL_OPTIN_SEEN=" "
+          if [ -n "$KERNEL_OPTIN_MODULES" ]; then
+            KERNEL_OPTIN_RAW_TOKS=()
+            IFS=$' \t' read -r -a KERNEL_OPTIN_RAW_TOKS <<< "$KERNEL_OPTIN_MODULES" || true
+            if [ "${#KERNEL_OPTIN_RAW_TOKS[@]}" -gt 0 ]; then
+              for tok in "${KERNEL_OPTIN_RAW_TOKS[@]}"; do
+                [ -n "$tok" ] || continue
+                case "$tok" in
+                  mindone_cam_v4l2|panfrost_mt6789) ;;
+                  *) echo "FATAL: disallowed kernel_optin_modules token: ${tok}" >&2; exit 1 ;;
+                esac
+                if [[ "$KERNEL_OPTIN_SEEN" == *" ${tok} "* ]]; then
+                  echo "FATAL: duplicate kernel_optin_modules token: ${tok}" >&2
+                  exit 1
+                fi
+                KERNEL_OPTIN_SEEN="${KERNEL_OPTIN_SEEN}${tok} "
+                KERNEL_OPTIN_LIST+=("$tok")
+              done
+            fi
+          fi
+          NORM_KERNEL_OPTIN_MODULES="${KERNEL_OPTIN_LIST[*]:-}"
+
+          if [ "$HAL_PROFILE" = "stable" ] && { [ -n "$NORM_OPEN_HAL_FLAGS" ] || [ -n "$NORM_KERNEL_OPTIN_MODULES" ]; }; then
+            echo "FATAL: open_hal_flags and kernel_optin_modules require hal_profile=experimental" >&2
+            exit 1
+          fi
+
+          EFF_PROMOTE_KERNEL_LATEST="$PROMOTE_KERNEL_LATEST"
+          EFF_CREATE_DRAFT_RELEASE="$CREATE_DRAFT_RELEASE"
+          EFF_MIRROR_TO_R2="$MIRROR_TO_R2"
+          if [ "$HAL_PROFILE" = "experimental" ] || [ -n "$NORM_OPEN_HAL_FLAGS" ] || [ -n "$NORM_KERNEL_OPTIN_MODULES" ]; then
+            EFF_PROMOTE_KERNEL_LATEST="false"
+            EFF_CREATE_DRAFT_RELEASE="false"
+            EFF_MIRROR_TO_R2="false"
+            echo "Experimental profile active: forced create_draft_release=false mirror_to_r2=false promote_kernel_latest=false"
+          fi
+          if [ -n "$NORM_OPEN_HAL_FLAGS" ] && [ "$BUILD_MODE" != "kernel_only" ]; then
+            test -f "$PRUNE_SCRIPT"
+          fi
+
           for v in GCP_PROJECT_ID GCP_ASSETS_BUCKET GCP_BUILDER_SA; do
             if [ -z "${!v}" ]; then
               echo "FATAL: missing required repository variable $v" >&2
@@ -256,9 +395,15 @@ jobs:
           else
             TAG_LINEAGE="$RELEASE_TAG"
           fi
-          echo "Resolved tags: lineage=${TAG_LINEAGE:-none} crdroid=${TAG_CRDROID:-none}"
+          echo "Resolved tags: lineage=${TAG_LINEAGE:-none} crdroid=${TAG_CRDROID:-none} hal_profile=${HAL_PROFILE}"
           printf 'release_tag_lineage=%s\n' "${TAG_LINEAGE}" >> "$GITHUB_OUTPUT"
           printf 'release_tag_crdroid=%s\n' "${TAG_CRDROID}" >> "$GITHUB_OUTPUT"
+          printf 'effective_hal_profile=%s\n' "${HAL_PROFILE}" >> "$GITHUB_OUTPUT"
+          printf 'normalized_open_hal_flags=%s\n' "${NORM_OPEN_HAL_FLAGS}" >> "$GITHUB_OUTPUT"
+          printf 'normalized_kernel_optin_modules=%s\n' "${NORM_KERNEL_OPTIN_MODULES}" >> "$GITHUB_OUTPUT"
+          printf 'effective_promote_kernel_latest=%s\n' "${EFF_PROMOTE_KERNEL_LATEST}" >> "$GITHUB_OUTPUT"
+          printf 'effective_create_draft_release=%s\n' "${EFF_CREATE_DRAFT_RELEASE}" >> "$GITHUB_OUTPUT"
+          printf 'effective_mirror_to_r2=%s\n' "${EFF_MIRROR_TO_R2}" >> "$GITHUB_OUTPUT"
 
       - name: Authenticate to Google Cloud via OIDC
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
@@ -343,6 +488,11 @@ jobs:
           SELECTED_PROV: ${{ steps.advisor.outputs.selected_provisioning }}
           TAG_LINEAGE: ${{ steps.validate.outputs.release_tag_lineage }}
           TAG_CRDROID: ${{ steps.validate.outputs.release_tag_crdroid }}
+          EFF_PROMOTE_KERNEL_LATEST: ${{ steps.validate.outputs.effective_promote_kernel_latest }}
+          EFF_CREATE_DRAFT_RELEASE: ${{ steps.validate.outputs.effective_create_draft_release }}
+          EFF_MIRROR_TO_R2: ${{ steps.validate.outputs.effective_mirror_to_r2 }}
+          NORM_OPEN_HAL_FLAGS: ${{ steps.validate.outputs.normalized_open_hal_flags }}
+          NORM_KERNEL_OPTIN_MODULES: ${{ steps.validate.outputs.normalized_kernel_optin_modules }}
         run: |
           set -euo pipefail
           EXTRA_FLAGS=(
@@ -381,18 +531,18 @@ jobs:
           if [ "$BUILD_MODE" = "kernel_only" ] && [ -z "$EFFECTIVE_KERNEL_TAG" ]; then
             EFFECTIVE_KERNEL_TAG="$RELEASE_TAG"
           fi
-          META="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},rom_flavor=${ROM_FLAVOR},run_id=${GITHUB_RUN_ID},month_prefix=${MONTH_PREFIX},build_mode=${BUILD_MODE},build_variant=${BUILD_VARIANT},device_sha=${GITHUB_SHA},promote_kernel_latest=${PROMOTE_KERNEL_LATEST}"
+          META="assets_bucket=${GCP_ASSETS_BUCKET},release_tag=${RELEASE_TAG},rom_flavor=${ROM_FLAVOR},run_id=${GITHUB_RUN_ID},month_prefix=${MONTH_PREFIX},build_mode=${BUILD_MODE},build_variant=${BUILD_VARIANT},device_sha=${GITHUB_SHA},promote_kernel_latest=${EFF_PROMOTE_KERNEL_LATEST},hal_profile=${HAL_PROFILE},create_draft_release=${EFF_CREATE_DRAFT_RELEASE},mirror_to_r2=${EFF_MIRROR_TO_R2}"
           if [ "$CCACHE_MODE" != "auto" ]; then
             META="${META},ccache_mode=${CCACHE_MODE}"
           fi
           if [ "$ROM_FLAVOR" = "both" ]; then
             META="${META},release_tag_lineage=${TAG_LINEAGE},release_tag_crdroid=${TAG_CRDROID}"
-            if [ "$MIRROR_TO_R2" = "true" ] && [ -n "$R2_PUBLIC_BASE_URL" ]; then
+            if [ "$EFF_MIRROR_TO_R2" = "true" ] && [ -n "$R2_PUBLIC_BASE_URL" ]; then
               META="${META},package_base_url_lineage=${R2_PUBLIC_BASE_URL%/}/releases/${TAG_LINEAGE},package_base_url_crdroid=${R2_PUBLIC_BASE_URL%/}/releases/${TAG_CRDROID}"
             fi
           else
             EFFECTIVE_BASE_URL="$PACKAGE_BASE_URL"
-            if [ -z "$EFFECTIVE_BASE_URL" ] && [ "$MIRROR_TO_R2" = "true" ] && [ -n "$R2_PUBLIC_BASE_URL" ]; then
+            if [ -z "$EFFECTIVE_BASE_URL" ] && [ "$EFF_MIRROR_TO_R2" = "true" ] && [ -n "$R2_PUBLIC_BASE_URL" ]; then
               EFFECTIVE_BASE_URL="${R2_PUBLIC_BASE_URL%/}/releases/${RELEASE_TAG}"
             fi
             if [ -n "$EFFECTIVE_BASE_URL" ]; then
@@ -411,6 +561,15 @@ jobs:
           fi
           if [ -n "$KERNEL_REF" ]; then
             META="${META},kernel_ref=${KERNEL_REF}"
+          fi
+          META_FILES="startup-script=${RUNNER_SCRIPT}"
+          if [ -n "$NORM_OPEN_HAL_FLAGS" ]; then
+            printf '%s' "$NORM_OPEN_HAL_FLAGS" > "$RUNNER_TEMP/open_hal_flags.txt"
+            META_FILES="${META_FILES},open_hal_flags=${RUNNER_TEMP}/open_hal_flags.txt"
+          fi
+          if [ -n "$NORM_KERNEL_OPTIN_MODULES" ]; then
+            printf '%s' "$NORM_KERNEL_OPTIN_MODULES" > "$RUNNER_TEMP/kernel_optin_modules.txt"
+            META_FILES="${META_FILES},kernel_optin_modules=${RUNNER_TEMP}/kernel_optin_modules.txt"
           fi
           MAX_DUR="4h"
           if [ "$BUILD_MODE" = "kernel_only" ]; then
@@ -433,7 +592,7 @@ jobs:
             --service-account="$GCP_BUILDER_SA" \
             --scopes=https://www.googleapis.com/auth/cloud-platform \
             --metadata="$META" \
-            --metadata-from-file="startup-script=${RUNNER_SCRIPT}" \
+            --metadata-from-file="$META_FILES" \
             "${EXTRA_FLAGS[@]}"
 
       - name: Wait for ephemeral build VM to complete and self-terminate
@@ -493,7 +652,7 @@ jobs:
 
   publish-draft:
     needs: build-rom
-    if: inputs.create_draft_release == true && inputs.build_mode != 'kernel_only'
+    if: inputs.hal_profile == 'stable' && needs.build-rom.outputs.effective_hal_profile == 'stable' && needs.build-rom.outputs.effective_create_draft_release == 'true' && inputs.create_draft_release == true && inputs.build_mode != 'kernel_only'
     runs-on: ubuntu-24.04
     environment: community-release
     timeout-minutes: 60
@@ -509,6 +668,9 @@ jobs:
       TAG_LINEAGE: ${{ needs.build-rom.outputs.release_tag_lineage }}
       TAG_CRDROID: ${{ needs.build-rom.outputs.release_tag_crdroid }}
       ROM_FLAVOR: ${{ inputs.rom_flavor }}
+      HAL_PROFILE: ${{ inputs.hal_profile }}
+      OPEN_HAL_FLAGS: ${{ inputs.open_hal_flags }}
+      KERNEL_OPTIN_MODULES: ${{ inputs.kernel_optin_modules }}
       MACHINE_TYPE: ${{ inputs.machine_type }}
       PROVISIONING_MODEL: ${{ needs.build-rom.outputs.selected_provisioning }}
       R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
@@ -535,6 +697,10 @@ jobs:
       - name: Download and verify staged release bundle(s)
         run: |
           set -euo pipefail
+          if [ "$HAL_PROFILE" != "stable" ] || [ -n "${OPEN_HAL_FLAGS//[[:space:]]/}" ] || [ -n "${KERNEL_OPTIN_MODULES//[[:space:]]/}" ]; then
+            echo "FATAL: refusing to publish experimental build" >&2
+            exit 1
+          fi
           ROOT="$RUNNER_TEMP/release-bundles"
           FEEDS="$RUNNER_TEMP/updater-feeds"
           rm -rf "$ROOT" "$FEEDS"
@@ -599,7 +765,7 @@ jobs:
             ${{ runner.temp }}/release-bundles/*/SHA256SUMS
 
       - name: Mirror verified release bundle(s) to Cloudflare R2 and prune old tags per flavor
-        if: inputs.mirror_to_r2 == true
+        if: inputs.hal_profile == 'stable' && needs.build-rom.outputs.effective_hal_profile == 'stable' && needs.build-rom.outputs.effective_mirror_to_r2 == 'true' && inputs.mirror_to_r2 == true
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

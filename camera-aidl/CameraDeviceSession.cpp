@@ -199,6 +199,8 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
             mQueues->backend.reset();
             mConfiguredStreams.clear();
             mInputSizes.clear();
+            mHighFpsStreams = false;
+            mHighFpsSession.reset();
             mClosed = true;
             mRetry = false;
             mHold.reset();
@@ -232,21 +234,34 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
                                                   ad::StreamConfigurationMode::NORMAL_MODE,
                                           zslStreams, wantHighFps);
         mZslSession = false;
+        mHighFpsSession.reset();
         mColorCorrection = {};
         mQueues->lastAeState.store(0, std::memory_order_relaxed);
         mQueues->lastAfState.store(0, std::memory_order_relaxed);
         mQueues->lastLensState.store(0, std::memory_order_relaxed);
         ad::StreamConfiguration adjusted;
         const ad::StreamConfiguration* target = &source;
+        bool hfpsActive =
+                source.operationMode == ad::StreamConfigurationMode::CONSTRAINED_HIGH_SPEED_MODE;
         if (wantHighFps) {
             adjusted = source;
             if (requestHighFps(&adjusted.sessionParams.metadata)) target = &adjusted;
-        } else if (zslCandidate) {
-            adjusted = source;
-            if (requestMtkZslMode(&adjusted.sessionParams.metadata, mZslModeTag)) {
+            hfpsActive = hfpsActive || highFpsModeActive(target->sessionParams.metadata);
+        } else {
+            hfpsActive = hfpsActive || highFpsModeActive(source.sessionParams.metadata);
+            if (zslCandidate) {
+                adjusted = source;
+                if (requestMtkZslMode(&adjusted.sessionParams.metadata, mZslModeTag)) {
+                    target = &adjusted;
+                    mZslSession = true;
+                    ALOGI("ZSL session enabled via vendor tag 0x%x", mZslModeTag);
+                }
+            }
+        }
+        if (!hfpsActive && highFpsRequested(target->sessionParams.metadata)) {
+            if (target != &adjusted) adjusted = source;
+            if (clampHighFpsRange(&adjusted.sessionParams.metadata, false)) {
                 target = &adjusted;
-                mZslSession = true;
-                ALOGI("ZSL session enabled via vendor tag 0x%x", mZslModeTag);
             }
         }
         bool internal = false;
@@ -256,6 +271,7 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
                                         start + mHold->timing().retry);
         }
         if (!configured.isOk()) return configured;
+        mHighFpsSession.configure(hfpsActive);
         mRetry = false;
         mConfiguredStreams.clear();
         mInputSizes.clear();
@@ -540,6 +556,7 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
             for (size_t i = 0; i < full.size(); ++i) {
                 stripLegacyUnsupportedRequestTags(&settings[i]);
                 sanitizeColorCorrectionRequest(&settings[i], &mColorCorrection);
+                clampHighFpsRange(&settings[i], mHighFpsSession.active);
                 applyZslToStillRequest(&settings[i], mZslSession, lastAeState, lastAfState,
                                        lastLensState, requests[i].inputBuffer.streamId != -1);
                 full[i].v3_4.v3_2.settings = settings[i];
@@ -555,11 +572,23 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
                 stripLegacyUnsupportedRequestTags(&bytes);
                 const bool colorModified =
                         sanitizeColorCorrectionRequest(&bytes, &mColorCorrection);
+                const bool fpsModified = clampHighFpsRange(&bytes, mHighFpsSession.active);
                 const bool zslModified = applyZslToStillRequest(
                         &bytes, mZslSession, lastAeState, lastAfState, lastLensState,
                         requests[i].inputBuffer.streamId != -1);
-                if (zslModified || colorModified || bytes.size() != source.size()) {
+                if (zslModified || colorModified || fpsModified || bytes.size() != source.size()) {
                     full[i].v3_4.v3_2.settings = bytes;
+                }
+            }
+        }
+        if (!mHighFpsSession.active) {
+            for (size_t i = 0; i < full.size(); ++i) {
+                for (auto& physical : full[i].v3_4.physicalCameraSettings) {
+                    if (physical.settings.size() == 0) continue;
+                    std::vector<uint8_t> pbytes(physical.settings.begin(), physical.settings.end());
+                    if (clampHighFpsRange(&pbytes, false)) {
+                        physical.settings = pbytes;
+                    }
                 }
             }
         }
@@ -614,6 +643,7 @@ class CameraDeviceSession : public ad::BnCameraDeviceSession {
     bool mBackendOpen = true;
     bool mClosed = false;
     bool mHighFpsStreams = false;
+    HighFpsSessionState mHighFpsSession;
     bool mZslSession = false;
     const uint32_t mZslModeTag;
     ColorCorrectionTracker mColorCorrection;

@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+service vendor.keymint-mindone /vendor/bin/hw/android.hardware.security.keymint-service.mindone
+    class early_hal
+    user system
+    group system

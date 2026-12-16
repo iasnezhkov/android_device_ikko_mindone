@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "epdg_wod_open"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "mindone_epdg_wod_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "epdg_wod_open"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"

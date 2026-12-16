@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+import argparse
+import ast
+import re
+import sys
+from pathlib import Path
+
+ALLOWED_FLAG_VALUES = {
+    'MINDONE_OPEN_HWC': ('true', 'false'),
+    'MINDONE_OPEN_GRALLOC': ('vendor', 'minigbm'),
+    'MINDONE_OPEN_GPU': ('mali_ddk', 'panfrost'),
+    'MINDONE_OPEN_CAMERA': ('vendor', 'open'),
+    'MINDONE_OPEN_MDP_DIRECT': ('true', 'false'),
+    'MINDONE_OPEN_FINGERPRINT': ('true', 'false'),
+    'MINDONE_OPEN_TEE_REE': ('true', 'false'),
+    'MINDONE_OPEN_GNSS_DIRECT': ('true', 'false'),
+    'MINDONE_OPEN_CONNSYS_WMT': ('true', 'false'),
+    'MINDONE_OPEN_MODEM_PLUMBING': ('true', 'false'),
+    'MINDONE_OPEN_MODEM_BOOT': ('true', 'false'),
+    'MINDONE_OPEN_RADIO': ('true', 'false'),
+    'MINDONE_OPEN_VOWIFI': ('true', 'false'),
+}
+
+ACTIVE_FLAG_VALUES = {
+    'MINDONE_OPEN_HWC': 'true',
+    'MINDONE_OPEN_GRALLOC': 'minigbm',
+    'MINDONE_OPEN_GPU': 'panfrost',
+    'MINDONE_OPEN_CAMERA': 'open',
+    'MINDONE_OPEN_MDP_DIRECT': 'true',
+    'MINDONE_OPEN_FINGERPRINT': 'true',
+    'MINDONE_OPEN_TEE_REE': 'true',
+    'MINDONE_OPEN_GNSS_DIRECT': 'true',
+    'MINDONE_OPEN_CONNSYS_WMT': 'true',
+    'MINDONE_OPEN_MODEM_PLUMBING': 'true',
+    'MINDONE_OPEN_MODEM_BOOT': 'true',
+    'MINDONE_OPEN_RADIO': 'true',
+    'MINDONE_OPEN_VOWIFI': 'true',
+}
+
+COPY_OUT_PREFIXES = (
+    ('$(TARGET_COPY_OUT_VENDOR)/', 'vendor/'),
+    ('$(TARGET_COPY_OUT_SYSTEM_EXT)/', 'system_ext/'),
+    ('$(TARGET_COPY_OUT_SYSTEM)/', 'system/'),
+    ('$(TARGET_COPY_OUT_PRODUCT)/', 'product/'),
+    ('$(TARGET_COPY_OUT_ODM)/', 'odm/'),
+)
+
+
+def parse_flags(raw: str) -> dict[str, str]:
+    if '\n' in raw or '\r' in raw:
+        raise ValueError('open_hal_flags must not contain newlines')
+    flags: dict[str, str] = {}
+    for token in raw.split():
+        if '=' not in token:
+            raise ValueError(f'invalid open_hal_flags token (expected KEY=VALUE): {token!r}')
+        key, value = token.split('=', 1)
+        if key not in ALLOWED_FLAG_VALUES:
+            raise ValueError(f'disallowed open_hal_flags key: {key!r}')
+        if value not in ALLOWED_FLAG_VALUES[key]:
+            allowed = ', '.join(ALLOWED_FLAG_VALUES[key])
+            raise ValueError(f'disallowed value for {key}: {value!r} (allowed: {allowed})')
+        if key in flags:
+            raise ValueError(f'duplicate open_hal_flags key: {key!r}')
+        flags[key] = value
+    return flags
+
+
+def _extract_env_get_key(node: ast.AST) -> str | None:
+    cur = node
+    while isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute) and cur.func.attr in ('strip', 'lower', 'upper'):
+        cur = cur.func.value
+    if not isinstance(cur, ast.Call):
+        return None
+    if isinstance(cur.func, ast.Name) and cur.func.id == '_env_flag' and len(cur.args) == 1:
+        arg = cur.args[0]
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            return arg.value
+        return None
+    if (
+        isinstance(cur.func, ast.Attribute)
+        and cur.func.attr == 'get'
+        and isinstance(cur.func.value, ast.Attribute)
+        and cur.func.value.attr == 'environ'
+        and isinstance(cur.func.value.value, ast.Name)
+        and cur.func.value.value.id == 'os'
+        and len(cur.args) >= 1
+        and isinstance(cur.args[0], ast.Constant)
+        and isinstance(cur.args[0].value, str)
+    ):
+        return cur.args[0].value
+    return None
+
+
+def _eval_bool_expr(node: ast.AST, env_bools: dict[str, bool], flags: dict[str, str]) -> bool | None:
+    if isinstance(node, ast.Name):
+        return env_bools.get(node.id)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        inner = _eval_bool_expr(node.operand, env_bools, flags)
+        return None if inner is None else (not inner)
+    if isinstance(node, ast.BoolOp):
+        vals = [_eval_bool_expr(v, env_bools, flags) for v in node.values]
+        if isinstance(node.op, ast.And):
+            if any(v is False for v in vals):
+                return False
+            if any(v is None for v in vals):
+                return None
+            return True
+        if isinstance(node.op, ast.Or):
+            if any(v is True for v in vals):
+                return True
+            if any(v is None for v in vals):
+                return None
+            return False
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+        env_key = _extract_env_get_key(node.left)
+        comp = node.comparators[0]
+        if env_key in ALLOWED_FLAG_VALUES and isinstance(comp, ast.Constant) and isinstance(comp.value, str):
+            cur_val = flags.get(env_key, '').strip().lower()
+            target_val = comp.value.strip().lower()
+            if isinstance(node.ops[0], ast.Eq):
+                return cur_val == target_val
+            if isinstance(node.ops[0], ast.NotEq):
+                return cur_val != target_val
+    return None
+
+
+def _resolve_path_arg(arg: ast.AST, path_sets: dict[str, set[str]]) -> set[str]:
+    if isinstance(arg, ast.Name) and arg.id in path_sets:
+        return set(path_sets[arg.id])
+    val = ast.literal_eval(arg)
+    if isinstance(val, str):
+        return {val.lstrip('/')}
+    if isinstance(val, (set, list, tuple)) and all(isinstance(item, str) for item in val):
+        return {item.lstrip('/') for item in val}
+    raise ValueError(f'unsupported path expression in extract-files.py: {ast.dump(arg)}')
+
+
+def compute_drops(extract_files_path: Path, flags: dict[str, str]) -> tuple[set[str], set[str], bool]:
+    source = extract_files_path.read_text(encoding='utf-8')
+    tree = ast.parse(source, filename=str(extract_files_path))
+
+    path_sets: dict[str, set[str]] = {}
+    env_bools: dict[str, bool] = {}
+
+    for key, active_val in ACTIVE_FLAG_VALUES.items():
+        stem = key[len('MINDONE_'):].lower()
+        env_bools[stem] = flags.get(key) == active_val
+
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+            continue
+        name = node.targets[0].id
+        if re.fullmatch(r'OPEN_[A-Z0-9_]+_DROPPED_(STOCK|DONOR)_PATHS', name):
+            val = ast.literal_eval(node.value)
+            if not isinstance(val, (set, list, tuple)) or not all(isinstance(item, str) for item in val):
+                raise ValueError(f'{name} must be a literal set/list/tuple of strings')
+            path_sets[name] = {item.lstrip('/') for item in val}
+        elif isinstance(node.value, ast.Call):
+            env_key = _extract_env_get_key(node.value)
+            if env_key in ALLOWED_FLAG_VALUES:
+                env_bools[name] = flags.get(env_key) == 'true'
+        elif isinstance(node.value, ast.Compare):
+            res = _eval_bool_expr(node.value, env_bools, flags)
+            if res is not None:
+                env_bools[name] = res
+
+    stock_drops: set[str] = set()
+    donor_drops: set[str] = set()
+
+    for node in tree.body:
+        if not isinstance(node, ast.If):
+            continue
+        cond = _eval_bool_expr(node.test, env_bools, flags)
+        if cond is not True:
+            continue
+        for stmt in node.body:
+            if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+                continue
+            call = stmt.value
+            if not isinstance(call.func, ast.Attribute) or not isinstance(call.func.value, ast.Name):
+                continue
+            target = call.func.value.id
+            method = call.func.attr
+            if target not in ('open_stock_drops', 'open_donor_drops') or method not in ('add', 'update'):
+                continue
+            if len(call.args) != 1:
+                continue
+            paths = _resolve_path_arg(call.args[0], path_sets)
+            if target == 'open_stock_drops':
+                stock_drops.update(paths)
+            else:
+                donor_drops.update(paths)
+
+    for key, active_val in ACTIVE_FLAG_VALUES.items():
+        if flags.get(key) != active_val:
+            continue
+        stem = key[len('MINDONE_OPEN_'):]
+        stock_drops.update(path_sets.get(f'OPEN_{stem}_DROPPED_STOCK_PATHS', set()))
+        donor_drops.update(path_sets.get(f'OPEN_{stem}_DROPPED_DONOR_PATHS', set()))
+
+    rewrite_libconnfem = flags.get('MINDONE_OPEN_CONNSYS_WMT') == 'true'
+    return stock_drops, donor_drops, rewrite_libconnfem
+
+
+def remove_vendor_files(vendor_dir: Path, stock_drops: set[str], donor_drops: set[str]) -> list[str]:
+    removed: list[str] = []
+    prop_root = vendor_dir / 'proprietary'
+    for rel in sorted(stock_drops):
+        target = prop_root / rel
+        if target.is_file() or target.is_symlink():
+            target.unlink()
+            removed.append(str(target.relative_to(vendor_dir)))
+
+    donor_roots: list[Path] = []
+    for donor_dir in sorted(vendor_dir.glob('donor-*')):
+        if not donor_dir.is_dir():
+            continue
+        donor_roots.append(donor_dir)
+        for group_dir in sorted(donor_dir.iterdir()):
+            if group_dir.is_dir():
+                donor_roots.append(group_dir)
+
+    for rel in sorted(donor_drops):
+        for root in donor_roots:
+            target = root / rel
+            if target.is_file() or target.is_symlink():
+                target.unlink()
+                removed.append(str(target.relative_to(vendor_dir)))
+
+    return removed
+
+
+def _parse_bp_top_level(text: str) -> list[tuple[str, str, int, int]]:
+    blocks: list[tuple[str, str, int, int]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if text.startswith('//', i):
+            nl = text.find('\n', i)
+            i = n if nl == -1 else nl + 1
+            continue
+        if text.startswith('/*', i):
+            end = text.find('*/', i + 2)
+            if end == -1:
+                raise ValueError('Android.bp syntax error: unclosed block comment')
+            i = end + 2
+            continue
+        if ch == '}':
+            raise ValueError(f'Android.bp syntax error: unexpected closing brace at offset {i}')
+        m = re.match(r'([A-Za-z_][A-Za-z0-9_]*)\s*\{', text[i:])
+        if not m:
+            snippet = text[i:i + 40].splitlines()[0]
+            raise ValueError(f'Android.bp syntax error near offset {i}: {snippet!r}')
+        kind = m.group(1)
+        start = i
+        j = i + m.end() - 1
+        depth = 0
+        in_str = False
+        esc = False
+        while j < n:
+            c = text[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif c == '\\':
+                    esc = True
+                elif c == '"':
+                    in_str = False
+                j += 1
+                continue
+            if text.startswith('//', j):
+                nl = text.find('\n', j)
+                j = n if nl == -1 else nl + 1
+                continue
+            if text.startswith('/*', j):
+                end = text.find('*/', j + 2)
+                if end == -1:
+                    raise ValueError('Android.bp syntax error: unclosed block comment inside module')
+                j = end + 2
+                continue
+            if c == '"':
+                in_str = True
+            elif c == '{':
+                depth += 1
+            elif c == '}':
+                depth -= 1
+                if depth == 0:
+                    blocks.append((kind, text[start:j + 1], start, j + 1))
+                    i = j + 1
+                    break
+            j += 1
+        else:
+            raise ValueError(f'Android.bp syntax error: unclosed module block {kind!r} starting at offset {start}')
+    return blocks
+
+
+def _classify_vendor_rel_path(path: str) -> tuple[str, str] | None:
+    clean = path.lstrip('/')
+    if clean.startswith('proprietary/'):
+        return ('stock', clean[len('proprietary/'):])
+    if clean.startswith('donor-'):
+        parts = clean.split('/', 2)
+        if len(parts) == 3:
+            return ('donor', parts[2])
+        if len(parts) == 2:
+            return ('donor', parts[1])
+    return None
+
+
+def _bp_block_matches_drop(kind: str, body: str, stock_drops: set[str], donor_drops: set[str]) -> bool:
+    if kind == 'soong_namespace':
+        return False
+
+    ref_paths: list[str] = []
+    for field in ('src', 'apk'):
+        for m in re.finditer(rf'\b{field}\s*:\s*"([^"]+)"', body):
+            ref_paths.append(m.group(1))
+    for field in ('srcs', 'jars'):
+        for m in re.finditer(rf'\b{field}\s*:\s*\[([^\]]*)\]', body, re.S):
+            ref_paths.extend(re.findall(r'"([^"]+)"', m.group(1)))
+
+    for ref in ref_paths:
+        classified = _classify_vendor_rel_path(ref)
+        if classified is None:
+            continue
+        scope, rel = classified
+        if scope == 'stock' and rel in stock_drops:
+            return True
+        if scope == 'donor' and rel in donor_drops:
+            return True
+
+    if kind == 'install_symlink':
+        all_drops = stock_drops | donor_drops
+        loc_m = re.search(r'\binstalled_location\s*:\s*"([^"]+)"', body)
+        if loc_m:
+            loc = loc_m.group(1).lstrip('/')
+            if re.search(r'\bsoc_specific\s*:\s*true\b', body):
+                prefix = 'vendor/'
+            elif re.search(r'\bproduct_specific\s*:\s*true\b', body):
+                prefix = 'product/'
+            elif re.search(r'\bsystem_ext_specific\s*:\s*true\b', body):
+                prefix = 'system_ext/'
+            elif re.search(r'\bodm_specific\s*:\s*true\b', body):
+                prefix = 'odm/'
+            else:
+                prefix = 'system/'
+            if (prefix + loc) in all_drops:
+                return True
+        tgt_m = re.search(r'\bsymlink_target\s*:\s*"([^"]+)"', body)
+        if tgt_m and tgt_m.group(1).lstrip('/') in all_drops:
+            return True
+
+    return False
+
+
+def _rewrite_shared_lib_in_block(body: str, old_lib: str, new_lib: str) -> tuple[str, int]:
+    count = 0
+
+    def repl(match: re.Match[str]) -> str:
+        nonlocal count
+        prefix, inner, suffix = match.group(1), match.group(2), match.group(3)
+        pattern = re.compile(rf'"{re.escape(old_lib)}"')
+        updated, n = pattern.subn(f'"{new_lib}"', inner)
+        count += n
+        return prefix + updated + suffix
+
+    updated_body = re.sub(r'(\bshared_libs\s*:\s*\[)([^\]]*)(\])', repl, body, flags=re.S)
+    return updated_body, count
+
+
+def prune_android_bp(
+    bp_path: Path,
+    stock_drops: set[str],
+    donor_drops: set[str],
+    rewrite_libconnfem: bool,
+) -> tuple[set[str], int, int]:
+    if not bp_path.is_file():
+        return set(), 0, 0
+    text = bp_path.read_text(encoding='utf-8')
+    blocks = _parse_bp_top_level(text)
+
+    removed_names: set[str] = set()
+    removed_blocks = 0
+    rewrite_count = 0
+    out_parts: list[str] = []
+    cursor = 0
+
+    for kind, body, start, end in blocks:
+        between = text[cursor:start]
+        if _bp_block_matches_drop(kind, body, stock_drops, donor_drops):
+            removed_blocks += 1
+            name_m = re.search(r'\bname\s*:\s*"([^"]+)"', body)
+            if name_m:
+                removed_names.add(name_m.group(1))
+            if out_parts and between.strip() == '':
+                cursor = end
+                continue
+            out_parts.append(between)
+            cursor = end
+            continue
+        new_body = body
+        if rewrite_libconnfem:
+            new_body, n = _rewrite_shared_lib_in_block(new_body, 'libconnfem', 'libconnfem_open')
+            rewrite_count += n
+        out_parts.append(between)
+        out_parts.append(new_body)
+        cursor = end
+
+    out_parts.append(text[cursor:])
+    if removed_blocks == 0 and rewrite_count == 0:
+        return removed_names, removed_blocks, rewrite_count
+    new_text = ''.join(out_parts)
+    new_text = re.sub(r'\n{3,}', '\n\n', new_text)
+    if new_text and not new_text.endswith('\n'):
+        new_text += '\n'
+    _parse_bp_top_level(new_text)
+    if new_text != text:
+        bp_path.write_text(new_text, encoding='utf-8')
+    return removed_names, removed_blocks, rewrite_count
+
+
+def _copy_entry_matches_drop(entry: str, stock_drops: set[str], donor_drops: set[str]) -> bool:
+    if ':' not in entry:
+        return False
+    src, dst = entry.split(':', 1)
+    src = src.strip()
+    dst = dst.strip()
+
+    scope: str | None = None
+    m_prop = re.search(r'(?:^|/)proprietary/(.+)$', src)
+    m_donor = re.search(r'(?:^|/)donor-[^/]+/[^/]+/(.+)$', src)
+    if m_prop:
+        scope = 'stock'
+        if m_prop.group(1) in stock_drops:
+            return True
+    elif m_donor:
+        scope = 'donor'
+        if m_donor.group(1) in donor_drops:
+            return True
+
+    norm_dst = dst.lstrip('/')
+    for macro, repl in COPY_OUT_PREFIXES:
+        if norm_dst.startswith(macro):
+            norm_dst = repl + norm_dst[len(macro):]
+            break
+
+    if scope == 'stock':
+        return norm_dst in stock_drops
+    if scope == 'donor':
+        return norm_dst in donor_drops
+    return norm_dst in (stock_drops | donor_drops)
+
+
+def _generic_mk_item_matches_drop(item: str, stock_drops: set[str], donor_drops: set[str]) -> bool:
+    m_prop = re.search(r'(?:^|/)proprietary/([^\s:]+)', item)
+    if m_prop and m_prop.group(1) in stock_drops:
+        return True
+    m_donor = re.search(r'(?:^|/)donor-[^/]+/[^/]+/([^\s:]+)', item)
+    if m_donor and m_donor.group(1) in donor_drops:
+        return True
+    return False
+
+
+def _format_mk_statement(header: str, indent: str, items: list[str], inline_single: bool) -> list[str]:
+    if not items:
+        return []
+    if inline_single and len(items) == 1:
+        return [f'{header} {items[0]}']
+    lines = [f'{header} \\']
+    for idx, item in enumerate(items):
+        suffix = ' \\' if idx < len(items) - 1 else ''
+        lines.append(f'{indent}{item}{suffix}')
+    return lines
+
+
+def prune_makefile(
+    mk_path: Path,
+    stock_drops: set[str],
+    donor_drops: set[str],
+    removed_bp_modules: set[str],
+) -> int:
+    if not mk_path.is_file():
+        return 0
+    original = mk_path.read_text(encoding='utf-8')
+    raw_lines = original.splitlines()
+    out_lines: list[str] = []
+    removed_entries = 0
+    i = 0
+    n = len(raw_lines)
+
+    while i < n:
+        line = raw_lines[i]
+        m = re.match(r'^(\s*(PRODUCT_COPY_FILES|PRODUCT_PACKAGES|[A-Za-z_][A-Za-z0-9_]*)\s*(?:\+=|:=|=))(.*)$', line)
+        if not m:
+            if not line.lstrip().startswith('#') and line.rstrip().endswith('\\'):
+                raise ValueError(f'{mk_path.name}: unexpected line continuation at line {i + 1}')
+            out_lines.append(line)
+            i += 1
+            continue
+
+        stmt_lines = [line]
+        while stmt_lines[-1].rstrip().endswith('\\'):
+            i += 1
+            if i >= n:
+                raise ValueError(f'{mk_path.name}: unterminated line continuation at EOF')
+            stmt_lines.append(raw_lines[i])
+        i += 1
+
+        header = m.group(1).rstrip()
+        var_name = m.group(2)
+        first_rest = m.group(3).rstrip()
+        if first_rest.endswith('\\'):
+            first_rest = first_rest[:-1].rstrip()
+
+        if var_name not in ('PRODUCT_COPY_FILES', 'PRODUCT_PACKAGES'):
+            if not any(_generic_mk_item_matches_drop(sl, stock_drops, donor_drops) for sl in stmt_lines):
+                out_lines.extend(stmt_lines)
+                continue
+            indent = '    '
+            items: list[str] = []
+            if first_rest:
+                items.extend(first_rest.split())
+            for sl in stmt_lines[1:]:
+                lead = re.match(r'^(\s*)', sl).group(1)
+                if lead:
+                    indent = lead
+                body = sl.strip()
+                if body.endswith('\\'):
+                    body = body[:-1].strip()
+                if body:
+                    items.extend(body.split())
+            kept = []
+            for item in items:
+                if _generic_mk_item_matches_drop(item, stock_drops, donor_drops):
+                    removed_entries += 1
+                else:
+                    kept.append(item)
+            out_lines.extend(_format_mk_statement(header, indent, kept, len(stmt_lines) == 1))
+            continue
+
+        indent = '    '
+        items = []
+        if first_rest:
+            items.extend(first_rest.split())
+        for sl in stmt_lines[1:]:
+            lead = re.match(r'^(\s*)', sl).group(1)
+            if lead:
+                indent = lead
+            body = sl.strip()
+            if body.endswith('\\'):
+                body = body[:-1].strip()
+            if body:
+                items.extend(body.split())
+
+        kept = []
+        for item in items:
+            drop = False
+            if var_name == 'PRODUCT_COPY_FILES':
+                drop = _copy_entry_matches_drop(item, stock_drops, donor_drops)
+            elif var_name == 'PRODUCT_PACKAGES':
+                drop = item in removed_bp_modules
+            if drop:
+                removed_entries += 1
+            else:
+                kept.append(item)
+
+        if len(kept) == len(items):
+            out_lines.extend(stmt_lines)
+        else:
+            out_lines.extend(_format_mk_statement(header, indent, kept, len(stmt_lines) == 1))
+
+    if removed_entries == 0:
+        return 0
+    new_text = '\n'.join(out_lines)
+    new_text = re.sub(r'\n{3,}', '\n\n', new_text).strip('\n')
+    if new_text:
+        new_text += '\n'
+    if new_text != original:
+        mk_path.write_text(new_text, encoding='utf-8')
+    return removed_entries
+
+
+def prune_vendor_tree(vendor_dir: Path, extract_files_path: Path, raw_flags: str) -> dict[str, int]:
+    flags = parse_flags(raw_flags)
+    if not flags:
+        return {
+            'files': 0,
+            'bp_blocks': 0,
+            'bp_rewrites': 0,
+            'mk_entries': 0,
+        }
+
+    stock_drops, donor_drops, rewrite_libconnfem = compute_drops(extract_files_path, flags)
+    if not stock_drops and not donor_drops and not rewrite_libconnfem:
+        return {
+            'files': 0,
+            'bp_blocks': 0,
+            'bp_rewrites': 0,
+            'mk_entries': 0,
+        }
+
+    removed_files = remove_vendor_files(vendor_dir, stock_drops, donor_drops)
+    removed_bp_modules, removed_bp_blocks, rewrite_count = prune_android_bp(
+        vendor_dir / 'Android.bp',
+        stock_drops,
+        donor_drops,
+        rewrite_libconnfem,
+    )
+
+    mk_targets: list[Path] = []
+    seen_mk: set[Path] = set()
+    for candidate in [*sorted(vendor_dir.glob('*-vendor.mk')), vendor_dir / 'BoardConfigVendor.mk']:
+        if candidate.is_file() and candidate not in seen_mk:
+            seen_mk.add(candidate)
+            mk_targets.append(candidate)
+
+    removed_mk_entries = 0
+    for mk_path in mk_targets:
+        removed_mk_entries += prune_makefile(mk_path, stock_drops, donor_drops, removed_bp_modules)
+
+    return {
+        'files': len(removed_files),
+        'bp_blocks': removed_bp_blocks,
+        'bp_rewrites': rewrite_count,
+        'mk_entries': removed_mk_entries,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description='Prune dropped vendor blobs, Android.bp modules, and Makefile entries for open-HAL experimental builds.',
+    )
+    parser.add_argument('--vendor-dir', required=True, type=Path, help='Path to unpacked vendor/ikko/mindone directory')
+    parser.add_argument('--extract-files', required=True, type=Path, help='Path to device/ikko/mindone/extract-files.py')
+    parser.add_argument('--flags', default='', help='Whitespace-separated allow-listed MINDONE_OPEN_*=VALUE pairs')
+    args = parser.parse_args(argv)
+
+    if not args.vendor_dir.is_dir():
+        print(f'FATAL: vendor directory not found: {args.vendor_dir}', file=sys.stderr)
+        return 1
+    if not args.extract_files.is_file():
+        print(f'FATAL: extract-files.py not found: {args.extract_files}', file=sys.stderr)
+        return 1
+
+    try:
+        stats = prune_vendor_tree(args.vendor_dir, args.extract_files, args.flags)
+    except (ValueError, SyntaxError) as exc:
+        print(f'FATAL: {exc}', file=sys.stderr)
+        return 1
+
+    print(
+        'prune-open-hal-vendor: '
+        f"files={stats['files']} bp_blocks={stats['bp_blocks']} "
+        f"bp_rewrites={stats['bp_rewrites']} mk_entries={stats['mk_entries']}"
+    )
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

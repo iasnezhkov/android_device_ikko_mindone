@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+on post-fs-data
+    mkdir /mnt/vendor/nvdata/md 0770 root system
+    mkdir /mnt/vendor/nvdata/md_cmn 0770 root system
+    mkdir /mnt/vendor/nvdata/md3 0770 root system
+    mkdir /data/vendor/md3 0770 root system
+    chown radio radio /sys/kernel/ccci/boot
+    mkdir /data/vendor/mdlpm 0770 system radio
+    restorecon /data/vendor/mdlpm
+    restorecon /data/vendor/md3
+    restorecon_recursive /mnt/vendor/protect_f
+    restorecon_recursive /mnt/vendor/protect_s
+
+service ccci_mdinit /vendor/bin/ccci_mdinit 0
+    user system
+    group radio system
+    class core
+    priority -20
+    ioprio rt 4

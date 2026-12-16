@@ -208,7 +208,7 @@ genrule {
         "hdr_align_merge.spv",
         "video_isp_eis.spv",
     ],
-    cmd: "for f in $(in); do base=$$(basename $$f .comp); $(location glslangValidator) -V --target-env vulkan1.1 $$f -o $(genDir)/$$base.spv; done",
+    cmd: "set -e; for f in $(in); do base=$$(basename $$f .comp); $(location glslangValidator) -V --target-env vulkan1.1 $$f -o $(genDir)/$$base.spv; done",
 }
 
 prebuilt_etc {

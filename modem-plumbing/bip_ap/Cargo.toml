@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "bip_ap_open"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "mindone_bip_ap_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bip_ap_open"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"

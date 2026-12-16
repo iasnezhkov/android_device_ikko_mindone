@@ -1,0 +1,27 @@
+/*
+ * SPDX-FileCopyrightText: 2026 The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+{
+  global:
+    TEEC_InitializeContext;
+    TEEC_FinalizeContext;
+    TEEC_OpenSession;
+    TEEC_CloseSession;
+    TEEC_InvokeCommand;
+    TEEC_RegisterSharedMemory;
+    TEEC_AllocateSharedMemory;
+    TEEC_ReleaseSharedMemory;
+    TEEC_RequestCancellation;
+    TEEC_InstallTA;
+    TEEC_DeleteTA;
+    TEEC_InstallSystemTrustedApplication;
+    TEEC_RegisterNSCallback;
+    TEEC_UnregisterNSCallback;
+    TEEC_TUIInitialize;
+    TEEC_TUIFinalize;
+    _dprintf;
+    dump_buffer;
+  local:
+    *;
+};

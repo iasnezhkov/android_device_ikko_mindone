@@ -30,3 +30,10 @@ cc_test_host {
     cflags: ["-Wall", "-Wextra", "-Werror"],
     gtest: false,
 }
+
+prebuilt_etc {
+    name: "vendor.mediatek.hardware.netdagent.xml",
+    src: "vendor.mediatek.hardware.netdagent.xml",
+    sub_dir: "vintf/manifest",
+    vendor: true,
+}

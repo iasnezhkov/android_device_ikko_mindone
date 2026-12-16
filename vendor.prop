@@ -112,8 +112,6 @@ persist.sys.fuse.passthrough.enable=true
 
 ro.vendor.mtk_log_hide_gps=1
 
-ro.hardware.kmsetkey=trustkernel
-
 ro.lmk.psi_complete_stall_ms=700
 ro.lmk.swap_free_low_percentage=20
 ro.lmk.swap_util_max=90

@@ -22,5 +22,4 @@
     <hal format="aidl"><name>vendor.mediatek.hardware.mtkradioex.rcs</name><version>2</version><fqname>IMtkRadioExRcs/slot1</fqname></hal>
     <hal format="aidl"><name>vendor.mediatek.hardware.mtkradioex.sim</name><version>2</version><fqname>IMtkRadioExSim/slot1</fqname></hal>
     <hal format="aidl"><name>vendor.mediatek.hardware.mtkradioex.voice</name><version>1</version><fqname>IMtkRadioExVoice/slot1</fqname></hal>
-    <hal format="aidl"><name>vendor.mediatek.hardware.netdagent</name><version>1</version><fqname>INetdagents/default</fqname></hal>
 </manifest>

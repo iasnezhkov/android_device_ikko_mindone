@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 allow ipsec vendor_configs_file:lnk_file { read getattr };
+domain_auto_trans(init, charon_exec, ipsec)
 
 allow ipsec self:netlink_xfrm_socket nlmsg;
 allowxperm ipsec self:netlink_xfrm_socket nlmsg {

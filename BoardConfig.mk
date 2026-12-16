@@ -79,6 +79,7 @@ MINDONE_OPEN_HWC ?= false
 MINDONE_OPEN_GRALLOC ?= vendor
 MINDONE_OPEN_GPU ?= mali_ddk
 MINDONE_OPEN_CAMERA ?= vendor
+MINDONE_OPEN_RADIO ?= false
 
 ifeq ($(MINDONE_OPEN_GRALLOC),minigbm)
 ifneq ($(MINDONE_OPEN_GPU),panfrost)
@@ -103,6 +104,12 @@ endif
 
 ifeq ($(MINDONE_OPEN_HWC),true)
 BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/open-hwc
+endif
+ifeq ($(MINDONE_OPEN_CAMERA),open)
+BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/camera-open/hal/sepolicy
+endif
+ifeq ($(MINDONE_OPEN_RADIO),true)
+BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/modem/radio/edge/sepolicy
 endif
 DEVICE_FRAMEWORK_COMPATIBILITY_MATRIX_FILE := hardware/mediatek/vintf/mediatek_framework_compatibility_matrix.xml
 

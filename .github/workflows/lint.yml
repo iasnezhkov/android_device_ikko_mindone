@@ -201,6 +201,11 @@ jobs:
           set -euo pipefail
           cargo test --manifest-path gauge/Cargo.toml --target-dir "$RUNNER_TEMP/cargo-gauge"
           cargo test --manifest-path vsim-adaptor/Cargo.toml --target-dir "$RUNNER_TEMP/cargo-vsim"
+          cargo test --manifest-path connsys-wmt/Cargo.toml --target-dir "$RUNNER_TEMP/cargo-connsys-wmt"
+          cargo test --manifest-path modem-plumbing/Cargo.toml --workspace --target-dir "$RUNNER_TEMP/cargo-modem-plumbing"
+          cargo test --manifest-path modem-boot/Cargo.toml --workspace --target-dir "$RUNNER_TEMP/cargo-modem-boot"
+          cargo test --manifest-path trustkernel-ree/Cargo.toml --workspace --target-dir "$RUNNER_TEMP/cargo-trustkernel-ree"
+          cargo test --manifest-path vowifi-open/Cargo.toml --workspace --target-dir "$RUNNER_TEMP/cargo-vowifi-open"
 
       - name: Camera color and vibrator controller unit tests
         run: |
@@ -218,10 +223,16 @@ jobs:
           "$RUNNER_TEMP/camera_aidl_test"
           clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Icamera-pq camera-pq/tests/camera_pq_test.cpp -o "$RUNNER_TEMP/camera_pq_test"
           "$RUNNER_TEMP/camera_pq_test"
-          clang++ -std=c++20 -Wall -Wextra -Werror -Wno-unused-parameter -Wthread-safety "${SAN[@]}" -Icodec2/tests/host_inc -Icodec2/compat/include -Icodec2/common/include -Icodec2/components/include -Icodec2/v4l2/include codec2/common/VideoPixelFormat.cpp codec2/components/VideoFramePool.cpp codec2/v4l2/MdpReplay.cpp codec2/tests/codec2_test.cpp -o "$RUNNER_TEMP/codec2_test" -pthread
+          clang++ -std=c++20 -Wall -Wextra -Werror -Wno-unused-parameter -Wthread-safety "${SAN[@]}" -Icodec2/tests/host_inc -Icodec2/compat/include -Icodec2/common/include -Icodec2/components/include -Icodec2/v4l2/include codec2/common/VideoPixelFormat.cpp codec2/components/VideoFramePool.cpp codec2/v4l2/MdpReplay.cpp codec2/v4l2/MdpDirectBlit.cpp codec2/tests/codec2_test.cpp -o "$RUNNER_TEMP/codec2_test" -pthread
           "$RUNNER_TEMP/codec2_test"
           clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Ignss-aidl/tests/host_inc -Ignss-aidl gnss-aidl/tests/gnss_aidl_test.cpp -o "$RUNNER_TEMP/gnss_aidl_test" -pthread
           "$RUNNER_TEMP/gnss_aidl_test"
+          clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Ignss-aidl/tests/host_inc -Ignss-aidl gnss-aidl/MnlCodec.cpp gnss-aidl/MnlTransport.cpp gnss-aidl/DirectMnlBackend.cpp gnss-aidl/tests/mnl_direct_test.cpp -o "$RUNNER_TEMP/mnl_direct_test" -pthread
+          "$RUNNER_TEMP/mnl_direct_test"
+          clang -std=gnu11 -Wall -Wextra -Werror "${SAN[@]}" -Iconnsys-wmt/connfem connsys-wmt/connfem/connfem.c connsys-wmt/tests/connfem_host_test.c -o "$RUNNER_TEMP/connfem_host_test"
+          "$RUNNER_TEMP/connfem_host_test"
+          clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Imodem-plumbing/netdagent modem-plumbing/netdagent/CommandHandler.cpp modem-plumbing/netdagent/tests/netdagent_test.cpp -o "$RUNNER_TEMP/netdagent_test"
+          "$RUNNER_TEMP/netdagent_test"
           clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Ilivedisplay/tests/host_inc -Ilivedisplay livedisplay/tests/livedisplay_test.cpp -o "$RUNNER_TEMP/livedisplay_test"
           "$RUNNER_TEMP/livedisplay_test"
           clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Imtkpower mtkpower/tests/mtkpower_test.cpp -o "$RUNNER_TEMP/mtkpower_test"
@@ -232,6 +243,13 @@ jobs:
           "$RUNNER_TEMP/modem_power_shim_test"
           clang++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror "${SAN[@]}" -Irild-mindone rild-mindone/tests/main_protocol_fix_test.cpp -o "$RUNNER_TEMP/main_protocol_fix_test" -pthread
           "$RUNNER_TEMP/main_protocol_fix_test"
+          clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Ibridges/fingerprint/tests/stub -Ibridges/fingerprint bridges/fingerprint/TkTeecClient.cpp bridges/fingerprint/SileadDevice.cpp bridges/fingerprint/SileadTaProtocol.cpp bridges/fingerprint/SileadBackend.cpp bridges/fingerprint/tests/silead_direct_test.cpp -o "$RUNNER_TEMP/silead_direct_test" -pthread
+          "$RUNNER_TEMP/silead_direct_test"
+          cargo build --manifest-path trustkernel-ree/Cargo.toml -p mindone_gatekeeper_core --target-dir "$RUNNER_TEMP/cargo-trustkernel-ree"
+          clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Itrustkernel-ree/include -Itrustkernel-ree/gatekeeper/src trustkernel-ree/gatekeeper/src/gatekeeper_test.cpp "$RUNNER_TEMP/cargo-trustkernel-ree/debug/libmindone_gatekeeper_core.a" -o "$RUNNER_TEMP/gatekeeper_test" -pthread -ldl -lm
+          "$RUNNER_TEMP/gatekeeper_test"
+          clang++ -std=c++20 -Wall -Wextra -Werror -DOPENSSL_SUPPRESS_DEPRECATED "${SAN[@]}" -Itrustkernel-ree/include -Itrustkernel-ree/keymint/src trustkernel-ree/keymint/src/KeyMintPkcs8.cpp trustkernel-ree/keymint/src/KeyMintWire.cpp trustkernel-ree/keymint/src/KeyMintTaClient.cpp trustkernel-ree/keymint/src/keymint_test.cpp -lcrypto -o "$RUNNER_TEMP/keymint_test"
+          "$RUNNER_TEMP/keymint_test"
           python3 -B wfca/tests/wfca_check.py
 
       - name: Audio, fingerprint, sensors, and VoLTE host checks
@@ -249,7 +267,7 @@ jobs:
           python3 -B volte_md_status/tests/check.py
           python3 -B ci/r2-release-check.py
 
-      - name: Modem mux host checks
+      - name: Modem mux and open radio host checks
         run: |
           set -euo pipefail
           python3 -B modem/mux/tests/check.py
@@ -257,3 +275,6 @@ jobs:
             python3 -B "modem/mux/tests/${t}_check.py"
           done
           python3 -B modem/mux/tests/service_check.py --output "$RUNNER_TEMP/mux-service"
+          for d in at state network modem core runtime ffi edge; do
+            python3 -B "modem/radio/${d}/tests/check.py"
+          done

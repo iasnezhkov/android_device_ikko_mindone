@@ -48,13 +48,8 @@ namespace_imports = [
 ]
 
 
-def lib_fixup_vendor_suffix(lib: str, partition: str, *args, **kwargs):
-    return f'{lib}_{partition}' if partition == 'vendor' else None
-
-
 lib_fixups: lib_fixups_user_type = {
     **lib_fixups,
-    ('vendor.mediatek.hardware.videotelephony@1.0'): lib_fixup_vendor_suffix,
 }
 
 def fixup_speech_audio_param(ctx, file, file_path, *args, **kwargs):
@@ -291,9 +286,6 @@ blob_fixups: blob_fixups_user_type = {
         'vendor/lib64/libsysenv.so',
     ): blob_fixup()
         .add_needed('libbase_shim.so'),
-    'system_ext/lib64/libsink-mtk.so': blob_fixup()
-        .fix_soname()
-        .add_needed('libaudioclient_shim.so'),
     (
         'vendor/bin/hw/android.hardware.security.keymint-service.trustkernel'
     ): blob_fixup()
@@ -360,14 +352,6 @@ blob_fixups: blob_fixups_user_type = {
     ): blob_fixup()
         .add_needed('libutils-v32.so'),
     (
-        'system_ext/lib64/libimsma.so',
-    ): blob_fixup()
-        .replace_needed('libsink.so', 'libsink-mtk.so'),
-    (
-        'system_ext/lib64/libsource.so',
-    ): blob_fixup()
-        .add_needed('libui_shim.so'),
-    (
         'vendor/etc/init/init.volte_md_status.rc'
     ): blob_fixup()
         .binary_regex_replace(b'system/vendor', b'vendor'),
@@ -380,7 +364,6 @@ blob_fixups: blob_fixups_user_type = {
     ): blob_fixup()
         .call(fixup_ipsec_conf, need_tmp_dir=False),
     (
-        'vendor/etc/init/init.cccifsd.rc',
         'vendor/etc/init/init.cccimdinit.rc',
     ): blob_fixup()
         .regex_replace(r'[ \t]*mkdir /data/vendor_de/md[^\n]*\n[ \t]*restorecon /data/vendor_de/md[^\n]*\n', ''),
@@ -436,8 +419,11 @@ class StockFile(ProprietaryFile):
         destinations = {file.dst for file in full.all_files}
         if retired_paths - destinations:
             raise ValueError(f'Unknown stock retirements: {sorted(retired_paths - destinations)}')
+        if open_stock_drops - destinations:
+            raise ValueError(f'Unknown open-HAL stock drops: {sorted(open_stock_drops - destinations)}')
         occupied = set()
         kept = []
+        stock_dropped = set()
         for line in lines:
             if not line.strip() or line.lstrip().startswith('#'):
                 kept.append(line)
@@ -449,9 +435,16 @@ class StockFile(ProprietaryFile):
             occupied.update(paths)
             if file.dst in retired_paths:
                 continue
+            if paths & open_stock_drops:
+                if not paths <= open_stock_drops:
+                    raise ValueError(f'Partial open-HAL stock drop: {sorted(paths)}')
+                stock_dropped.update(paths)
+                continue
             if paths & donor_paths:
                 raise ValueError(f'Non-retired stock/donor collision: {sorted(paths & donor_paths)}')
             kept.append(line)
+        if stock_dropped != open_stock_drops:
+            raise ValueError(f'Open-HAL stock drop mismatch: {sorted(open_stock_drops - stock_dropped)}')
         self.file_list.add_from_lines(kept)
 
     def write_to_file(self):
@@ -616,9 +609,476 @@ OPEN_HWC_DROPPED_DONOR_PATHS = {
     'vendor/etc/init/vendor.mediatek.hardware.mms-service.rc',
     'vendor/lib64/mt6789/libmmagent.so',
     'vendor/lib64/libmmagent.so',
+    'vendor/lib64/vendor.mediatek.hardware.composer_ext-V1-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.composer_ext@1.0.so',
+    'vendor/lib64/libnpagent.so',
+    'vendor/lib64/vendor.mediatek.hardware.neuropilot.agent-V1-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.neuropilot.agent@1.0.so',
+    'vendor/lib64/vendor.mediatek.hardware.neuropilot.agent@1.1.so',
+    'vendor/lib64/vendor.mediatek.hardware.neuropilot.agent@1.2.so',
+    'vendor/lib64/libsilkybrightnesscore.so',
+    'vendor/lib64/libpqxmlparser.so',
+    'vendor/lib64/libpqxmlflagparser.so',
+    'vendor/lib64/mt6789/libpqparamparser.so',
+    'vendor/lib64/libpqparamparser.so',
+    'vendor/lib64/vendor.mediatek.hardware.mmlpq-V3-ndk.so',
+    'vendor/lib64/libtinyxml2-mtk.so',
 }
 
-open_hwc = os.environ.get('MINDONE_OPEN_HWC', '').strip().lower() == 'true'
+OPEN_CONNSYS_WMT_DROPPED_STOCK_PATHS = {
+    'vendor/bin/wmt_launcher',
+    'vendor/bin/wmt_loader',
+    'vendor/lib64/libconnfem.so',
+}
+
+OPEN_GNSS_DIRECT_DROPPED_STOCK_PATHS = {
+    'vendor/lib64/hw/android.hardware.gnss@2.1-impl-mediatek.so',
+    'vendor/lib64/hw/gps.default.so',
+}
+
+OPEN_MODEM_PLUMBING_DROPPED_STOCK_PATHS = {
+    'vendor/bin/bip_ap',
+    'vendor/bin/ccci_rpcd',
+    'vendor/bin/muxreport',
+    'vendor/etc/init/init.cccirpcd.rc',
+    'vendor/etc/init/muxreport.rc',
+}
+
+OPEN_MODEM_PLUMBING_DROPPED_DONOR_PATHS = {
+    'vendor/bin/netdagent',
+    'vendor/etc/init/netdagent.rc',
+    'vendor/lib64/libforkexecwrap.so',
+    'vendor/lib64/libifcutils_mtk.so',
+}
+
+OPEN_TEE_REE_DROPPED_STOCK_PATHS = {
+    'vendor/bin/hw/android.hardware.security.keymint-service.trustkernel',
+    'vendor/bin/teed',
+    'vendor/etc/init/android.hardware.security.keymint-service.trustkernel.rc',
+    'vendor/etc/init/trustkernel.rc',
+    'vendor/etc/vintf/manifest/android.hardware.security.keymint-service.trustkernel.xml',
+    'vendor/etc/vintf/manifest/android.hardware.security.secureclock-service.trustkernel.xml',
+    'vendor/etc/vintf/manifest/android.hardware.security.sharedsecret-service.trustkernel.xml',
+    'vendor/lib64/hw/gatekeeper.trustkernel.so',
+    'vendor/lib64/lib_android_keymaster_keymint_utils_mtk.so',
+    'vendor/lib64/libcppbor_external_mtk.so',
+    'vendor/lib64/libcppcose_rkp_mtk.so',
+    'vendor/lib64/libkeymaster_messages_mtk.so',
+    'vendor/lib64/libkeymaster_portable_mtk.so',
+    'vendor/lib64/libkeymint_mtk.so',
+    'vendor/lib64/libpuresoftkeymasterdevice_mtk.so',
+    'vendor/lib64/libsoft_attestation_cert_mtk.so',
+    'vendor/lib64/libteec.so',
+}
+
+OPEN_FINGERPRINT_DROPPED_STOCK_PATHS = {
+    'vendor/lib64/hw/fingerprint.silead.default.so',
+    'vendor/lib64/libsl_fp_impl.so',
+}
+
+OPEN_MODEM_BOOT_DROPPED_STOCK_PATHS = {
+    'vendor/bin/ccci_mdinit',
+    'vendor/bin/nvram_daemon',
+    'vendor/etc/init/init.cccimdinit.rc',
+    'vendor/etc/init/nvram_daemon.rc',
+    'vendor/lib64/libstorage_otp.so',
+}
+
+OPEN_RADIO_DROPPED_DONOR_PATHS = {
+    'vendor/lib64/libgwsd-ril.so',
+    'vendor/lib64/libmipc.so',
+    'vendor/lib64/libmtk-ril.so',
+    'vendor/lib64/libmtkconfig.so',
+    'vendor/lib64/libmtkconfigutils.so',
+    'vendor/lib64/libmtkcutils.so',
+    'vendor/lib64/libmtkhardware_legacy.so',
+    'vendor/lib64/libmtknetcap.so',
+    'vendor/lib64/libmtknetutils.so',
+    'vendor/lib64/libmtkrilutils.so',
+    'vendor/lib64/libmtksysutils.so',
+    'vendor/lib64/libmtktinyxml.so',
+    'vendor/lib64/libmtkutils.so',
+    'vendor/lib64/libratconfig.so',
+    'vendor/lib64/librilfusion.so',
+    'vendor/lib64/libtrm.so',
+    'vendor/lib64/libwpfa.so',
+    'vendor/lib64/vendor.mediatek.hardware.mbrain-V6-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.assist-V2-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.assist-V4-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.atci-V1-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.cap-V1-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.data-V3-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.dch-V2-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.em-V1-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.ims-V3-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.messaging-V1-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.modem-V5-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.mwi-V1-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.network-V1-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.ntn-V1-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.rcs-V2-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.rsu-V1-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.se-V1-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.sim-V2-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.smartratswitch-V1-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mtkradioex.voice-V1-ndk.so',
+}
+
+OPEN_VOWIFI_DROPPED_STOCK_PATHS = {
+    'vendor/bin/epdg_wod',
+    'vendor/bin/xcap',
+    'vendor/etc/init/init.wod.rc',
+    'vendor/etc/init/init.xcap.rc',
+    'vendor/lib64/libwo.so',
+}
+
+OPEN_CAMERA_DROPPED_STOCK_PATHS = {
+    'vendor/etc/default_pd_calibration.bin',
+    'vendor/lib64/hw/android.hardware.camera.provider@2.6-impl-mediatek.so',
+    'vendor/lib64/imx766_mipi_raw_IdxMgr.so',
+    'vendor/lib64/imx766_mipi_raw_tuning.so',
+    'vendor/lib64/imx766g_mipi_raw_IdxMgr.so',
+    'vendor/lib64/imx766g_mipi_raw_tuning.so',
+    'vendor/lib64/imx766gm_mipi_raw_IdxMgr.so',
+    'vendor/lib64/imx766gm_mipi_raw_tuning.so',
+    'vendor/lib64/imx766gs_mipi_raw_IdxMgr.so',
+    'vendor/lib64/imx766gs_mipi_raw_tuning.so',
+    'vendor/lib64/lib3a.ae.core.so',
+    'vendor/lib64/lib3a.ae.so',
+    'vendor/lib64/lib3a.ae.stat.so',
+    'vendor/lib64/lib3a.af.assist.so',
+    'vendor/lib64/lib3a.af.assist.utils.so',
+    'vendor/lib64/lib3a.af.core.so',
+    'vendor/lib64/lib3a.af.so',
+    'vendor/lib64/lib3a.alsflicker.so',
+    'vendor/lib64/lib3a.awb.core.so',
+    'vendor/lib64/lib3a.ccudrv.so',
+    'vendor/lib64/lib3a.ccuif.so',
+    'vendor/lib64/lib3a.custom.ae.so',
+    'vendor/lib64/lib3a.dce.so',
+    'vendor/lib64/lib3a.flash.so',
+    'vendor/lib64/lib3a.flicker.so',
+    'vendor/lib64/lib3a.gma.so',
+    'vendor/lib64/lib3a.lce.so',
+    'vendor/lib64/lib3a.log.so',
+    'vendor/lib64/lib3a.n3d3a.so',
+    'vendor/lib64/lib3a.sensors.color.so',
+    'vendor/lib64/lib3a.sensors.flicker.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_E2EHDR_Preview.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_E2EHDR_Video.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_Face_Capture.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_Flash_Capture.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_HDR_Capture.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_HDR_Preview.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_HDR_Reconfig_Preview.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_HDR_Reconfig_Video.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_HDR_Video.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_N3D_Capture.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_N3D_Preview.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_N3D_Video.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_P1_YUV.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_Scene_Capture.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_Scene_Capture_4cell.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_Scene_Preview.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_Scene_Preview_4k.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_Scene_Preview_ZSD_Flash.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_Video_1080.so',
+    'vendor/lib64/libCamera_imx766gmipiraw_Video_4k.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_E2EHDR_Preview.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_E2EHDR_Video.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_Face_Capture.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_Flash_Capture.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_HDR_Capture.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_HDR_Preview.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_HDR_Reconfig_Preview.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_HDR_Reconfig_Video.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_HDR_Video.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_N3D_Capture.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_N3D_Preview.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_N3D_Video.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_P1_YUV.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_Scene_Capture.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_Scene_Capture_4cell.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_Scene_Preview.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_Scene_Preview_4k.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_Scene_Preview_ZSD_Flash.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_Video_1080.so',
+    'vendor/lib64/libCamera_imx766gmmipiraw_Video_4k.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_E2EHDR_Preview.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_E2EHDR_Video.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_Face_Capture.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_Flash_Capture.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_HDR_Capture.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_HDR_Preview.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_HDR_Reconfig_Preview.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_HDR_Reconfig_Video.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_HDR_Video.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_N3D_Capture.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_N3D_Preview.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_N3D_Video.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_P1_YUV.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_Scene_Capture.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_Scene_Capture_4cell.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_Scene_Preview.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_Scene_Preview_4k.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_Scene_Preview_ZSD_Flash.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_Video_1080.so',
+    'vendor/lib64/libCamera_imx766gsmipiraw_Video_4k.so',
+    'vendor/lib64/libCamera_imx766mipiraw_E2EHDR_Preview.so',
+    'vendor/lib64/libCamera_imx766mipiraw_E2EHDR_Video.so',
+    'vendor/lib64/libCamera_imx766mipiraw_Face_Capture.so',
+    'vendor/lib64/libCamera_imx766mipiraw_Flash_Capture.so',
+    'vendor/lib64/libCamera_imx766mipiraw_HDR_Capture.so',
+    'vendor/lib64/libCamera_imx766mipiraw_HDR_Preview.so',
+    'vendor/lib64/libCamera_imx766mipiraw_HDR_Reconfig_Preview.so',
+    'vendor/lib64/libCamera_imx766mipiraw_HDR_Reconfig_Video.so',
+    'vendor/lib64/libCamera_imx766mipiraw_HDR_Video.so',
+    'vendor/lib64/libCamera_imx766mipiraw_N3D_Capture.so',
+    'vendor/lib64/libCamera_imx766mipiraw_N3D_Preview.so',
+    'vendor/lib64/libCamera_imx766mipiraw_N3D_Video.so',
+    'vendor/lib64/libCamera_imx766mipiraw_P1_YUV.so',
+    'vendor/lib64/libCamera_imx766mipiraw_Scene_Capture.so',
+    'vendor/lib64/libCamera_imx766mipiraw_Scene_Capture_4cell.so',
+    'vendor/lib64/libCamera_imx766mipiraw_Scene_Preview.so',
+    'vendor/lib64/libCamera_imx766mipiraw_Scene_Preview_4k.so',
+    'vendor/lib64/libCamera_imx766mipiraw_Scene_Preview_ZSD_Flash.so',
+    'vendor/lib64/libCamera_imx766mipiraw_Video_1080.so',
+    'vendor/lib64/libCamera_imx766mipiraw_Video_4k.so',
+    'vendor/lib64/libJpgEncPipe.so',
+    'vendor/lib64/libSQLiteModule_VER_ALL.so',
+    'vendor/lib64/libSonyIMX230PdafLibrary.so',
+    'vendor/lib64/libSonyIMX230PdafLibraryWrapper.so',
+    'vendor/lib64/libSonyIMX338PdafLibrary.so',
+    'vendor/lib64/libSonyIMX338PdafLibraryWrapper.so',
+    'vendor/lib64/libSonyIMX386PdafLibrary.so',
+    'vendor/lib64/libSonyIMX386PdafLibraryWrapper.so',
+    'vendor/lib64/libSonyIMX519PdafLibrary.so',
+    'vendor/lib64/libSonyIMX519PdafLibraryWrapper.so',
+    'vendor/lib64/libaaa_ltm.so',
+    'vendor/lib64/libaaa_ltmx.so',
+    'vendor/lib64/libaiawb_moon.so',
+    'vendor/lib64/libaiawb_p1ggm.so',
+    'vendor/lib64/libaiawb_sun.so',
+    'vendor/lib64/libaibc_tuning.so',
+    'vendor/lib64/libaibc_tuning_p2.so',
+    'vendor/lib64/libaibc_tuning_p3.so',
+    'vendor/lib64/libaibc_tuning_p4.so',
+    'vendor/lib64/libaidepth_tuning.so',
+    'vendor/lib64/libaisel_cam.so',
+    'vendor/lib64/libcam.afhal.so',
+    'vendor/lib64/libcam.chdr.so',
+    'vendor/lib64/libcam.feature_utils.so',
+    'vendor/lib64/libcam.hal3a.cctsvr.so',
+    'vendor/lib64/libcam.hal3a.log.so',
+    'vendor/lib64/libcam.hal3a.v3.ae.so',
+    'vendor/lib64/libcam.hal3a.v3.ai3a.so',
+    'vendor/lib64/libcam.hal3a.v3.awb.so',
+    'vendor/lib64/libcam.hal3a.v3.dng.so',
+    'vendor/lib64/libcam.hal3a.v3.fsmgr.so',
+    'vendor/lib64/libcam.hal3a.v3.lscMgr.so',
+    'vendor/lib64/libcam.hal3a.v3.lsctbl.50.so',
+    'vendor/lib64/libcam.hal3a.v3.nvram.50.so',
+    'vendor/lib64/libcam.hal3a.v3.platform.so',
+    'vendor/lib64/libcam.hal3a.v3.resultpool.so',
+    'vendor/lib64/libcam.hal3a.v3.so',
+    'vendor/lib64/libcam.halisp.buf.so',
+    'vendor/lib64/libcam.halisp.common.so',
+    'vendor/lib64/libcam.halisp.so',
+    'vendor/lib64/libcam.halsensor.hwintegration.so',
+    'vendor/lib64/libcam.halsensor.so',
+    'vendor/lib64/libcam.iopipe.so',
+    'vendor/lib64/libcam.isptuning.so',
+    'vendor/lib64/libcam.pdtblgen.so',
+    'vendor/lib64/libcam.seninfn3d.so',
+    'vendor/lib64/libcam.tuning.cache.so',
+    'vendor/lib64/libcam.utils.sensorprovider.so',
+    'vendor/lib64/libcam.vhdr.so',
+    'vendor/lib64/libcamalgo.3dnr.so',
+    'vendor/lib64/libcamalgo.dngop.so',
+    'vendor/lib64/libcamalgo.eis.so',
+    'vendor/lib64/libcamalgo.fdft.so',
+    'vendor/lib64/libcamalgo.fsc.so',
+    'vendor/lib64/libcamalgo.gyro.so',
+    'vendor/lib64/libcamalgo.ispfeature.so',
+    'vendor/lib64/libcamalgo.lmv.so',
+    'vendor/lib64/libcamalgo.lsc.so',
+    'vendor/lib64/libcamalgo.n3d.so',
+    'vendor/lib64/libcamalgo.nr.so',
+    'vendor/lib64/libcamalgo.platform.so',
+    'vendor/lib64/libcamalgo.platform2.so',
+    'vendor/lib64/libcamalgo.rotate.so',
+    'vendor/lib64/libcamalgo.utility.so',
+    'vendor/lib64/libcamalgo.vsf.so',
+    'vendor/lib64/libcamalgo.warp.so',
+    'vendor/lib64/libcamdrv_isp.so',
+    'vendor/lib64/libcamdrv_tuning_mgr.so',
+    'vendor/lib64/libcamdrv_twin.so',
+    'vendor/lib64/libcamera.custom.pd_buf_mgr.so',
+    'vendor/lib64/libcamera.customae.so',
+    'vendor/lib64/libcamera.customaf.so',
+    'vendor/lib64/libcamera.customawb.so',
+    'vendor/lib64/libcamera.customflk.so',
+    'vendor/lib64/libcameracustom.camera.3a.so',
+    'vendor/lib64/libcameracustom.camera.isp_mtk.so',
+    'vendor/lib64/libcameracustom.camera.sensors.so',
+    'vendor/lib64/libcameracustom.camera_exif.so',
+    'vendor/lib64/libcameracustom.eis.so',
+    'vendor/lib64/libcameracustom.flashlight.so',
+    'vendor/lib64/libcameracustom.lens.so',
+    'vendor/lib64/libcameracustom.plugin.so',
+    'vendor/lib64/libcameracustom.so',
+    'vendor/lib64/libdip_drv.so',
+    'vendor/lib64/libdip_postproc.so',
+    'vendor/lib64/libdpfw_cam.so',
+    'vendor/lib64/libeffecthal.base.so',
+    'vendor/lib64/libfeature.face.so',
+    'vendor/lib64/libfeature.stereo.provider.so',
+    'vendor/lib64/libfeature.vsdof.hal.so',
+    'vendor/lib64/libfeature_3dnr.so',
+    'vendor/lib64/libfeature_eis.so',
+    'vendor/lib64/libfeature_fsc.so',
+    'vendor/lib64/libfeature_lmv.so',
+    'vendor/lib64/libfeature_rss.so',
+    'vendor/lib64/libfeatureiodrv_mem.so',
+    'vendor/lib64/libgrextra_cam.so',
+    'vendor/lib64/libgz_uree.so',
+    'vendor/lib64/libheichal.so',
+    'vendor/lib64/libimagebuffer_wrapper.so',
+    'vendor/lib64/libimageio.so',
+    'vendor/lib64/libimageio_plat_drv.so',
+    'vendor/lib64/libimageio_plat_pipe.so',
+    'vendor/lib64/libimgsensorca.so',
+    'vendor/lib64/libispcameraca.so',
+    'vendor/lib64/libjpeg-alpha-oal_vendor.so',
+    'vendor/lib64/libjpeg-alpha_vendor.so',
+    'vendor/lib64/liblpcnr.so',
+    'vendor/lib64/libmsnr.so',
+    'vendor/lib64/libmtkcam.atmseventmgr.so',
+    'vendor/lib64/libmtkcam.eventcallback.so',
+    'vendor/lib64/libmtkcam.featurepipe.capture.so',
+    'vendor/lib64/libmtkcam.featurepipe.depthmap.so',
+    'vendor/lib64/libmtkcam.featurepipe.streaming.so',
+    'vendor/lib64/libmtkcam.featurepipe.vsdof_util.so',
+    'vendor/lib64/libmtkcam.logicalmodule.so',
+    'vendor/lib64/libmtkcam_3rdparty.core.so',
+    'vendor/lib64/libmtkcam_3rdparty.customer.so',
+    'vendor/lib64/libmtkcam_3rdparty.mtk.so',
+    'vendor/lib64/libmtkcam_3rdparty.so',
+    'vendor/lib64/libmtkcam_calibration_convertor.so',
+    'vendor/lib64/libmtkcam_calibration_provider.so',
+    'vendor/lib64/libmtkcam_debugutils.so',
+    'vendor/lib64/libmtkcam_device3_app.so',
+    'vendor/lib64/libmtkcam_device3_hal.so',
+    'vendor/lib64/libmtkcam_device3_hidl.so',
+    'vendor/lib64/libmtkcam_device3_hidlutils.so',
+    'vendor/lib64/libmtkcam_device3_utils.so',
+    'vendor/lib64/libmtkcam_devicesessionpolicy.so',
+    'vendor/lib64/libmtkcam_diputils.so',
+    'vendor/lib64/libmtkcam_exif.so',
+    'vendor/lib64/libmtkcam_fdvt.so',
+    'vendor/lib64/libmtkcam_featurepolicy.so',
+    'vendor/lib64/libmtkcam_featureutils.so',
+    'vendor/lib64/libmtkcam_fwkutils.so',
+    'vendor/lib64/libmtkcam_hwnode.so',
+    'vendor/lib64/libmtkcam_hwutils.so',
+    'vendor/lib64/libmtkcam_imem.so',
+    'vendor/lib64/libmtkcam_imgbuf.so',
+    'vendor/lib64/libmtkcam_mapping_mgr.so',
+    'vendor/lib64/libmtkcam_metadata.so',
+    'vendor/lib64/libmtkcam_metastore.so',
+    'vendor/lib64/libmtkcam_mfb.so',
+    'vendor/lib64/libmtkcam_modulefactory_aaa.so',
+    'vendor/lib64/libmtkcam_modulefactory_custom.so',
+    'vendor/lib64/libmtkcam_modulefactory_drv.so',
+    'vendor/lib64/libmtkcam_modulefactory_utils.so',
+    'vendor/lib64/libmtkcam_modulehelper.so',
+    'vendor/lib64/libmtkcam_owe.so',
+    'vendor/lib64/libmtkcam_pipeline.so',
+    'vendor/lib64/libmtkcam_pipeline_fbm.so',
+    'vendor/lib64/libmtkcam_pipelinemodel.so',
+    'vendor/lib64/libmtkcam_pipelinemodel_adapter.so',
+    'vendor/lib64/libmtkcam_pipelinemodel_capture.so',
+    'vendor/lib64/libmtkcam_pipelinemodel_isp.so',
+    'vendor/lib64/libmtkcam_pipelinemodel_session.so',
+    'vendor/lib64/libmtkcam_pipelinemodel_utils.so',
+    'vendor/lib64/libmtkcam_pipelinemodel_zsl.so',
+    'vendor/lib64/libmtkcam_pipelinepolicy-aov.so',
+    'vendor/lib64/libmtkcam_pipelinepolicy-security.so',
+    'vendor/lib64/libmtkcam_pipelinepolicy-smvr.so',
+    'vendor/lib64/libmtkcam_pipelinepolicy.so',
+    'vendor/lib64/libmtkcam_pipelinepolicy_factory.so',
+    'vendor/lib64/libmtkcam_prerelease.so',
+    'vendor/lib64/libmtkcam_rsc.so',
+    'vendor/lib64/libmtkcam_scenariorecorder.so',
+    'vendor/lib64/libmtkcam_stdutils.so',
+    'vendor/lib64/libmtkcam_streamutils.so',
+    'vendor/lib64/libmtkcam_synchelper.so',
+    'vendor/lib64/libmtkcam_sysutils.so',
+    'vendor/lib64/libmtkcam_tuning_utils.so',
+    'vendor/lib64/libmtkcam_ulog.so',
+    'vendor/lib64/libmtkisp_metadata.so',
+    'vendor/lib64/libremosaic_wrapper.so',
+    'vendor/lib64/libremosaiclib.so',
+    'vendor/lib64/libstereoinfoaccessor_vsdof.so',
+    'vendor/lib64/libudf.so',
+    'vendor/lib64/mtkcam/libmtkcam_streaminfo_plugin-p1stt.so',
+}
+
+OPEN_CAMERA_DROPPED_DONOR_PATHS = {
+    'vendor/lib64/mt6789/libmtkcam_grallocutils.so',
+    'vendor/lib64/libmtkcam_grallocutils.so',
+}
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, '').strip().lower() == 'true'
+
+open_hwc = _env_flag('MINDONE_OPEN_HWC')
+open_connsys_wmt = _env_flag('MINDONE_OPEN_CONNSYS_WMT')
+open_gnss_direct = _env_flag('MINDONE_OPEN_GNSS_DIRECT')
+open_modem_plumbing = _env_flag('MINDONE_OPEN_MODEM_PLUMBING')
+open_tee_ree = _env_flag('MINDONE_OPEN_TEE_REE')
+open_fingerprint = _env_flag('MINDONE_OPEN_FINGERPRINT')
+open_modem_boot = _env_flag('MINDONE_OPEN_MODEM_BOOT')
+open_radio = _env_flag('MINDONE_OPEN_RADIO')
+open_vowifi = _env_flag('MINDONE_OPEN_VOWIFI')
+open_camera = os.environ.get('MINDONE_OPEN_CAMERA', '').strip().lower() == 'open'
+
+open_stock_drops = set()
+open_donor_drops = set()
+if open_hwc:
+    open_donor_drops.update(OPEN_HWC_DROPPED_DONOR_PATHS)
+if open_connsys_wmt:
+    open_stock_drops.update(OPEN_CONNSYS_WMT_DROPPED_STOCK_PATHS)
+    lib_fixups = {
+        **lib_fixups,
+        'libconnfem': lambda lib, partition, *args, **kwargs: 'libconnfem_open',
+    }
+if open_gnss_direct:
+    open_stock_drops.update(OPEN_GNSS_DIRECT_DROPPED_STOCK_PATHS)
+if open_modem_plumbing:
+    open_stock_drops.update(OPEN_MODEM_PLUMBING_DROPPED_STOCK_PATHS)
+    open_donor_drops.update(OPEN_MODEM_PLUMBING_DROPPED_DONOR_PATHS)
+if open_tee_ree:
+    open_stock_drops.update(OPEN_TEE_REE_DROPPED_STOCK_PATHS)
+if open_fingerprint:
+    open_stock_drops.update(OPEN_FINGERPRINT_DROPPED_STOCK_PATHS)
+if open_modem_boot:
+    open_stock_drops.update(OPEN_MODEM_BOOT_DROPPED_STOCK_PATHS)
+if open_radio:
+    open_donor_drops.update(OPEN_RADIO_DROPPED_DONOR_PATHS)
+if open_vowifi:
+    open_stock_drops.update(OPEN_VOWIFI_DROPPED_STOCK_PATHS)
+if open_camera:
+    open_stock_drops.update(OPEN_CAMERA_DROPPED_STOCK_PATHS)
+    open_donor_drops.update(OPEN_CAMERA_DROPPED_DONOR_PATHS)
+if open_modem_plumbing and open_modem_boot:
+    open_stock_drops.add('vendor/lib64/libsysenv.so')
+if open_modem_plumbing and open_radio:
+    open_donor_drops.update({
+        'vendor/lib64/libmtkrillog.so',
+        'vendor/lib64/libmtkproperty.so',
+        'vendor/lib64/vendor.mediatek.hardware.netdagent-V1-ndk.so',
+    })
 
 donor_paths = set()
 donor_entries = {}
@@ -660,9 +1120,9 @@ for donor, group in donor_groups:
         paths = installed_paths(file)
         for value in paths | {file.src}:
             checked_path(value)
-        if open_hwc and (paths & OPEN_HWC_DROPPED_DONOR_PATHS):
-            if not paths <= OPEN_HWC_DROPPED_DONOR_PATHS:
-                raise ValueError(f'Partial MINDONE_OPEN_HWC donor drop: {sorted(paths)}')
+        if open_donor_drops and (paths & open_donor_drops):
+            if not paths <= open_donor_drops:
+                raise ValueError(f'Partial open-HAL donor drop: {sorted(paths)}')
             donor_dropped.update(paths)
             continue
         if group_paths & paths:
@@ -767,9 +1227,9 @@ include_firmware = (
     os.environ.get('MINDONE_COMMUNITY_BUILD', '').lower() != 'true'
     and os.environ.get('MINDONE_NO_FIRMWARE', '') != '1'
 )
-if open_hwc and donors and donor_dropped != OPEN_HWC_DROPPED_DONOR_PATHS:
-    raise ValueError('MINDONE_OPEN_HWC=true did not drop every donor composer path: '
-                     f'{sorted(OPEN_HWC_DROPPED_DONOR_PATHS - donor_dropped)}')
+if open_donor_drops and donors and donor_dropped != open_donor_drops:
+    raise ValueError('Open-HAL flags did not drop every expected donor path: '
+                     f'{sorted(open_donor_drops - donor_dropped)}')
 
 module_type = MindoneModule if donors else ExtractUtilsModule
 module = module_type(

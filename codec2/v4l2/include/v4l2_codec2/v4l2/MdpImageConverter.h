@@ -7,7 +7,10 @@
 #include <memory>
 
 #include <v4l2_codec2/common/ImageConverter.h>
+#include <v4l2_codec2/v4l2/MdpDirectBlit.h>
+#ifndef MINDONE_CODEC2_NO_DPFRAMEWORK
 #include <v4l2_codec2/v4l2/MdpReplay.h>
+#endif
 
 namespace android {
 
@@ -25,9 +28,13 @@ private:
 
     bool init();
 
+#ifndef MINDONE_CODEC2_NO_DPFRAMEWORK
     struct Impl;
     std::unique_ptr<Impl> mImpl;
     mdpreplay::MdpReplayEngine mEngine;
+#endif
+    mdpdirect::MdpDirectBlit mDirectBlit;
+    bool mUseDirect = false;
 };
 
 }

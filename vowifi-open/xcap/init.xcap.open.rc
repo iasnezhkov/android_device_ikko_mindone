@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+on property:vendor.mtk.md1.status=ready
+    start vendor.xcap
+
+on property:vendor.mtk.md1.status=reset
+    stop vendor.xcap
+
+on property:vendor.mtk.md1.status=stop
+    stop vendor.xcap
+
+on property:vendor.mtk.md1.status=flightmode
+    stop vendor.xcap
+
+on property:vendor.mtk.md1.status=exception
+    stop vendor.xcap
+
+service vendor.xcap /vendor/bin/xcap
+    class core
+    user system
+    group system log inet radio net_admin
+    capabilities NET_ADMIN
+    disabled

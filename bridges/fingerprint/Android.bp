@@ -32,3 +32,55 @@ cc_binary {
     ],
     cflags: ["-Wall", "-Werror"],
 }
+
+cc_binary {
+    name: "android.hardware.biometrics.fingerprint-service.mindone.direct",
+    stem: "android.hardware.biometrics.fingerprint-service.mindone",
+    overrides: ["android.hardware.biometrics.fingerprint-service.mindone"],
+    vendor: true,
+    compile_multilib: "64",
+    relative_install_path: "hw",
+    init_rc: ["android.hardware.biometrics.fingerprint-service.mindone.rc"],
+    vintf_fragments: ["android.hardware.biometrics.fingerprint-service.mindone.xml"],
+    cpp_std: "c++20",
+    srcs: [
+        "DirectFingerprintService.cpp",
+        "SileadBackend.cpp",
+        "SileadDevice.cpp",
+        "SileadTaProtocol.cpp",
+        "TkTeecClient.cpp",
+        "service_direct.cpp",
+    ],
+    shared_libs: [
+        "android.hardware.biometrics.fingerprint-V4-ndk",
+        "android.hardware.biometrics.common-V4-ndk",
+        "android.hardware.keymaster-V4-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "liblog",
+        "libutils",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+cc_binary {
+    name: "mindone-silead-ta-probe",
+    vendor: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    srcs: [
+        "SileadDevice.cpp",
+        "SileadTaProtocol.cpp",
+        "TkTeecClient.cpp",
+        "silead_ta_probe.cpp",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}

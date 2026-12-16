@@ -1,0 +1,76 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_static {
+    name: "libmindone_xcap_tls",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["sys/tls_boringssl.c"],
+    local_include_dirs: ["sys"],
+    shared_libs: [
+        "libssl",
+        "libcrypto",
+    ],
+    cflags: [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+rust_library_rlib {
+    name: "libmindone_xcap_core",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    crate_name: "mindone_xcap_core",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    vendor_available: true,
+    host_supported: true,
+    compile_multilib: "64",
+    rustlibs: ["liblibc"],
+    prefer_rlib: true,
+}
+
+rust_test_host {
+    name: "xcap_open_test",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    crate_name: "xcap_open_test",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    rustlibs: ["liblibc"],
+    test_suites: ["general-tests"],
+}
+
+rust_binary {
+    name: "xcap_open",
+    stem: "xcap",
+    overrides: ["xcap"],
+    lints: "vendor",
+    clippy_lints: "vendor",
+    crate_name: "xcap_open",
+    srcs: ["src/main.rs"],
+    edition: "2021",
+    vendor: true,
+    compile_multilib: "64",
+    rustlibs: [
+        "liblibc",
+        "libmindone_xcap_core",
+    ],
+    static_libs: [
+        "libmindone_xcap_tls",
+    ],
+    shared_libs: [
+        "liblog",
+        "libssl",
+        "libcrypto",
+    ],
+    init_rc: ["init.xcap.open.rc"],
+    prefer_rlib: true,
+}

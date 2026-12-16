@@ -3255,14 +3255,14 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
     const uint32_t halo = (raw_halo + 3U) & ~3U;
 
     const uint64_t ssbo_limit = static_cast<uint64_t>(rt_->max_storage_buffer_range);
-    const uint64_t vec4_budget =
-        std::min<uint64_t>(ssbo_limit / 2ULL, 64ULL * 1024ULL * 1024ULL);
-    const uint64_t row_vec4_bytes = static_cast<uint64_t>(w) * 16ULL;
-    if (row_vec4_bytes == 0ULL || vec4_budget < row_vec4_bytes * 16ULL) {
+    const uint64_t cam_budget =
+        std::min<uint64_t>(ssbo_limit / 2ULL, 36ULL * 1024ULL * 1024ULL);
+    const uint64_t row_cam_bytes = static_cast<uint64_t>(w) * 8ULL;
+    if (row_cam_bytes == 0ULL || cam_budget < row_cam_bytes * 16ULL) {
         return false;
     }
 
-    uint32_t max_ext_h = static_cast<uint32_t>(vec4_budget / row_vec4_bytes);
+    uint32_t max_ext_h = static_cast<uint32_t>(cam_budget / row_cam_bytes);
     max_ext_h &= ~3U;
     uint32_t strip_core_step = h;
     uint32_t alloc_ext_h = h;
@@ -3285,7 +3285,7 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
     const uint64_t raw_packed_bytes = ((max_strip_npix + 1ULL) / 2ULL) * 4ULL;
     const uint64_t float_bytes = max_strip_npix * sizeof(float);
     const uint64_t rgba8_bytes = max_strip_npix * sizeof(uint32_t);
-    const uint64_t vec4_bytes = max_strip_npix * 4ULL * sizeof(float);
+    const uint64_t cam_rgb_bytes = max_strip_npix * 8ULL;
     const uint64_t ds_npix_alloc = static_cast<uint64_t>(max_dw) * max_dh;
     const uint64_t ds_float_bytes = ds_npix_alloc * sizeof(float);
     const uint64_t lsc_bytes =
@@ -3294,7 +3294,7 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
         do_lut ? static_cast<uint64_t>(cfg.lut.size) * cfg.lut.size * cfg.lut.size : 1ULL;
     const uint64_t lut_bytes = lut_entries * 4ULL * sizeof(float);
 
-    if (vec4_bytes > ssbo_limit) {
+    if (cam_rgb_bytes > ssbo_limit) {
         return false;
     }
 
@@ -3314,7 +3314,7 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
         !rt_->ensureBuffer(rt_->buf_plane, float_bytes, kVkBufferUsageStorageBufferBit,
                            BufferAccess::DeviceOnly) ||
         !rt_->ensureBuffer(rt_->buf_sat, float_bytes, kVkBufferUsageStorageBufferBit, sat_access) ||
-        !rt_->ensureBuffer(rt_->buf_cam_rgb, vec4_bytes, kVkBufferUsageStorageBufferBit,
+        !rt_->ensureBuffer(rt_->buf_cam_rgb, cam_rgb_bytes, kVkBufferUsageStorageBufferBit,
                            cam_access) ||
         !rt_->ensureBuffer(rt_->buf_sdr_out, rgba8_bytes, kVkBufferUsageStorageBufferBit,
                            sdr_access) ||
@@ -3702,9 +3702,35 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
 
             rt_->invalidateBuffer(rt_->buf_cam_rgb);
             rt_->invalidateBuffer(rt_->buf_sat);
-            const float* cam_ptr = static_cast<const float*>(rt_->buf_cam_rgb.mapped);
+            const uint16_t* cam_ptr = static_cast<const uint16_t*>(rt_->buf_cam_rgb.mapped);
             const float* sat_ptr = static_cast<const float*>(rt_->buf_sat.mapped);
             float* lin_dst = out_linear->rgb.data();
+            auto halfToFloat = [](uint16_t hval) -> float {
+                const uint32_t sign = static_cast<uint32_t>(hval & 0x8000U) << 16U;
+                const uint32_t exp = (hval >> 10U) & 0x1FU;
+                const uint32_t mant = hval & 0x03FFU;
+                uint32_t bits = 0U;
+                if (exp == 0U) {
+                    if (mant == 0U) {
+                        bits = sign;
+                    } else {
+                        uint32_t m = mant;
+                        uint32_t e = 113U;
+                        while ((m & 0x0400U) == 0U) {
+                            m <<= 1U;
+                            --e;
+                        }
+                        bits = sign | (e << 23U) | ((m & 0x03FFU) << 13U);
+                    }
+                } else if (exp == 31U) {
+                    bits = sign | 0x7F800000U | (mant << 13U);
+                } else {
+                    bits = sign | ((exp + 112U) << 23U) | (mant << 13U);
+                }
+                float out = 0.0f;
+                std::memcpy(&out, &bits, sizeof(out));
+                return out;
+            };
             pool.parallelFor(0U, core_h, 32U, [&](uint32_t ry0, uint32_t ry1, uint32_t) {
                 for (uint32_t r = ry0; r < ry1; ++r) {
                     const size_t src_row = static_cast<size_t>(core_row_off + r) * w;
@@ -3715,9 +3741,10 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
                         float ro = 0.0f;
                         float go = 0.0f;
                         float bo = 0.0f;
-                        applyCcmSatDespillPixel(cam_ptr[si * 4U + 0U], cam_ptr[si * 4U + 1U],
-                                                cam_ptr[si * 4U + 2U], sat_ptr[si], ccm, eff_sat,
-                                                cfg.enable_highlight_magenta_despill,
+                        applyCcmSatDespillPixel(halfToFloat(cam_ptr[si * 4U + 0U]),
+                                                halfToFloat(cam_ptr[si * 4U + 1U]),
+                                                halfToFloat(cam_ptr[si * 4U + 2U]), sat_ptr[si],
+                                                ccm, eff_sat, cfg.enable_highlight_magenta_despill,
                                                 despill_thresh, despill_gate, &ro, &go, &bo);
                         lin_dst[di + 0U] = ro;
                         lin_dst[di + 1U] = go;

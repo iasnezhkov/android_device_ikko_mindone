@@ -1,0 +1,136 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_static {
+    name: "libmindone_connsys_sys",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["sys/wmt_sys.c"],
+    shared_libs: ["liblog"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-std=gnu11",
+    ],
+}
+
+rust_library_rlib {
+    name: "libmindone_connsys_wmt",
+    crate_name: "mindone_connsys_wmt",
+    vendor: true,
+    host_supported: true,
+    compile_multilib: "64",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    prefer_rlib: true,
+    lints: "vendor",
+    clippy_lints: "vendor",
+}
+
+rust_binary {
+    name: "wmt_loader_open",
+    stem: "wmt_loader",
+    crate_name: "wmt_loader",
+    vendor: true,
+    compile_multilib: "64",
+    edition: "2021",
+    srcs: ["src/bin/wmt_loader.rs"],
+    rustlibs: ["libmindone_connsys_wmt"],
+    static_libs: ["libmindone_connsys_sys"],
+    shared_libs: ["liblog"],
+    overrides: ["wmt_loader"],
+    prefer_rlib: true,
+    lints: "vendor",
+    clippy_lints: "vendor",
+}
+
+rust_binary {
+    name: "wmt_launcher_open",
+    stem: "wmt_launcher",
+    crate_name: "wmt_launcher",
+    vendor: true,
+    compile_multilib: "64",
+    edition: "2021",
+    srcs: ["src/bin/wmt_launcher.rs"],
+    rustlibs: ["libmindone_connsys_wmt"],
+    static_libs: ["libmindone_connsys_sys"],
+    shared_libs: ["liblog"],
+    overrides: ["wmt_launcher"],
+    prefer_rlib: true,
+    lints: "vendor",
+    clippy_lints: "vendor",
+}
+
+cc_library_shared {
+    name: "libconnfem_open",
+    stem: "libconnfem",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["connfem/connfem.c"],
+    export_include_dirs: ["connfem"],
+    overrides: ["libconnfem"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-std=gnu11",
+        "-fvisibility=hidden",
+    ],
+}
+
+rust_test_host {
+    name: "mindone_connsys_protocol_test",
+    crate_name: "mindone_connsys_protocol_test",
+    edition: "2021",
+    srcs: ["tests/protocol_tests.rs"],
+    rustlibs: ["libmindone_connsys_wmt"],
+    prefer_rlib: true,
+    test_suites: ["general-tests"],
+    lints: "vendor",
+    clippy_lints: "vendor",
+}
+
+rust_test_host {
+    name: "mindone_connsys_loader_test",
+    crate_name: "mindone_connsys_loader_test",
+    edition: "2021",
+    srcs: ["tests/loader_tests.rs"],
+    rustlibs: ["libmindone_connsys_wmt"],
+    prefer_rlib: true,
+    test_suites: ["general-tests"],
+    lints: "vendor",
+    clippy_lints: "vendor",
+}
+
+rust_test_host {
+    name: "mindone_connsys_launcher_test",
+    crate_name: "mindone_connsys_launcher_test",
+    edition: "2021",
+    srcs: ["tests/launcher_tests.rs"],
+    rustlibs: ["libmindone_connsys_wmt"],
+    prefer_rlib: true,
+    test_suites: ["general-tests"],
+    lints: "vendor",
+    clippy_lints: "vendor",
+}
+
+cc_test_host {
+    name: "libconnfem_open_test",
+    srcs: [
+        "connfem/connfem.c",
+        "tests/connfem_host_test.c",
+    ],
+    local_include_dirs: ["connfem"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-std=gnu11",
+    ],
+    gtest: false,
+}

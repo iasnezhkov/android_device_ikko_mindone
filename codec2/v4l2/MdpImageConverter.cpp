@@ -5,20 +5,24 @@
 
 #include <v4l2_codec2/v4l2/MdpImageConverter.h>
 
-#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
-#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <limits>
 #include <memory>
-#include <mutex>
-#include <new>
 
 #include <log/log.h>
+
+#ifndef MINDONE_CODEC2_NO_DPFRAMEWORK
+#include <cutils/properties.h>
+#include <dlfcn.h>
+#include <sys/time.h>
+
+#include <mutex>
+#include <new>
 
 enum DP_COLOR_ENUM {
     DP_COLOR_420_BLKP = 13434956,
@@ -36,12 +40,15 @@ enum DP_PROFILE_ENUM { DP_PROFILE_BT601 = 0 };
 enum DpSecure { DP_SECURE_NONE = 0 };
 
 struct DpRect;
+#endif
 
 namespace android {
 
 namespace {
 constexpr const char* kMdpDeviceNode = "/dev/mtk_mdp";
+#ifndef MINDONE_CODEC2_NO_DPFRAMEWORK
 constexpr size_t kDpBlitStreamStorageSize = 8192;
+constexpr const char* kMdpModeProperty = "vendor.mindone.codec2.mdp_mode";
 
 struct DpBlitApi {
     using CtorFn = void* (*)(void*);
@@ -130,13 +137,16 @@ public:
         return DpBlitApi::get()->invalidate(this, tv);
     }
 };
+#endif
 }
 
+#ifndef MINDONE_CODEC2_NO_DPFRAMEWORK
 struct MdpImageConverter::Impl {
     alignas(16) unsigned char storage[kDpBlitStreamStorageSize];
     const DpBlitApi* api = nullptr;
     DpBlitStream* stream = nullptr;
 };
+#endif
 
 std::unique_ptr<MdpImageConverter> MdpImageConverter::Create() {
     const int probe = open(kMdpDeviceNode, O_RDONLY | O_CLOEXEC);
@@ -156,27 +166,49 @@ std::unique_ptr<MdpImageConverter> MdpImageConverter::Create() {
 MdpImageConverter::MdpImageConverter() = default;
 
 MdpImageConverter::~MdpImageConverter() {
+#ifndef MINDONE_CODEC2_NO_DPFRAMEWORK
     if (mImpl && mImpl->stream && mImpl->api) {
         mImpl->api->dtor(mImpl->stream);
     }
+#endif
 }
 
 bool MdpImageConverter::init() {
+#ifdef MINDONE_CODEC2_NO_DPFRAMEWORK
+    mUseDirect = mDirectBlit.Init();
+    return mUseDirect;
+#else
+    char mode[PROPERTY_VALUE_MAX] = {};
+    property_get(kMdpModeProperty, mode, "auto");
+    if (strcmp(mode, "direct") == 0) {
+        ALOGI("MDP mode=direct: using MdpDirectBlit without libdpframework.so");
+        mUseDirect = mDirectBlit.Init();
+        return mUseDirect;
+    }
+
     const DpBlitApi* api = DpBlitApi::get();
     if (!api) {
-        return false;
+        ALOGI("libdpframework.so unavailable: falling back to MdpDirectBlit");
+        mUseDirect = mDirectBlit.Init();
+        return mUseDirect;
     }
     mImpl = std::make_unique<Impl>();
     mImpl->api = api;
     mImpl->stream = reinterpret_cast<DpBlitStream*>(mImpl->storage);
     api->ctor(mImpl->stream);
+    mUseDirect = false;
     return true;
+#endif
 }
 
 bool MdpImageConverter::convertMM21ToNV12(const TiledMM21Image& src, const NV12WritableImage& dst,
                                           int width, int height) {
-    if (!mImpl || !mImpl->stream || src.dmaBufFd < 0 || dst.dmaBufFd < 0 || width <= 0 ||
-        height <= 0) {
+#ifdef MINDONE_CODEC2_NO_DPFRAMEWORK
+    const bool ready = mUseDirect && mDirectBlit.ready();
+#else
+    const bool ready = mUseDirect ? mDirectBlit.ready() : (mImpl && mImpl->stream);
+#endif
+    if (!ready || src.dmaBufFd < 0 || dst.dmaBufFd < 0 || width <= 0 || height <= 0) {
         ALOGE("convertMM21ToNV12: invalid arguments (srcFd=%d dstFd=%d width=%d height=%d)",
               src.dmaBufFd, dst.dmaBufFd, width, height);
         return false;
@@ -209,29 +241,68 @@ bool MdpImageConverter::convertMM21ToNV12(const TiledMM21Image& src, const NV12W
         dstYBytes > dst.sizeY || dstChromaBytes > UINT32_MAX) {
         return false;
     }
-    unsigned int srcPlaneSizes[2] = {static_cast<unsigned int>(yBytes),
-                                     static_cast<unsigned int>(uvBytes)};
-    unsigned int dstPlaneSizes[3] = {static_cast<unsigned int>(first), 0, 0};
-    unsigned int dstPlaneCount;
-    DP_COLOR_ENUM dstColor;
+
+    mdpdirect::OutputFormat dstFormat;
+    size_t dstOffsetC = 0;
+    size_t dstOffsetV = 0;
     if (dst.chromaStep == 2) {
         if (second - first != 1 || dstChromaBytes > dst.dmaBufSize - first ||
             dstChromaBytes > (dst.offsetUV == first ? dst.sizeUV : dst.sizeV)) {
             return false;
         }
-        dstPlaneCount = 2;
-        dstPlaneSizes[1] = static_cast<unsigned int>(dstChromaBytes);
-        dstColor = dst.offsetUV == first ? DP_COLOR_NV12 : DP_COLOR_NV21;
+        dstFormat = dst.offsetUV == first ? mdpdirect::OutputFormat::kNV12
+                                          : mdpdirect::OutputFormat::kNV21;
+        dstOffsetC = first;
     } else {
         if (second - first < dstChromaBytes || second - first > UINT32_MAX ||
             dstChromaBytes > dst.dmaBufSize - second ||
             dstChromaBytes > dst.sizeUV || dstChromaBytes > dst.sizeV) {
             return false;
         }
+        dstFormat = dst.offsetUV == first ? mdpdirect::OutputFormat::kI420
+                                          : mdpdirect::OutputFormat::kYV12;
+        dstOffsetC = dst.offsetUV;
+        dstOffsetV = dst.offsetV;
+    }
+
+    if (mUseDirect) {
+        mdpdirect::BlitParams params{};
+        params.codedWidth = width;
+        params.codedHeight = height;
+        params.cropX = 0;
+        params.cropY = 0;
+        params.cropWidth = width;
+        params.cropHeight = height;
+        params.srcFd = src.dmaBufFd;
+        params.srcStrideY = static_cast<uint32_t>(src.strideY);
+        params.srcStrideUV = static_cast<uint32_t>(src.strideUV);
+        params.srcOffsetY = 0;
+        params.srcOffsetUV = static_cast<size_t>(yBytes);
+        params.srcDmaBufSize = src.dmaBufSize;
+        params.dstFd = dst.dmaBufFd;
+        params.dstFormat = dstFormat;
+        params.dstStrideY = static_cast<uint32_t>(dst.strideY);
+        params.dstStrideUV = static_cast<uint32_t>(dst.strideUV);
+        params.dstOffsetY = dst.offsetY;
+        params.dstOffsetC = dstOffsetC;
+        params.dstOffsetV = dstOffsetV;
+        params.dstDmaBufSize = dst.dmaBufSize;
+        return mDirectBlit.Execute(params);
+    }
+
+#ifndef MINDONE_CODEC2_NO_DPFRAMEWORK
+    unsigned int srcPlaneSizes[2] = {static_cast<unsigned int>(yBytes),
+                                     static_cast<unsigned int>(uvBytes)};
+    unsigned int dstPlaneSizes[3] = {static_cast<unsigned int>(first), 0, 0};
+    unsigned int dstPlaneCount;
+    const DP_COLOR_ENUM dstColor = static_cast<DP_COLOR_ENUM>(static_cast<uint32_t>(dstFormat));
+    if (dst.chromaStep == 2) {
+        dstPlaneCount = 2;
+        dstPlaneSizes[1] = static_cast<unsigned int>(dstChromaBytes);
+    } else {
         dstPlaneCount = 3;
         dstPlaneSizes[1] = static_cast<unsigned int>(second - first);
         dstPlaneSizes[2] = static_cast<unsigned int>(dstChromaBytes);
-        dstColor = dst.offsetUV == first ? DP_COLOR_I420 : DP_COLOR_YV12;
     }
     int rc;
 
@@ -297,6 +368,9 @@ bool MdpImageConverter::convertMM21ToNV12(const TiledMM21Image& src, const NV12W
         return false;
     }
     return true;
+#else
+    return false;
+#endif
 }
 
 }

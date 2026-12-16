@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+service vendor.gatekeeper-mindone-open /vendor/bin/hw/android.hardware.gatekeeper-service.mindone.open
+    class hal
+    user system
+    group system
+    onrestart restart gatekeeperd

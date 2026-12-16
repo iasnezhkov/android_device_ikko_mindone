@@ -1,0 +1,69 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_library_rlib {
+    name: "libmindone_epdg_wod_core",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    crate_name: "mindone_epdg_wod_core",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    vendor_available: true,
+    host_supported: true,
+    compile_multilib: "64",
+    rustlibs: ["liblibc"],
+    prefer_rlib: true,
+}
+
+rust_test_host {
+    name: "epdg_wod_open_test",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    crate_name: "epdg_wod_open_test",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    rustlibs: ["liblibc"],
+    test_suites: ["general-tests"],
+}
+
+rust_binary {
+    name: "epdg_wod_open",
+    stem: "epdg_wod",
+    overrides: ["epdg_wod"],
+    lints: "vendor",
+    clippy_lints: "vendor",
+    crate_name: "epdg_wod_open",
+    srcs: ["src/main.rs"],
+    edition: "2021",
+    vendor: true,
+    compile_multilib: "64",
+    rustlibs: [
+        "liblibc",
+        "libmindone_epdg_wod_core",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+    init_rc: ["init.wod.open.rc"],
+    prefer_rlib: true,
+}
+
+prebuilt_etc {
+    name: "mindone_strongswan_open_conf",
+    src: "strongswan-vici/strongswan.open.conf",
+    filename: "strongswan.open.conf",
+    sub_dir: "ipsec",
+    vendor: true,
+}
+
+prebuilt_etc {
+    name: "mindone_swanctl_open_conf",
+    src: "strongswan-vici/swanctl.open.conf",
+    filename: "swanctl.open.conf",
+    sub_dir: "ipsec",
+    vendor: true,
+}

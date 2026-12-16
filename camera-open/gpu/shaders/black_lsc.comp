@@ -92,9 +92,13 @@ float lscGainAt(uint px, uint py, uint ch, inout ivec2 cell, inout vec4 corners)
     return sampleLscCell(nx, ny, ch, cell, corners);
 }
 
-float normalizedWith(uint px, uint py, float bl, float inv_denom, float wb, float gain) {
-    float v = max(readRawPixel(px, py) - bl, 0.0) * inv_denom * gain;
+float normalizeRawVal(float raw_val, float bl, float inv_denom, float wb, float gain) {
+    float v = max(raw_val - bl, 0.0) * inv_denom * gain;
     return min(v * wb * pc.wb_ev.w, 3.0);
+}
+
+float normalizedWith(uint px, uint py, float bl, float inv_denom, float wb, float gain) {
+    return normalizeRawVal(readRawPixel(px, py), bl, inv_denom, wb, gain);
 }
 
 void main() {
@@ -108,8 +112,26 @@ void main() {
     uint qy0 = y & ~1u;
     uint qx1 = min(qx0 + 1u, pc.width - 1u);
     uint qy1 = min(qy0 + 1u, pc.height - 1u);
-    float max_q = max(max(readRawPixel(qx0, qy0), readRawPixel(qx1, qy0)),
-                      max(readRawPixel(qx0, qy1), readRawPixel(qx1, qy1)));
+    float p00;
+    float p10;
+    float p01;
+    float p11;
+    if ((pc.width & 1u) == 0u && qx0 + 1u < pc.width) {
+        uint w0 = raw_packed[(qy0 * pc.width + qx0) >> 1u];
+        uint w1 = raw_packed[(qy1 * pc.width + qx0) >> 1u];
+        p00 = float(w0 & 0xFFFFu);
+        p10 = float(w0 >> 16u);
+        p01 = float(w1 & 0xFFFFu);
+        p11 = float(w1 >> 16u);
+    } else {
+        p00 = readRawPixel(qx0, qy0);
+        p10 = readRawPixel(qx1, qy0);
+        p01 = readRawPixel(qx0, qy1);
+        p11 = readRawPixel(qx1, qy1);
+    }
+    float max_q = max(max(p00, p10), max(p01, p11));
+    float center_raw = ((y & 1u) == 0u) ? (((x & 1u) == 0u) ? p00 : p10)
+                                        : (((x & 1u) == 0u) ? p01 : p11);
     float wl = max(pc.white_sat.x, 1.0);
     float sat_hi = max(pc.white_sat.z, pc.white_sat.y + 1e-4);
     float sat = smoothstep(pc.white_sat.y, sat_hi, max_q / wl);
@@ -125,8 +147,8 @@ void main() {
 
     ivec2 lsc_cell = ivec2(-1, -1);
     vec4 lsc_corners = vec4(1.0);
-    float v = normalizedWith(x, y, bl, inv_denom, wb,
-                             lscGainAt(x, y, ch, lsc_cell, lsc_corners));
+    float v = normalizeRawVal(center_raw, bl, inv_denom, wb,
+                              lscGainAt(x, y, ch, lsc_cell, lsc_corners));
     if (pc.enable_dpc != 0u) {
         uint step_px = (pc.is_quad_bayer != 0u) ? 4u : 2u;
         if (x >= step_px && x + step_px < pc.width && y >= step_px && y + step_px < pc.height) {

@@ -1,0 +1,40 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+rust_library_rlib {
+    name: "libmindone_bip_ap_core",
+    crate_name: "mindone_bip_ap_core",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    vendor_available: true,
+    host_supported: true,
+    rustlibs: ["liblibc"],
+}
+
+rust_test_host {
+    name: "bip_ap_open_test",
+    crate_name: "bip_ap_open_test",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    rustlibs: ["liblibc"],
+    test_suites: ["general-tests"],
+}
+
+rust_binary {
+    name: "bip_ap_open",
+    stem: "bip_ap",
+    overrides: ["bip_ap"],
+    crate_name: "bip_ap_open",
+    srcs: ["src/main.rs"],
+    edition: "2021",
+    vendor: true,
+    compile_multilib: "64",
+    rustlibs: [
+        "liblibc",
+        "libmindone_bip_ap_core",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+    init_rc: ["init.bip_ap.open.rc"],
+}

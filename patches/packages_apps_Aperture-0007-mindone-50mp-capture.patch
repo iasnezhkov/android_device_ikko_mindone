@@ -1,5 +1,5 @@
 From a1c1923544c6545be5653c5dfafe0bed050a21fc Mon Sep 17 00:00:00 2001
-From: Ilia Snezhkov <iasnezhkov@gmail.com>
+From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
 Date: Fri, 4 Dec 2026 04:31:29 +0900
 Subject: [PATCH] Aperture: add MindOne 50MP maximum-resolution photo capture
  with persistent Camera2 session

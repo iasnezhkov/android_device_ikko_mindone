@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libmindone_teec_rs",
+    crate_name: "mindone_teec",
+    vendor: true,
+    compile_multilib: "64",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    prefer_rlib: true,
+    lints: "vendor",
+    clippy_lints: "vendor",
+}
+
+cc_library_shared {
+    name: "libteec_open",
+    stem: "libteec",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "c/teec_shim.c",
+        "c/teec_abi_check.c",
+    ],
+    static_libs: ["libmindone_teec_rs"],
+    shared_libs: ["liblog"],
+    header_libs: ["libmindone_trustkernel_headers"],
+    export_header_lib_headers: ["libmindone_trustkernel_headers"],
+    version_script: "libteec.map.txt",
+    overrides: ["libteec"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-std=gnu11",
+        "-fvisibility=hidden",
+    ],
+}
+
+rust_test_host {
+    name: "mindone_teec_host_test",
+    crate_name: "mindone_teec",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    prefer_rlib: true,
+    test_suites: ["general-tests"],
+    lints: "vendor",
+    clippy_lints: "vendor",
+}

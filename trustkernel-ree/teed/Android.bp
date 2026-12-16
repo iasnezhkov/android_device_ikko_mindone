@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_static {
+    name: "libmindone_teed_sys",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["sys/teed_sys.c"],
+    header_libs: ["libmindone_trustkernel_headers"],
+    shared_libs: ["liblog"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-std=gnu11",
+    ],
+}
+
+rust_library_rlib {
+    name: "libmindone_teed",
+    crate_name: "mindone_teed",
+    vendor: true,
+    host_supported: true,
+    compile_multilib: "64",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    prefer_rlib: true,
+    lints: "vendor",
+    clippy_lints: "vendor",
+}
+
+rust_binary {
+    name: "teed_open",
+    stem: "teed",
+    crate_name: "teed",
+    vendor: true,
+    compile_multilib: "64",
+    edition: "2021",
+    srcs: ["src/main.rs"],
+    rustlibs: ["libmindone_teed"],
+    static_libs: ["libmindone_teed_sys"],
+    shared_libs: [
+        "liblog",
+        "libteec_open",
+    ],
+    init_rc: ["trustkernel.open.rc"],
+    overrides: ["teed"],
+    prefer_rlib: true,
+    lints: "vendor",
+    clippy_lints: "vendor",
+}
+
+rust_test_host {
+    name: "mindone_teed_host_test",
+    crate_name: "mindone_teed",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    prefer_rlib: true,
+    test_suites: ["general-tests"],
+    lints: "vendor",
+    clippy_lints: "vendor",
+}

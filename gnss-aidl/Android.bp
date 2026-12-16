@@ -41,3 +41,29 @@ cc_binary {
         "libcutils",
     ],
 }
+
+cc_binary {
+    name: "android.hardware.gnss-service.mindone.direct",
+    vendor: true,
+    relative_install_path: "hw",
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+    overrides: ["android.hardware.gnss-service.mindone"],
+    init_rc: ["gnss-mindone-direct.rc"],
+    vintf_fragments: ["gnss-mindone-direct.xml"],
+    srcs: [
+        "MnlCodec.cpp",
+        "MnlTransport.cpp",
+        "DirectMnlBackend.cpp",
+        "DirectGnssService.cpp",
+        "main_direct.cpp",
+    ],
+    shared_libs: [
+        "android.hardware.gnss-V2-ndk",
+        "libbinder_ndk",
+        "liblog",
+        "libbase",
+        "libcutils",
+    ],
+}

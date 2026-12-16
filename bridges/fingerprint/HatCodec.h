@@ -5,7 +5,7 @@
 #pragma once
 #include <aidl/android/hardware/keymaster/HardwareAuthToken.h>
 #include <endian.h>
-#include <string.h>
+#include <cstring>
 #include <array>
 #include <vector>
 
@@ -23,7 +23,7 @@ inline std::array<uint8_t, kHwAuthTokenSize> hatToBytes(const aidl::android::har
     v32 = htobe32(static_cast<uint32_t>(t.authenticatorType)); memcpy(out.data() + 25, &v32, 4);
     v64 = htobe64(static_cast<uint64_t>(t.timestamp.milliSeconds)); memcpy(out.data() + 29, &v64, 8);
     size_t n = t.mac.size() < 32 ? t.mac.size() : 32;
-    memcpy(out.data() + 37, t.mac.data(), n);
+    if (n > 0) std::memcpy(out.data() + 37, t.mac.data(), n);
     return out;
 }
 

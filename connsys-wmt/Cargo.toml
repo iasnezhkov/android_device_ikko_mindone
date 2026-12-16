@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "mindone_connsys_wmt"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+name = "mindone_connsys_wmt"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wmt_loader"
+path = "src/bin/wmt_loader.rs"
+
+[[bin]]
+name = "wmt_launcher"
+path = "src/bin/wmt_launcher.rs"

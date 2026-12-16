@@ -88,12 +88,51 @@ PRODUCT_PACKAGES += \
 PRODUCT_PACKAGES += \
     android.hardware.drm-service-lazy.clearkey \
     android.hardware.dumpstate-service.mindone \
-    android.hardware.gatekeeper-service.mindone \
-    android.hardware.biometrics.fingerprint-service.mindone \
     android.hardware.secure_element-service.mindone.radio \
     volte_md_status \
     mindone_wfca
 
+MINDONE_OPEN_TEE_REE ?= false
+ifeq ($(MINDONE_OPEN_TEE_REE),true)
+PRODUCT_PACKAGES += \
+    libteec_open \
+    teed_open \
+    android.hardware.gatekeeper-service.mindone.open \
+    android.hardware.security.keymint-service.mindone
+else
+PRODUCT_PACKAGES += \
+    android.hardware.gatekeeper-service.mindone
+endif
+
+MINDONE_OPEN_FINGERPRINT ?= false
+ifeq ($(MINDONE_OPEN_FINGERPRINT),true)
+PRODUCT_PACKAGES += \
+    android.hardware.biometrics.fingerprint-service.mindone.direct
+PRODUCT_PACKAGES_DEBUG += \
+    mindone-silead-ta-probe
+else
+PRODUCT_PACKAGES += \
+    android.hardware.biometrics.fingerprint-service.mindone
+endif
+
+MINDONE_OPEN_CAMERA ?= vendor
+ifeq ($(MINDONE_OPEN_CAMERA),open)
+PRODUCT_PACKAGES += \
+    android.hardware.camera.provider-service.mindone.open \
+    mindone_camera_profile_imx766 \
+    mindone_camera_profile_imx890_ref \
+    mindone_camera_look_natural_json \
+    mindone_camera_look_natural_cube \
+    mindone_camera_look_iphone_json \
+    mindone_camera_look_iphone_cube \
+    mindone_camera_look_vivid_json \
+    mindone_camera_look_vivid_cube \
+    mindone_camera_look_mono_json \
+    mindone_camera_look_mono_cube
+
+PRODUCT_PACKAGES_DEBUG += \
+    mindone-cam-cli
+else
 PRODUCT_PACKAGES += \
     android.hardware.camera.provider-service.mindone \
     vendor.mindone.camera.pq-service \
@@ -101,9 +140,16 @@ PRODUCT_PACKAGES += \
 
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/camcolor/color.conf:$(TARGET_COPY_OUT_VENDOR)/etc/camera/color.conf
+endif
 
+MINDONE_OPEN_GNSS_DIRECT ?= false
+ifeq ($(MINDONE_OPEN_GNSS_DIRECT),true)
+PRODUCT_PACKAGES += \
+    android.hardware.gnss-service.mindone.direct
+else
 PRODUCT_PACKAGES += \
     android.hardware.gnss-service.mindone
+endif
 
 PRODUCT_PACKAGES += \
     android.hardware.health-service.mediatek \
@@ -137,9 +183,16 @@ PRODUCT_PACKAGES += \
     mediaextractor.policy \
     mediaswcodec.policy
 
+MINDONE_OPEN_MDP_DIRECT ?= false
+ifeq ($(MINDONE_OPEN_MDP_DIRECT),true)
+PRODUCT_PACKAGES += \
+    android.hardware.media.c2-service-v4l2.direct \
+    android.hardware.media.c2-v4l2-extended-seccomp_policy
+else
 PRODUCT_PACKAGES += \
     android.hardware.media.c2-service.mindone \
     android.hardware.media.c2-v4l2-extended-seccomp_policy
+endif
 
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/configs/media/media_codecs_mindone_c2.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs.xml \
@@ -247,7 +300,12 @@ PRODUCT_PACKAGES += \
 
 ENABLE_VENDOR_RIL_SERVICE := true
 
+MINDONE_OPEN_RADIO ?= false
+ifeq ($(MINDONE_OPEN_RADIO),true)
+PRODUCT_PACKAGES += android.hardware.radio-service.mindone vsim-adaptor mindone_ipsec_cacerts_symlink
+else
 PRODUCT_PACKAGES += rild-mindone vsim-adaptor mindone_ipsec_cacerts_symlink
+endif
 
 PRODUCT_PACKAGES += \
     chipinfo \
@@ -257,7 +315,6 @@ PRODUCT_PACKAGES += \
     init.connectivity.rc \
     init.connectivity.common.rc \
     init_connectivity.rc \
-    init.bip_ap.rc \
     init.modem.rc \
     init.mt8781.rc \
     init.mtkgki.rc \
@@ -269,6 +326,13 @@ PRODUCT_PACKAGES += \
     init.mindone-system_ext.rc \
     gauge-learned.sh \
     mindone-fast-insmod.sh
+
+MINDONE_OPEN_MODEM_PLUMBING ?= false
+ifneq ($(MINDONE_OPEN_MODEM_PLUMBING),true)
+PRODUCT_PACKAGES += \
+    init.bip_ap.rc \
+    vendor.mediatek.hardware.netdagent.xml
+endif
 
 PRODUCT_PACKAGES += \
     init.recovery.mt8781.rc
@@ -403,7 +467,9 @@ PRODUCT_PACKAGES += mindone_gauged
 MINDONE_OPEN_HWC ?= false
 MINDONE_OPEN_GRALLOC ?= vendor
 MINDONE_OPEN_GPU ?= mali_ddk
-MINDONE_OPEN_CAMERA ?= vendor
+MINDONE_OPEN_CONNSYS_WMT ?= false
+MINDONE_OPEN_MODEM_BOOT ?= false
+MINDONE_OPEN_VOWIFI ?= false
 
 ifeq ($(MINDONE_OPEN_GRALLOC),vendor)
 PRODUCT_PACKAGES += mapper.mediatek.shim
@@ -431,4 +497,33 @@ PRODUCT_PACKAGES += android.hardware.composer.hwc3-service.drm
 PRODUCT_PACKAGES_DEBUG += kms-atomic-probe
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/configs/gralloc/dpu_linear.xml:$(TARGET_COPY_OUT_VENDOR)/etc/gralloc/dpu.xml
+endif
+
+ifeq ($(MINDONE_OPEN_CONNSYS_WMT),true)
+PRODUCT_PACKAGES += \
+    wmt_loader_open \
+    wmt_launcher_open \
+    libconnfem_open
+endif
+
+ifeq ($(MINDONE_OPEN_MODEM_PLUMBING),true)
+PRODUCT_PACKAGES += \
+    muxreport_open \
+    netdagent_open \
+    ccci_rpcd_open \
+    bip_ap_open
+endif
+
+ifeq ($(MINDONE_OPEN_MODEM_BOOT),true)
+PRODUCT_PACKAGES += \
+    ccci_mdinit_open \
+    nvram_daemon_open
+endif
+
+ifeq ($(MINDONE_OPEN_VOWIFI),true)
+PRODUCT_PACKAGES += \
+    xcap_open \
+    epdg_wod_open \
+    mindone_strongswan_open_conf \
+    mindone_swanctl_open_conf
 endif

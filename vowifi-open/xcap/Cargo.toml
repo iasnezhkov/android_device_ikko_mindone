@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "xcap_open"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "mindone_xcap_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "xcap_open"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
