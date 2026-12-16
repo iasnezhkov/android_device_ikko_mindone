@@ -697,6 +697,7 @@ void DecodeComponent::reportAbandonedWorks() {
         abandonedWorks.emplace_back(std::move(kv.second));
     }
     mWorksAtDecoder.clear();
+    while (!mOutputBitstreamIds.empty()) mOutputBitstreamIds.pop();
 
     for (auto& work : abandonedWorks) {
 

@@ -22,10 +22,8 @@ public:
     WaitableEvent& operator=(const WaitableEvent&) = delete;
 
     void Signal() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            signaled_ = true;
-        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        signaled_ = true;
         if (manual_) {
             cv_.notify_all();
         } else {

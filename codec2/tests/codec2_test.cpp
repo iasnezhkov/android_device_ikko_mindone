@@ -27,18 +27,45 @@
 #include <base/threading/thread.h>
 #include <base/threading/thread_checker.h>
 #include <base/time/time.h>
+#include <android/hardware/graphics/common/1.0/types.h>
 #include <v4l2_codec2/common/KeyFrameConfig.h>
 #include <v4l2_codec2/common/VideoPixelFormat.h>
+#include <v4l2_codec2/components/VideoFramePool.h>
 #include <v4l2_codec2/v4l2/MdpReplay.h>
 
 #include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unistd.h>
+
+namespace android {
+
+std::unique_ptr<VideoFrame> VideoFrame::Create(std::shared_ptr<C2GraphicBlock> block) {
+    if (!block) return nullptr;
+    std::vector<int> fds;
+    const C2Handle* const handle = block->handle();
+    for (int i = 0; handle && i < handle->numFds; ++i) {
+        fds.emplace_back(handle->data[i]);
+    }
+    return std::unique_ptr<VideoFrame>(new VideoFrame(std::move(block), std::move(fds)));
+}
+
+VideoFrame::VideoFrame(std::shared_ptr<C2GraphicBlock> block, std::vector<int> fds)
+      : mGraphicBlock(std::move(block)), mFds(std::move(fds)) {}
+
+VideoFrame::~VideoFrame() = default;
+
+const std::vector<int>& VideoFrame::getFDs() const {
+    return mFds;
+}
+
+}
 
 namespace {
 
@@ -335,6 +362,215 @@ void testKeyFrameConfig() {
                                         std::numeric_limits<uint32_t>::max()) == 0u);
 }
 
+struct MockFetchStep {
+    c2_status_t status = C2_OK;
+    int fd = -1;
+    bool fenceReady = true;
+    c2_status_t fenceWaitResult = C2_OK;
+    bool returnNullBlock = false;
+};
+
+class MockBlockPool final : public C2BlockPool {
+public:
+    void push(MockFetchStep step) {
+        std::lock_guard<std::mutex> lock(mu_);
+        steps_.push_back(step);
+    }
+
+    void pushFallback(c2_status_t status, int fd) {
+        std::lock_guard<std::mutex> lock(mu_);
+        fallbackSteps_.push_back(MockFetchStep{status, fd, true, C2_OK, false});
+    }
+
+    void setDefaultStatus(c2_status_t status) {
+        std::lock_guard<std::mutex> lock(mu_);
+        defaultStatus_ = status;
+    }
+
+    uint64_t lastUsage() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return lastUsage_;
+    }
+
+    int fetchCalls() const { return fetchCalls_.load(); }
+
+    c2_status_t fetchGraphicBlock(uint32_t width, uint32_t height, uint32_t format,
+                                  C2MemoryUsage usage, std::shared_ptr<C2GraphicBlock>* block,
+                                  C2Fence* fence) override {
+        (void)width;
+        (void)height;
+        (void)format;
+        fetchCalls_.fetch_add(1);
+        MockFetchStep step;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            lastUsage_ = usage.expected;
+            if (steps_.empty()) {
+                return defaultStatus_;
+            }
+            step = steps_.front();
+            steps_.pop_front();
+        }
+        if (fence) {
+            fence->isReady = step.fenceReady;
+            c2_status_t waitRes = step.fenceWaitResult;
+            fence->waitFn = [waitRes](int64_t) { return waitRes; };
+        }
+        if (step.status == C2_OK && !step.returnNullBlock) {
+            *block = std::make_shared<C2GraphicBlock>(step.fd);
+        }
+        return step.status;
+    }
+
+    c2_status_t fetchGraphicBlock(uint32_t width, uint32_t height, uint32_t format,
+                                  C2MemoryUsage usage,
+                                  std::shared_ptr<C2GraphicBlock>* block) override {
+        (void)width;
+        (void)height;
+        (void)format;
+        MockFetchStep step;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            lastUsage_ = usage.expected;
+            if (fallbackSteps_.empty()) {
+                return C2_BAD_STATE;
+            }
+            step = fallbackSteps_.front();
+            fallbackSteps_.pop_front();
+        }
+        if (step.status == C2_OK && !step.returnNullBlock) {
+            *block = std::make_shared<C2GraphicBlock>(step.fd);
+        }
+        return step.status;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::deque<MockFetchStep> steps_;
+    std::deque<MockFetchStep> fallbackSteps_;
+    c2_status_t defaultStatus_ = C2_TIMED_OUT;
+    uint64_t lastUsage_ = 0;
+    std::atomic<int> fetchCalls_{0};
+};
+
+void testVideoFramePoolSurfaceSwitch() {
+    base::Thread clientThread("VideoFramePoolTestClient");
+    assert(clientThread.Start());
+    auto clientRunner = clientThread.task_runner();
+
+    auto mockPool = std::make_shared<MockBlockPool>();
+    for (int id = 100; id < 104; ++id) {
+        mockPool->push(MockFetchStep{C2_OK, id, true, C2_OK, false});
+    }
+    for (int id = 200; id < 212; ++id) {
+        mockPool->push(MockFetchStep{C2_OK, id, true, C2_OK, false});
+    }
+    mockPool->push(MockFetchStep{C2_BLOCKING, -1, false, C2_OK, false});
+    mockPool->push(MockFetchStep{C2_OK, 300, true, C2_OK, false});
+    mockPool->push(MockFetchStep{C2_BLOCKING, -1, false, C2_TIMED_OUT, false});
+    mockPool->push(MockFetchStep{C2_TIMED_OUT, -1, true, C2_OK, false});
+    mockPool->push(MockFetchStep{C2_OK, 301, true, C2_OK, false});
+    mockPool->push(MockFetchStep{C2_OMITTED, -1, true, C2_OK, false});
+    mockPool->pushFallback(C2_OK, 302);
+    mockPool->push(MockFetchStep{C2_OK, -1, true, C2_OK, true});
+    mockPool->push(MockFetchStep{C2_BAD_STATE, -1, true, C2_OK, false});
+
+    std::unique_ptr<android::VideoFramePool> pool;
+    {
+        base::WaitableEvent created;
+        clientRunner->PostTask(FROM_HERE, base::BindOnce([&]() {
+            pool = android::VideoFramePool::Create(
+                    mockPool, 4u, android::ui::Size(384, 576),
+                    android::HalPixelFormat::YCBCR_420_888, false, clientRunner);
+            created.Signal();
+        }));
+        created.Wait();
+    }
+    assert(pool != nullptr);
+
+    auto fetchOne = [&](int* outFd, bool* outNonNull) {
+        base::WaitableEvent done;
+        clientRunner->PostTask(FROM_HERE, base::BindOnce([&]() {
+            bool accepted = pool->getVideoFrame(
+                    base::BindOnce([&](std::unique_ptr<android::VideoFrame> frame) {
+                        *outNonNull = (frame != nullptr);
+                        *outFd = (frame && !frame->getFDs().empty()) ? frame->getFDs()[0] : -1;
+                        done.Signal();
+                    }));
+            assert(accepted);
+            bool duplicate = pool->getVideoFrame(
+                    base::BindOnce([](std::unique_ptr<android::VideoFrame>) { assert(false); }));
+            assert(!duplicate);
+        }));
+        done.Wait();
+    };
+
+    int expectedIds[] = {100, 101, 102, 103, 200, 201, 202, 203, 204, 205,
+                         206, 207, 208, 209, 210, 211, 300, 301, 302};
+    for (int expected : expectedIds) {
+        int fd = -1;
+        bool nonNull = false;
+        fetchOne(&fd, &nonNull);
+        assert(nonNull);
+        assert(fd == expected);
+    }
+
+    const uint64_t expectedUsage =
+            static_cast<uint64_t>(android::hardware::graphics::common::V1_0::BufferUsage::VIDEO_DECODER) |
+            C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE;
+    assert(mockPool->lastUsage() == expectedUsage);
+
+    int fd = 0;
+    bool nonNull = true;
+    fetchOne(&fd, &nonNull);
+    assert(!nonNull);
+
+    nonNull = true;
+    fetchOne(&fd, &nonNull);
+    assert(!nonNull);
+    assert(mockPool->fetchCalls() == 24);
+
+    {
+        base::WaitableEvent destroyDone;
+        clientRunner->PostTask(FROM_HERE, base::BindOnce([&]() {
+            mockPool->setDefaultStatus(C2_TIMED_OUT);
+            bool started = pool->getVideoFrame(
+                    base::BindOnce([](std::unique_ptr<android::VideoFrame>) {}));
+            assert(started);
+            pool.reset();
+            destroyDone.Signal();
+        }));
+        destroyDone.Wait();
+    }
+
+    auto securePool = std::make_shared<MockBlockPool>();
+    securePool->push(MockFetchStep{C2_OK, 400, true, C2_OK, false});
+    {
+        base::WaitableEvent done;
+        clientRunner->PostTask(FROM_HERE, base::BindOnce([&]() {
+            pool = android::VideoFramePool::Create(
+                    securePool, 2u, android::ui::Size(832, 768),
+                    android::HalPixelFormat::YCBCR_420_888, true, clientRunner);
+            assert(pool != nullptr);
+            bool started = pool->getVideoFrame(
+                    base::BindOnce([&](std::unique_ptr<android::VideoFrame> frame) {
+                        assert(frame != nullptr);
+                        assert(!frame->getFDs().empty() && frame->getFDs()[0] == 400);
+                        pool.reset();
+                        done.Signal();
+                    }));
+            assert(started);
+        }));
+        done.Wait();
+    }
+    const uint64_t expectedSecureUsage =
+            static_cast<uint64_t>(android::hardware::graphics::common::V1_0::BufferUsage::VIDEO_DECODER) |
+            C2MemoryUsage::READ_PROTECTED;
+    assert(securePool->lastUsage() == expectedSecureUsage);
+
+    clientThread.Stop();
+}
+
 }
 
 int main() {
@@ -342,5 +578,6 @@ int main() {
     testVideoPixelFormat();
     testMdpReplayStateMachine();
     testKeyFrameConfig();
+    testVideoFramePoolSurfaceSwitch();
     return 0;
 }

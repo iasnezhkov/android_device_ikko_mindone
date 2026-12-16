@@ -4,11 +4,8 @@
 #ifndef ANDROID_V4L2_CODEC2_COMPONENTS_VIDEO_FRAME_POOL_H
 #define ANDROID_V4L2_CODEC2_COMPONENTS_VIDEO_FRAME_POOL_H
 
-#include <atomic>
+#include <cstddef>
 #include <memory>
-#include <optional>
-#include <queue>
-#include <set>
 
 #include <C2Buffer.h>
 #include <base/callback.h>
@@ -24,8 +21,7 @@ namespace android {
 
 class VideoFramePool {
 public:
-    using FrameWithBlockId = std::pair<std::unique_ptr<VideoFrame>, uint32_t>;
-    using GetVideoFrameCB = ::base::OnceCallback<void(std::optional<FrameWithBlockId>)>;
+    using GetVideoFrameCB = ::base::OnceCallback<void(std::unique_ptr<VideoFrame>)>;
 
     static std::unique_ptr<VideoFramePool> Create(
             std::shared_ptr<C2BlockPool> blockPool, const size_t numBuffers, const ui::Size& size,
@@ -37,27 +33,16 @@ public:
 
 private:
 
-    VideoFramePool(std::shared_ptr<C2BlockPool> blockPool, const size_t maxBufferCount,
-                   const ui::Size& size, HalPixelFormat pixelFormat, C2MemoryUsage memoryUsage,
+    VideoFramePool(std::shared_ptr<C2BlockPool> blockPool, const ui::Size& size,
+                   HalPixelFormat pixelFormat, C2MemoryUsage memoryUsage,
                    scoped_refptr<::base::SequencedTaskRunner> taskRunner);
     bool initialize();
     void destroyTask();
 
-    static void getVideoFrameTaskThunk(scoped_refptr<::base::SequencedTaskRunner> taskRunner,
-                                       std::optional<::base::WeakPtr<VideoFramePool>> weakPool);
     void getVideoFrameTask();
-    void onVideoFrameReady(std::optional<FrameWithBlockId> frameWithBlockId);
-
-    bool shouldDropBuffer(uint32_t bufferId);
-
-    static std::optional<uint32_t> getBufferIdFromGraphicBlock(C2BlockPool& blockPool,
-                                                               const C2Block2D& block);
+    void onVideoFrameReady(std::unique_ptr<VideoFrame> frame);
 
     std::shared_ptr<C2BlockPool> mBlockPool;
-
-    size_t mMaxBufferCount;
-
-    std::set<uint32_t> mBuffers;
 
     const ui::Size mSize;
     const HalPixelFormat mPixelFormat;

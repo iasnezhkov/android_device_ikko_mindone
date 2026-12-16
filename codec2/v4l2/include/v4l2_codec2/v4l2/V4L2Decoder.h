@@ -7,8 +7,10 @@
 #include <stdint.h>
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
+#include <queue>
 #include <utility>
 
 #include <base/callback.h>
@@ -95,7 +97,7 @@ private:
     bool setupOutputFormat(const ui::Size& size, const uint32_t requestedpixfmt);
 
     void tryFetchVideoFrame();
-    void onVideoFrameReady(std::optional<VideoFramePool::FrameWithBlockId> frameWithBlockId);
+    void onVideoFrameReady(std::unique_ptr<VideoFrame> frame);
 
     std::optional<size_t> getNumOutputBuffers();
     std::optional<struct v4l2_format> getFormatInfo();
@@ -150,10 +152,6 @@ private:
     bool mOutputIsDownconvertedTo8Bit = false;
 
     std::map<size_t, std::unique_ptr<VideoFrame>> mFrameAtDevice;
-
-    std::queue<std::pair<size_t, std::unique_ptr<VideoFrame>>> mReuseFrameQueue;
-
-    std::map<size_t, size_t> mBlockIdToV4L2Id;
 
     State mState = State::Idle;
 

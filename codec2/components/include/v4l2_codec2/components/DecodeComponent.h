@@ -5,7 +5,9 @@
 #define ANDROID_V4L2_CODEC2_COMPONENTS_DECODE_COMPONENT_H
 
 #include <atomic>
+#include <map>
 #include <memory>
+#include <queue>
 
 #include <C2Component.h>
 #include <C2ComponentFactory.h>

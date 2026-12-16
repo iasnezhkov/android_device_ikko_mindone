@@ -329,10 +329,6 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
     }
 
     mFrameAtDevice.clear();
-    mBlockIdToV4L2Id.clear();
-    while (!mReuseFrameQueue.empty()) {
-        mReuseFrameQueue.pop();
-    }
 
     const size_t adjustedNumOutputBuffers =
             mOutputQueue->allocateBuffers(*numOutputBuffers, memory);
@@ -593,17 +589,6 @@ void V4L2Decoder::flush() {
     const bool isOutputStreaming = mOutputQueue->isStreaming();
     mDevice->stopPolling();
     mOutputQueue->streamoff();
-
-    for (auto& [v4l2Id, frame] : mFrameAtDevice) {
-
-        auto blockIdIter =
-                std::find_if(mBlockIdToV4L2Id.begin(), mBlockIdToV4L2Id.end(),
-                             [v4l2Id = v4l2Id](const auto& el) { return el.second == v4l2Id; });
-
-        ALOG_ASSERT(blockIdIter != mBlockIdToV4L2Id.end());
-        size_t blockId = blockIdIter->first;
-        mReuseFrameQueue.push(std::make_pair(blockId, std::move(frame)));
-    }
     mFrameAtDevice.clear();
 
     mInputQueue->streamoff();
@@ -757,7 +742,7 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
             frame->setBitstreamId(bitstreamId);
             frame->setVisibleRect(mVisibleRect);
             mOutputCb.Run(std::move(frame));
-        } else {
+        } else if (!isLast) {
 
             ALOGV("Recycle empty buffer %zu back to V4L2 output queue.", bufferId);
             dequeuedBuffer.reset();
@@ -900,9 +885,17 @@ void V4L2Decoder::tryFetchVideoFrame() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
+    if (mState == State::Error) {
+        return;
+    }
+
     if (!mVideoFramePool) {
         ALOGE("mVideoFramePool is null, failed to get the instance after resolution change?");
         onError();
+        return;
+    }
+
+    if (!mOutputQueue || !mOutputQueue->isStreaming()) {
         return;
     }
 
@@ -911,70 +904,34 @@ void V4L2Decoder::tryFetchVideoFrame() {
         return;
     }
 
-    if (mReuseFrameQueue.empty()) {
-        if (!mVideoFramePool->getVideoFrame(
-                    ::base::BindOnce(&V4L2Decoder::onVideoFrameReady, mWeakThis))) {
-            ALOGV("%s(): Previous callback is running, ignore.", __func__);
-        }
-
-        return;
+    if (!mVideoFramePool->getVideoFrame(
+                ::base::BindOnce(&V4L2Decoder::onVideoFrameReady, mWeakThis))) {
+        ALOGV("%s(): Previous callback is running, ignore.", __func__);
     }
-
-    uint32_t blockId = mReuseFrameQueue.front().first;
-    std::unique_ptr<VideoFrame> frame = std::move(mReuseFrameQueue.front().second);
-    mReuseFrameQueue.pop();
-
-    mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(&V4L2Decoder::onVideoFrameReady, mWeakThis,
-                                                      std::make_pair(std::move(frame), blockId)));
 }
 
-void V4L2Decoder::onVideoFrameReady(
-        std::optional<VideoFramePool::FrameWithBlockId> frameWithBlockId) {
+void V4L2Decoder::onVideoFrameReady(std::unique_ptr<VideoFrame> frame) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
-    if (!frameWithBlockId) {
+    if (mState == State::Error || !mOutputQueue || !mOutputQueue->isStreaming()) {
+        return;
+    }
+
+    if (!frame) {
         ALOGE("Got nullptr VideoFrame.");
         onError();
         return;
     }
 
-    std::unique_ptr<VideoFrame> frame;
-    uint32_t blockId;
-    std::tie(frame, blockId) = std::move(*frameWithBlockId);
-
-    std::optional<V4L2WritableBufferRef> outputBuffer;
-
-    auto iter = mBlockIdToV4L2Id.find(blockId);
-    if (iter != mBlockIdToV4L2Id.end()) {
-
-        outputBuffer = mOutputQueue->getFreeBuffer(iter->second);
-        if (!outputBuffer) {
-
-            ALOGW("%s(): The frame have been supplied again, despite being already enqueued",
-                  __func__);
-            tryFetchVideoFrame();
-            return;
-        }
-    } else if (mBlockIdToV4L2Id.size() < mOutputQueue->allocatedBuffersCount()) {
-
-        const size_t v4l2BufferId = mBlockIdToV4L2Id.size();
-        mBlockIdToV4L2Id.emplace(blockId, v4l2BufferId);
-        outputBuffer = mOutputQueue->getFreeBuffer(v4l2BufferId);
-        ALOG_ASSERT(v4l2BufferId == outputBuffer->bufferId());
-    } else {
-
-        ALOGE("Got more different blocks than we have V4L2 buffers for.");
-    }
-
+    std::optional<V4L2WritableBufferRef> outputBuffer = mOutputQueue->getFreeBuffer();
     if (!outputBuffer) {
-        ALOGE("V4L2 buffer not available. blockId=%u", blockId);
-        onError();
+        ALOGV("%s(): No free V4L2 output buffer, releasing fetched frame.", __func__);
         return;
     }
 
     uint32_t v4l2Id = outputBuffer->bufferId();
-    ALOGV("QBUF to output queue, blockId=%u, V4L2Id=%u", blockId, v4l2Id);
+    ALOGV("QBUF to output queue, V4L2Id=%u", v4l2Id);
 
     TiledCaptureBuffer* tiledBuffer = mTiledCaptureBuffers.bufferAt(v4l2Id);
     if (!tiledBuffer || !tiledBuffer->isValid()) {
@@ -984,8 +941,7 @@ void V4L2Decoder::onVideoFrameReady(
     }
     std::vector<int> tiledFds = {tiledBuffer->fd()};
     if (!std::move(*outputBuffer).queueDMABuf(tiledFds)) {
-        ALOGE("%s(): Failed to QBUF to output queue, blockId=%u, V4L2Id=%u", __func__, blockId,
-              v4l2Id);
+        ALOGE("%s(): Failed to QBUF to output queue, V4L2Id=%u", __func__, v4l2Id);
         onError();
         return;
     }

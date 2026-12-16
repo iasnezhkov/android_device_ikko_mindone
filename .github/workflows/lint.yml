@@ -212,7 +212,7 @@ jobs:
           "$RUNNER_TEMP/camera_aidl_test"
           clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Icamera-pq camera-pq/tests/camera_pq_test.cpp -o "$RUNNER_TEMP/camera_pq_test"
           "$RUNNER_TEMP/camera_pq_test"
-          clang++ -std=c++20 -Wall -Wextra -Werror -Wno-unused-parameter -Wthread-safety "${SAN[@]}" -Icodec2/tests/host_inc -Icodec2/compat/include -Icodec2/common/include -Icodec2/v4l2/include codec2/common/VideoPixelFormat.cpp codec2/v4l2/MdpReplay.cpp codec2/tests/codec2_test.cpp -o "$RUNNER_TEMP/codec2_test" -pthread
+          clang++ -std=c++20 -Wall -Wextra -Werror -Wno-unused-parameter -Wthread-safety "${SAN[@]}" -Icodec2/tests/host_inc -Icodec2/compat/include -Icodec2/common/include -Icodec2/components/include -Icodec2/v4l2/include codec2/common/VideoPixelFormat.cpp codec2/components/VideoFramePool.cpp codec2/v4l2/MdpReplay.cpp codec2/tests/codec2_test.cpp -o "$RUNNER_TEMP/codec2_test" -pthread
           "$RUNNER_TEMP/codec2_test"
           clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Ignss-aidl/tests/host_inc -Ignss-aidl gnss-aidl/tests/gnss_aidl_test.cpp -o "$RUNNER_TEMP/gnss_aidl_test" -pthread
           "$RUNNER_TEMP/gnss_aidl_test"
