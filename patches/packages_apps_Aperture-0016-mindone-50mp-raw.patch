@@ -1,5 +1,5 @@
 From fadea32192f103c536144671cf1dc2177aab63ea Mon Sep 17 00:00:00 2001
-From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Sun, 13 Dec 2026 13:36:12 +0900
 Subject: [PATCH] mindone: enable 50MP RAW16 and RAW+JPEG capture in Aperture
 

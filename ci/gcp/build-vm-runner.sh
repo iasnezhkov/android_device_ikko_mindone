@@ -675,7 +675,7 @@ PY
   if [ "${#KERNEL_OPTIN_LIST[@]}" -gt 0 ]; then
     local optin_bazel_targets=()
     local optin_work="$kleaf_root/optin-work"
-    local grp grp_target dtso_src dtbo_name grp_dir dt_cc ko_path ko_name found_ko
+    local grp grp_target dtso_src dtbo_name grp_dir dt_cc dt_cand ko_path ko_name found_ko
     rm -rf "$optin_work"
     mkdir -p "$optin_work" "$kit/optin"
     for grp in "${KERNEL_OPTIN_LIST[@]}"; do
@@ -689,14 +689,25 @@ PY
       --config=stamp \
       "${optin_bazel_targets[@]}"
 
-    dt_cc="$(ls -1 prebuilts/clang/host/linux-x86/clang-*/bin/clang 2>/dev/null | head -n 1 || true)"
-    if [ -z "$dt_cc" ] || [ ! -x "$dt_cc" ]; then
-      dt_cc="$(command -v clang || command -v gcc || command -v cpp || true)"
-    fi
+    dt_cc=""
+    for dt_cand in \
+      prebuilts/clang/host/linux-x86/clang-*/bin/clang.real \
+      prebuilts/clang/host/linux-x86/clang-*/bin/clang-[0-9]* \
+      "$(command -v cpp 2>/dev/null || true)" \
+      "$(command -v gcc 2>/dev/null || true)" \
+      "$(command -v clang 2>/dev/null || true)" \
+      prebuilts/clang/host/linux-x86/clang-*/bin/clang; do
+      [ -n "$dt_cand" ] && [ -x "$dt_cand" ] || continue
+      if "$dt_cand" -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp - </dev/null >/dev/null 2>&1; then
+        dt_cc="$dt_cand"
+        break
+      fi
+    done
     if [ -z "$dt_cc" ]; then
-      echo "FATAL: no C preprocessor available for opt-in DTBO compilation" >&2
+      echo "FATAL: no working C preprocessor available for opt-in DTBO compilation" >&2
       exit 1
     fi
+    echo "Using opt-in DTBO preprocessor: ${dt_cc}"
 
     for grp in "${KERNEL_OPTIN_LIST[@]}"; do
       local expected_kos=()
