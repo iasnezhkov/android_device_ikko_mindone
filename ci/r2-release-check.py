@@ -50,6 +50,8 @@ class MockR2Server:
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(obj["data"])))
                 self.send_header("Accept-Ranges", "bytes")
+                if obj.get("sha256"):
+                    self.send_header("x-amz-meta-sha256", obj["sha256"])
                 self.end_headers()
 
             def do_GET(self):
@@ -103,7 +105,11 @@ class MockR2Server:
                 if "uploads" in qs:
                     store.counter += 1
                     uid = f"u-{store.counter}"
-                    store.uploads[uid] = {"key": key, "parts": {}}
+                    store.uploads[uid] = {
+                        "key": key,
+                        "parts": {},
+                        "sha256": self.headers.get("x-amz-meta-sha256", ""),
+                    }
                     xml = f"<InitiateMultipartUploadResult><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>".encode()
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(xml)))
@@ -113,7 +119,11 @@ class MockR2Server:
                 uid = qs.get("uploadId", [""])[0]
                 up = store.uploads.pop(uid)
                 merged = b"".join(up["parts"][k] for k in sorted(up["parts"]))
-                store.objects[up["key"]] = {"data": merged, "lm": "2026-12-03T12:00:00.000Z"}
+                store.objects[up["key"]] = {
+                    "data": merged,
+                    "lm": "2026-12-03T12:00:00.000Z",
+                    "sha256": up.get("sha256", ""),
+                }
                 xml = b"<CompleteMultipartUploadResult></CompleteMultipartUploadResult>"
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(xml)))
@@ -134,7 +144,11 @@ class MockR2Server:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                store.objects[key] = {"data": body, "lm": "2026-12-03T12:00:00.000Z"}
+                store.objects[key] = {
+                    "data": body,
+                    "lm": "2026-12-03T12:00:00.000Z",
+                    "sha256": self.headers.get("x-amz-meta-sha256", ""),
+                }
                 self.send_response(200)
                 self.send_header("Content-Length", "0")
                 self.end_headers()

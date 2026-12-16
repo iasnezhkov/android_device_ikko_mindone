@@ -8,17 +8,17 @@ Subject: [PATCH] mindone: fix lockscreen launch, cold 50MP self-EVICT, shutter
   android:turnScreenOn="true" to SecureCameraActivity, disable recents
   snapshots, re-apply lockscreen flags in onNewIntent, clear non-session
   gallery state with a generation guard on lockscreen/onStop, and clear
-  showWhenLocked on non-secure CameraActivity once unlocked (#2908).
+  showWhenLocked on non-secure CameraActivity once unlocked.
 - Initialize photoMaxResolutionPreference synchronously from SharedPreferences
   and evaluate max-resolution support inline to avoid opening and evicting
   CameraX on cold 50MP launch; gate CameraX->50MP switch on CameraX
-  CameraState.Type.CLOSED instead of a fixed delay (#2894).
+  CameraState.Type.CLOSED instead of a fixed delay.
 - Lower 50MP AF_SETTLE_TIMEOUT_MS from 900ms to 550ms (preserving MTK
   pipeline depth while already skipping AF trigger when focused), set
   CONTROL_ENABLE_ZSL=false on 50MP still requests, and fire dedicated
-  HardwareKey.CAMERA photo shutter on ACTION_DOWN with isEnabled guard (#2894).
+  HardwareKey.CAMERA photo shutter on ACTION_DOWN with isEnabled guard.
 - Normalize MTK HAL EXIF Orientation 0 (UNDEFINED) to 1 (NORMAL) pre-publish
-  in-place for 50MP JPEGs and map mirrored 0 -> 2 (#2894).
+  in-place for 50MP JPEGs and map mirrored 0 -> 2.
 ---
  app/src/main/AndroidManifest.xml              |   3 +
  .../org/lineageos/aperture/CameraActivity.kt  | 193 +++++++++++++++---

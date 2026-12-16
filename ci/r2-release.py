@@ -10,10 +10,12 @@ import http.client
 import json
 import os
 import sys
+import tempfile
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 MIN_PART_SIZE = 5 * 1024 * 1024
@@ -142,7 +144,8 @@ def sign_headers(method, host, path, query_params, headers, payload_hash, access
 class R2Client:
     def __init__(self, endpoint, bucket, access_key, secret_key, retries=4):
         parsed = urllib.parse.urlparse(endpoint)
-        if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        is_loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+        if parsed.scheme not in (("https", "http") if is_loopback else ("https",)) or not parsed.netloc:
             raise ValueError(f"invalid endpoint: {endpoint}")
         self.scheme = parsed.scheme
         self.host = parsed.netloc
@@ -208,26 +211,31 @@ class R2Client:
             return None
         return headers
 
-    def put_object_bytes(self, key, data, content_type="application/octet-stream", cache_control=None):
+    def put_object_bytes(self, key, data, content_type="application/octet-stream", cache_control=None, extra_headers=None):
         headers = {"Content-Type": content_type}
         if cache_control:
             headers["Cache-Control"] = cache_control
+        if extra_headers:
+            headers.update(extra_headers)
         self.request("PUT", key=key, body=data, headers=headers, expected=(200,))
 
-    def put_file(self, key, path, content_type, cache_control, part_size):
+    def put_file(self, key, path, content_type, cache_control, part_size, sha256_hex=None):
+        extra = {"x-amz-meta-sha256": sha256_hex} if sha256_hex else None
         size = path.stat().st_size
         if size <= part_size:
             data = path.read_bytes()
-            self.put_object_bytes(key, data, content_type=content_type, cache_control=cache_control)
+            self.put_object_bytes(key, data, content_type=content_type, cache_control=cache_control, extra_headers=extra)
             return 1
-        return self.put_file_multipart(key, path, content_type, cache_control, part_size)
+        return self.put_file_multipart(key, path, content_type, cache_control, part_size, extra_headers=extra)
 
-    def put_file_multipart(self, key, path, content_type, cache_control, part_size):
+    def put_file_multipart(self, key, path, content_type, cache_control, part_size, extra_headers=None):
         if part_size < MIN_PART_SIZE:
             raise ValueError(f"part_size {part_size} < {MIN_PART_SIZE}")
         headers = {"Content-Type": content_type}
         if cache_control:
             headers["Cache-Control"] = cache_control
+        if extra_headers:
+            headers.update(extra_headers)
         _, _, init_xml = self.request("POST", key=key, query=[("uploads", "")], headers=headers, expected=(200,))
         root = ET.fromstring(init_xml)
         upload_id = None
@@ -258,7 +266,7 @@ class R2Client:
                     etags.append((part_num, etag))
                     part_num += 1
             parts_xml = "".join(
-                f"<Part><PartNumber>{num}</PartNumber><ETag>{etag}</ETag></Part>"
+                f"<Part><PartNumber>{num}</PartNumber><ETag>{xml_escape(etag)}</ETag></Part>"
                 for num, etag in etags
             )
             complete_body = f"<CompleteMultipartUpload>{parts_xml}</CompleteMultipartUpload>".encode("utf-8")
@@ -398,8 +406,13 @@ def collect_release_files(release_dir):
         expected_hashes[rel] = digest
 
     files = []
+    root_resolved = release_dir.resolve()
     for rel, want_sha in expected_hashes.items():
+        if "/" in rel or "\\" in rel or rel in (".", "..") or ".." in Path(rel).parts:
+            raise SystemExit(f"FATAL: invalid relative path in SHA256SUMS: {rel!r}")
         path = release_dir / rel
+        if path.is_symlink() or not path.resolve().is_relative_to(root_resolved):
+            raise SystemExit(f"FATAL: unsafe path in SHA256SUMS: {rel!r}")
         if not path.is_file():
             raise SystemExit(f"FATAL: SHA256SUMS references missing file {path}")
         got_sha = sha256_file(path)
@@ -470,16 +483,18 @@ def cmd_upload(args, client):
     for path in files:
         key = f"{prefix}/{path.name}"
         size = path.stat().st_size
+        local_sha = sha256_file(path)
         if args.skip_existing:
             existing = client.head_object(key)
-            if existing and int(existing.get("content-length", "-1")) == size:
-                print(f"SKIP {key} ({size} bytes, already present)")
+            existing_sha = (existing or {}).get("x-amz-meta-sha256", "").strip().lower()
+            if existing and int(existing.get("content-length", "-1")) == size and existing_sha == local_sha:
+                print(f"SKIP {key} ({size} bytes, sha256 verified)")
                 if args.public_base_url:
                     verify_public_object(args.public_base_url, key, path)
                 continue
         ct = content_type_for(path)
         t0 = time.monotonic()
-        parts = client.put_file(key, path, ct, cache_control, part_size)
+        parts = client.put_file(key, path, ct, cache_control, part_size, sha256_hex=local_sha)
         dt = time.monotonic() - t0
         print(f"PUT  {key} ({size} bytes, {parts} part(s), {dt:.1f}s)")
         if args.public_base_url:
@@ -578,12 +593,13 @@ def cmd_delete_tag(args, client):
 
 def cmd_probe(args, client):
     key = "_probe/multipart-check.bin"
-    tmp = Path("/tmp/mindone-r2-multipart-probe.bin")
     size = MIN_PART_SIZE + 1024 * 256
     data = (b"MINDONE-R2-MULTIPART-PROBE-0123456789abcdef\n" * ((size // 44) + 1))[:size]
-    tmp.write_bytes(data)
+    with tempfile.NamedTemporaryFile(prefix="mindone-r2-probe-", suffix=".bin", delete=False) as tf:
+        tf.write(data)
+        tmp = Path(tf.name)
     try:
-        parts = client.put_file(key, tmp, "application/octet-stream", "no-store", MIN_PART_SIZE)
+        parts = client.put_file(key, tmp, "application/octet-stream", "no-store", MIN_PART_SIZE, sha256_hex=sha256_file(tmp))
         if parts < 2:
             raise RuntimeError(f"Expected multipart (>=2 parts), got {parts}")
         print(f"MULTIPART PUT OK: {key} ({size} bytes, {parts} parts)")

@@ -106,6 +106,7 @@ SHM_KEYS="/dev/shm/mindone-keys"
 BUILDER_HOME="/home/builder"
 
 if [ "${MINDONE_AS_BUILDER:-0}" != "1" ]; then
+  umask 077
   export HOME="${HOME:-/root}"
   LOG_FILE="/tmp/mindone-build-${RELEASE_TAG}.log"
   exec > >(tee -a "$LOG_FILE") 2>&1
@@ -118,7 +119,11 @@ if [ "${MINDONE_AS_BUILDER:-0}" != "1" ]; then
       rm -rf "$SHM_KEYS"
     fi
     if [ -n "$ASSETS_BUCKET" ]; then
-      if [ "$BUILD_MODE" != "kernel_only" ] && [ "$USE_CCACHE" = "1" ] && [ -f "$BUILD_ROOT/.mka_started" ] && [ ! -f "$BUILD_ROOT/.ccache_saved" ] && [ -d "$BUILD_ROOT/ccache" ]; then
+      local log_stem="${RELEASE_TAG}"
+      [ -n "$RUN_ID" ] && log_stem="${RELEASE_TAG}-${RUN_ID}"
+      printf '%s\n' "$rc" | gcloud storage cp - "gs://${ASSETS_BUCKET}/logs/${MONTH_PREFIX}/${log_stem}.exitcode" || true
+      gcloud storage cp "$LOG_FILE" "gs://${ASSETS_BUCKET}/logs/${log_stem}-rc${rc}.log" || true
+      if [ "$rc" -ne 143 ] && [ "$BUILD_MODE" != "kernel_only" ] && [ "$USE_CCACHE" = "1" ] && [ -f "$BUILD_ROOT/.mka_started" ] && [ ! -f "$BUILD_ROOT/.ccache_saved" ] && [ -d "$BUILD_ROOT/ccache" ]; then
         local ccache_mb ccache_tmp
         ccache_mb="$(du -sm "$BUILD_ROOT/ccache" 2>/dev/null | awk '{print $1}' || echo 0)"
         if [ "${ccache_mb:-0}" -ge 50 ]; then
@@ -131,10 +136,7 @@ if [ "${MINDONE_AS_BUILDER:-0}" != "1" ]; then
         fi
       fi
       sleep 1
-      local log_stem="${RELEASE_TAG}"
-      [ -n "$RUN_ID" ] && log_stem="${RELEASE_TAG}-${RUN_ID}"
       gcloud storage cp "$LOG_FILE" "gs://${ASSETS_BUCKET}/logs/${log_stem}-rc${rc}.log" || true
-      printf '%s\n' "$rc" | gcloud storage cp - "gs://${ASSETS_BUCKET}/logs/${MONTH_PREFIX}/${log_stem}.exitcode" || true
     fi
     sudo systemctl poweroff --no-block || sudo poweroff -f || true
   }
@@ -1148,6 +1150,10 @@ EOF
 
   T_FL_UP_START="$(date +%s)"
   gcloud storage cp -r "$BUNDLE_DIR/"* "gs://${ASSETS_BUCKET}/releases/${CUR_RELEASE_TAG}/"
+  if [ -n "$RUN_ID" ] && [ -f "$BUNDLE_DIR/SHA256SUMS" ]; then
+    sha256sum "$BUNDLE_DIR/SHA256SUMS" | awk '{print $1}' \
+      | gcloud storage cp - "gs://${ASSETS_BUCKET}/logs/${CUR_RELEASE_TAG}-${RUN_ID}.sha256sums.sha256"
+  fi
   T_FL_UP_END="$(date +%s)"
   T_UPLOAD_SEC=$((T_UPLOAD_SEC + T_FL_UP_END - T_FL_UP_START))
   echo "SUCCESS: release uploaded to gs://${ASSETS_BUCKET}/releases/${CUR_RELEASE_TAG}/ (flavor=${CUR_FLAVOR})"

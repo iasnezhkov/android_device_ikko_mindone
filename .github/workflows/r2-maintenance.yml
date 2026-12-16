@@ -64,14 +64,22 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
       - name: Validate inputs and R2 configuration
         run: |
           set -euo pipefail
-          echo "$KEEP_LATEST" | grep -Eq '^[1-9][0-9]{0,2}$'
+          if [[ "$KEEP_LATEST" == *$'\n'* || "$KEEP_LATEST" == *$'\r'* ]] || ! [[ "$KEEP_LATEST" =~ ^[1-9][0-9]{0,2}$ ]]; then
+            echo "FATAL: invalid keep_latest" >&2
+            exit 1
+          fi
           if [ "$ACTION" = "delete-tag" ] || [ "$ACTION" = "sync-from-gcs" ]; then
-            echo "$RELEASE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+            if [[ "$RELEASE_TAG" == *$'\n'* || "$RELEASE_TAG" == *$'\r'* ]] || ! [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+              echo "FATAL: invalid release_tag" >&2
+              exit 1
+            fi
           fi
           for v in R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
             if [ -z "${!v}" ]; then
@@ -82,14 +90,14 @@ jobs:
 
       - name: Authenticate to Google Cloud via OIDC
         if: inputs.action == 'list' || inputs.action == 'sync-from-gcs' || inputs.also_gcs == true
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOYER_SA }}
 
       - name: Set up gcloud CLI
         if: inputs.action == 'list' || inputs.action == 'sync-from-gcs' || inputs.also_gcs == true
-        uses: google-github-actions/setup-gcloud@v3
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
 
       - name: Run R2 maintenance
         run: |
@@ -98,8 +106,11 @@ jobs:
           for fname in lineageos.json crdroid.json; do
             if [ -f "updater/${fname}" ]; then
               FEED_ARGS+=(--feed "updater/${fname}")
-            elif curl -fsSL "https://mindone.nonbiri.dev/updater/${fname}" -o "$RUNNER_TEMP/live-${fname}" 2>/dev/null; then
+            elif curl -fsSL "https://mindone.nonbiri.dev/updater/${fname}" -o "$RUNNER_TEMP/live-${fname}"; then
               FEED_ARGS+=(--feed "$RUNNER_TEMP/live-${fname}")
+            elif [ "$ACTION" = "prune" ]; then
+              echo "FATAL: could not load local or live updater/${fname}; aborting prune to protect active OTA" >&2
+              exit 1
             fi
           done
           YES_ARGS=()
@@ -118,6 +129,7 @@ jobs:
             prune)
               python3 ci/r2-release.py prune \
                 --keep-latest "$KEEP_LATEST" \
+                --per-flavor \
                 "${FEED_ARGS[@]}" \
                 "${YES_ARGS[@]}"
               ;;
@@ -187,14 +199,15 @@ jobs:
               reverse=True,
           )
           kept = set()
-          non_prot = 0
+          non_prot_by_flavor = {}
           drop = []
           for t in tags:
+              flavor = "crdroid" if t.startswith("crdroid-") else ("lineage" if t.startswith("lineage-") else "other")
               if t in protected:
                   kept.add(t)
-              elif non_prot < keep_latest:
+              elif non_prot_by_flavor.get(flavor, 0) < keep_latest:
                   kept.add(t)
-                  non_prot += 1
+                  non_prot_by_flavor[flavor] = non_prot_by_flavor.get(flavor, 0) + 1
               else:
                   drop.append(t)
           print("GCS kept:", sorted(kept))

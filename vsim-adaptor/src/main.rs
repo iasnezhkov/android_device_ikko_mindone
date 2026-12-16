@@ -148,15 +148,25 @@ fn peer_allowed(uid: u32, secctx: &str) -> bool {
         return false;
     }
     let debuggable = get_prop("ro.debuggable") == "1";
-    if uid == AID_RADIO {
+    if uid == AID_RADIO && secctx.starts_with("u:r:radio:") {
         return true;
     }
-    if debuggable && (uid == AID_SHELL || uid == AID_ROOT) {
+    if debuggable
+        && (uid == AID_SHELL || uid == AID_ROOT)
+        && (secctx.starts_with("u:r:shell:") || secctx.starts_with("u:r:su:"))
+    {
         return true;
     }
     let pinned_uid = get_prop("persist.sys.mindone.vsim.uid");
     if let Ok(want) = pinned_uid.trim().parse::<u32>() {
-        return want >= AID_APP_START && uid == want;
+        if want >= AID_APP_START
+            && uid == want
+            && (secctx.starts_with("u:r:untrusted_app")
+                || secctx.starts_with("u:r:priv_app:")
+                || secctx.starts_with("u:r:system_app:"))
+        {
+            return true;
+        }
     }
     false
 }

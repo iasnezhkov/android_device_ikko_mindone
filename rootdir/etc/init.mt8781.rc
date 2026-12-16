@@ -125,8 +125,6 @@ on post-fs-data
     chmod 0440 /dev/sspm
     chown root system /dev/sspm
 
-    setrlimit 8 -1 -1
-
     chmod 0640 /dev/mtk_mdp
     chown system system /dev/mtk_mdp
     chmod 0640 /dev/mdp_sync

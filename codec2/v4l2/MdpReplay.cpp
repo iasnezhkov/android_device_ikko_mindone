@@ -19,8 +19,6 @@ namespace {
 
 thread_local MdpReplayEngine *g_activeEngine = nullptr;
 
-constexpr char kMdpDeviceNode[] = "/dev/mtk_mdp";
-
 }
 
 MdpReplayEngine *ActiveRecordingEngine() {
@@ -56,6 +54,10 @@ void MdpReplayEngine::OnAsyncExec(int fd, const void *submitArg) {
     if (!recording_) {
         return;
     }
+    if (!submitArg) {
+        jobOverflow_ = true;
+        return;
+    }
     if (mdpFdSeen_ < 0) {
         mdpFdSeen_ = fd;
     } else if (mdpFdSeen_ != fd) {
@@ -72,6 +74,13 @@ void MdpReplayEngine::OnAsyncExec(int fd, const void *submitArg) {
     job = CapturedJob();
     job.submit = *submit;
 
+    if (submit->secData.is_secure != 0 || submit->secData.addrMetadataCount != 0 ||
+        submit->readback_ext != 0) {
+        job.truncated = true;
+        jobCount_++;
+        return;
+    }
+
     uint32_t copyCount = submit->meta_count;
     if (copyCount > kMaxMetasPerJob) {
         job.truncated = true;
@@ -84,21 +93,34 @@ void MdpReplayEngine::OnAsyncExec(int fd, const void *submitArg) {
     }
 
     if (submit->prop_size && submit->prop_addr) {
-        memcpy(&job.propSnapshot,
-               reinterpret_cast<const void *>(static_cast<uintptr_t>(submit->prop_addr)),
-               sizeof(job.propSnapshot));
-        job.hasPropSnapshot = true;
+        if (submit->prop_size > sizeof(job.propSnapshot)) {
+            job.truncated = true;
+        } else {
+            memset(&job.propSnapshot, 0, sizeof(job.propSnapshot));
+            memcpy(&job.propSnapshot,
+                   reinterpret_cast<const void *>(static_cast<uintptr_t>(submit->prop_addr)),
+                   submit->prop_size);
+            job.propSnapshot.ispMetString = 0;
+            job.propSnapshot.ispMetStringSize = 0;
+            job.propSnapshot.mdpMetString = 0;
+            job.propSnapshot.mdpMetStringSize = 0;
+            job.propSnapshot.mdpMMpathString = 0;
+            job.propSnapshot.mdpMMpathStringSize = 0;
+            job.hasPropSnapshot = true;
+        }
     }
 
     if (submit->read_count_v1 && submit->hw_metas_read_v1) {
-        uint32_t hwCount = submit->read_count_v1;
-        if (hwCount > kMaxHwMeta) {
-            hwCount = kMaxHwMeta;
+        if (submit->read_count_v1 > kMaxHwMeta) {
+            job.truncated = true;
+        } else {
+            uint32_t hwCount = submit->read_count_v1;
+            memcpy(job.hwSnapshot,
+                   reinterpret_cast<const void *>(static_cast<uintptr_t>(submit->hw_metas_read_v1)),
+                   static_cast<size_t>(hwCount) * sizeof(HwMeta));
+            job.hwCount = hwCount;
+            job.hasHwSnapshot = true;
         }
-        memcpy(job.hwSnapshot,
-               reinterpret_cast<const void *>(static_cast<uintptr_t>(submit->hw_metas_read_v1)),
-               static_cast<size_t>(hwCount) * sizeof(HwMeta));
-        job.hasHwSnapshot = true;
     }
 
     jobCount_++;
@@ -251,10 +273,13 @@ bool MdpReplayEngine::Replay(int srcFd, int dstFd) {
                                     ? static_cast<cmdqU32Ptr_t>(
                                               reinterpret_cast<uintptr_t>(&job.propSnapshot))
                                     : 0;
+        submit.prop_size = job.hasPropSnapshot ? submit.prop_size : 0;
         submit.hw_metas_read_v1 =
                 job.hasHwSnapshot
                         ? static_cast<cmdqU32Ptr_t>(reinterpret_cast<uintptr_t>(job.hwSnapshot))
                         : 0;
+        submit.read_count_v1 = job.hasHwSnapshot ? job.hwCount : 0;
+        submit.readback_ext = 0;
 
         long rc = syscall(__NR_ioctl, mdpFd_, kCmdqIoctlAsyncExec, &submit);
         if (rc < 0) {
@@ -311,13 +336,6 @@ void MdpReplayEngine::onReplayFailure(const char *step) {
 void MdpReplayEngine::teardown() {
     if (!deviceOpened_) {
         return;
-    }
-    if (iovaUnmapSupported_) {
-        for (int i = 0; i < trackedFdCount_; i++) {
-            MdpIovaUnmap req;
-            req.fd = trackedFds_[i];
-            syscall(__NR_ioctl, mdpFd_, kCmdqIoctlIovaUnmap, &req);
-        }
     }
     close(mdpFd_);
     mdpFd_ = -1;

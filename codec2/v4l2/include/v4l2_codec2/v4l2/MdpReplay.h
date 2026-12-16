@@ -9,6 +9,8 @@
 
 namespace mdpreplay {
 
+inline constexpr char kMdpDeviceNode[] = "/dev/mtk_mdp";
+
 using cmdqU32Ptr_t = uint64_t;
 
 struct OpMeta {
@@ -261,6 +263,7 @@ private:
         MdpPmqos propSnapshot{};
         bool hasPropSnapshot = false;
         HwMeta hwSnapshot[kMaxHwMeta]{};
+        uint32_t hwCount = 0;
         bool hasHwSnapshot = false;
     };
 

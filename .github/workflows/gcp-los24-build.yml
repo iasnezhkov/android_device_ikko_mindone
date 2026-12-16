@@ -185,33 +185,41 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Validate inputs and resolve flavor release tags
         id: validate
         run: |
           set -euo pipefail
-          echo "$RELEASE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          check_re() {
+            local val="$1" pat="$2" label="$3"
+            if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]] || ! [[ "$val" =~ $pat ]]; then
+              echo "FATAL: invalid ${label}: ${val}" >&2
+              exit 1
+            fi
+          }
+          check_re "$RELEASE_TAG" '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' "release_tag"
           if [ -n "$RELEASE_TAG_SECONDARY" ]; then
-            echo "$RELEASE_TAG_SECONDARY" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+            check_re "$RELEASE_TAG_SECONDARY" '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' "release_tag_secondary"
           fi
           if [ -n "$KERNEL_RELEASE_TAG" ]; then
-            echo "$KERNEL_RELEASE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+            check_re "$KERNEL_RELEASE_TAG" '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' "kernel_release_tag"
           fi
           if [ -n "$KERNEL_SOURCE_GCS" ]; then
-            echo "$KERNEL_SOURCE_GCS" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$'
+            check_re "$KERNEL_SOURCE_GCS" '^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$' "kernel_source_gcs"
             if printf '%s' "$KERNEL_SOURCE_GCS" | grep -Fq '..'; then
               echo "FATAL: invalid kernel_source_gcs path traversal" >&2
               exit 1
             fi
           fi
           if [ -n "$KERNEL_REF" ]; then
-            echo "$KERNEL_REF" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$'
+            check_re "$KERNEL_REF" '^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$' "kernel_ref"
           fi
-          echo "$MAX_MONTHLY_RUNS" | grep -Eq '^[1-9][0-9]{0,2}$'
-          echo "$R2_KEEP_LATEST" | grep -Eq '^[1-9][0-9]{0,2}$'
+          check_re "$MAX_MONTHLY_RUNS" '^[1-9][0-9]{0,2}$' "max_monthly_runs"
+          check_re "$R2_KEEP_LATEST" '^[1-9][0-9]{0,2}$' "r2_keep_latest"
           for v in GCP_PROJECT_ID GCP_ASSETS_BUCKET GCP_BUILDER_SA; do
             if [ -z "${!v}" ]; then
               echo "FATAL: missing required repository variable $v" >&2
@@ -237,8 +245,8 @@ jobs:
                 *) TAG_CRDROID="crdroid-13.2-${RELEASE_TAG}" ;;
               esac
             fi
-            echo "$TAG_LINEAGE" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
-            echo "$TAG_CRDROID" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+            check_re "$TAG_LINEAGE" '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' "release_tag_lineage"
+            check_re "$TAG_CRDROID" '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' "release_tag_crdroid"
             if [ "$TAG_LINEAGE" = "$TAG_CRDROID" ]; then
               echo "FATAL: lineage and crdroid release tags must differ in both mode" >&2
               exit 1
@@ -249,17 +257,17 @@ jobs:
             TAG_LINEAGE="$RELEASE_TAG"
           fi
           echo "Resolved tags: lineage=${TAG_LINEAGE:-none} crdroid=${TAG_CRDROID:-none}"
-          echo "release_tag_lineage=${TAG_LINEAGE}" >> "$GITHUB_OUTPUT"
-          echo "release_tag_crdroid=${TAG_CRDROID}" >> "$GITHUB_OUTPUT"
+          printf 'release_tag_lineage=%s\n' "${TAG_LINEAGE}" >> "$GITHUB_OUTPUT"
+          printf 'release_tag_crdroid=%s\n' "${TAG_CRDROID}" >> "$GITHUB_OUTPUT"
 
       - name: Authenticate to Google Cloud via OIDC
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOYER_SA }}
 
       - name: Set up gcloud CLI
-        uses: google-github-actions/setup-gcloud@v3
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
 
       - name: Pre-flight monthly cap and active VM guard
         id: preflight
@@ -388,7 +396,10 @@ jobs:
               EFFECTIVE_BASE_URL="${R2_PUBLIC_BASE_URL%/}/releases/${RELEASE_TAG}"
             fi
             if [ -n "$EFFECTIVE_BASE_URL" ]; then
-              echo "$EFFECTIVE_BASE_URL" | grep -Eq '^https://[A-Za-z0-9._~:/?#@!$*+;=()-]+$'
+              if [[ "$EFFECTIVE_BASE_URL" == *$'\n'* || "$EFFECTIVE_BASE_URL" == *$'\r'* || "$EFFECTIVE_BASE_URL" == *,* || "$EFFECTIVE_BASE_URL" == *=* ]] || ! [[ "$EFFECTIVE_BASE_URL" =~ ^https://[A-Za-z0-9._~:/?#@!$*+\;-]+$ ]]; then
+                echo "FATAL: invalid package_base_url" >&2
+                exit 1
+              fi
               META="${META},package_base_url=${EFFECTIVE_BASE_URL}"
             fi
           fi
@@ -407,6 +418,7 @@ jobs:
           elif [ "$ROM_FLAVOR" = "both" ]; then
             MAX_DUR="5h"
           fi
+          META="${META},block-project-ssh-keys=true,enable-oslogin=FALSE,serial-port-enable=FALSE"
           gcloud compute instances create "$VM_NAME" \
             --project="$GCP_PROJECT_ID" \
             --zone="$SELECTED_ZONE" \
@@ -415,6 +427,8 @@ jobs:
             --image-project=ubuntu-os-cloud \
             --boot-disk-size=30GB \
             --boot-disk-type=pd-balanced \
+            --shielded-vtpm \
+            --shielded-integrity-monitoring \
             --max-run-duration="$MAX_DUR" \
             --service-account="$GCP_BUILDER_SA" \
             --scopes=https://www.googleapis.com/auth/cloud-platform \
@@ -459,6 +473,13 @@ jobs:
           fi
           gcloud storage cat "gs://${GCP_ASSETS_BUCKET}/logs/${LOG_STEM}-rc0.log" 2>/dev/null | grep -E '^(\[timing\]|SUCCESS:|Cache hit|Hits:|Misses:)' | tail -n 30 || true
 
+      - name: Refresh Google Cloud OIDC before cleanup
+        if: always()
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+
       - name: Guarantee VM deletion
         if: always()
         env:
@@ -497,18 +518,19 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Authenticate to Google Cloud via OIDC
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOYER_SA }}
 
       - name: Set up gcloud CLI
-        uses: google-github-actions/setup-gcloud@v3
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
 
       - name: Download and verify staged release bundle(s)
         run: |
@@ -526,6 +548,15 @@ jobs:
             BUNDLE="$ROOT/$TAG"
             mkdir -p "$BUNDLE"
             gcloud storage cp -r "gs://${GCP_ASSETS_BUCKET}/releases/${TAG}/*" "$BUNDLE/"
+            EXPECT_SUMS_OBJ="gs://${GCP_ASSETS_BUCKET}/logs/${TAG}-${GITHUB_RUN_ID}.sha256sums.sha256"
+            if gcloud storage ls "$EXPECT_SUMS_OBJ" >/dev/null 2>&1; then
+              WANT_SUMS_SHA="$(gcloud storage cat "$EXPECT_SUMS_OBJ" | tr -d '[:space:]')"
+              GOT_SUMS_SHA="$(sha256sum "$BUNDLE/SHA256SUMS" | awk '{print $1}')"
+              if [ "$GOT_SUMS_SHA" != "$WANT_SUMS_SHA" ]; then
+                echo "FATAL: SHA256SUMS digest mismatch for ${TAG} (got ${GOT_SUMS_SHA}, want ${WANT_SUMS_SHA})" >&2
+                exit 1
+              fi
+            fi
             (
               cd "$BUNDLE"
               test -f SHA256SUMS
@@ -558,7 +589,7 @@ jobs:
           done
 
       - name: Generate SLSA build provenance attestations
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-path: |
             ${{ runner.temp }}/release-bundles/*/*.zip
@@ -592,8 +623,11 @@ jobs:
           for fname in lineageos.json crdroid.json; do
             if [ -f "updater/${fname}" ]; then
               FEED_ARGS+=(--feed "updater/${fname}")
-            elif curl -fsSL "https://mindone.nonbiri.dev/updater/${fname}" -o "$RUNNER_TEMP/live-${fname}" 2>/dev/null; then
+            elif curl -fsSL "https://mindone.nonbiri.dev/updater/${fname}" -o "$RUNNER_TEMP/live-${fname}"; then
               FEED_ARGS+=(--feed "$RUNNER_TEMP/live-${fname}")
+            else
+              echo "FATAL: could not load local or live updater/${fname}; aborting R2 prune to protect active OTA" >&2
+              exit 1
             fi
           done
           python3 ci/r2-release.py prune \
@@ -604,7 +638,7 @@ jobs:
             --yes
 
       - name: Upload updater feed artifact(s)
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: updater-feed-${{ inputs.release_tag }}
           path: ${{ runner.temp }}/updater-feeds/

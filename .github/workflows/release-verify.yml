@@ -23,19 +23,25 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.event_name == 'release' && github.event.repository.default_branch || '' }}
+          persist-credentials: false
 
       - name: Download release assets
         run: |
           set -euo pipefail
+          if [[ "$TAG" == *$'\n'* || "$TAG" == *$'\r'* ]] || ! [[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "FATAL: invalid tag '$TAG'" >&2
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/release"
-          gh release download "$TAG" --repo "${{ github.repository }}" --dir "$RUNNER_TEMP/release"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/release"
           ls -lh "$RUNNER_TEMP/release"
 
       - name: Verify SHA256SUMS and community release contract
@@ -78,9 +84,12 @@ jobs:
 
           names = set()
           ota_item = None
+          reldir_resolved = reldir.resolve()
           for item in manifest.get("artifacts", []):
               name = item["name"]
+              assert "/" not in name and "\\" not in name and name not in (".", ".."), f"unsafe asset name {name!r}"
               path = reldir / name
+              assert not path.is_symlink() and path.resolve().is_relative_to(reldir_resolved), f"path escapes release dir: {name!r}"
               assert path.is_file(), f"missing asset {name}"
               assert path.stat().st_size == item["size"], f"size mismatch for {name}"
               h = hashlib.sha256()

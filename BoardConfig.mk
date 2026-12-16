@@ -216,8 +216,15 @@ ifneq (,$(AVB_CUSTOM_KEY_PATH))
 BOARD_AVB_ALGORITHM := $(AVB_CUSTOM_ALGORITHM)
 BOARD_AVB_KEY_PATH := $(AVB_CUSTOM_KEY_PATH)
 else
+ifeq ($(MINDONE_COMMUNITY_BUILD),true)
+ifeq ($(WITH_AVB),true)
+$(error MINDONE_COMMUNITY_BUILD=true with WITH_AVB=true requires AVB_CUSTOM_KEY_PATH; refusing testkey fallback)
+endif
+endif
 AVB_CUSTOM_ALGORITHM := SHA256_RSA2048
 AVB_CUSTOM_KEY_PATH := external/avb/test/data/testkey_rsa2048.pem
+BOARD_AVB_ALGORITHM := $(AVB_CUSTOM_ALGORITHM)
+BOARD_AVB_KEY_PATH := $(AVB_CUSTOM_KEY_PATH)
 endif
 
 ifneq ($(WITH_AVB),true)

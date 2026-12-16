@@ -321,6 +321,46 @@ void testMdpReplayStateMachine() {
     }
     assert(!engine.EndRecord(cfg, 10, 20, true, reason, sizeof(reason)));
     assert(!engine.ready());
+
+    engine.BeginRecord(cfg, 10, 20);
+    engine.OnAsyncExec(5, nullptr);
+    assert(!engine.EndRecord(cfg, 10, 20, true, reason, sizeof(reason)));
+
+    {
+        engine.BeginRecord(cfg, 10, 20);
+        mdpreplay::MdpPmqos pmqos{};
+        mdpreplay::MdpSubmit sub{};
+        sub.prop_addr = reinterpret_cast<uintptr_t>(&pmqos);
+        sub.prop_size = static_cast<uint32_t>(sizeof(pmqos) + 8);
+        engine.OnAsyncExec(5, &sub);
+        assert(!engine.EndRecord(cfg, 10, 20, true, reason, sizeof(reason)));
+    }
+
+    {
+        engine.BeginRecord(cfg, 10, 20);
+        mdpreplay::HwMeta hw[mdpreplay::kMaxHwMeta]{};
+        mdpreplay::MdpSubmit sub{};
+        sub.hw_metas_read_v1 = reinterpret_cast<uintptr_t>(hw);
+        sub.read_count_v1 = mdpreplay::kMaxHwMeta + 1;
+        engine.OnAsyncExec(5, &sub);
+        assert(!engine.EndRecord(cfg, 10, 20, true, reason, sizeof(reason)));
+    }
+
+    {
+        engine.BeginRecord(cfg, 10, 20);
+        mdpreplay::MdpSubmit sub{};
+        sub.secData.is_secure = true;
+        engine.OnAsyncExec(5, &sub);
+        assert(!engine.EndRecord(cfg, 10, 20, true, reason, sizeof(reason)));
+    }
+
+    {
+        engine.BeginRecord(cfg, 10, 20);
+        mdpreplay::MdpSubmit sub{};
+        sub.readback_ext = 0x1000;
+        engine.OnAsyncExec(5, &sub);
+        assert(!engine.EndRecord(cfg, 10, 20, true, reason, sizeof(reason)));
+    }
 }
 
 void testKeyFrameConfig() {
