@@ -176,6 +176,7 @@ cc_binary {
 
 cc_binary_host {
     name: "mindone_sim",
+    compile_multilib: "64",
     srcs: ["tools/mindone_sim.cpp"],
     shared_libs: ["libmindone_isp_core"],
     cpp_std: "c++20",

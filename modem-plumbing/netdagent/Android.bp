@@ -50,6 +50,7 @@ cc_binary {
 
 cc_test_host {
     name: "netdagent_open_test",
+    compile_multilib: "64",
     gtest: false,
     cpp_std: "c++20",
     cflags: [
