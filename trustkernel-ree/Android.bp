@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 The LineageOS Project
 // SPDX-License-Identifier: Apache-2.0
 
-package {
-    default_applicable_licenses: ["Android-Apache-2.0"],
+soong_namespace {
 }
 
-soong_namespace {
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
 }
 
 cc_library_headers {
