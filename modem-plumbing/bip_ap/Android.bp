@@ -3,19 +3,25 @@
 
 rust_library_rlib {
     name: "libmindone_bip_ap_core",
+    lints: "vendor",
+    clippy_lints: "vendor",
     crate_name: "mindone_bip_ap_core",
     srcs: ["src/lib.rs"],
     edition: "2021",
     vendor_available: true,
     host_supported: true,
+    prefer_rlib: true,
     rustlibs: ["liblibc"],
 }
 
 rust_test_host {
     name: "bip_ap_open_test",
+    lints: "vendor",
+    clippy_lints: "vendor",
     crate_name: "bip_ap_open_test",
     srcs: ["src/lib.rs"],
     edition: "2021",
+    prefer_rlib: true,
     rustlibs: ["liblibc"],
     test_suites: ["general-tests"],
 }
@@ -24,11 +30,14 @@ rust_binary {
     name: "bip_ap_open",
     stem: "bip_ap",
     overrides: ["bip_ap"],
+    lints: "vendor",
+    clippy_lints: "vendor",
     crate_name: "bip_ap_open",
     srcs: ["src/main.rs"],
     edition: "2021",
     vendor: true,
     compile_multilib: "64",
+    prefer_rlib: true,
     rustlibs: [
         "liblibc",
         "libmindone_bip_ap_core",
