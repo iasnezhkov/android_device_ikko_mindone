@@ -13,8 +13,9 @@ rust_library_rlib {
     edition: "2021",
     srcs: ["src/lib.rs"],
     prefer_rlib: true,
-    lints: "none",
-    clippy_lints: "none",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
 }
 
 rust_test_host {
@@ -23,8 +24,9 @@ rust_test_host {
     edition: "2021",
     srcs: ["src/lib.rs"],
     test_suites: ["general-tests"],
-    lints: "none",
-    clippy_lints: "none",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
 }
 
 cc_library_static {
@@ -63,6 +65,7 @@ rust_binary {
     ],
     init_rc: ["vsim-adaptor.rc"],
     prefer_rlib: true,
-    lints: "none",
-    clippy_lints: "none",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
 }

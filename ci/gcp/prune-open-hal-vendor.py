@@ -321,10 +321,49 @@ def _classify_vendor_rel_path(path: str) -> tuple[str, str] | None:
     return None
 
 
-def _bp_block_matches_drop(kind: str, body: str, stock_drops: set[str], donor_drops: set[str]) -> bool:
-    if kind == 'soong_namespace':
-        return False
+def _parse_proprietary_list(list_path: Path) -> tuple[set[str], set[str]]:
+    dsts: set[str] = set()
+    symlinks: set[str] = set()
+    for raw in list_path.read_text(encoding='utf-8').splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith('-'):
+            line = line[1:].strip()
+        line = line.split('|', 1)[0].strip()
+        parts = line.split(';')
+        spec = parts[0].strip()
+        extra_args = [a.strip() for a in parts[1:] if a.strip()]
+        if ':' in spec:
+            _, dst = spec.split(':', 1)
+            dst = dst.strip().lstrip('/')
+        else:
+            dst = spec.lstrip('/')
+        if not dst:
+            continue
+        dsts.add(dst)
+        for arg in extra_args:
+            if arg.startswith('SYMLINK='):
+                for alias in arg[len('SYMLINK='):].split(','):
+                    alias = alias.strip().lstrip('/')
+                    if not alias:
+                        continue
+                    if '/' in alias:
+                        symlinks.add(alias)
+                    else:
+                        symlinks.add((Path(dst).parent / alias).as_posix())
+    return dsts, symlinks
 
+
+def _expand_system_aliases(paths: set[str]) -> set[str]:
+    expanded = set(paths)
+    for path in paths:
+        if path.startswith('system/'):
+            expanded.add(path[len('system/'):])
+    return expanded
+
+
+def _extract_bp_ref_paths(body: str) -> list[str]:
     ref_paths: list[str] = []
     for field in ('src', 'apk'):
         for m in re.finditer(rf'\b{field}\s*:\s*"([^"]+)"', body):
@@ -332,8 +371,119 @@ def _bp_block_matches_drop(kind: str, body: str, stock_drops: set[str], donor_dr
     for field in ('srcs', 'jars'):
         for m in re.finditer(rf'\b{field}\s*:\s*\[([^\]]*)\]', body, re.S):
             ref_paths.extend(re.findall(r'"([^"]+)"', m.group(1)))
+    return ref_paths
 
-    for ref in ref_paths:
+
+def _extract_symlink_installed_location(body: str) -> str | None:
+    loc_m = re.search(r'\binstalled_location\s*:\s*"([^"]+)"', body)
+    if not loc_m:
+        return None
+    loc = loc_m.group(1).lstrip('/')
+    if re.search(r'\bsoc_specific\s*:\s*true\b', body):
+        prefix = 'vendor/'
+    elif re.search(r'\bproduct_specific\s*:\s*true\b', body):
+        prefix = 'product/'
+    elif re.search(r'\bsystem_ext_specific\s*:\s*true\b', body):
+        prefix = 'system_ext/'
+    elif re.search(r'\bodm_specific\s*:\s*true\b', body):
+        prefix = 'odm/'
+    else:
+        prefix = 'system/'
+    return prefix + loc
+
+
+def compute_stale_list_drops(vendor_dir: Path, device_dir: Path) -> tuple[set[str], set[str]]:
+    stock_list = device_dir / 'proprietary-files.txt'
+    if not stock_list.is_file():
+        raise ValueError(f'proprietary-files.txt not found in {device_dir}')
+    stock_dsts, stock_syms = _parse_proprietary_list(stock_list)
+    if not stock_dsts:
+        raise ValueError(f'proprietary-files.txt is empty: {stock_list}')
+
+    retired_dsts: set[str] = set()
+    for retire_path in sorted(device_dir.glob('proprietary-files-donor-*.retire.txt')):
+        ret_dsts, _ = _parse_proprietary_list(retire_path)
+        retired_dsts.update(ret_dsts)
+
+    donor_dsts: set[str] = set()
+    donor_syms: set[str] = set()
+    for donor_path in sorted(device_dir.glob('proprietary-files-donor-*.txt')):
+        if donor_path.name.endswith('.retire.txt'):
+            continue
+        d_dsts, d_syms = _parse_proprietary_list(donor_path)
+        donor_dsts.update(d_dsts)
+        donor_syms.update(d_syms)
+
+    active_stock = stock_dsts - retired_dsts
+    allowed_stock = _expand_system_aliases(active_stock)
+    allowed_donor = _expand_system_aliases(donor_dsts)
+    allowed_installed = _expand_system_aliases(active_stock | stock_syms | donor_dsts | donor_syms)
+
+    stale_stock: set[str] = set()
+    stale_donor: set[str] = set()
+
+    prop_root = vendor_dir / 'proprietary'
+    if prop_root.is_dir():
+        for path in prop_root.rglob('*'):
+            if path.is_file() or path.is_symlink():
+                rel = path.relative_to(prop_root).as_posix()
+                if rel not in allowed_stock:
+                    stale_stock.add(rel)
+
+    for donor_dir in sorted(vendor_dir.glob('donor-*')):
+        if not donor_dir.is_dir():
+            continue
+        for group_dir in sorted(donor_dir.iterdir()):
+            if not group_dir.is_dir():
+                continue
+            for path in group_dir.rglob('*'):
+                if path.is_file() or path.is_symlink():
+                    rel = path.relative_to(group_dir).as_posix()
+                    if rel not in allowed_donor:
+                        stale_donor.add(rel)
+
+    bp_path = vendor_dir / 'Android.bp'
+    if bp_path.is_file():
+        for kind, body, _, _ in _parse_bp_top_level(bp_path.read_text(encoding='utf-8')):
+            if kind == 'soong_namespace':
+                continue
+            for ref in _extract_bp_ref_paths(body):
+                classified = _classify_vendor_rel_path(ref)
+                if classified is None:
+                    continue
+                scope, rel = classified
+                if scope == 'stock' and rel not in allowed_stock:
+                    stale_stock.add(rel)
+                elif scope == 'donor' and rel not in allowed_donor:
+                    stale_donor.add(rel)
+            if kind == 'install_symlink':
+                full_loc = _extract_symlink_installed_location(body)
+                if full_loc is not None and full_loc not in allowed_installed:
+                    stale_donor.add(full_loc)
+
+    for mk_path in [*sorted(vendor_dir.glob('*-vendor.mk')), vendor_dir / 'BoardConfigVendor.mk']:
+        if not mk_path.is_file():
+            continue
+        for raw_line in mk_path.read_text(encoding='utf-8').splitlines():
+            if raw_line.lstrip().startswith('#'):
+                continue
+            for m in re.finditer(r'(?:^|[\s/])proprietary/([^\s:\\]+)', raw_line):
+                rel = m.group(1)
+                if rel not in allowed_stock:
+                    stale_stock.add(rel)
+            for m in re.finditer(r'(?:^|[\s/])donor-[^/\s]+/[^/\s]+/([^\s:\\]+)', raw_line):
+                rel = m.group(1)
+                if rel not in allowed_donor:
+                    stale_donor.add(rel)
+
+    return stale_stock, stale_donor
+
+
+def _bp_block_matches_drop(kind: str, body: str, stock_drops: set[str], donor_drops: set[str]) -> bool:
+    if kind == 'soong_namespace':
+        return False
+
+    for ref in _extract_bp_ref_paths(body):
         classified = _classify_vendor_rel_path(ref)
         if classified is None:
             continue
@@ -345,21 +495,9 @@ def _bp_block_matches_drop(kind: str, body: str, stock_drops: set[str], donor_dr
 
     if kind == 'install_symlink':
         all_drops = stock_drops | donor_drops
-        loc_m = re.search(r'\binstalled_location\s*:\s*"([^"]+)"', body)
-        if loc_m:
-            loc = loc_m.group(1).lstrip('/')
-            if re.search(r'\bsoc_specific\s*:\s*true\b', body):
-                prefix = 'vendor/'
-            elif re.search(r'\bproduct_specific\s*:\s*true\b', body):
-                prefix = 'product/'
-            elif re.search(r'\bsystem_ext_specific\s*:\s*true\b', body):
-                prefix = 'system_ext/'
-            elif re.search(r'\bodm_specific\s*:\s*true\b', body):
-                prefix = 'odm/'
-            else:
-                prefix = 'system/'
-            if (prefix + loc) in all_drops:
-                return True
+        full_loc = _extract_symlink_installed_location(body)
+        if full_loc is not None and full_loc in all_drops:
+            return True
         tgt_m = re.search(r'\bsymlink_target\s*:\s*"([^"]+)"', body)
         if tgt_m and tgt_m.group(1).lstrip('/') in all_drops:
             return True
@@ -636,23 +774,36 @@ def prune_makefile(
     return removed_entries
 
 
-def prune_vendor_tree(vendor_dir: Path, extract_files_path: Path, raw_flags: str) -> dict[str, int]:
+def prune_vendor_tree(
+    vendor_dir: Path,
+    extract_files_path: Path,
+    raw_flags: str,
+    sync_lists: bool = False,
+) -> dict[str, int]:
     flags = parse_flags(raw_flags)
-    if not flags:
-        return {
-            'files': 0,
-            'bp_blocks': 0,
-            'bp_rewrites': 0,
-            'mk_entries': 0,
-        }
+    stock_drops: set[str] = set()
+    donor_drops: set[str] = set()
+    lib_rewrites: dict[str, str] = {}
+    extra_namespace_imports: tuple[str, ...] = ()
 
-    stock_drops, donor_drops, lib_rewrites, extra_namespace_imports = compute_drops(extract_files_path, flags)
+    if flags:
+        stock_drops, donor_drops, lib_rewrites, extra_namespace_imports = compute_drops(extract_files_path, flags)
+
+    stale_stock: set[str] = set()
+    stale_donor: set[str] = set()
+    if sync_lists:
+        stale_stock, stale_donor = compute_stale_list_drops(vendor_dir, extract_files_path.parent)
+        stock_drops.update(stale_stock)
+        donor_drops.update(stale_donor)
+
     if not stock_drops and not donor_drops and not lib_rewrites and not extra_namespace_imports:
         return {
             'files': 0,
             'bp_blocks': 0,
             'bp_rewrites': 0,
             'mk_entries': 0,
+            'stale_stock': 0,
+            'stale_donor': 0,
         }
 
     removed_files = remove_vendor_files(vendor_dir, stock_drops, donor_drops)
@@ -680,6 +831,8 @@ def prune_vendor_tree(vendor_dir: Path, extract_files_path: Path, raw_flags: str
         'bp_blocks': removed_bp_blocks,
         'bp_rewrites': rewrite_count,
         'mk_entries': removed_mk_entries,
+        'stale_stock': len(stale_stock),
+        'stale_donor': len(stale_donor),
     }
 
 
@@ -690,6 +843,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--vendor-dir', required=True, type=Path, help='Path to unpacked vendor/ikko/mindone directory')
     parser.add_argument('--extract-files', required=True, type=Path, help='Path to device/ikko/mindone/extract-files.py')
     parser.add_argument('--flags', default='', help='Whitespace-separated allow-listed MINDONE_OPEN_*=VALUE pairs')
+    parser.add_argument(
+        '--sync-lists',
+        action='store_true',
+        help='Also prune stale vendor entries no longer declared in proprietary-files*.txt',
+    )
     args = parser.parse_args(argv)
 
     if not args.vendor_dir.is_dir():
@@ -700,7 +858,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        stats = prune_vendor_tree(args.vendor_dir, args.extract_files, args.flags)
+        stats = prune_vendor_tree(args.vendor_dir, args.extract_files, args.flags, sync_lists=args.sync_lists)
     except (ValueError, SyntaxError) as exc:
         print(f'FATAL: {exc}', file=sys.stderr)
         return 1
@@ -708,7 +866,8 @@ def main(argv: list[str] | None = None) -> int:
     print(
         'prune-open-hal-vendor: '
         f"files={stats['files']} bp_blocks={stats['bp_blocks']} "
-        f"bp_rewrites={stats['bp_rewrites']} mk_entries={stats['mk_entries']}"
+        f"bp_rewrites={stats['bp_rewrites']} mk_entries={stats['mk_entries']} "
+        f"stale_stock={stats['stale_stock']} stale_donor={stats['stale_donor']}"
     )
     return 0
 

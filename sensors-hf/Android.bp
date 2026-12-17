@@ -87,6 +87,9 @@ cc_binary {
 
 rust_library_rlib {
     name: "libmindone_sensors_core",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     crate_name: "mindone_sensors_core",
     vendor: true,
     host_supported: true,
@@ -104,6 +107,9 @@ rust_library_rlib {
 
 rust_ffi_static {
     name: "libmindone_sensors_wire_ffi",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     crate_name: "mindone_sensors_wire_ffi",
     vendor: true,
     host_supported: true,
@@ -122,6 +128,9 @@ rust_ffi_static {
 
 rust_test {
     name: "mindone_sensors_core_test",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     crate_name: "mindone_sensors_core_test",
     vendor: true,
     host_supported: true,

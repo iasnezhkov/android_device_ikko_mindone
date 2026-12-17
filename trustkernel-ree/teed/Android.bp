@@ -31,6 +31,7 @@ rust_library_rlib {
     prefer_rlib: true,
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
 }
 
 rust_binary {
@@ -52,6 +53,7 @@ rust_binary {
     prefer_rlib: true,
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
 }
 
 rust_test_host {
@@ -63,4 +65,5 @@ rust_test_host {
     test_suites: ["general-tests"],
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
 }

@@ -15,6 +15,7 @@ rust_ffi_static {
     prefer_rlib: true,
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
 }
 
 cc_library_shared {
@@ -50,4 +51,5 @@ rust_test_host {
     test_suites: ["general-tests"],
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
 }

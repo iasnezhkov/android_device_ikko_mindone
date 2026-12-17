@@ -50,6 +50,7 @@ rust_library_rlib {
     host_supported: true,
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     target: {
         glibc: {
             enabled: false,
@@ -68,7 +69,8 @@ rust_ffi_static {
     vendor: true,
     host_supported: true,
     lints: "vendor",
-    clippy_lints: "none",
+    clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     target: {
         glibc: {
             enabled: false,
@@ -89,6 +91,7 @@ rust_test {
     host_supported: true,
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     target: {
         glibc: {
             enabled: false,
@@ -109,6 +112,7 @@ rust_library_rlib {
     host_supported: true,
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     target: {
         glibc: {
             enabled: false,
@@ -125,7 +129,8 @@ rust_ffi_static {
     vendor: true,
     host_supported: true,
     lints: "vendor",
-    clippy_lints: "none",
+    clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     target: {
         glibc: {
             enabled: false,
@@ -144,6 +149,7 @@ rust_test_host {
     crate_name: "mindone_speech_param_test",
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     edition: "2021",
     srcs: ["rust_speech/src/lib.rs"],
     test_suites: ["general-tests"],

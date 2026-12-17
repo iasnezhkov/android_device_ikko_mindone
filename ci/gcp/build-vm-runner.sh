@@ -1230,14 +1230,15 @@ EOF
   rm -rf vendor/ikko/mindone
   mkdir -p vendor/ikko/mindone
   cp -a "$VENDOR_STAGE/." vendor/ikko/mindone/
-  if [ -n "$OPEN_HAL_FLAGS" ]; then
-    if [ ! -f device/ikko/mindone/ci/gcp/prune-open-hal-vendor.py ]; then
-      echo "FATAL: missing device/ikko/mindone/ci/gcp/prune-open-hal-vendor.py for open_hal_flags" >&2
-      exit 1
-    fi
+  if [ -n "$OPEN_HAL_FLAGS" ] && [ ! -f device/ikko/mindone/ci/gcp/prune-open-hal-vendor.py ]; then
+    echo "FATAL: missing device/ikko/mindone/ci/gcp/prune-open-hal-vendor.py for open_hal_flags" >&2
+    exit 1
+  fi
+  if [ -f device/ikko/mindone/ci/gcp/prune-open-hal-vendor.py ]; then
     python3 device/ikko/mindone/ci/gcp/prune-open-hal-vendor.py \
       --vendor-dir vendor/ikko/mindone \
       --extract-files device/ikko/mindone/extract-files.py \
+      --sync-lists \
       --flags "$OPEN_HAL_FLAGS"
   fi
   if [ -f device/ikko/mindone/camera_metastore_fixup.py ]; then

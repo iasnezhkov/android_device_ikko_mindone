@@ -25,6 +25,7 @@ cc_binary {
 rust_library_rlib {
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     name: "libmindone_mux_core",
     crate_name: "mindone_mux_core",
     vendor: true,
@@ -44,6 +45,7 @@ rust_library_rlib {
 rust_test {
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     name: "mindone_mux_core_test",
     crate_name: "mindone_mux_core_test",
     vendor: true,
@@ -64,6 +66,7 @@ rust_test {
 rust_test {
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     name: "mindone_mux_session_test",
     crate_name: "mindone_mux_session_test",
     vendor: true,
@@ -84,6 +87,7 @@ rust_test {
 rust_test {
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     name: "mindone_mux_transport_test",
     crate_name: "mindone_mux_transport_test",
     vendor: true,
@@ -104,6 +108,7 @@ rust_test {
 rust_library_rlib {
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     name: "libmindone_mux_runtime",
     crate_name: "mindone_mux_runtime",
     vendor: true,
@@ -137,6 +142,7 @@ cc_library_static {
 rust_library_rlib {
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     name: "libmindone_mux_platform",
     crate_name: "mindone_mux_platform",
     vendor: true,
@@ -171,6 +177,7 @@ cc_library_static {
 rust_test {
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     name: "mindone_mux_platform_test",
     crate_name: "mindone_mux_platform_test",
     vendor: true,
@@ -206,6 +213,7 @@ cc_library_static {
 rust_library_rlib {
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     name: "libmindone_mux_service",
     crate_name: "mindone_mux_service",
     vendor: true,
@@ -225,6 +233,7 @@ rust_library_rlib {
 rust_library_rlib {
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     name: "libmindone_mux_android_properties",
     crate_name: "mindone_mux_android_properties",
     vendor: true,
@@ -245,6 +254,7 @@ rust_library_rlib {
 rust_test {
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     name: "mindone_mux_service_test",
     crate_name: "mindone_mux_service_test",
     vendor: true,
@@ -274,6 +284,7 @@ cc_library_static {
 rust_binary {
     lints: "vendor",
     clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
     name: "mindone_mux_rs",
     stem: "gsm0710muxd",
     vendor: true,

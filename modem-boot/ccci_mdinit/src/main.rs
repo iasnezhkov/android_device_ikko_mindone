@@ -84,22 +84,22 @@ fn open_fd(path: &str, flags: libc::c_int) -> Result<OwnedFd, i32> {
 
 #[cfg(target_os = "android")]
 unsafe fn raw_ioctl<T>(fd: RawFd, req: u32, arg: *mut T) -> libc::c_int {
-    libc::ioctl(fd, req as libc::c_int, arg)
+    unsafe { libc::ioctl(fd, req as libc::c_int, arg) }
 }
 
 #[cfg(not(target_os = "android"))]
 unsafe fn raw_ioctl<T>(fd: RawFd, req: u32, arg: *mut T) -> libc::c_int {
-    libc::ioctl(fd, libc::c_ulong::from(req), arg)
+    unsafe { libc::ioctl(fd, libc::c_ulong::from(req), arg) }
 }
 
 #[cfg(target_os = "android")]
 unsafe fn raw_ioctl_val(fd: RawFd, req: u32, val: libc::c_ulong) -> libc::c_int {
-    libc::ioctl(fd, req as libc::c_int, val)
+    unsafe { libc::ioctl(fd, req as libc::c_int, val) }
 }
 
 #[cfg(not(target_os = "android"))]
 unsafe fn raw_ioctl_val(fd: RawFd, req: u32, val: libc::c_ulong) -> libc::c_int {
-    libc::ioctl(fd, libc::c_ulong::from(req), val)
+    unsafe { libc::ioctl(fd, libc::c_ulong::from(req), val) }
 }
 
 struct PosixFsDevice {

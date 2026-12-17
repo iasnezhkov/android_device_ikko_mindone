@@ -188,6 +188,92 @@ jobs:
             python3 -B -m py_compile "$f"
           done
 
+      - name: Enforce vendor Rust lints and unsafe_op_in_unsafe_fn
+        run: |
+          python3 -B - <<'PY'
+          import re
+          from pathlib import Path
+
+          def parse_blocks(text: str):
+              blocks = []
+              n, i = len(text), 0
+              while i < n:
+                  if text[i].isspace():
+                      i += 1
+                      continue
+                  if text.startswith("//", i):
+                      nl = text.find("\n", i)
+                      i = n if nl == -1 else nl + 1
+                      continue
+                  if text.startswith("/*", i):
+                      end = text.find("*/", i + 2)
+                      assert end != -1, "unclosed block comment"
+                      i = end + 2
+                      continue
+                  m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*\{", text[i:])
+                  assert m, f"unexpected syntax near {text[i:i+30]!r}"
+                  kind, start = m.group(1), i
+                  j, depth, in_str, esc = i + m.end() - 1, 0, False, False
+                  while j < n:
+                      c = text[j]
+                      if in_str:
+                          if esc:
+                              esc = False
+                          elif c == "\\":
+                              esc = True
+                          elif c == '"':
+                              in_str = False
+                          j += 1
+                          continue
+                      if text.startswith("//", j):
+                          nl = text.find("\n", j)
+                          j = n if nl == -1 else nl + 1
+                          continue
+                      if text.startswith("/*", j):
+                          end = text.find("*/", j + 2)
+                          assert end != -1, "unclosed block comment"
+                          j = end + 2
+                          continue
+                      if c == '"':
+                          in_str = True
+                      elif c == "{":
+                          depth += 1
+                      elif c == "}":
+                          depth -= 1
+                          if depth == 0:
+                              blocks.append((kind, text[start:j + 1]))
+                              i = j + 1
+                              break
+                      j += 1
+                  else:
+                      raise AssertionError(f"unclosed block {kind}")
+              return blocks
+
+          errors = []
+          checked = 0
+          for bp in sorted(Path(".").rglob("Android.bp")):
+              for kind, body in parse_blocks(bp.read_text(encoding="utf-8")):
+                  if not kind.startswith("rust_"):
+                      continue
+                  checked += 1
+                  nm = re.search(r'\bname\s*:\s*"([^"]+)"', body)
+                  mod_name = nm.group(1) if nm else kind
+                  lm = re.search(r'\blints\s*:\s*"([^"]+)"', body)
+                  cm = re.search(r'\bclippy_lints\s*:\s*"([^"]+)"', body)
+                  fm = re.search(r'\bflags\s*:\s*\[([^\]]*)\]', body, re.S)
+                  flags = re.findall(r'"([^"]+)"', fm.group(1)) if fm else []
+                  if not lm or lm.group(1) != "vendor":
+                      errors.append(f'{bp}:{mod_name}: must set lints: "vendor"')
+                  if not cm or cm.group(1) != "vendor":
+                      errors.append(f'{bp}:{mod_name}: must set clippy_lints: "vendor"')
+                  if "-Dunsafe_op_in_unsafe_fn" not in flags:
+                      errors.append(f'{bp}:{mod_name}: flags must include "-Dunsafe_op_in_unsafe_fn"')
+          assert checked > 0, "no rust_* modules found"
+          if errors:
+              raise SystemExit("\n".join(errors))
+          print(f"PASS Rust lint policy ({checked} rust_* modules verified)")
+          PY
+
   host-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -199,6 +285,7 @@ jobs:
       - name: Rust crate unit tests
         run: |
           set -euo pipefail
+          export RUSTFLAGS="-D warnings -D unsafe_op_in_unsafe_fn"
           cargo test --manifest-path gauge/Cargo.toml --target-dir "$RUNNER_TEMP/cargo-gauge"
           cargo test --manifest-path vsim-adaptor/Cargo.toml --target-dir "$RUNNER_TEMP/cargo-vsim"
           cargo test --manifest-path connsys-wmt/Cargo.toml --target-dir "$RUNNER_TEMP/cargo-connsys-wmt"
