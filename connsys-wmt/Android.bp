@@ -5,6 +5,9 @@ package {
     default_applicable_licenses: ["Android-Apache-2.0"],
 }
 
+soong_namespace {
+}
+
 cc_library_static {
     name: "libmindone_connsys_sys",
     vendor: true,

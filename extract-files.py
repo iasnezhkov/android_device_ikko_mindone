@@ -1049,6 +1049,7 @@ if open_hwc:
     open_donor_drops.update(OPEN_HWC_DROPPED_DONOR_PATHS)
 if open_connsys_wmt:
     open_stock_drops.update(OPEN_CONNSYS_WMT_DROPPED_STOCK_PATHS)
+    namespace_imports.append('device/ikko/mindone/connsys-wmt')
     lib_fixups = {
         **lib_fixups,
         'libconnfem': lambda lib, partition, *args, **kwargs: 'libconnfem_open',
@@ -1060,6 +1061,11 @@ if open_modem_plumbing:
     open_donor_drops.update(OPEN_MODEM_PLUMBING_DROPPED_DONOR_PATHS)
 if open_tee_ree:
     open_stock_drops.update(OPEN_TEE_REE_DROPPED_STOCK_PATHS)
+    namespace_imports.append('device/ikko/mindone/trustkernel-ree')
+    lib_fixups = {
+        **lib_fixups,
+        'libteec': lambda lib, partition, *args, **kwargs: 'libteec_open',
+    }
 if open_fingerprint:
     open_stock_drops.update(OPEN_FINGERPRINT_DROPPED_STOCK_PATHS)
 if open_modem_boot:

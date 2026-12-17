@@ -138,7 +138,7 @@ def _resolve_path_arg(arg: ast.AST, path_sets: dict[str, set[str]]) -> set[str]:
     raise ValueError(f'unsupported path expression in extract-files.py: {ast.dump(arg)}')
 
 
-def compute_drops(extract_files_path: Path, flags: dict[str, str]) -> tuple[set[str], set[str], bool]:
+def compute_drops(extract_files_path: Path, flags: dict[str, str]) -> tuple[set[str], set[str], dict[str, str], tuple[str, ...]]:
     source = extract_files_path.read_text(encoding='utf-8')
     tree = ast.parse(source, filename=str(extract_files_path))
 
@@ -201,8 +201,15 @@ def compute_drops(extract_files_path: Path, flags: dict[str, str]) -> tuple[set[
         stock_drops.update(path_sets.get(f'OPEN_{stem}_DROPPED_STOCK_PATHS', set()))
         donor_drops.update(path_sets.get(f'OPEN_{stem}_DROPPED_DONOR_PATHS', set()))
 
-    rewrite_libconnfem = flags.get('MINDONE_OPEN_CONNSYS_WMT') == 'true'
-    return stock_drops, donor_drops, rewrite_libconnfem
+    lib_rewrites: dict[str, str] = {}
+    extra_namespace_imports: list[str] = []
+    if flags.get('MINDONE_OPEN_CONNSYS_WMT') == 'true':
+        lib_rewrites['libconnfem'] = 'libconnfem_open'
+        extra_namespace_imports.append('device/ikko/mindone/connsys-wmt')
+    if flags.get('MINDONE_OPEN_TEE_REE') == 'true':
+        lib_rewrites['libteec'] = 'libteec_open'
+        extra_namespace_imports.append('device/ikko/mindone/trustkernel-ree')
+    return stock_drops, donor_drops, lib_rewrites, tuple(extra_namespace_imports)
 
 
 def remove_vendor_files(vendor_dir: Path, stock_drops: set[str], donor_drops: set[str]) -> list[str]:
@@ -375,11 +382,49 @@ def _rewrite_shared_lib_in_block(body: str, old_lib: str, new_lib: str) -> tuple
     return updated_body, count
 
 
+def _add_namespace_imports_in_block(body: str, extra_imports: tuple[str, ...]) -> tuple[str, int]:
+    if not extra_imports:
+        return body, 0
+    existing = set(re.findall(r'"([^"]+)"', body))
+    missing = [ns for ns in extra_imports if ns not in existing]
+    if not missing:
+        return body, 0
+
+    m = re.search(r'(\bimports\s*:\s*\[)([^\]]*)(\])', body, flags=re.S)
+    if m:
+        prefix, inner, suffix = m.group(1), m.group(2), m.group(3)
+        indent_m = re.search(r'\n([ \t]+)"[^"]+"', inner)
+        item_indent = indent_m.group(1) if indent_m else '        '
+        trimmed = inner.rstrip()
+        if trimmed and not trimmed.endswith(','):
+            trimmed += ','
+        add_lines = ''.join(f'\n{item_indent}"{ns}",' for ns in missing)
+        tail_m = re.search(r'\n([ \t]*)$', inner)
+        close_indent = tail_m.group(1) if tail_m else '    '
+        new_inner = f'{trimmed}{add_lines}\n{close_indent}'
+        updated = body[:m.start()] + prefix + new_inner + suffix + body[m.end():]
+        return updated, len(missing)
+
+    add_lines = '\n'.join(f'        "{ns}",' for ns in missing)
+    imports_block = f'\n    imports: [\n{add_lines}\n    ],\n'
+    brace_idx = body.find('{')
+    end_idx = body.rfind('}')
+    if brace_idx == -1 or end_idx <= brace_idx:
+        raise ValueError('malformed soong_namespace block in Android.bp')
+    inner_body = body[brace_idx + 1:end_idx].strip()
+    if inner_body:
+        updated = body[:end_idx].rstrip() + imports_block + '}'
+    else:
+        updated = body[:brace_idx + 1] + imports_block + '}'
+    return updated, len(missing)
+
+
 def prune_android_bp(
     bp_path: Path,
     stock_drops: set[str],
     donor_drops: set[str],
-    rewrite_libconnfem: bool,
+    lib_rewrites: dict[str, str],
+    extra_namespace_imports: tuple[str, ...] = (),
 ) -> tuple[set[str], int, int]:
     if not bp_path.is_file():
         return set(), 0, 0
@@ -389,6 +434,7 @@ def prune_android_bp(
     removed_names: set[str] = set()
     removed_blocks = 0
     rewrite_count = 0
+    ns_added = 0
     out_parts: list[str] = []
     cursor = 0
 
@@ -406,15 +452,18 @@ def prune_android_bp(
             cursor = end
             continue
         new_body = body
-        if rewrite_libconnfem:
-            new_body, n = _rewrite_shared_lib_in_block(new_body, 'libconnfem', 'libconnfem_open')
+        if kind == 'soong_namespace' and extra_namespace_imports:
+            new_body, added = _add_namespace_imports_in_block(new_body, extra_namespace_imports)
+            ns_added += added
+        for old_lib, new_lib in lib_rewrites.items():
+            new_body, n = _rewrite_shared_lib_in_block(new_body, old_lib, new_lib)
             rewrite_count += n
         out_parts.append(between)
         out_parts.append(new_body)
         cursor = end
 
     out_parts.append(text[cursor:])
-    if removed_blocks == 0 and rewrite_count == 0:
+    if removed_blocks == 0 and rewrite_count == 0 and ns_added == 0:
         return removed_names, removed_blocks, rewrite_count
     new_text = ''.join(out_parts)
     new_text = re.sub(r'\n{3,}', '\n\n', new_text)
@@ -597,8 +646,8 @@ def prune_vendor_tree(vendor_dir: Path, extract_files_path: Path, raw_flags: str
             'mk_entries': 0,
         }
 
-    stock_drops, donor_drops, rewrite_libconnfem = compute_drops(extract_files_path, flags)
-    if not stock_drops and not donor_drops and not rewrite_libconnfem:
+    stock_drops, donor_drops, lib_rewrites, extra_namespace_imports = compute_drops(extract_files_path, flags)
+    if not stock_drops and not donor_drops and not lib_rewrites and not extra_namespace_imports:
         return {
             'files': 0,
             'bp_blocks': 0,
@@ -611,7 +660,8 @@ def prune_vendor_tree(vendor_dir: Path, extract_files_path: Path, raw_flags: str
         vendor_dir / 'Android.bp',
         stock_drops,
         donor_drops,
-        rewrite_libconnfem,
+        lib_rewrites,
+        extra_namespace_imports,
     )
 
     mk_targets: list[Path] = []

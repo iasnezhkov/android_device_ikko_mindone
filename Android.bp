@@ -26,6 +26,11 @@ filegroup {
     srcs: ["configs/media/android.hardware.media.c2-v4l2-mindone.rc"],
 }
 
+filegroup {
+    name: "mindone_codec2_direct_init_rc",
+    srcs: ["configs/media/android.hardware.media.c2-v4l2-mindone-direct.rc"],
+}
+
 install_symlink {
     name: "mindone_ipsec_cacerts_symlink",
     vendor: true,

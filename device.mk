@@ -94,6 +94,7 @@ PRODUCT_PACKAGES += \
 
 MINDONE_OPEN_TEE_REE ?= false
 ifeq ($(MINDONE_OPEN_TEE_REE),true)
+PRODUCT_SOONG_NAMESPACES += $(LOCAL_PATH)/trustkernel-ree
 PRODUCT_PACKAGES += \
     libteec_open \
     teed_open \
@@ -500,6 +501,7 @@ PRODUCT_COPY_FILES += \
 endif
 
 ifeq ($(MINDONE_OPEN_CONNSYS_WMT),true)
+PRODUCT_SOONG_NAMESPACES += $(LOCAL_PATH)/connsys-wmt
 PRODUCT_PACKAGES += \
     wmt_loader_open \
     wmt_launcher_open \
@@ -507,6 +509,7 @@ PRODUCT_PACKAGES += \
 endif
 
 ifeq ($(MINDONE_OPEN_MODEM_PLUMBING),true)
+PRODUCT_SOONG_NAMESPACES += $(LOCAL_PATH)/modem-plumbing
 PRODUCT_PACKAGES += \
     muxreport_open \
     netdagent_open \
@@ -515,12 +518,14 @@ PRODUCT_PACKAGES += \
 endif
 
 ifeq ($(MINDONE_OPEN_MODEM_BOOT),true)
+PRODUCT_SOONG_NAMESPACES += $(LOCAL_PATH)/modem-boot
 PRODUCT_PACKAGES += \
     ccci_mdinit_open \
     nvram_daemon_open
 endif
 
 ifeq ($(MINDONE_OPEN_VOWIFI),true)
+PRODUCT_SOONG_NAMESPACES += $(LOCAL_PATH)/vowifi-open
 PRODUCT_PACKAGES += \
     xcap_open \
     epdg_wod_open \

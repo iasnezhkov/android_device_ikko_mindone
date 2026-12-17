@@ -202,7 +202,6 @@ cc_binary {
 
 cc_binary {
     name: "android.hardware.media.c2-service-v4l2.direct",
-    stem: "android.hardware.media.c2-service-v4l2",
     vendor: true,
     relative_install_path: "hw",
     overrides: [
@@ -230,6 +229,6 @@ cc_binary {
         "-DV4L2_CODEC2_SERVICE_V4L2_STORE",
         "-DMINDONE_CODEC2_NO_DPFRAMEWORK=1",
     ],
-    init_rc: ["//device/ikko/mindone:mindone_codec2_init_rc"],
-    vintf_fragments: ["service/android.hardware.media.c2-service-v4l2.xml"],
+    init_rc: ["//device/ikko/mindone:mindone_codec2_direct_init_rc"],
+    vintf_fragments: ["service/android.hardware.media.c2-service-v4l2.direct.xml"],
 }
