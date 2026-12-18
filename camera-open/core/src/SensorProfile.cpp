@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -198,11 +199,13 @@ uint32_t parseHexOrDec(const JsonVal* v, uint32_t def) {
         return static_cast<uint32_t>(std::max(0.0, v->nval));
     }
     if (v->kind == JsonVal::Kind::String && !v->sval.empty()) {
-        try {
-            return static_cast<uint32_t>(std::stoul(v->sval, nullptr, 0));
-        } catch (...) {
-            return def;
+        errno = 0;
+        char* end = nullptr;
+        unsigned long parsed = std::strtoul(v->sval.c_str(), &end, 0);
+        if (end != v->sval.c_str() && *end == '\0' && errno == 0) {
+            return static_cast<uint32_t>(parsed);
         }
+        return def;
     }
     return def;
 }

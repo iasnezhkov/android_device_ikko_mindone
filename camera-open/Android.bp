@@ -28,6 +28,7 @@ cc_library {
         "core/src/MrawContainer.cpp",
     ],
     cpp_std: "c++20",
+    rtti: true,
     cflags: [
         "-Wall",
         "-Wextra",
@@ -60,6 +61,7 @@ cc_library {
         },
     },
     cpp_std: "c++20",
+    rtti: true,
     cflags: [
         "-Wall",
         "-Wextra",
@@ -87,6 +89,7 @@ cc_library {
         "libmindone_isp_gpu",
     ],
     cpp_std: "c++20",
+    rtti: true,
     cflags: [
         "-Wall",
         "-Wextra",
@@ -141,6 +144,7 @@ cc_binary {
     ],
     header_libs: ["libsystem_headers"],
     cpp_std: "c++20",
+    rtti: true,
     cflags: [
         "-DMINDONE_ANDROID_SOONG_BUILD",
         "-Wall",
@@ -166,6 +170,7 @@ cc_binary {
         },
     },
     cpp_std: "c++20",
+    rtti: true,
     cflags: [
         "-Wall",
         "-Wextra",
@@ -180,6 +185,7 @@ cc_binary_host {
     srcs: ["tools/mindone_sim.cpp"],
     shared_libs: ["libmindone_isp_core"],
     cpp_std: "c++20",
+    rtti: true,
     cflags: [
         "-Wall",
         "-Wextra",

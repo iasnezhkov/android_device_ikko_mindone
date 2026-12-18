@@ -12,7 +12,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -2048,20 +2050,21 @@ Status Lut3D::loadCubeFile(const std::string& path, Lut3D* out_lut) {
         } else if (tok == "TITLE" || tok == "DOMAIN_MIN" || tok == "DOMAIN_MAX") {
             continue;
         } else {
-            try {
-                float r = std::stof(tok);
-                float g = 0.0f;
-                float b = 0.0f;
-                if (iss >> g >> b) {
-                    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
-                        return Status::Error(ErrorCode::UnsupportedFormat, "non-finite LUT value");
-                    }
-                    lut.table.push_back(r);
-                    lut.table.push_back(g);
-                    lut.table.push_back(b);
-                }
-            } catch (...) {
+            errno = 0;
+            char* end = nullptr;
+            float r = std::strtof(tok.c_str(), &end);
+            if (end == tok.c_str() || *end != '\0' || errno == ERANGE) {
                 continue;
+            }
+            float g = 0.0f;
+            float b = 0.0f;
+            if (iss >> g >> b) {
+                if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+                    return Status::Error(ErrorCode::UnsupportedFormat, "non-finite LUT value");
+                }
+                lut.table.push_back(r);
+                lut.table.push_back(g);
+                lut.table.push_back(b);
             }
         }
     }

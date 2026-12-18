@@ -12,7 +12,7 @@ option(MINDONE_ENABLE_SANITIZERS "Enable ASan and UBSan" OFF)
 option(MINDONE_COMPILE_SHADERS "Compile GLSL compute shaders to SPIR-V if glslc is available" ON)
 option(MINDONE_CAMERA_OPEN_BUILD_TESTS "Build host unit and integration tests" ON)
 
-set(MINDONE_WARN_FLAGS -Wall -Wextra -Werror)
+set(MINDONE_WARN_FLAGS -Wall -Wextra -Werror -fno-exceptions)
 if(MINDONE_ENABLE_SANITIZERS)
     list(APPEND MINDONE_WARN_FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer)
     add_link_options(-fsanitize=address,undefined)
