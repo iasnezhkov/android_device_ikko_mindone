@@ -1,0 +1,60 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+name: Upstream Watch
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      force_issue:
+        description: Post a status issue even if there are no actionable updates
+        required: false
+        type: boolean
+        default: false
+      skip_patches:
+        description: Skip live ROM patch dry-run checks
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: true
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      WATCH_REPO: ${{ github.repository }}
+      KERNEL_REPO: ${{ github.repository_owner }}/android_kernel_ikko_mindone
+      FORCE_ISSUE: ${{ inputs.force_issue == true && 'true' || 'false' }}
+      SKIP_PATCHES: ${{ inputs.skip_patches == true && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Check upstream GKI, LineageOS, crDroid, and ROM patches
+        run: |
+          set -eu
+          args=(
+            --device-root .
+            --kernel-repo "$KERNEL_REPO"
+            --github-repo "$WATCH_REPO"
+            --json-out "$RUNNER_TEMP/upstream-watch.json"
+          )
+          if [ "$FORCE_ISSUE" = "true" ]; then
+            args+=(--force-issue)
+          fi
+          if [ "$SKIP_PATCHES" = "true" ]; then
+            args+=(--skip-patches)
+          fi
+          python3 -B ci/upstream-watch.py "${args[@]}"

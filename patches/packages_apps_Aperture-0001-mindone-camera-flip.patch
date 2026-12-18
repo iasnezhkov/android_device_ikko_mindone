@@ -37,7 +37,7 @@ index b24f014..307e037 100644
 --- a/app/Android.bp
 +++ b/app/Android.bp
 @@ -17,6 +17,12 @@ android_app {
-     sdk_version: "36",
+     sdk_version: "37",
      product_specific: true,
  
 +    // mindone: must match org.mindone.keyhandler.MindOneKeyHandler's certificate so

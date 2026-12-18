@@ -59,7 +59,6 @@ OPEN_HWC_GUARDED_BOARD = [
 
 OPEN_HWC_GUARDED_DEVICE = [
     OPEN_HWC_COMPOSER,
-    'kms-atomic-probe',
     'configs/gralloc/dpu_linear.xml',
 ]
 

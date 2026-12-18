@@ -109,12 +109,15 @@ MINDONE_OPEN_FINGERPRINT ?= false
 ifeq ($(MINDONE_OPEN_FINGERPRINT),true)
 PRODUCT_PACKAGES += \
     android.hardware.biometrics.fingerprint-service.mindone.direct
-PRODUCT_PACKAGES_DEBUG += \
-    mindone-silead-ta-probe
 else
 PRODUCT_PACKAGES += \
     android.hardware.biometrics.fingerprint-service.mindone
 endif
+
+PRODUCT_PACKAGES_DEBUG += \
+    mindone-silead-ta-probe \
+    kms-atomic-probe \
+    mindone-cam-cli
 
 MINDONE_OPEN_CAMERA ?= vendor
 ifeq ($(MINDONE_OPEN_CAMERA),open)
@@ -130,14 +133,23 @@ PRODUCT_PACKAGES += \
     mindone_camera_look_vivid_cube \
     mindone_camera_look_mono_json \
     mindone_camera_look_mono_cube
-
-PRODUCT_PACKAGES_DEBUG += \
-    mindone-cam-cli
 else
 PRODUCT_PACKAGES += \
     android.hardware.camera.provider-service.mindone \
     vendor.mindone.camera.pq-service \
     libcameracustom.camera.isp
+
+PRODUCT_PACKAGES_DEBUG += \
+    mindone_camera_profile_imx766 \
+    mindone_camera_profile_imx890_ref \
+    mindone_camera_look_natural_json \
+    mindone_camera_look_natural_cube \
+    mindone_camera_look_iphone_json \
+    mindone_camera_look_iphone_cube \
+    mindone_camera_look_vivid_json \
+    mindone_camera_look_vivid_cube \
+    mindone_camera_look_mono_json \
+    mindone_camera_look_mono_cube
 
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/camcolor/color.conf:$(TARGET_COPY_OUT_VENDOR)/etc/camera/color.conf
@@ -495,7 +507,6 @@ endif
 
 ifeq ($(MINDONE_OPEN_HWC),true)
 PRODUCT_PACKAGES += android.hardware.composer.hwc3-service.drm
-PRODUCT_PACKAGES_DEBUG += kms-atomic-probe
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/configs/gralloc/dpu_linear.xml:$(TARGET_COPY_OUT_VENDOR)/etc/gralloc/dpu.xml
 endif

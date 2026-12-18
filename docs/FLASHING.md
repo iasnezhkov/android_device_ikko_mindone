@@ -68,6 +68,10 @@ Consequences worth being explicit about:
   bug: there is **no rollback once the merge has happened**. If you need to get back to a
   specific earlier build after a merge, that means installing it again as a new update, not
   switching slots.
+- After an OTA update or first boot into a new build, Android's background ART dexopt pass
+  (`speed-profile`) runs for roughly **2–4 minutes** while optimizing installed apps. Mild warmth
+  and higher CPU usage during those first few minutes are normal; normal idle drain resumes once
+  dexopt completes.
 - 🔴 The fastboot fallback further down writes the shared base extents directly and bypasses the
   snapshot mechanism entirely. It is a real way to get bits onto the device, but it is not a
   substitute for a normal `update_engine` install, and it leaves the other slot's partition
@@ -78,7 +82,7 @@ Consequences worth being explicit about:
 Deliver the paired `boot`, `vendor_boot`, `vendor_dlkm`, `system_dlkm` and DTBO
 inside a **full signed ROM**, using the signing procedure below. Build it with the exact GKI `Image.gz`, matching DTB/DTBO, vendor modules and all
 load lists. The selected `system_dlkm` modules come from Google's pinned
-`android17-6.18-2026-09_r15` GKI archive, CI `16990439`
+`android17-6.18-2026-12_r1` GKI archive, CI `17093686`
 (`system_dlkm_staging_archive.tar.gz`), staged under
 `kernel/system_dlkm/flatten/lib/modules/` with `kernel/modules.load.system`.
 `BoardConfig.mk` includes `system_dlkm` and `dtbo` in `AB_OTA_PARTITIONS`.
