@@ -41,6 +41,7 @@ mtk_cmdq_drv_ext.ko
 cmdq_platform_mt6789.ko
 cmdq_helper_inf.ko
 mtk_panel_ext.ko
+panel-alpha-ch13726a-vdo-120hz-hfp.ko
 panel-sd5302h-fhd1240-dsi-vdo-amoled-ocp2133.ko
 panel_ch13721c_fhd_dsi_vdo_amoled_ocp2133.ko
 mtk-uart-apdma.ko
@@ -95,8 +96,8 @@ zram.ko
 mtk_battery_oc_throttling.ko
 mtk_low_battery_throttling.ko
 mtk_dynamic_loading_throttling.ko
-mtk_pbm.ko
 mtk_mdpm.ko
+mtk_pbm.ko
 reboot-mode.ko
 syscon-reboot-mode.ko
 musb_main.ko

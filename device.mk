@@ -149,7 +149,14 @@ PRODUCT_PACKAGES_DEBUG += \
     mindone_camera_look_vivid_json \
     mindone_camera_look_vivid_cube \
     mindone_camera_look_mono_json \
-    mindone_camera_look_mono_cube
+    mindone_camera_look_mono_cube \
+    mindone_isp_shader_black_lsc \
+    mindone_isp_shader_demosaic_ahd \
+    mindone_isp_shader_ltm_blur \
+    mindone_isp_shader_ccm_tonemap \
+    mindone_isp_shader_rl_deconv \
+    mindone_isp_shader_hdr_align_merge \
+    mindone_isp_shader_video_isp_eis
 
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/camcolor/color.conf:$(TARGET_COPY_OUT_VENDOR)/etc/camera/color.conf
