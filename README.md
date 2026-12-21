@@ -3,9 +3,9 @@
 
 <div align="center">
 
-# iKKO MindOne · LineageOS 24
+# iKKO MindOne · Android 17
 
-**Unofficial LineageOS 24 (Android 17) device tree for the iKKO MindOne over Linux 6.18 GKI.**
+**Unofficial Android 17 (LineageOS 24 &amp; crDroid 13.2) device tree for the iKKO MindOne on Linux 6.18 GKI.**
 
 <p>
   <a href="https://github.com/iasnezhkov/android_device_ikko_mindone/releases"><img alt="Latest Release" src="https://img.shields.io/github/v/release/iasnezhkov/android_device_ikko_mindone?style=flat-square&label=release&color=2d4a6b&labelColor=18181b"></a>
@@ -32,19 +32,19 @@
 </div>
 
 > [!IMPORTANT]
-> Independent, unofficial LineageOS 24 source release built without vendor support.
+> Unofficial LineageOS 24 and crDroid 13.2 source release built without vendor support.
 > Read [Features](#features) and [Device requirements](#device-requirements), and keep a verified
 > stock backup and tested recovery route before installing.
 
 ## Overview
 
 The MindOne shipped with a Linux 5.10 vendor kernel. The
-[kernel repository](https://github.com/iasnezhkov/android_kernel_ikko_mindone) ports its device
-support to Google's **`android17-6.18-2026-09_r15` GKI prebuilt** (**Linux 6.18.32**, CI `16990439`,
-`6.18.32-android17-5-g3bdb5dacc0fd-ab16990439-4k`). The core kernel is Google's binary; all board
+[kernel repository](https://github.com/iasnezhkov/android_kernel_ikko_mindone) builds its device
+support on Google's **`android17-6.18-2026-12_r1` GKI prebuilt** (**Linux 6.18.39**, CI `17093686`,
+`6.18.39-android17-6-g17b650a4e41b-ab17093686-4k`). The core kernel is Google's binary; all board
 drivers are loadable vendor modules built via Kleaf with paired DTB/DTBO outputs.
 
-This tree targets **LineageOS 24 / Android 17**, uses **FCM 202604**, and inherits
+This tree targets **Android 17 (LineageOS 24 and crDroid 13.2)**, uses **FCM 202604**, and inherits
 `core_64_bit_only.mk` (no 32-bit app runtime). Local HAL services implement Android AIDL interfaces,
 bridging legacy proprietary backends where needed. Proprietary radio, graphics, imaging, receiver,
 and firmware binaries are never committed to Git; only extraction lists, source, and fixups live
@@ -59,8 +59,9 @@ in Chrome via the browser WebUSB installer (macOS, Linux, Windows) or via CLI:
   (local SHA-256 verification, 6-partition allowlist, guided bootloader unlock and sideload).
 - **GitHub Releases (downloads &amp; SLSA provenance):**
   [github.com/iasnezhkov/android_device_ikko_mindone/releases](https://github.com/iasnezhkov/android_device_ikko_mindone/releases).
-- **OTA updates (Cloudflare R2 streaming `HTTP/2 206`):** built-in LineageOS Updater tracks
-  `https://mindone.nonbiri.dev/updater/lineageos.json` and streams from
+- **OTA updates (Cloudflare R2 streaming `HTTP/2 206`):** built-in Updater tracks
+  `https://mindone.nonbiri.dev/updater/lineageos.json` (LineageOS 24) or
+  `https://mindone.nonbiri.dev/updater/crdroid.json` (crDroid 13.2) and streams from
   `https://dl.nonbiri.dev/releases/<tag>/`.
 - **Guides:** [First-time install](docs/FLASHING.md#first-time-installation-from-stock-android-15-community-rc--gapps) · [Known issues](docs/FLASHING.md#known-issues) · [Return to Stock Android 15](docs/FLASHING.md#return-to-stock-android-15) · [Problem report template](.github/ISSUE_TEMPLATE/problem.md).
 
@@ -69,7 +70,7 @@ in Chrome via the browser WebUSB installer (macOS, Linux, Windows) or via CLI:
 Community ROM releases are compiled on ephemeral **Google Compute Engine** Ubuntu 24.04 VMs
 (`us-central1`), driven by [`.github/workflows/gcp-los24-build.yml`](.github/workflows/gcp-los24-build.yml)
 and [`ci/gcp/build-vm-runner.sh`](ci/gcp/build-vm-runner.sh). Matching 6.18 kernel releases build
-on GitHub-hosted `ubuntu-24.04` runners against Google's pinned r15 GKI prebuilt (`CI 16990439`).
+against Google's pinned `2026-12_r1` GKI prebuilt (`CI 17093686`).
 
 - **Auditable pipeline:** Every step from `repo sync` through signing and `target-files` checks
   lives in this repository. Each VM checks out the triggering Git SHA and deletes itself on exit
@@ -194,7 +195,7 @@ The resulting package must be signed with keys trusted by the installed system b
 | [docs/RELEASES.md](docs/RELEASES.md) | GCE build pipeline, OIDC signing, R2 OTA mirroring, hardware verification gate |
 | [docs/BLOBS.md](docs/BLOBS.md) | Proprietary files, donor firmware pins, matching Wi-Fi firmware |
 | [docs/OWN-COMPONENTS.md](docs/OWN-COMPONENTS.md) | Background on custom AIDL HALs, in-tree V4L2 Codec2, LiveDisplay, and Rust daemons |
-| [android_kernel_ikko_mindone](https://github.com/iasnezhkov/android_kernel_ikko_mindone) | Linux 6.18 GKI kernel port, device modules, and DTB/DTBO (`android17-6.18`) |
+| [android_kernel_ikko_mindone](https://github.com/iasnezhkov/android_kernel_ikko_mindone) | Linux 6.18 GKI kernel, board modules, and DTB/DTBO (`android17-6.18`) |
 | [kumi](https://github.com/iasnezhkov/kumi) | Custom Rust `no_std` firmware and Android app for the iKKO Snap keyboard &amp; DAC case |
 | [pockd](https://github.com/iasnezhkov/pockd) | Native Linux container daemon and terminal app for rooted Android |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Patch rules and submission checklist |
