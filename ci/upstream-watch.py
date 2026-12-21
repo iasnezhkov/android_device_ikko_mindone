@@ -13,6 +13,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,16 +40,32 @@ MANIFEST_SOURCES = {
 }
 
 
-def http_get(url, headers=None, timeout=25):
+_RAW_FILE_CACHE = {}
+_RAW_FILE_LOCK = threading.Lock()
+
+
+def http_get(url, headers=None, timeout=25, retries=4):
     req_headers = {"User-Agent": "mindone-upstream-watch/1.0"}
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token and ("api.github.com" in url or "raw.githubusercontent.com" in url):
         req_headers["Authorization"] = f"Bearer {token}"
     if headers:
         req_headers.update(headers)
-    req = urllib.request.Request(url, headers=req_headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, headers=req_headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 502, 503, 504) and attempt < retries:
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                try:
+                    delay = float(retry_after) if retry_after else 1.5 * (2 ** attempt)
+                except ValueError:
+                    delay = 1.5 * (2 ** attempt)
+                time.sleep(min(delay, 20.0))
+                continue
+            raise
 
 
 def github_api(method, path, payload=None):
@@ -430,25 +448,34 @@ def collect_flavor_patches(patch_dir, flavor):
 
 
 def fetch_raw_file(remote_fetch, repo_name, rev, rel_path):
+    cache_key = (remote_fetch or "", repo_name, rev, rel_path)
+    with _RAW_FILE_LOCK:
+        cached = _RAW_FILE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     if remote_fetch and "googlesource.com" in remote_fetch:
         base = remote_fetch.rstrip("/")
         url = (
             f"{base}/{repo_name}/+/"
             f"{urllib.parse.quote(rev, safe='/')}/{urllib.parse.quote(rel_path, safe='/')}?format=TEXT"
         )
-        return base64.b64decode(http_get(url))
-    if remote_fetch and "gitlab" in remote_fetch:
+        data = base64.b64decode(http_get(url))
+    elif remote_fetch and "gitlab" in remote_fetch:
         base = remote_fetch.rstrip("/")
         url = (
             f"{base}/{repo_name}/-/raw/"
             f"{urllib.parse.quote(rev, safe='/')}/{urllib.parse.quote(rel_path, safe='/')}"
         )
-        return http_get(url)
-    url = (
-        f"https://raw.githubusercontent.com/{repo_name}/"
-        f"{urllib.parse.quote(rev, safe='')}/{urllib.parse.quote(rel_path, safe='/')}"
-    )
-    return http_get(url)
+        data = http_get(url)
+    else:
+        url = (
+            f"https://raw.githubusercontent.com/{repo_name}/"
+            f"{urllib.parse.quote(rev, safe='')}/{urllib.parse.quote(rel_path, safe='/')}"
+        )
+        data = http_get(url)
+    with _RAW_FILE_LOCK:
+        _RAW_FILE_CACHE[cache_key] = data
+    return data
 
 
 def test_project_patch_series(flavor, proj_path, remote_fetch, gh_repo, gh_branch, patch_paths):
@@ -461,7 +488,8 @@ def test_project_patch_series(flavor, proj_path, remote_fetch, gh_repo, gh_branc
 
     fetched = {}
     fetch_errors = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    workers = 2 if (remote_fetch and "googlesource.com" in remote_fetch) else 8
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futs = {pool.submit(fetch_raw_file, remote_fetch, gh_repo, gh_branch, rel): rel for rel in sorted(needed)}
         for fut, rel in futs.items():
             try:
