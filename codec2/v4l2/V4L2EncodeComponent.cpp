@@ -5,6 +5,9 @@
 
 #include <v4l2_codec2/v4l2/V4L2EncodeComponent.h>
 
+#include <mutex>
+#include <optional>
+
 #include <base/bind.h>
 #include <base/bind_helpers.h>
 

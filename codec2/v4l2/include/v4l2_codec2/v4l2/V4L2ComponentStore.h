@@ -4,6 +4,8 @@
 #ifndef ANDROID_V4L2_CODEC2_V4L2_V4L2_COMPONENT_STORE_H
 #define ANDROID_V4L2_CODEC2_V4L2_V4L2_COMPONENT_STORE_H
 
+#include <memory>
+
 #include <C2Component.h>
 
 namespace android {

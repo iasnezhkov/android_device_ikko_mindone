@@ -19,6 +19,7 @@
 #include <utils/Trace.h>
 
 #include <algorithm>
+#include <map>
 #include <mutex>
 #include <set>
 #include <sstream>

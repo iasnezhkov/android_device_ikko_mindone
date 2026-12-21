@@ -14,6 +14,7 @@
 #include <aidl/android/hardware/biometrics/fingerprint/BnSession.h>
 #include <aidl/android/hardware/biometrics/fingerprint/ISessionCallback.h>
 
+#include <array>
 #include <atomic>
 #include <map>
 #include <memory>

@@ -6,6 +6,8 @@
 #include <v4l2_codec2/v4l2/V4L2DecodeComponent.h>
 #include <v4l2_codec2/v4l2/V4L2Decoder.h>
 
+#include <mutex>
+
 #include <base/bind.h>
 #include <base/callback_helpers.h>
 

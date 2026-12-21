@@ -17,6 +17,7 @@
 #include <log/log.h>
 #include <system/camera_metadata.h>
 
+#include <chrono>
 #include <map>
 #include <mutex>
 #include <regex>

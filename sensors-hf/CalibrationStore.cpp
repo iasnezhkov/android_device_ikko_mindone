@@ -6,12 +6,14 @@
 
 #include "CalibrationStore.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
 #include <ctime>
 #include <limits>
+#include <optional>
 
 #include <log/log.h>
 

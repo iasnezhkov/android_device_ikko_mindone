@@ -6,6 +6,7 @@
 #include <v4l2_codec2/v4l2/V4L2ComponentFactory.h>
 
 #include <log/log.h>
+#include <utility>
 
 #include <v4l2_codec2/common/Common.h>
 #include <v4l2_codec2/components/DecodeInterface.h>

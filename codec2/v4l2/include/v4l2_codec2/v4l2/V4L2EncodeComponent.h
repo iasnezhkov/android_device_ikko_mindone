@@ -4,6 +4,9 @@
 #ifndef ANDROID_V4L2_CODEC2_V4L2_V4L2_ENCODE_COMPONENT_H
 #define ANDROID_V4L2_CODEC2_V4L2_V4L2_ENCODE_COMPONENT_H
 
+#include <atomic>
+#include <memory>
+
 #include <v4l2_codec2/components/EncodeComponent.h>
 
 namespace android {

@@ -7,6 +7,10 @@
 #error "V4L2_CODEC2_SERVICE_V4L2_STORE has to be defined"
 #endif
 
+#include <csignal>
+#include <memory>
+#include <string>
+
 #include <C2Component.h>
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
