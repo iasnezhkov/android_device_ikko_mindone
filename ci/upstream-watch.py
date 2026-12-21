@@ -429,12 +429,29 @@ def collect_flavor_patches(patch_dir, flavor):
     return groups
 
 
-def fetch_raw_file(gh_repo, gh_branch, rel_path):
-    url = f"https://raw.githubusercontent.com/{gh_repo}/{urllib.parse.quote(gh_branch, safe='')}/{urllib.parse.quote(rel_path, safe='/')}"
+def fetch_raw_file(remote_fetch, repo_name, rev, rel_path):
+    if remote_fetch and "googlesource.com" in remote_fetch:
+        base = remote_fetch.rstrip("/")
+        url = (
+            f"{base}/{repo_name}/+/"
+            f"{urllib.parse.quote(rev, safe='/')}/{urllib.parse.quote(rel_path, safe='/')}?format=TEXT"
+        )
+        return base64.b64decode(http_get(url))
+    if remote_fetch and "gitlab" in remote_fetch:
+        base = remote_fetch.rstrip("/")
+        url = (
+            f"{base}/{repo_name}/-/raw/"
+            f"{urllib.parse.quote(rev, safe='/')}/{urllib.parse.quote(rel_path, safe='/')}"
+        )
+        return http_get(url)
+    url = (
+        f"https://raw.githubusercontent.com/{repo_name}/"
+        f"{urllib.parse.quote(rev, safe='')}/{urllib.parse.quote(rel_path, safe='/')}"
+    )
     return http_get(url)
 
 
-def test_project_patch_series(flavor, proj_path, gh_repo, gh_branch, patch_paths):
+def test_project_patch_series(flavor, proj_path, remote_fetch, gh_repo, gh_branch, patch_paths):
     needed = set()
     created_in_series = set()
     for pp in patch_paths:
@@ -445,7 +462,7 @@ def test_project_patch_series(flavor, proj_path, gh_repo, gh_branch, patch_paths
     fetched = {}
     fetch_errors = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        futs = {pool.submit(fetch_raw_file, gh_repo, gh_branch, rel): rel for rel in sorted(needed)}
+        futs = {pool.submit(fetch_raw_file, remote_fetch, gh_repo, gh_branch, rel): rel for rel in sorted(needed)}
         for fut, rel in futs.items():
             try:
                 fetched[rel] = fut.result()
@@ -536,7 +553,7 @@ def check_patches(device_root):
 
     all_results = []
     for flavor, (manifest_repo, manifest_branch) in MANIFEST_SOURCES.items():
-        _, projects = parse_manifest(manifest_repo, manifest_branch)
+        remotes, projects = parse_manifest(manifest_repo, manifest_branch)
         groups = collect_flavor_patches(patch_dir, flavor)
         all_paths = list(projects.keys())
         by_project = {}
@@ -562,8 +579,9 @@ def check_patches(device_root):
         tasks = []
         for proj_path, pfiles in sorted(by_project.items()):
             pfiles.sort(key=lambda p: p.name)
-            gh_repo, _, gh_branch = projects[proj_path]
-            tasks.append((flavor, proj_path, gh_repo, gh_branch, pfiles))
+            gh_repo, rem_name, gh_branch = projects[proj_path]
+            remote_fetch = remotes.get(rem_name, {}).get("fetch", "")
+            tasks.append((flavor, proj_path, remote_fetch, gh_repo, gh_branch, pfiles))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
             futs = [pool.submit(test_project_patch_series, *t) for t in tasks]
