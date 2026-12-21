@@ -214,12 +214,15 @@ int main() {
                        {kMtkZslSection, kMtkZslName, 0x800b000a, kMtkZslTagTypeByte},
                }) == 0x800b000a);
 
-        assert(zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false));
-        assert(zslEligibleStillRequest(2, 1, 2, 0, 0, 0, 2, 0, false));
-        assert(!zslEligibleStillRequest(2, 1, 2, 0, 0, 0, 4, 0, false));
-        assert(!zslEligibleStillRequest(2, 1, 2, 0, 0, 0, 5, 0, false));
-        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 1, false));
-        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, true));
+        assert(zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 2, 0));
+        assert(zslEligibleStillRequest(2, 1, 2, 0, 0, 0, 2, 0, false, 2, 0));
+        assert(!zslEligibleStillRequest(2, 1, 2, 0, 0, 0, 4, 0, false, 2, 0));
+        assert(zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 4, 0, false, 2, 0));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 1, 0, false, 2, 0));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 5, 0, false, 2, 0));
+        assert(!zslEligibleStillRequest(2, 1, 2, 0, 0, 0, 5, 0, false, 2, 0));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 1, false, 2, 0));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, true, 2, 0));
         assert(!zslEligibleStillRequest(1, 1, 1, 0, 0, 0));
         assert(!zslEligibleStillRequest(2, 0, 1, 0, 0, 0));
         assert(!zslEligibleStillRequest(2, 2, 1, 0, 0, 0));
@@ -233,12 +236,85 @@ int main() {
         assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 1));
         assert(zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 2, 0));
         assert(zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 4, 0));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 0, 0));
         assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 1, 0));
         assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 3, 0));
         assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 5, 0));
         assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 6, 0));
         assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 2, 1));
         assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 4, 1));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 2, 0, 0));
+        assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 2, 0, 4, 319, 320));
+        assert(zslEligibleStillRequest(2, 1, 1, 0, 0, 0, 2, 0, false, 2, 0, 4, 320, 320));
+
+        {
+            using mindone::camera::ZslFocusState;
+            constexpr int64_t kMs = 1000000;
+            ZslFocusState st;
+            st.reset(1000 * kMs);
+            auto snap = st.snapshot(1500 * kMs, false, 0);
+            assert(snap.settledMs == 0);
+            assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, snap.aeState, 0, false, snap.afState,
+                                            snap.lensState, snap.afMode, snap.settledMs, 320));
+
+            st.onResult(1400 * kMs, true, 2, true, 2, true, 0, true, 2.0f);
+            assert(st.snapshot(1401 * kMs, false, 0).settledMs == 1);
+            assert(st.snapshot(1720 * kMs, false, 0).settledMs == 320);
+
+            st.reset(1000 * kMs);
+            st.onResult(1100 * kMs, true, 2, true, 3, true, 1, true, 2.0f);
+            st.onResult(1250 * kMs, true, 2, true, 4, true, 0, true, 3.5f);
+            snap = st.snapshot(1420 * kMs, false, 0);
+            assert(snap.settledMs == 170);
+            assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, snap.aeState, 0, false, snap.afState,
+                                            snap.lensState, snap.afMode, snap.settledMs, 320));
+            snap = st.snapshot(1570 * kMs, false, 0);
+            assert(snap.settledMs == 320);
+            assert(zslEligibleStillRequest(2, 1, 1, 0, 0, 0, snap.aeState, 0, false, snap.afState,
+                                           snap.lensState, snap.afMode, snap.settledMs, 320));
+
+            st.onResult(1600 * kMs, false, 0, false, 0, false, 0, true, 3.53f);
+            assert(st.snapshot(1600 * kMs, false, 0).settledMs == 350);
+
+            st.onResult(1630 * kMs, false, 0, false, 0, false, 0, true, 3.56f);
+            assert(st.snapshot(1650 * kMs, false, 0).settledMs == 0);
+            st.onResult(1660 * kMs, false, 0, false, 0, false, 0, true, 3.56f);
+            assert(st.snapshot(1980 * kMs, false, 0).settledMs == 320);
+
+            st.onRequest(2000 * kMs, true, 1, false, 0, true, 1, true, {100, 100, 300, 300, 1000});
+            assert(st.snapshot(2050 * kMs, false, 0).settledMs == 0);
+            st.onResult(2100 * kMs, true, 2, true, 4, true, 0, true, 3.56f);
+            assert(st.snapshot(2419 * kMs, false, 0).settledMs == 319);
+            assert(st.snapshot(2420 * kMs, false, 0).settledMs == 320);
+
+            st.onRequest(2450 * kMs, true, 0, false, 0, true, 1, true, {100, 100, 300, 300, 1000});
+            assert(st.snapshot(2450 * kMs, false, 0).settledMs == 350);
+
+            st.onRequest(2500 * kMs, true, 0, false, 0, true, 1, true, {500, 500, 700, 700, 1000});
+            assert(st.snapshot(2550 * kMs, false, 0).settledMs == 0);
+            st.onResult(2600 * kMs, true, 2, true, 4, true, 0, true, 3.56f);
+            assert(st.snapshot(2920 * kMs, false, 0).settledMs == 320);
+
+            st.onRequest(3000 * kMs, false, 0, false, 0, false, 0, true, {0, 0, 0, 0, 0});
+            assert(st.snapshot(3050 * kMs, false, 0).settledMs == 0);
+            st.onResult(3100 * kMs, true, 2, true, 2, true, 0, true, 3.56f);
+            st.onRequest(3450 * kMs, false, 0, false, 0, false, 0, true, {0, 0, 4096, 3072, 0});
+            assert(st.snapshot(3450 * kMs, false, 0).settledMs == 350);
+
+            st.onRequest(3500 * kMs, false, 0, false, 0, true, 0, false, {});
+            snap = st.snapshot(4000 * kMs, true, 0);
+            assert(snap.settledMs == 0);
+            assert(!zslEligibleStillRequest(2, 1, 1, 0, 0, 0, snap.aeState, 0, false, snap.afState,
+                                            snap.lensState, snap.afMode, snap.settledMs, 320));
+
+            st.onRequest(4100 * kMs, false, 0, false, 0, true, 4, false, {});
+            assert(st.snapshot(4150 * kMs, false, 0).settledMs == 0);
+            st.onResult(4200 * kMs, true, 2, true, 2, true, 0, true, 3.56f);
+            assert(st.snapshot(4520 * kMs, false, 0).settledMs == 320);
+
+            st.onResult(4600 * kMs, true, 1, false, 0, false, 0, false, 0.0f);
+            assert(st.snapshot(4650 * kMs, false, 0).settledMs == 0);
+        }
 
         assert(zslRequestAction(true, true, 1, true) == ZslRequestAction::Keep);
         assert(zslRequestAction(true, true, 1, false) == ZslRequestAction::Disable);
@@ -449,6 +525,42 @@ int main() {
         assert(!hfps.active);
         assert(hfps.clampRange(60, 60, &out));
         assert(out == (FpsRange{30, 30}));
+
+        using mindone::camera::HighFpsStreamSummary;
+        using mindone::camera::highFpsStreamsEligible;
+        using mindone::camera::kHighFpsUsageVideoEncoder;
+        using mindone::camera::kHighFpsUseCaseVideoRecord;
+        assert(highFpsStreamsEligible(true, {
+                {true, 34, 1920, 1080, 0, 1},
+                {true, 34, 1920, 1080, kHighFpsUsageVideoEncoder, 3},
+        }));
+        assert(highFpsStreamsEligible(true, {
+                {true, 34, 1920, 1080, 0, 1},
+                {true, 34, 1920, 1080, kHighFpsUsageVideoEncoder, 0},
+                {true, 33, 4096, 3072, 0, 2},
+        }));
+        assert(highFpsStreamsEligible(true, {
+                {true, 34, 1920, 1080, 0, kHighFpsUseCaseVideoRecord},
+                {true, 33, 4096, 3072, 0, 2},
+        }));
+        assert(highFpsStreamsEligible(true, {
+                {true, 34, 1920, 1080, 0, 1},
+        }));
+        assert(!highFpsStreamsEligible(true, {
+                {true, 34, 1440, 1080, 0, 1},
+                {true, 33, 4096, 3072, 0, 2},
+        }));
+        assert(!highFpsStreamsEligible(true, {
+                {true, 34, 1920, 1080, 0, 0},
+                {true, 33, 1920, 1080, 0, 0},
+        }));
+        assert(!highFpsStreamsEligible(true, {
+                {false, 35, 1920, 1080, 0, 0},
+                {true, 34, 1920, 1080, kHighFpsUsageVideoEncoder, 3},
+        }));
+        assert(!highFpsStreamsEligible(true, {
+                {true, 34, 4096, 3072, kHighFpsUsageVideoEncoder, 3},
+        }));
     }
 
     return 0;

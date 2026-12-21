@@ -270,9 +270,12 @@ void computeStructureKernels(const std::vector<float>& ref_luma, uint32_t w, uin
     }
 
     out_kernels->resize(npix);
-    float var_detail = std::max(cfg.k_detail * cfg.k_detail, 0.02f);
-    float var_stretch = std::max(cfg.k_stretch * cfg.k_stretch, var_detail);
-    float var_denoise = std::max(cfg.k_denoise * cfg.k_denoise, var_detail);
+    float k_det = std::isfinite(cfg.k_detail) ? std::clamp(cfg.k_detail, 0.1f, 4.0f) : 0.35f;
+    float k_str = std::isfinite(cfg.k_stretch) ? std::clamp(cfg.k_stretch, 0.1f, 6.0f) : 1.0f;
+    float k_den = std::isfinite(cfg.k_denoise) ? std::clamp(cfg.k_denoise, 0.1f, 6.0f) : 1.0f;
+    float var_detail = std::max(k_det * k_det, 0.02f);
+    float var_stretch = std::max(k_str * k_str, var_detail);
+    float var_denoise = std::max(k_den * k_den, var_detail);
 
     for (uint32_t y = 0; y < h; ++y) {
         int32_t iy = static_cast<int32_t>(y);
@@ -373,7 +376,11 @@ Status runWronskiMfsr(const std::vector<RawImage>& burst, const SensorProfile& p
             continue;
         }
         if (mfsr_cfg.use_provided_shifts && i < mfsr_cfg.provided_shifts_px.size()) {
-            shifts[i] = mfsr_cfg.provided_shifts_px[i];
+            const auto& ps = mfsr_cfg.provided_shifts_px[i];
+            if (!std::isfinite(ps[0]) || !std::isfinite(ps[1])) {
+                return Status::Error(ErrorCode::InvalidArgument, "non-finite MFSR shift");
+            }
+            shifts[i] = ps;
             continue;
         }
         float init_dx = 0.0f;
@@ -432,11 +439,14 @@ Status runWronskiMfsr(const std::vector<RawImage>& burst, const SensorProfile& p
     std::vector<float> accum_den(out_npix * 3U, 0.0f);
 
     float inv_scale = 1.0f / mfsr_cfg.scale;
-    float max_sigma = std::max({mfsr_cfg.k_stretch, mfsr_cfg.k_denoise, mfsr_cfg.k_detail});
+    float k_det = std::isfinite(mfsr_cfg.k_detail) ? std::clamp(mfsr_cfg.k_detail, 0.1f, 4.0f) : 0.35f;
+    float k_str = std::isfinite(mfsr_cfg.k_stretch) ? std::clamp(mfsr_cfg.k_stretch, 0.1f, 6.0f) : 1.0f;
+    float k_den = std::isfinite(mfsr_cfg.k_denoise) ? std::clamp(mfsr_cfg.k_denoise, 0.1f, 6.0f) : 1.0f;
+    float max_sigma = std::max({k_str, k_den, k_det});
     int32_t splat_r = std::clamp(static_cast<int32_t>(std::ceil(2.4f * max_sigma * mfsr_cfg.scale)),
                                  2, 5);
-    float rob_s = std::max(mfsr_cfg.robustness_s, 0.5f);
-    float rob_t = std::max(mfsr_cfg.robustness_t, 0.5f);
+    float rob_s = std::isfinite(mfsr_cfg.robustness_s) ? std::max(mfsr_cfg.robustness_s, 0.5f) : 2.0f;
+    float rob_t = std::isfinite(mfsr_cfg.robustness_t) ? std::max(mfsr_cfg.robustness_t, 0.5f) : 2.0f;
 
     double rob_sum = 0.0;
     uint64_t rob_cnt = 0;
@@ -450,7 +460,8 @@ Status runWronskiMfsr(const std::vector<RawImage>& burst, const SensorProfile& p
             for (uint32_t x = 0; x < w; ++x) {
                 float ref_x = static_cast<float>(x) - dx;
                 float ref_y = static_cast<float>(y) - dy;
-                if (ref_x < -1.0f || ref_x > static_cast<float>(w) || ref_y < -1.0f ||
+                if (!std::isfinite(ref_x) || !std::isfinite(ref_y) ||
+                    ref_x < -1.0f || ref_x > static_cast<float>(w) || ref_y < -1.0f ||
                     ref_y > static_cast<float>(h)) {
                     continue;
                 }

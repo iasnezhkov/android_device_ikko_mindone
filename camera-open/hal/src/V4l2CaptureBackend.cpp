@@ -135,33 +135,45 @@ class PosixV4l2FdOps : public V4l2FdOps {
 
 void decodePdafMetaBuffer(const uint8_t* data, size_t bytes, uint32_t width_bytes,
                           uint32_t height_lines, PdafRoiSamples* out_pdaf) {
-    if (!data || !out_pdaf || bytes < 64U || width_bytes < 4U || height_lines < 4U) {
+    if (!data || !out_pdaf || bytes < 64U || width_bytes < 5U || height_lines < 4U) {
         return;
     }
-    uint32_t rows = std::min<uint32_t>(height_lines, static_cast<uint32_t>(bytes / width_bytes));
+    const uint32_t rows =
+        std::min<uint32_t>(height_lines, static_cast<uint32_t>(bytes / width_bytes));
     if (rows < 4U) {
         return;
     }
-    uint32_t roi_w = std::min<uint32_t>(64U, width_bytes / 2U);
-    uint32_t roi_h = std::min<uint32_t>(16U, rows);
-    if (roi_w < 16U || roi_h < 4U) {
+    const uint32_t groups_per_row = width_bytes / 5U;
+    const uint32_t raw_px_per_row = groups_per_row * 4U;
+    const uint32_t pairs_per_row = raw_px_per_row / 2U;
+    if (pairs_per_row < 16U) {
         return;
     }
+    const uint32_t roi_w = std::min<uint32_t>(64U, pairs_per_row);
+    const uint32_t roi_h = std::min<uint32_t>(16U, rows);
+    const uint32_t y_start = (rows > roi_h) ? (rows - roi_h) / 2U : 0U;
+    const uint32_t x_pair_start = (pairs_per_row > roi_w) ? (pairs_per_row - roi_w) / 2U : 0U;
     out_pdaf->width = roi_w;
     out_pdaf->height = roi_h;
     out_pdaf->dcc_coeff = 18.0f;
     out_pdaf->left.resize(static_cast<size_t>(roi_w) * roi_h);
     out_pdaf->right.resize(static_cast<size_t>(roi_w) * roi_h);
-    uint32_t y_step = std::max<uint32_t>(1U, rows / roi_h);
-    uint32_t x_step = std::max<uint32_t>(2U, width_bytes / roi_w);
+    auto unpackRaw10At = [](const uint8_t* row, uint32_t px_idx) -> float {
+        const uint32_t g = px_idx >> 2U;
+        const uint32_t sub = px_idx & 3U;
+        const size_t boff = static_cast<size_t>(g) * 5U;
+        const uint16_t hi = static_cast<uint16_t>(row[boff + sub]);
+        const uint16_t lo = static_cast<uint16_t>((row[boff + 4U] >> (sub * 2U)) & 3U);
+        const uint16_t dn = static_cast<uint16_t>((hi << 2U) | lo);
+        return static_cast<float>(dn) * (1.0f / 1023.0f);
+    };
     for (uint32_t y = 0; y < roi_h; ++y) {
-        const uint8_t* row_ptr = data + static_cast<size_t>(std::min(y * y_step, rows - 1U)) *
-                                            width_bytes;
+        const uint8_t* row_ptr = data + static_cast<size_t>(y_start + y) * width_bytes;
         for (uint32_t x = 0; x < roi_w; ++x) {
-            uint32_t off = std::min<uint32_t>(x * x_step, width_bytes - 2U);
-            size_t idx = static_cast<size_t>(y) * roi_w + x;
-            out_pdaf->left[idx] = static_cast<float>(row_ptr[off]) / 255.0f;
-            out_pdaf->right[idx] = static_cast<float>(row_ptr[off + 1U]) / 255.0f;
+            const uint32_t px0 = (x_pair_start + x) * 2U;
+            const size_t idx = static_cast<size_t>(y) * roi_w + x;
+            out_pdaf->left[idx] = unpackRaw10At(row_ptr, px0);
+            out_pdaf->right[idx] = unpackRaw10At(row_ptr, px0 + 1U);
         }
     }
 }
@@ -249,17 +261,132 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         }
 
         active_fd_ = raw_fd_;
+        warm_standby_ = false;
+        resumed_from_warm_standby_ = false;
+        buffers_queued_ = false;
         return Status::Ok();
     }
+
+    Status stopStreamsOnly() {
+        Status final_st = Status::Ok();
+        if (pdaf_streaming_ && pdaf_fd_ >= 0) {
+            int mtype = static_cast<int>(V4L2_BUF_TYPE_META_CAPTURE);
+            (void)fd_ops_->ioctl(pdaf_fd_, VIDIOC_STREAMOFF, &mtype);
+            pdaf_streaming_ = false;
+        }
+        if (streaming_) {
+            int type = static_cast<int>(V4L2_BUF_TYPE_VIDEO_CAPTURE);
+            if (fd_ops_->ioctl(active_fd_, VIDIOC_STREAMOFF, &type) < 0) {
+                final_st = Status::Error(ErrorCode::HardwareError, "VIDIOC_STREAMOFF failed");
+            }
+            streaming_ = false;
+            buffers_queued_ = false;
+        }
+        unsubscribeFrameSync();
+        return final_st;
+    }
+
+    Status enterWarmStandby() override {
+        if (!fd_ops_ || media_fd_ < 0 || sensor_fd_ < 0 || raw_fd_ < 0) {
+            return Status::Error(ErrorCode::InvalidState, "V4L2 devices not opened");
+        }
+        Status st = stopStreamsOnly();
+        if (!st.ok()) {
+            return st;
+        }
+        if (buffers_allocated_ && active_memory_type_ != V4L2_MEMORY_MMAP) {
+            releaseAllBuffers();
+        }
+        if (vcm_fd_ >= 0) {
+            (void)fd_ops_->close(vcm_fd_);
+            vcm_fd_ = -1;
+        }
+        warm_standby_ = true;
+        resumed_from_warm_standby_ = false;
+        return Status::Ok();
+    }
+
+    Status resumeFromWarmStandby(const V4l2DevicePaths& paths) override {
+        if (!fd_ops_ || media_fd_ < 0 || sensor_fd_ < 0 || raw_fd_ < 0) {
+            return openDevices(paths);
+        }
+        paths_ = paths;
+        if (!paths.dmabuf_slots.empty()) {
+            dmabuf_slots_ = paths.dmabuf_slots;
+        }
+        const std::string vcm_path =
+            !topology_.vcm_dev_node.empty() ? topology_.vcm_dev_node : paths_.vcm_subdev;
+        if (vcm_fd_ < 0 && !vcm_path.empty()) {
+            vcm_fd_ = fd_ops_->open(vcm_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        }
+        warm_standby_ = false;
+        resumed_from_warm_standby_ = true;
+        return Status::Ok();
+    }
+
+    bool isWarmStandby() const override { return warm_standby_; }
 
     Status negotiateFormat(const SensorMode& mode, V4l2NegotiatedFormat* out_fmt) override {
         if (!fd_ops_ || media_fd_ < 0 || sensor_fd_ < 0 || raw_fd_ < 0 || !out_fmt) {
             return Status::Error(ErrorCode::InvalidState, "V4L2 devices not opened");
         }
+        const bool was_warm_resume = resumed_from_warm_standby_;
+        resumed_from_warm_standby_ = false;
         if (streaming_) {
             Status sst = setStreaming(false);
             if (!sst.ok()) {
                 return sst;
+            }
+        }
+        const bool can_reuse_mmap =
+            was_warm_resume && buffers_allocated_ && active_memory_type_ == V4L2_MEMORY_MMAP &&
+            paths_.memory_mode == V4l2MemoryMode::Mmap && !mapped_bufs_.empty() &&
+            active_mode_.id == mode.id && active_mode_.width == mode.width &&
+            active_mode_.height == mode.height &&
+            active_mode_.is_quad_bayer == mode.is_quad_bayer &&
+            active_mode_.has_pdaf == mode.has_pdaf;
+        if (can_reuse_mmap) {
+            unsubscribeFrameSync();
+            bool requeue_ok = true;
+            if (!buffers_queued_) {
+                for (uint32_t i = 0; i < static_cast<uint32_t>(mapped_bufs_.size()); ++i) {
+                    struct v4l2_buffer qbuf{};
+                    qbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                    qbuf.memory = V4L2_MEMORY_MMAP;
+                    qbuf.index = i;
+                    qbuf.length = static_cast<uint32_t>(mapped_bufs_[i].len);
+                    if (ioctlRetry(active_fd_, VIDIOC_QBUF, &qbuf) < 0) {
+                        requeue_ok = false;
+                        break;
+                    }
+                }
+                if (requeue_ok && negotiated_.pdaf_enabled && pdaf_fd_ >= 0 &&
+                    !pdaf_bufs_.empty()) {
+                    for (uint32_t i = 0; i < static_cast<uint32_t>(pdaf_bufs_.size()); ++i) {
+                        struct v4l2_buffer qbuf{};
+                        qbuf.type = V4L2_BUF_TYPE_META_CAPTURE;
+                        qbuf.memory = V4L2_MEMORY_MMAP;
+                        qbuf.index = i;
+                        qbuf.length = static_cast<uint32_t>(pdaf_bufs_[i].len);
+                        if (ioctlRetry(pdaf_fd_, VIDIOC_QBUF, &qbuf) < 0) {
+                            requeue_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (requeue_ok) {
+                    buffers_queued_ = true;
+                }
+            }
+            if (requeue_ok) {
+                if (active_mbus_code_ != 0U) {
+                    negotiated_.mbus_code = active_mbus_code_;
+                }
+                if (paths_.subscribe_frame_sync) {
+                    subscribeFrameSync();
+                }
+                *out_fmt = negotiated_;
+                return Status::Ok();
             }
         }
         releaseAllBuffers();
@@ -375,6 +502,31 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 if (paths_.subscribe_frame_sync && !frame_sync_subscribed_) {
                     subscribeFrameSync();
                 }
+            } else if (!buffers_queued_ && active_memory_type_ == V4L2_MEMORY_MMAP &&
+                       !mapped_bufs_.empty()) {
+                for (uint32_t i = 0; i < static_cast<uint32_t>(mapped_bufs_.size()); ++i) {
+                    struct v4l2_buffer qbuf{};
+                    qbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                    qbuf.memory = V4L2_MEMORY_MMAP;
+                    qbuf.index = i;
+                    qbuf.length = static_cast<uint32_t>(mapped_bufs_[i].len);
+                    if (ioctlRetry(active_fd_, VIDIOC_QBUF, &qbuf) < 0) {
+                        return Status::Error(ErrorCode::HardwareError, "re-queue VIDIOC_QBUF failed");
+                    }
+                }
+                if (negotiated_.pdaf_enabled && pdaf_fd_ >= 0 && !pdaf_bufs_.empty()) {
+                    for (uint32_t i = 0; i < static_cast<uint32_t>(pdaf_bufs_.size()); ++i) {
+                        struct v4l2_buffer qbuf{};
+                        qbuf.type = V4L2_BUF_TYPE_META_CAPTURE;
+                        qbuf.memory = V4L2_MEMORY_MMAP;
+                        qbuf.index = i;
+                        qbuf.length = static_cast<uint32_t>(pdaf_bufs_[i].len);
+                        if (ioctlRetry(pdaf_fd_, VIDIOC_QBUF, &qbuf) < 0) {
+                            return Status::Error(ErrorCode::HardwareError, "re-queue PDAF VIDIOC_QBUF failed");
+                        }
+                    }
+                }
+                buffers_queued_ = true;
             }
             int type = static_cast<int>(V4L2_BUF_TYPE_VIDEO_CAPTURE);
             if (fd_ops_->ioctl(active_fd_, VIDIOC_STREAMON, &type) < 0) {
@@ -390,20 +542,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             return Status::Ok();
         }
 
-        Status final_st = Status::Ok();
-        if (pdaf_streaming_ && pdaf_fd_ >= 0) {
-            int mtype = static_cast<int>(V4L2_BUF_TYPE_META_CAPTURE);
-            (void)fd_ops_->ioctl(pdaf_fd_, VIDIOC_STREAMOFF, &mtype);
-            pdaf_streaming_ = false;
-        }
-        if (streaming_) {
-            int type = static_cast<int>(V4L2_BUF_TYPE_VIDEO_CAPTURE);
-            if (fd_ops_->ioctl(active_fd_, VIDIOC_STREAMOFF, &type) < 0) {
-                final_st = Status::Error(ErrorCode::HardwareError, "VIDIOC_STREAMOFF failed");
-            }
-            streaming_ = false;
-        }
-        unsubscribeFrameSync();
+        Status final_st = stopStreamsOnly();
         releaseAllBuffers();
         return final_st;
     }
@@ -491,7 +630,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         struct v4l2_buffer buf{};
         buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = active_memory_type_;
-        if (fd_ops_->ioctl(active_fd_, VIDIOC_DQBUF, &buf) < 0) {
+        if (ioctlRetry(active_fd_, VIDIOC_DQBUF, &buf) < 0) {
             int err = fd_ops_->lastErrno();
             if (err == EPIPE) {
                 return Status::Error(ErrorCode::HardwareError, "VIDIOC_DQBUF broken pipe (EPIPE)");
@@ -515,7 +654,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 b.length = static_cast<uint32_t>(dmabuf_slots_[b.index].length);
             }
             b.flags = 0;
-            (void)fd_ops_->ioctl(active_fd_, VIDIOC_QBUF, &b);
+            (void)ioctlRetry(active_fd_, VIDIOC_QBUF, &b);
         };
 
         if ((buf.flags & V4L2_BUF_FLAG_ERROR) != 0U) {
@@ -569,7 +708,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 struct v4l2_buffer pbuf{};
                 pbuf.type = V4L2_BUF_TYPE_META_CAPTURE;
                 pbuf.memory = V4L2_MEMORY_MMAP;
-                if (fd_ops_->ioctl(pdaf_fd_, VIDIOC_DQBUF, &pbuf) < 0) {
+                if (ioctlRetry(pdaf_fd_, VIDIOC_DQBUF, &pbuf) < 0) {
                     int perr = fd_ops_->lastErrno();
                     if (perr == ENODEV || perr == EPIPE) {
                         pdaf_streaming_ = false;
@@ -587,7 +726,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                                          &out_frame->pdaf);
                 }
                 pbuf.flags = 0;
-                (void)fd_ops_->ioctl(pdaf_fd_, VIDIOC_QBUF, &pbuf);
+                (void)ioctlRetry(pdaf_fd_, VIDIOC_QBUF, &pbuf);
                 if (!stale) {
                     break;
                 }
@@ -604,10 +743,15 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         out_frame->mode_id = mode.id;
         out_frame->raw.width = negotiated_.width;
         out_frame->raw.height = negotiated_.height;
-        out_frame->raw.sensor_full_width = profile.full_width;
-        out_frame->raw.sensor_full_height = profile.full_height;
-        out_frame->raw.sensor_crop_x = mode.crop.x;
-        out_frame->raw.sensor_crop_y = mode.crop.y;
+        const uint32_t bin_x =
+            negotiated_.width > 0U ? std::max(1U, mode.crop.width / negotiated_.width) : 1U;
+        const uint32_t bin_y =
+            negotiated_.height > 0U ? std::max(1U, mode.crop.height / negotiated_.height) : 1U;
+        out_frame->raw.sensor_full_width = std::max(negotiated_.width, profile.full_width / bin_x);
+        out_frame->raw.sensor_full_height =
+            std::max(negotiated_.height, profile.full_height / bin_y);
+        out_frame->raw.sensor_crop_x = mode.crop.x / bin_x;
+        out_frame->raw.sensor_crop_y = mode.crop.y / bin_y;
         out_frame->raw.bit_depth = mode.bit_depth;
         const uint32_t eff_mbus =
             negotiated_.mbus_code != 0U ? negotiated_.mbus_code : active_mbus_code_;
@@ -633,13 +777,18 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             line_ns = 11349ULL;
         }
 
-        uint32_t shutter = static_cast<uint32_t>(
-            std::max<uint64_t>(kImx766MinShutter, (exposure_ns + line_ns / 2ULL) / line_ns));
+        uint64_t shutter_u64 = (exposure_ns + line_ns / 2ULL) / line_ns;
+        shutter_u64 = std::clamp<uint64_t>(
+            shutter_u64, kImx766MinShutter,
+            static_cast<uint64_t>(kImx766MaxFll - kImx766ShutterMargin));
+        uint32_t shutter = static_cast<uint32_t>(shutter_u64);
         uint32_t min_fll = mode.frame_length > mode.height ? mode.frame_length : mode.height + 92U;
         uint32_t target_fll = min_fll;
         if (frame_duration_ns > 0ULL) {
-            uint32_t dur_lines = static_cast<uint32_t>((frame_duration_ns + line_ns / 2ULL) / line_ns);
-            target_fll = std::max(target_fll, dur_lines);
+            uint64_t dur_u64 = std::min<uint64_t>(
+                (frame_duration_ns + line_ns / 2ULL) / line_ns,
+                static_cast<uint64_t>(kImx766MaxFll));
+            target_fll = std::max(target_fll, static_cast<uint32_t>(dur_u64));
         }
         target_fll = std::max(target_fll, shutter + kImx766ShutterMargin);
         target_fll = std::min(target_fll, kImx766MaxFll);
@@ -647,8 +796,9 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             static_cast<int32_t>(target_fll > mode.height ? target_fll - mode.height : 0U);
 
         uint32_t max_gain_64 = mode.is_quad_bayer ? kImx766MaxGainFull64 : kImx766MaxGainBinned64;
+        const float safe_gain = std::isfinite(analog_gain) ? analog_gain : 1.0f;
         uint32_t gain_64 = static_cast<uint32_t>(
-            std::clamp<long>(std::lround(static_cast<double>(analog_gain) * 64.0),
+            std::clamp<long>(std::lround(static_cast<double>(safe_gain) * 64.0),
                              static_cast<long>(kImx766MinGain64),
                              static_cast<long>(max_gain_64)));
 
@@ -866,10 +1016,21 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         active_fd_ = -1;
         event_fd_ = -1;
         active_mbus_code_ = 0U;
+        warm_standby_ = false;
+        resumed_from_warm_standby_ = false;
+        buffers_queued_ = false;
         links_.clear();
     }
 
   private:
+    int ioctlRetry(int fd, unsigned long req, void* arg) {
+        int rc = -1;
+        do {
+            rc = fd_ops_->ioctl(fd, req, arg);
+        } while (rc < 0 && fd_ops_->lastErrno() == EINTR);
+        return rc;
+    }
+
     struct MappedBuf {
         void* addr = nullptr;
         size_t len = 0;
@@ -986,6 +1147,11 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             for (auto& lk : links_) {
                 int want = wantEnable(lk);
                 if (want != target_state) {
+                    continue;
+                }
+                const bool currently_enabled = (lk.flags & MEDIA_LNK_FL_ENABLED) != 0U;
+                if (currently_enabled == (want == 1)) {
+                    updateTopologyLinkFlag(lk);
                     continue;
                 }
                 struct media_link_desc req = lk;
@@ -1126,11 +1292,12 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 qbuf.index = i;
                 qbuf.m.fd = dmabuf_slots_[i].dmabuf_fd;
                 qbuf.length = static_cast<uint32_t>(dmabuf_slots_[i].length);
-                if (fd_ops_->ioctl(active_fd_, VIDIOC_QBUF, &qbuf) < 0) {
+                if (ioctlRetry(active_fd_, VIDIOC_QBUF, &qbuf) < 0) {
                     releaseVideoBuffers();
                     return Status::Error(ErrorCode::HardwareError, "DMABUF VIDIOC_QBUF failed");
                 }
             }
+            buffers_queued_ = true;
             return Status::Ok();
         }
 
@@ -1161,11 +1328,12 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 return Status::Error(ErrorCode::IoError, "mmap failed on V4L2 buffer");
             }
             mapped_bufs_[i] = {ptr, qbuf.length};
-            if (fd_ops_->ioctl(active_fd_, VIDIOC_QBUF, &qbuf) < 0) {
+            if (ioctlRetry(active_fd_, VIDIOC_QBUF, &qbuf) < 0) {
                 releaseVideoBuffers();
                 return Status::Error(ErrorCode::HardwareError, "initial VIDIOC_QBUF failed");
             }
         }
+        buffers_queued_ = true;
         return Status::Ok();
     }
 
@@ -1198,7 +1366,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 return Status::Error(ErrorCode::IoError, "mmap failed on PDAF buffer");
             }
             pdaf_bufs_[i] = {ptr, qbuf.length};
-            if (fd_ops_->ioctl(pdaf_fd_, VIDIOC_QBUF, &qbuf) < 0) {
+            if (ioctlRetry(pdaf_fd_, VIDIOC_QBUF, &qbuf) < 0) {
                 releasePdafBuffers();
                 return Status::Error(ErrorCode::HardwareError, "PDAF VIDIOC_QBUF failed");
             }
@@ -1221,6 +1389,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             (void)fd_ops_->ioctl(active_fd_, VIDIOC_REQBUFS, &req);
         }
         buffers_allocated_ = false;
+        buffers_queued_ = false;
         active_buf_count_ = 0;
     }
 
@@ -1289,9 +1458,12 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
     uint32_t last_frame_sync_seq_ = 0;
     uint32_t active_mbus_code_ = 0;
     bool buffers_allocated_ = false;
+    bool buffers_queued_ = false;
     bool streaming_ = false;
     bool pdaf_streaming_ = false;
     bool frame_sync_subscribed_ = false;
+    bool warm_standby_ = false;
+    bool resumed_from_warm_standby_ = false;
     int media_fd_ = -1;
     int sensor_fd_ = -1;
     int seninf_fd_ = -1;
@@ -1390,12 +1562,27 @@ V4l2NegotiatedFormat V4l2CaptureBackend::computeFormatForMode(const SensorMode& 
 }
 
 Status V4l2CaptureBackend::open(const SensorProfile& profile) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (opened_) {
         return Status::Ok();
     }
     if (!transport_) {
         return Status::Error(ErrorCode::HardwareError,
                              "no V4L2 transport available on this platform");
+    }
+    if (warm_standby_) {
+        Status rst = transport_->resumeFromWarmStandby(paths_);
+        if (!rst.ok()) {
+            transport_->closeDevices();
+            warm_standby_ = false;
+            configured_ = false;
+            return rst;
+        }
+        profile_ = profile;
+        opened_ = true;
+        warm_standby_ = false;
+        ++warm_reopen_count_;
+        return Status::Ok();
     }
     Status st = transport_->openDevices(paths_);
     if (!st.ok()) {
@@ -1404,17 +1591,18 @@ Status V4l2CaptureBackend::open(const SensorProfile& profile) {
     profile_ = profile;
     current_vcm_code_ = profile.vcm_gravity.infinity_code_horiz;
     opened_ = true;
+    warm_standby_ = false;
     seq_ = 0;
     return Status::Ok();
 }
 
-Status V4l2CaptureBackend::configureMode(const SensorMode& mode) {
+Status V4l2CaptureBackend::configureModeLocked(const SensorMode& mode) {
     if (!opened_) {
         return Status::Error(ErrorCode::InvalidState, "backend not opened");
     }
     configured_ = false;
     if (streaming_) {
-        Status stop_st = stopStreaming();
+        Status stop_st = stopStreamingLocked();
         if (!stop_st.ok()) {
             return stop_st;
         }
@@ -1434,7 +1622,13 @@ Status V4l2CaptureBackend::configureMode(const SensorMode& mode) {
     return Status::Ok();
 }
 
+Status V4l2CaptureBackend::configureMode(const SensorMode& mode) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return configureModeLocked(mode);
+}
+
 Status V4l2CaptureBackend::startStreaming() {
+    std::lock_guard<std::mutex> lk(mu_);
     if (!opened_ || !configured_) {
         return Status::Error(ErrorCode::InvalidState, "backend not configured");
     }
@@ -1449,7 +1643,7 @@ Status V4l2CaptureBackend::startStreaming() {
     return Status::Ok();
 }
 
-Status V4l2CaptureBackend::stopStreaming() {
+Status V4l2CaptureBackend::stopStreamingLocked() {
     if (!streaming_) {
         return Status::Ok();
     }
@@ -1458,7 +1652,13 @@ Status V4l2CaptureBackend::stopStreaming() {
     return st;
 }
 
+Status V4l2CaptureBackend::stopStreaming() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return stopStreamingLocked();
+}
+
 Status V4l2CaptureBackend::dequeueFrame(CapturedFrame* out_frame) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (!streaming_ || !out_frame) {
         return Status::Error(ErrorCode::InvalidState, "backend not streaming");
     }
@@ -1473,15 +1673,17 @@ Status V4l2CaptureBackend::dequeueFrame(CapturedFrame* out_frame) {
 }
 
 Status V4l2CaptureBackend::setMode(uint32_t mode_id, bool) {
+    std::lock_guard<std::mutex> lk(mu_);
     const SensorMode* m = profile_.findMode(mode_id);
     if (!m) {
         return Status::Error(ErrorCode::NotFound, "unknown sensor mode id");
     }
-    return configureMode(*m);
+    return configureModeLocked(*m);
 }
 
 Status V4l2CaptureBackend::applyExposure(uint64_t exposure_ns, float analog_gain,
                                          uint64_t frame_duration_ns) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (!opened_ || !transport_) {
         return Status::Error(ErrorCode::InvalidState, "backend not opened");
     }
@@ -1514,6 +1716,7 @@ Status V4l2CaptureBackend::readTemperatureC(float* out_temp_c) {
 }
 
 Status V4l2CaptureBackend::moveTo(uint16_t code) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (!opened_ || !transport_) {
         return Status::Error(ErrorCode::InvalidState, "backend not opened");
     }
@@ -1527,6 +1730,7 @@ Status V4l2CaptureBackend::moveTo(uint16_t code) {
 }
 
 Status V4l2CaptureBackend::setTorch(bool enable) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (!transport_) {
         return Status::Error(ErrorCode::HardwareError, "no V4L2 transport available");
     }
@@ -1537,6 +1741,7 @@ Status V4l2CaptureBackend::setTorch(bool enable) {
 }
 
 Status V4l2CaptureBackend::armStrobe(uint32_t duration_ms) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (!opened_ || !transport_) {
         return Status::Error(ErrorCode::InvalidState, "backend not opened");
     }
@@ -1544,6 +1749,7 @@ Status V4l2CaptureBackend::armStrobe(uint32_t duration_ms) {
 }
 
 Status V4l2CaptureBackend::setFlipOrientation(bool hflip, bool vflip) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (!opened_ || !transport_) {
         return Status::Error(ErrorCode::InvalidState, "backend not opened");
     }
@@ -1558,6 +1764,7 @@ Status V4l2CaptureBackend::setFlipOrientation(bool hflip, bool vflip) {
 }
 
 Status V4l2CaptureBackend::setDmaBufSlots(std::vector<V4l2DmaBufSlot> slots) {
+    std::lock_guard<std::mutex> lk(mu_);
     paths_.dmabuf_slots = slots;
     if (!slots.empty()) {
         paths_.memory_mode = V4l2MemoryMode::DmaBuf;
@@ -1569,22 +1776,57 @@ Status V4l2CaptureBackend::setDmaBufSlots(std::vector<V4l2DmaBufSlot> slots) {
 }
 
 V4l2MediaTopology V4l2CaptureBackend::mediaTopology() const {
+    std::lock_guard<std::mutex> lk(mu_);
     return transport_ ? transport_->topology() : V4l2MediaTopology{};
 }
 
 uint32_t V4l2CaptureBackend::lastFrameSyncSequence() const {
+    std::lock_guard<std::mutex> lk(mu_);
     return transport_ ? transport_->lastFrameSyncSequence() : 0U;
 }
 
-void V4l2CaptureBackend::close() {
-    if (streaming_) {
-        (void)stopStreaming();
+Status V4l2CaptureBackend::enterWarmStandby() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!opened_) {
+        return Status::Ok();
     }
-    if (opened_ && transport_) {
+    if (!transport_) {
+        streaming_ = false;
+        opened_ = false;
+        configured_ = false;
+        warm_standby_ = false;
+        return Status::Ok();
+    }
+    Status st = transport_->enterWarmStandby();
+    streaming_ = false;
+    if (!st.ok()) {
+        transport_->closeDevices();
+        opened_ = false;
+        configured_ = false;
+        warm_standby_ = false;
+        return st;
+    }
+    opened_ = false;
+    configured_ = false;
+    warm_standby_ = true;
+    return Status::Ok();
+}
+
+void V4l2CaptureBackend::closeNow() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (streaming_) {
+        (void)stopStreamingLocked();
+    }
+    if ((opened_ || warm_standby_) && transport_) {
         transport_->closeDevices();
     }
     opened_ = false;
     configured_ = false;
+    warm_standby_ = false;
+}
+
+void V4l2CaptureBackend::close() {
+    closeNow();
 }
 
 }

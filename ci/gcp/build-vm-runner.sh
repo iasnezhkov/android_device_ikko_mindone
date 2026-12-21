@@ -85,6 +85,7 @@ if [ -n "$KERNEL_RELEASE_TAG" ]; then
 fi
 KEY_SECRET="$(meta key_secret "mindone-community-keys")"
 VENDOR_TARBALL="$(meta vendor_tarball "blobs/proprietary_vendor_ikko_mindone.tar.zst")"
+CAMERA_AI_TARBALL="$(meta camera_ai_tarball "blobs/mindone-camera-ai.tar.zst")"
 TOOLS_TARBALL="$(meta tools_tarball "scripts/mindone-release-tools.tar.zst")"
 DEFAULT_UPDATER_URI_LINEAGE="https://mindone.nonbiri.dev/updater/{device}/{type}/{incr}"
 DEFAULT_UPDATER_URI_CRDROID="https://mindone.nonbiri.dev/updater/crdroid/{device}/{incr}"
@@ -122,6 +123,10 @@ fi
 OPEN_HAL_PAIR_LIST=()
 OPEN_HAL_SEEN_KEYS=" "
 OPEN_CAMERA_MODE="vendor"
+OPEN_GPU_MODE="mali_ddk"
+OPEN_GPU_VULKAN_MODE="none"
+OPEN_GRALLOC_MODE="vendor"
+OPEN_VOWIFI_MODE="false"
 if [ -n "$OPEN_HAL_FLAGS_RAW" ]; then
   OPEN_HAL_RAW_TOKS=()
   IFS=$' \t' read -r -a OPEN_HAL_RAW_TOKS <<< "$OPEN_HAL_FLAGS_RAW" || true
@@ -135,21 +140,33 @@ if [ -n "$OPEN_HAL_FLAGS_RAW" ]; then
       k="${tok%%=*}"
       v="${tok#*=}"
       case "$k" in
-        MINDONE_OPEN_HWC|MINDONE_OPEN_MDP_DIRECT|MINDONE_OPEN_FINGERPRINT|MINDONE_OPEN_TEE_REE|MINDONE_OPEN_GNSS_DIRECT|MINDONE_OPEN_CONNSYS_WMT|MINDONE_OPEN_MODEM_PLUMBING|MINDONE_OPEN_MODEM_BOOT|MINDONE_OPEN_RADIO|MINDONE_OPEN_VOWIFI)
+        MINDONE_OPEN_HWC|MINDONE_OPEN_MDP_DIRECT|MINDONE_OPEN_FINGERPRINT|MINDONE_OPEN_TEE_REE|MINDONE_OPEN_GNSS_DIRECT|MINDONE_OPEN_CONNSYS_WMT|MINDONE_OPEN_MODEM_PLUMBING|MINDONE_OPEN_MODEM_BOOT|MINDONE_OPEN_RADIO|MINDONE_OPEN_SENSORS_RUST)
           case "$v" in
             true|false) ;;
             *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
           esac
           ;;
+        MINDONE_OPEN_VOWIFI)
+          case "$v" in
+            true|false) OPEN_VOWIFI_MODE="$v" ;;
+            *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
+          esac
+          ;;
         MINDONE_OPEN_GRALLOC)
           case "$v" in
-            vendor|minigbm) ;;
+            vendor|minigbm) OPEN_GRALLOC_MODE="$v" ;;
             *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
           esac
           ;;
         MINDONE_OPEN_GPU)
           case "$v" in
-            mali_ddk|panfrost) ;;
+            mali_ddk|panfrost) OPEN_GPU_MODE="$v" ;;
+            *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
+          esac
+          ;;
+        MINDONE_OPEN_GPU_VULKAN)
+          case "$v" in
+            none|panvk) OPEN_GPU_VULKAN_MODE="$v" ;;
             *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
           esac
           ;;
@@ -174,6 +191,10 @@ if [ -n "$OPEN_HAL_FLAGS_RAW" ]; then
   fi
 fi
 OPEN_HAL_FLAGS="${OPEN_HAL_PAIR_LIST[*]:-}"
+if [ "$OPEN_GPU_VULKAN_MODE" = "panvk" ] && [ "$OPEN_GPU_MODE" != "panfrost" ]; then
+  echo "FATAL: MINDONE_OPEN_GPU_VULKAN=panvk requires MINDONE_OPEN_GPU=panfrost" >&2
+  exit 1
+fi
 
 KERNEL_OPTIN_LIST=()
 KERNEL_OPTIN_SEEN=" "
@@ -195,6 +216,10 @@ if [ -n "$KERNEL_OPTIN_MODULES_RAW" ]; then
       KERNEL_OPTIN_LIST+=("$tok")
     done
   fi
+fi
+if [ "$OPEN_GPU_MODE" = "panfrost" ] && [[ "$KERNEL_OPTIN_SEEN" != *" panfrost_mt6789 "* ]]; then
+  KERNEL_OPTIN_SEEN="${KERNEL_OPTIN_SEEN}panfrost_mt6789 "
+  KERNEL_OPTIN_LIST+=("panfrost_mt6789")
 fi
 KERNEL_OPTIN_MODULES="${KERNEL_OPTIN_LIST[*]:-}"
 
@@ -256,11 +281,16 @@ if [ "${MINDONE_AS_BUILDER:-0}" != "1" ]; then
     sudo apt-get install -y -qq --no-install-recommends \
       ca-certificates curl device-tree-compiler git kmod mdadm python3 tar zstd
   else
-    sudo apt-get install -y -qq --no-install-recommends \
-      bc bison build-essential ca-certificates ccache curl device-tree-compiler flex fontconfig git git-lfs \
-      gnupg gperf kmod libelf-dev liblz4-tool libncurses6 libncurses-dev \
-      libssl-dev libxml2 libxml2-utils lzop mdadm openssl python3 python3-pip \
+    ROM_APT_PKGS=(
+      bc bison build-essential ca-certificates ccache curl device-tree-compiler flex fontconfig git git-lfs
+      gnupg gperf kmod libelf-dev liblz4-tool libncurses6 libncurses-dev
+      libssl-dev libxml2 libxml2-utils lzop mdadm openssl python3 python3-pip
       rsync schedtool squashfs-tools tar unzip xsltproc zip zlib1g-dev zstd
+    )
+    if [ "$OPEN_GPU_MODE" = "panfrost" ]; then
+      ROM_APT_PKGS+=(ninja-build pkg-config python3-mako python3-packaging python3-yaml)
+    fi
+    sudo apt-get install -y -qq --no-install-recommends "${ROM_APT_PKGS[@]}"
   fi
 
   sudo mkdir -p "$BUILD_ROOT"
@@ -1112,6 +1142,26 @@ if grep -qE 'add-radio-file|\b(dpm|gz|lk|mcupm|md1img|pi_img|scp|spmfw|sspm|tee)
   exit 1
 fi
 
+CAMERA_AI_STAGE="$BUILD_ROOT/camera-ai-stage"
+rm -rf "$CAMERA_AI_STAGE"
+if [ "$OPEN_CAMERA_MODE" = "open" ] && [ -n "$CAMERA_AI_TARBALL" ]; then
+  if gcloud storage ls "gs://${ASSETS_BUCKET}/${CAMERA_AI_TARBALL}" >/dev/null 2>&1; then
+    mkdir -p "$CAMERA_AI_STAGE"
+    gcloud storage cat "gs://${ASSETS_BUCKET}/${CAMERA_AI_TARBALL}" \
+      | tar -I 'zstd -d -T0' -xf - -C "$CAMERA_AI_STAGE"
+    if [ ! -f "$CAMERA_AI_STAGE/camera-ai.mk" ] || [ ! -f "$CAMERA_AI_STAGE/Android.bp" ]; then
+      echo "FATAL: camera-ai tarball missing camera-ai.mk or Android.bp" >&2
+      exit 1
+    fi
+    if [ -f "$CAMERA_AI_STAGE/SHA256SUMS" ]; then
+      (cd "$CAMERA_AI_STAGE" && sha256sum -c SHA256SUMS)
+    fi
+    echo "Verified open-camera AI bundle from gs://${ASSETS_BUCKET}/${CAMERA_AI_TARBALL}"
+  else
+    echo "WARN: gs://${ASSETS_BUCKET}/${CAMERA_AI_TARBALL} not found; building MINDONE_OPEN_CAMERA=open without prebuilt MNN AI bundle" >&2
+  fi
+fi
+
 KERNEL_CACHED_STAGE="$BUILD_ROOT/kernel-staged"
 KERNEL_STAGE="$BUILD_ROOT/kernel-stage"
 rm -rf "$KERNEL_CACHED_STAGE" "$KERNEL_STAGE"
@@ -1166,6 +1216,14 @@ for req in Image.gz dtb/mindone.dtb dtbo.img modules.load modules.load.ramdisk m
     exit 1
   fi
 done
+if [ "$OPEN_GPU_MODE" = "panfrost" ]; then
+  for req_opt in gpu-sched.ko panfrost_mt6789.ko mtk_regulator_coupler_mt6789.ko mindone-panfrost.dtbo; do
+    if [ ! -f "${KERNEL_CACHED_STAGE}/optin/panfrost_mt6789/${req_opt}" ]; then
+      echo "FATAL: MINDONE_OPEN_GPU=panfrost requires optin/panfrost_mt6789/${req_opt} in kernel archive (use kernel_and_rom or an opt-in kernel_release_tag)" >&2
+      exit 1
+    fi
+  done
+fi
 
 TOTAL_FLAVORS="${#BUILD_FLAVORS[@]}"
 FLAVOR_IDX=0
@@ -1178,7 +1236,7 @@ for CUR_FLAVOR in "${BUILD_FLAVORS[@]}"; do
 
   cd "$BUILD_ROOT/los"
   if [ "$FLAVOR_IDX" -gt 1 ]; then
-    rm -rf out "$BUILD_ROOT/out-release" vendor/ikko/mindone vendor/extra device/ikko/mindone/kernel
+    rm -rf out "$BUILD_ROOT/out-release" vendor/ikko/mindone vendor/extra device/ikko/mindone/kernel external/strongswan
     mkdir -p "$BUILD_ROOT/out-release"
     repo forall -c 'git reset --hard -q HEAD && git clean -fdx -q' </dev/null || true
   fi
@@ -1191,15 +1249,28 @@ for CUR_FLAVOR in "${BUILD_FLAVORS[@]}"; do
   fi
 
   mkdir -p .repo/local_manifests
-  cat >.repo/local_manifests/mindone.xml <<EOF
+  {
+    cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <manifest>
   <remote name="mindone-gh" fetch="https://github.com/" />
   <project name="iasnezhkov/android_device_ikko_mindone" path="device/ikko/mindone" remote="mindone-gh" revision="${DEVICE_BRANCH}" />
   <project name="LineageOS/android_hardware_mediatek" path="hardware/mediatek" remote="github" revision="lineage-24.0" />
   <project name="LineageOS/android_device_mediatek_sepolicy_vndr" path="device/mediatek/sepolicy_vndr" remote="github" revision="lineage-24.0" />
-</manifest>
 EOF
+    if [ "$OPEN_GPU_MODE" = "panfrost" ]; then
+      cat <<'EOF'
+  <project name="LineageOS/android_external_mesa" path="external/mesa" remote="mindone-gh" revision="lineage-24.0" />
+  <project name="LineageOS/android_prebuilts_mesa-build-dep" path="prebuilts/mesa-build-dep" remote="mindone-gh" revision="lineage-24.0" />
+EOF
+    fi
+    if [ "$OPEN_GRALLOC_MODE" = "minigbm" ]; then
+      cat <<'EOF'
+  <project name="LineageOS/android_external_minigbm-upstream" path="external/minigbm-upstream" remote="mindone-gh" revision="lineage-24.0" />
+EOF
+    fi
+    echo "</manifest>"
+  } >.repo/local_manifests/mindone.xml
 
   repo_sync_with_retry 16
   T_FL_SYNC_END="$(date +%s)"
@@ -1240,6 +1311,12 @@ EOF
       --extract-files device/ikko/mindone/extract-files.py \
       --sync-lists \
       --flags "$OPEN_HAL_FLAGS"
+  fi
+  if [ "$OPEN_CAMERA_MODE" = "open" ] && [ -f "$CAMERA_AI_STAGE/camera-ai.mk" ]; then
+    rm -rf vendor/ikko/mindone/camera-ai
+    mkdir -p vendor/ikko/mindone/camera-ai
+    cp -a "$CAMERA_AI_STAGE/." vendor/ikko/mindone/camera-ai/
+    echo "Staged vendor/ikko/mindone/camera-ai for MINDONE_OPEN_CAMERA=open"
   fi
   if [ -f device/ikko/mindone/camera_metastore_fixup.py ]; then
     if [ ! -f vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so ]; then
@@ -1288,6 +1365,19 @@ EOF
       echo "Verified lib3a.af.assist.so PDAF ROI bounds fixup"
     fi
   fi
+  if [ -f device/ikko/mindone/camera_pdbuf_fixup.py ]; then
+    if [ ! -f vendor/ikko/mindone/proprietary/vendor/lib64/libcamera.custom.pd_buf_mgr.so ]; then
+      if [ "$OPEN_CAMERA_MODE" = "open" ]; then
+        echo "Skipping camera_pdbuf_fixup.py: libcamera.custom.pd_buf_mgr.so pruned by MINDONE_OPEN_CAMERA=open"
+      else
+        echo "FATAL: missing vendor/ikko/mindone/proprietary/vendor/lib64/libcamera.custom.pd_buf_mgr.so for camera_pdbuf_fixup.py" >&2
+        exit 1
+      fi
+    else
+      python3 device/ikko/mindone/camera_pdbuf_fixup.py vendor/ikko/mindone/proprietary/vendor/lib64/libcamera.custom.pd_buf_mgr.so
+      echo "Verified libcamera.custom.pd_buf_mgr.so IMX766 PDAF fixup"
+    fi
+  fi
 
   if [ -d "$BUILD_ROOT/tools/lineage-extra" ]; then
     rm -rf vendor/extra
@@ -1300,9 +1390,115 @@ EOF
     bash device/ikko/mindone/apply-patches.sh check --root "$BUILD_ROOT/los" --flavor "$CUR_FLAVOR"
   fi
 
+  if [ "$OPEN_VOWIFI_MODE" = "true" ]; then
+    STRONGSWAN_VER="6.0.7"
+    STRONGSWAN_SHA256="e518e34e159514f4c6ba80d1f926cb151e0dd4e3a1d94213171234b8b9ae6f55"
+    STRONGSWAN_TB="$BUILD_ROOT/strongswan-${STRONGSWAN_VER}.tar.bz2"
+    STRONGSWAN_OVERLAY="device/ikko/mindone/vowifi-open/strongswan"
+    if [ ! -f "$STRONGSWAN_TB" ]; then
+      if gcloud storage ls "gs://${ASSETS_BUCKET}/blobs/strongswan-${STRONGSWAN_VER}.tar.bz2" >/dev/null 2>&1; then
+        gcloud storage cp "gs://${ASSETS_BUCKET}/blobs/strongswan-${STRONGSWAN_VER}.tar.bz2" "$STRONGSWAN_TB"
+      else
+        curl -fsSL "https://download.strongswan.org/strongswan-${STRONGSWAN_VER}.tar.bz2" -o "$STRONGSWAN_TB"
+      fi
+    fi
+    printf '%s  %s\n' "$STRONGSWAN_SHA256" "$STRONGSWAN_TB" | sha256sum -c -
+    rm -rf external/strongswan
+    mkdir -p external/strongswan
+    tar -xjf "$STRONGSWAN_TB" --strip-components=1 -C external/strongswan
+    patch -d external/strongswan -p1 < "${STRONGSWAN_OVERLAY}/strongswan-${STRONGSWAN_VER}-mindone.patch"
+    cp -f "${STRONGSWAN_OVERLAY}/Android.bp.in" external/strongswan/Android.bp
+    cp -f "${STRONGSWAN_OVERLAY}/config.h" external/strongswan/config.h
+    cp -f "${STRONGSWAN_OVERLAY}/plugin_constructors.c" external/strongswan/plugin_constructors.c
+    mkdir -p external/strongswan/src/libcharon/plugins/wod_attr external/strongswan/src/libcharon/plugins/eap_simaka_wod
+    cp -a "${STRONGSWAN_OVERLAY}/plugins/wod_attr/." external/strongswan/src/libcharon/plugins/wod_attr/
+    cp -a "${STRONGSWAN_OVERLAY}/plugins/eap_simaka_wod/." external/strongswan/src/libcharon/plugins/eap_simaka_wod/
+    echo "Staged external/strongswan ${STRONGSWAN_VER} with MindOne VICI/BoringSSL overlay"
+  fi
+
   rm -rf device/ikko/mindone/kernel
   mkdir -p device/ikko/mindone/kernel
   cp -a "$KERNEL_CACHED_STAGE/." device/ikko/mindone/kernel/
+  if [ "$OPEN_GPU_MODE" = "panfrost" ]; then
+    OPTIN_GPU_DIR="device/ikko/mindone/kernel/optin/panfrost_mt6789"
+    for req_opt in gpu-sched.ko panfrost_mt6789.ko mtk_regulator_coupler_mt6789.ko mindone-panfrost.dtbo; do
+      if [ ! -f "${OPTIN_GPU_DIR}/${req_opt}" ]; then
+        echo "FATAL: MINDONE_OPEN_GPU=panfrost requires ${OPTIN_GPU_DIR}/${req_opt} in kernel archive" >&2
+        exit 1
+      fi
+    done
+    cp -f "${OPTIN_GPU_DIR}/gpu-sched.ko" \
+      "${OPTIN_GPU_DIR}/panfrost_mt6789.ko" \
+      "${OPTIN_GPU_DIR}/mtk_regulator_coupler_mt6789.ko" \
+      device/ikko/mindone/kernel/modules/
+    rm -f \
+      device/ikko/mindone/kernel/modules/mtk_gpu_hal.ko \
+      device/ikko/mindone/kernel/modules/mtk_gpufreq_wrapper.ko \
+      device/ikko/mindone/kernel/modules/mtk_gpufreq_mt6789.ko \
+      device/ikko/mindone/kernel/modules/mtk_gpu_qos.ko \
+      device/ikko/mindone/kernel/modules/ged.ko \
+      device/ikko/mindone/kernel/modules/mali_kbase_mt6789.ko
+    python3 -B - device/ikko/mindone/kernel <<'PY'
+import sys
+from pathlib import Path
+
+kdir = Path(sys.argv[1])
+
+for boot_name in ("modules.load.ramdisk", "modules.load.recovery"):
+    boot_list = kdir / boot_name
+    if not boot_list.is_file():
+        raise SystemExit(f"FATAL: {boot_name} not found in staged kernel dir")
+    boot_lines = [l.strip() for l in boot_list.read_text(encoding="utf-8").splitlines() if l.strip()]
+    if "mt6358_regulator.ko" not in boot_lines:
+        raise SystemExit(f"FATAL: mt6358_regulator.ko not found in {boot_name}")
+    boot_lines = [l for l in boot_lines if l != "mtk_regulator_coupler_mt6789.ko"]
+    reg_idx = boot_lines.index("mt6358_regulator.ko")
+    boot_lines.insert(reg_idx, "mtk_regulator_coupler_mt6789.ko")
+    boot_list.write_text("\n".join(boot_lines) + "\n", encoding="utf-8")
+
+drop_vendor_gpu = {
+    "mtk_gpu_hal.ko",
+    "mtk_gpufreq_wrapper.ko",
+    "mtk_gpufreq_mt6789.ko",
+    "mtk_gpu_qos.ko",
+    "ged.ko",
+    "mali_kbase_mt6789.ko",
+}
+add_open_gpu = ["gpu-sched.ko", "panfrost_mt6789.ko"]
+for fname in ("modules.load", "vendor_dlkm.modules.load"):
+    p = kdir / fname
+    if not p.is_file():
+        continue
+    lines = [l.strip() for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+    if "mali_kbase_mt6789.ko" not in lines:
+        raise SystemExit(f"FATAL: mali_kbase_mt6789.ko not found in {fname}")
+    kept = []
+    inserted = False
+    for line in lines:
+        if line in add_open_gpu:
+            continue
+        if line in drop_vendor_gpu:
+            if not inserted:
+                kept.extend(add_open_gpu)
+                inserted = True
+            continue
+        kept.append(line)
+    p.write_text("\n".join(kept) + "\n", encoding="utf-8")
+PY
+    if ! command -v fdtoverlay >/dev/null 2>&1; then
+      echo "FATAL: fdtoverlay not available to merge mindone-panfrost.dtbo" >&2
+      exit 1
+    fi
+    fdtoverlay -i device/ikko/mindone/kernel/dtb/mindone.dtb \
+      -o device/ikko/mindone/kernel/dtb/mindone.dtb.panfrost \
+      "${OPTIN_GPU_DIR}/mindone-panfrost.dtbo"
+    if ! fdtget -l device/ikko/mindone/kernel/dtb/mindone.dtb.panfrost /__symbols__ >/dev/null 2>&1; then
+      echo "FATAL: merged mindone.dtb lost /__symbols__ required for runtime dtbo.img overlay" >&2
+      exit 1
+    fi
+    mv -f device/ikko/mindone/kernel/dtb/mindone.dtb.panfrost device/ikko/mindone/kernel/dtb/mindone.dtb
+    echo "Staged opt-in panfrost_mt6789 kernel modules, load lists, and merged mindone-panfrost.dtbo"
+  fi
 
   touch "$BUILD_ROOT/.mka_started"
   T_FL_MKA_START="$(date +%s)"

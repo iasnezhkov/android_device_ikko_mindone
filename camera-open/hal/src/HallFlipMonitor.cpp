@@ -5,17 +5,9 @@
 
 #include "mindone/cam/hal/HallFlipMonitor.h"
 
-#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
-
-#if defined(__linux__)
-#include <linux/input.h>
-#include <sys/ioctl.h>
-static_assert(sizeof(struct input_event) == sizeof(mindone::cam::hal::EvdevEvent64),
-              "Linux input_event size mismatch");
-#endif
 
 #include <cerrno>
 #include <cstring>
@@ -40,36 +32,22 @@ std::string trimLine(const std::string& s) {
     return s.substr(a, b - a);
 }
 
-int openKeypadDevice(const std::string& input_dir) {
-#if defined(__linux__)
-    DIR* dir = ::opendir(input_dir.c_str());
-    if (!dir) {
-        return -1;
+int parseHallValue(const std::string& raw) {
+    size_t end = raw.size();
+    while (end > 0) {
+        while (end > 0 && (raw[end - 1] == '\n' || raw[end - 1] == '\r')) --end;
+        if (end == 0) break;
+        size_t start = end;
+        while (start > 0 && raw[start - 1] != '\n' && raw[start - 1] != '\r') --start;
+        std::string token = trimLine(raw.substr(start, end - start));
+        if (!token.empty()) {
+            if (token == "1") return 0;
+            if (token == "0") return 1;
+            return -1;
+        }
+        end = start;
     }
-    int found_fd = -1;
-    while (dirent* entry = ::readdir(dir)) {
-        if (std::strncmp(entry->d_name, "event", 5) != 0) {
-            continue;
-        }
-        std::string path = input_dir + "/" + entry->d_name;
-        int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            continue;
-        }
-        char name[64] = {};
-        if (::ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0 &&
-            std::strcmp(name, HallFlipMonitor::kKeypadName) == 0) {
-            found_fd = fd;
-            break;
-        }
-        ::close(fd);
-    }
-    ::closedir(dir);
-    return found_fd;
-#else
-    (void)input_dir;
     return -1;
-#endif
 }
 
 }
@@ -81,54 +59,72 @@ int HallFlipMonitor::readHallActiveIndex(const std::string& hall_sysfs_path) {
     }
     std::ostringstream oss;
     oss << f.rdbuf();
-    std::string val = trimLine(oss.str());
-    if (val == "1") return 0;
-    if (val == "0") return 1;
-    return -1;
+    return parseHallValue(oss.str());
 }
 
 std::unique_ptr<HallFlipMonitor> HallFlipMonitor::create(const std::string& hall_sysfs_path,
-                                                         const std::string& input_dir,
                                                          FlipSensorArbiter* arbiter, Hooks hooks) {
-    int fd = openKeypadDevice(input_dir);
+    int fd = ::open(hall_sysfs_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        return nullptr;
-    }
-    return createWithFd(fd, hall_sysfs_path, arbiter, std::move(hooks));
-}
-
-std::unique_ptr<HallFlipMonitor> HallFlipMonitor::createWithFd(int input_fd,
-                                                               const std::string& hall_sysfs_path,
-                                                               FlipSensorArbiter* arbiter,
-                                                               Hooks hooks) {
-    if (input_fd < 0) {
-        return nullptr;
-    }
-    const int initial = readHallActiveIndex(hall_sysfs_path);
-    if (initial < 0) {
-        ::close(input_fd);
         return nullptr;
     }
     int stop_fds[2] = {-1, -1};
     if (::pipe(stop_fds) != 0) {
-        ::close(input_fd);
+        ::close(fd);
         return nullptr;
     }
     (void)::fcntl(stop_fds[0], F_SETFD, FD_CLOEXEC);
     (void)::fcntl(stop_fds[1], F_SETFD, FD_CLOEXEC);
 
     std::unique_ptr<HallFlipMonitor> mon(new HallFlipMonitor(
-        input_fd, stop_fds[0], stop_fds[1], hall_sysfs_path, arbiter, std::move(hooks)));
+        fd, POLLPRI | POLLERR, true, stop_fds[0], stop_fds[1], hall_sysfs_path, arbiter,
+        std::move(hooks)));
+    bool eof = false;
+    const int initial = mon->readWatchFd(&eof);
+    if (initial < 0) {
+        return nullptr;
+    }
     mon->apply(initial);
     mon->running_.store(true, std::memory_order_release);
     mon->worker_ = std::thread(&HallFlipMonitor::run, mon.get());
     return mon;
 }
 
-HallFlipMonitor::HallFlipMonitor(int input_fd, int stop_read_fd, int stop_write_fd,
-                                 std::string hall_sysfs_path, FlipSensorArbiter* arbiter,
-                                 Hooks hooks)
-    : input_fd_(input_fd),
+std::unique_ptr<HallFlipMonitor> HallFlipMonitor::createWithFd(int notify_fd,
+                                                               const std::string& hall_sysfs_path,
+                                                               FlipSensorArbiter* arbiter,
+                                                               Hooks hooks) {
+    if (notify_fd < 0) {
+        return nullptr;
+    }
+    const int initial = readHallActiveIndex(hall_sysfs_path);
+    if (initial < 0) {
+        ::close(notify_fd);
+        return nullptr;
+    }
+    int stop_fds[2] = {-1, -1};
+    if (::pipe(stop_fds) != 0) {
+        ::close(notify_fd);
+        return nullptr;
+    }
+    (void)::fcntl(stop_fds[0], F_SETFD, FD_CLOEXEC);
+    (void)::fcntl(stop_fds[1], F_SETFD, FD_CLOEXEC);
+
+    std::unique_ptr<HallFlipMonitor> mon(new HallFlipMonitor(
+        notify_fd, POLLIN | POLLPRI | POLLERR, false, stop_fds[0], stop_fds[1], hall_sysfs_path,
+        arbiter, std::move(hooks)));
+    mon->apply(initial);
+    mon->running_.store(true, std::memory_order_release);
+    mon->worker_ = std::thread(&HallFlipMonitor::run, mon.get());
+    return mon;
+}
+
+HallFlipMonitor::HallFlipMonitor(int watch_fd, short poll_events, bool use_pread, int stop_read_fd,
+                                 int stop_write_fd, std::string hall_sysfs_path,
+                                 FlipSensorArbiter* arbiter, Hooks hooks)
+    : watch_fd_(watch_fd),
+      poll_events_(poll_events),
+      use_pread_(use_pread),
       stop_read_fd_(stop_read_fd),
       stop_write_fd_(stop_write_fd),
       hall_sysfs_path_(std::move(hall_sysfs_path)),
@@ -140,17 +136,15 @@ HallFlipMonitor::~HallFlipMonitor() {
 }
 
 void HallFlipMonitor::attach() {
-    int cur = -1;
-    {
-        std::lock_guard<std::mutex> lock(apply_mu_);
-        cur = activeCameraIndex();
-    }
+    std::lock_guard<std::mutex> lock(apply_mu_);
+    int cur = activeCameraIndex();
     if (cur >= 0 && hooks_.on_presence_changed) {
         hooks_.on_presence_changed(kCamIds[1 - cur], false);
     }
 }
 
 void HallFlipMonitor::stop() {
+    std::lock_guard<std::mutex> slock(stop_mu_);
     bool expected = false;
     if (stop_requested_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         if (stop_write_fd_ >= 0) {
@@ -161,9 +155,9 @@ void HallFlipMonitor::stop() {
     if (worker_.joinable()) {
         worker_.join();
     }
-    if (input_fd_ >= 0) {
-        ::close(input_fd_);
-        input_fd_ = -1;
+    if (watch_fd_ >= 0) {
+        ::close(watch_fd_);
+        watch_fd_ = -1;
     }
     if (stop_read_fd_ >= 0) {
         ::close(stop_read_fd_);
@@ -187,6 +181,25 @@ std::string HallFlipMonitor::activeCameraId() const {
         return kCamIds[idx];
     }
     return {};
+}
+
+int HallFlipMonitor::readWatchFd(bool* eof) {
+    char buf[64] = {};
+    ssize_t bytes = 0;
+    do {
+        bytes = use_pread_ ? ::pread(watch_fd_, buf, sizeof(buf) - 1U, 0)
+                           : ::read(watch_fd_, buf, sizeof(buf) - 1U);
+    } while (bytes < 0 && errno == EINTR);
+    if (bytes <= 0) {
+        if (eof) *eof = true;
+        return -1;
+    }
+    if (eof) *eof = false;
+    int parsed = parseHallValue(std::string(buf, static_cast<size_t>(bytes)));
+    if (parsed >= 0) {
+        return parsed;
+    }
+    return readHallActiveIndex(hall_sysfs_path_);
 }
 
 void HallFlipMonitor::apply(int active) {
@@ -239,11 +252,10 @@ void HallFlipMonitor::apply(int active) {
 }
 
 void HallFlipMonitor::run() {
-    EvdevEvent64 events[16];
     for (;;) {
         struct pollfd fds[2];
-        fds[0].fd = input_fd_;
-        fds[0].events = POLLIN;
+        fds[0].fd = watch_fd_;
+        fds[0].events = poll_events_;
         fds[0].revents = 0;
         fds[1].fd = stop_read_fd_;
         fds[1].events = POLLIN;
@@ -259,33 +271,23 @@ void HallFlipMonitor::run() {
         if ((fds[1].revents & POLLIN) != 0 || stop_requested_.load(std::memory_order_acquire)) {
             break;
         }
-        if ((fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-            ssize_t bytes = 0;
-            do {
-                bytes = ::read(input_fd_, events, sizeof(events));
-            } while (bytes < 0 && errno == EINTR);
-            if (bytes <= 0 || (static_cast<size_t>(bytes) % sizeof(EvdevEvent64)) != 0U) {
+        if ((fds[0].revents & POLLNVAL) != 0) {
+            if (!stop_requested_.load(std::memory_order_acquire)) {
+                apply(-1);
+            }
+            break;
+        }
+        if ((fds[0].revents & (poll_events_ | POLLHUP)) != 0) {
+            bool eof = false;
+            int active = readWatchFd(&eof);
+            if (eof) {
                 if (!stop_requested_.load(std::memory_order_acquire)) {
                     apply(-1);
                 }
                 break;
             }
-            size_t count = static_cast<size_t>(bytes) / sizeof(EvdevEvent64);
-            for (size_t i = 0; i < count; ++i) {
-                if (events[i].type != kEvKey || events[i].value != 1) {
-                    continue;
-                }
-                int keyed = -1;
-                if (events[i].code == kKeyF2) {
-                    keyed = 0;
-                } else if (events[i].code == kKeyF3) {
-                    keyed = 1;
-                }
-                if (keyed < 0) {
-                    continue;
-                }
-                int hall = readHallActiveIndex(hall_sysfs_path_);
-                apply(hall < 0 ? keyed : hall);
+            if (active >= 0) {
+                apply(active);
             }
         }
     }

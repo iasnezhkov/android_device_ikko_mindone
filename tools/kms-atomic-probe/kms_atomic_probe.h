@@ -38,6 +38,17 @@ enum class PropRole {
     FbId,
     PlaneType,
     InFormats,
+    Ctm,
+    GammaLut,
+    DegammaLut,
+    ColorEncoding,
+    ColorRange,
+    Rotation,
+};
+
+struct FormatModifierPair {
+    uint32_t fourcc = 0;
+    uint64_t modifier = 0;
 };
 
 struct PropEnumValue {
@@ -156,6 +167,12 @@ const PropertyInfo* findPropertyByName(const std::vector<PropertyInfo>& props,
                                        const std::string& name);
 
 AtomicRequest buildAtomicRequest(const std::vector<AtomicItem>& items);
+bool parseInFormatsBlob(const uint8_t* data, size_t size, std::vector<FormatModifierPair>* out);
+bool hasFormatModifier(const std::vector<FormatModifierPair>& pairs, uint32_t fourcc,
+                       uint64_t modifier);
+bool afbc32x8MinSize(uint32_t width, uint32_t height, uint32_t pitch, uint32_t bpp,
+                     uint64_t* out_size);
+ColorCtmRaw encodeCtmS31_32(const double matrix[9]);
 std::string jsonEscape(const std::string& in);
 std::string formatJson(const ProbeReport& report, const std::vector<AtomicTestCase>& tests);
 std::string formatHuman(const ProbeReport& report, const std::vector<AtomicTestCase>& tests);

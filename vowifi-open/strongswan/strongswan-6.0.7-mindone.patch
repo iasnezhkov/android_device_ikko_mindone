@@ -1,0 +1,296 @@
+From 0e38e0142fb9ef958769bad05f7e13e736511e60 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Mon, 21 Dec 2026 09:05:02 +1000
+Subject: [PATCH] mindone: BoringSSL compatibility guards and VICI wod-attr
+ serialization
+
+---
+ src/libcharon/plugins/vici/vici_query.c       |  2 ++
+ .../plugins/openssl/openssl_aead.c            |  4 ++--
+ .../openssl/openssl_ec_diffie_hellman.c       |  2 +-
+ .../plugins/openssl/openssl_ed_private_key.c  |  6 +++--
+ .../plugins/openssl/openssl_ed_public_key.c   |  2 ++
+ .../plugins/openssl/openssl_plugin.c          | 24 ++++++++++++-------
+ .../plugins/openssl/openssl_sha1_prf.c        |  4 ++--
+ .../plugins/openssl/openssl_util.c            |  2 +-
+ .../openssl/openssl_x_diffie_hellman.c        |  4 ++++
+ 9 files changed, 34 insertions(+), 16 deletions(-)
+
+diff --git a/src/libcharon/plugins/vici/vici_query.c b/src/libcharon/plugins/vici/vici_query.c
+index b5c84d4..d32833c 100644
+--- a/src/libcharon/plugins/vici/vici_query.c
++++ b/src/libcharon/plugins/vici/vici_query.c
+@@ -39,6 +39,7 @@
+  */
+ 
+ #include "vici_query.h"
++#include <plugins/wod_attr/wod_attr_plugin.h>
+ #include "vici_builder.h"
+ #include "vici_cert_info.h"
+ 
+@@ -657,6 +658,7 @@ static void list_ike(private_vici_query_t *this, vici_builder_t *b,
+ 
+ 	list_vips(this, b, ike_sa, TRUE, "local-vips");
+ 	list_vips(this, b, ike_sa, FALSE, "remote-vips");
++	wod_attr_vici_list(b, ike_sa->get_unique_id(ike_sa));
+ 
+ 	list_task_queue(this, b, ike_sa, TASK_QUEUE_QUEUED, "tasks-queued");
+ 	list_task_queue(this, b, ike_sa, TASK_QUEUE_ACTIVE, "tasks-active");
+diff --git a/src/libstrongswan/plugins/openssl/openssl_aead.c b/src/libstrongswan/plugins/openssl/openssl_aead.c
+index b7220bb..9d4b25b 100644
+--- a/src/libstrongswan/plugins/openssl/openssl_aead.c
++++ b/src/libstrongswan/plugins/openssl/openssl_aead.c
+@@ -298,7 +298,7 @@ aead_t *openssl_aead_create(encryption_algorithm_t algo,
+ 					return NULL;
+ 			}
+ 			break;
+-#if OPENSSL_VERSION_NUMBER >= 0x1010000fL
++#if OPENSSL_VERSION_NUMBER >= 0x1010000fL && !defined(OPENSSL_IS_BORINGSSL)
+ 		case ENCR_AES_CCM_ICV8:
+ 		case ENCR_AES_CCM_ICV12:
+ 		case ENCR_AES_CCM_ICV16:
+@@ -323,7 +323,7 @@ aead_t *openssl_aead_create(encryption_algorithm_t algo,
+ 			this->salt_size = CCM_SALT_LEN;
+ 			break;
+ #endif /* OPENSSL_VERSION_NUMBER */
+-#if OPENSSL_VERSION_NUMBER >= 0x1010000fL && !defined(OPENSSL_NO_CHACHA)
++#if OPENSSL_VERSION_NUMBER >= 0x1010000fL && !defined(OPENSSL_NO_CHACHA) && !defined(OPENSSL_IS_BORINGSSL)
+ 		case ENCR_CHACHA20_POLY1305:
+ 			switch (key_size)
+ 			{
+diff --git a/src/libstrongswan/plugins/openssl/openssl_ec_diffie_hellman.c b/src/libstrongswan/plugins/openssl/openssl_ec_diffie_hellman.c
+index 70ce6dd..85014dc 100644
+--- a/src/libstrongswan/plugins/openssl/openssl_ec_diffie_hellman.c
++++ b/src/libstrongswan/plugins/openssl/openssl_ec_diffie_hellman.c
+@@ -290,7 +290,7 @@ int openssl_ecdh_group_to_nid(key_exchange_method_t group)
+ 		case ECP_521_BIT:
+ 			return NID_secp521r1;
+ /* added with 1.0.2 */
+-#if OPENSSL_VERSION_NUMBER >= 0x10002000L
++#if OPENSSL_VERSION_NUMBER >= 0x10002000L && !defined(OPENSSL_IS_BORINGSSL)
+ 		case ECP_224_BP:
+ 			return NID_brainpoolP224r1;
+ 		case ECP_256_BP:
+diff --git a/src/libstrongswan/plugins/openssl/openssl_ed_private_key.c b/src/libstrongswan/plugins/openssl/openssl_ed_private_key.c
+index e676fe8..337b6f8 100644
+--- a/src/libstrongswan/plugins/openssl/openssl_ed_private_key.c
++++ b/src/libstrongswan/plugins/openssl/openssl_ed_private_key.c
+@@ -18,7 +18,7 @@
+ 
+ #if OPENSSL_VERSION_NUMBER >= 0x1010100fL && !defined(OPENSSL_NO_EC)
+ 
+-#ifdef OPENSSL_IS_AWSLC
++#if defined(OPENSSL_IS_AWSLC) || defined(OPENSSL_IS_BORINGSSL)
+ #include <openssl/x509.h>
+ #endif
+ 
+@@ -174,7 +174,7 @@ METHOD(private_key_t, get_encoding, bool,
+ 		{
+ 			bool success = TRUE;
+ 
+-#ifndef OPENSSL_IS_AWSLC
++#if !defined(OPENSSL_IS_AWSLC) && !defined(OPENSSL_IS_BORINGSSL)
+ 			*encoding = openssl_i2chunk(PrivateKey, this->key);
+ #else
+ 			/* AWS-LC currently doesn't implement i2d_PrivateKey for EdDSA */
+@@ -263,9 +263,11 @@ private_key_t *openssl_ed_private_key_create(EVP_PKEY *key, bool engine)
+ 		case EVP_PKEY_ED25519:
+ 			type = KEY_ED25519;
+ 			break;
++#if !defined(OPENSSL_IS_AWSLC) && !defined(OPENSSL_IS_BORINGSSL)
+ 		case EVP_PKEY_ED448:
+ 			type = KEY_ED448;
+ 			break;
++#endif
+ 		default:
+ 			EVP_PKEY_free(key);
+ 			return NULL;
+diff --git a/src/libstrongswan/plugins/openssl/openssl_ed_public_key.c b/src/libstrongswan/plugins/openssl/openssl_ed_public_key.c
+index d6ea2be..acee235 100644
+--- a/src/libstrongswan/plugins/openssl/openssl_ed_public_key.c
++++ b/src/libstrongswan/plugins/openssl/openssl_ed_public_key.c
+@@ -62,8 +62,10 @@ int openssl_ed_key_type(key_type_t type)
+ 	{
+ 		case KEY_ED25519:
+ 			return EVP_PKEY_ED25519;
++#if !defined(OPENSSL_IS_AWSLC) && !defined(OPENSSL_IS_BORINGSSL)
+ 		case KEY_ED448:
+ 			return EVP_PKEY_ED448;
++#endif
+ 		default:
+ 			return 0;
+ 	}
+diff --git a/src/libstrongswan/plugins/openssl/openssl_plugin.c b/src/libstrongswan/plugins/openssl/openssl_plugin.c
+index a12e2ba..590d01c 100644
+--- a/src/libstrongswan/plugins/openssl/openssl_plugin.c
++++ b/src/libstrongswan/plugins/openssl/openssl_plugin.c
+@@ -45,10 +45,12 @@
+ #include "openssl_rsa_public_key.h"
+ #include "openssl_ec_private_key.h"
+ #include "openssl_ec_public_key.h"
++#ifndef OPENSSL_IS_BORINGSSL
+ #include "openssl_x509.h"
+ #include "openssl_crl.h"
+ #include "openssl_pkcs7.h"
+ #include "openssl_pkcs12.h"
++#endif
+ #include "openssl_rng.h"
+ #include "openssl_hmac.h"
+ #include "openssl_kdf.h"
+@@ -495,7 +497,7 @@ METHOD(plugin_t, get_features, int,
+ 			PLUGIN_PROVIDE(AEAD, ENCR_AES_GCM_ICV8,  16),
+ 			PLUGIN_PROVIDE(AEAD, ENCR_AES_GCM_ICV8,  24),
+ 			PLUGIN_PROVIDE(AEAD, ENCR_AES_GCM_ICV8,  32),
+-#if OPENSSL_VERSION_NUMBER >= 0x1010000fL
++#if OPENSSL_VERSION_NUMBER >= 0x1010000fL && !defined(OPENSSL_IS_BORINGSSL)
+ 			/* CCM is available before 1.1.0 but not via generic controls */
+ 			PLUGIN_PROVIDE(AEAD, ENCR_AES_CCM_ICV16, 16),
+ 			PLUGIN_PROVIDE(AEAD, ENCR_AES_CCM_ICV16, 24),
+@@ -508,7 +510,7 @@ METHOD(plugin_t, get_features, int,
+ 			PLUGIN_PROVIDE(AEAD, ENCR_AES_CCM_ICV8,  32),
+ #endif /* OPENSSL_VERSION_NUMBER */
+ #endif /* OPENSSL_NO_AES */
+-#if OPENSSL_VERSION_NUMBER >= 0x1010000fL && !defined(OPENSSL_NO_CHACHA)
++#if OPENSSL_VERSION_NUMBER >= 0x1010000fL && !defined(OPENSSL_NO_CHACHA) && !defined(OPENSSL_IS_BORINGSSL)
+ 			PLUGIN_PROVIDE(AEAD, ENCR_CHACHA20_POLY1305, 32),
+ #endif /* OPENSSL_NO_CHACHA */
+ #endif /* OPENSSL_VERSION_NUMBER */
+@@ -594,6 +596,7 @@ METHOD(plugin_t, get_features, int,
+ 		PLUGIN_PROVIDE(PRIVKEY_DECRYPT, ENCRYPT_RSA_OAEP_SHA1),
+ 		PLUGIN_PROVIDE(PUBKEY_ENCRYPT,  ENCRYPT_RSA_OAEP_SHA1),
+ #endif /* OPENSSL_NO_RSA */
++#ifndef OPENSSL_IS_BORINGSSL
+ 		/* certificate/CRL loading */
+ 		PLUGIN_REGISTER(CERT_DECODE, openssl_x509_load, TRUE),
+ 			PLUGIN_PROVIDE(CERT_DECODE, CERT_X509),
+@@ -610,6 +613,7 @@ METHOD(plugin_t, get_features, int,
+ #endif /* OPENSSL_VERSION_NUMBER */
+ 		PLUGIN_REGISTER(CONTAINER_DECODE, openssl_pkcs12_load, TRUE),
+ 			PLUGIN_PROVIDE(CONTAINER_DECODE, CONTAINER_PKCS12),
++#endif
+ #ifndef OPENSSL_NO_ECDSA
+ 		/* EC private/public key loading */
+ 		PLUGIN_REGISTER(PRIVKEY, openssl_ec_private_key_load, TRUE),
+@@ -646,22 +650,22 @@ METHOD(plugin_t, get_features, int,
+ 		/* EdDSA private/public key loading */
+ 		PLUGIN_REGISTER(PUBKEY, openssl_ed_public_key_load, TRUE),
+ 			PLUGIN_PROVIDE(PUBKEY, KEY_ED25519),
+-#ifndef OPENSSL_IS_AWSLC
++#if !defined(OPENSSL_IS_AWSLC) && !defined(OPENSSL_IS_BORINGSSL)
+ 			PLUGIN_PROVIDE(PUBKEY, KEY_ED448),
+ #endif
+ 		PLUGIN_REGISTER(PRIVKEY, openssl_ed_private_key_load, TRUE),
+ 			PLUGIN_PROVIDE(PRIVKEY, KEY_ED25519),
+-#ifndef OPENSSL_IS_AWSLC
++#if !defined(OPENSSL_IS_AWSLC) && !defined(OPENSSL_IS_BORINGSSL)
+ 			PLUGIN_PROVIDE(PRIVKEY, KEY_ED448),
+ #endif
+ 		PLUGIN_REGISTER(PRIVKEY_GEN, openssl_ed_private_key_gen, FALSE),
+ 			PLUGIN_PROVIDE(PRIVKEY_GEN, KEY_ED25519),
+-#ifndef OPENSSL_IS_AWSLC
++#if !defined(OPENSSL_IS_AWSLC) && !defined(OPENSSL_IS_BORINGSSL)
+ 			PLUGIN_PROVIDE(PRIVKEY_GEN, KEY_ED448),
+ #endif
+ 		PLUGIN_PROVIDE(PRIVKEY_SIGN, SIGN_ED25519),
+ 		PLUGIN_PROVIDE(PUBKEY_VERIFY, SIGN_ED25519),
+-#ifndef OPENSSL_IS_AWSLC
++#if !defined(OPENSSL_IS_AWSLC) && !defined(OPENSSL_IS_BORINGSSL)
+ 		PLUGIN_PROVIDE(PRIVKEY_SIGN, SIGN_ED448),
+ 		PLUGIN_PROVIDE(PUBKEY_VERIFY, SIGN_ED448),
+ #endif
+@@ -687,7 +691,7 @@ METHOD(plugin_t, get_features, int,
+ 			PLUGIN_PROVIDE(KE, ECP_521_BIT),
+ 			PLUGIN_PROVIDE(KE, ECP_224_BIT),
+ 			PLUGIN_PROVIDE(KE, ECP_192_BIT),
+-#if OPENSSL_VERSION_NUMBER >= 0x10002000L
++#if OPENSSL_VERSION_NUMBER >= 0x10002000L && !defined(OPENSSL_IS_BORINGSSL)
+ 			PLUGIN_PROVIDE(KE, ECP_256_BP),
+ 			PLUGIN_PROVIDE(KE, ECP_384_BP),
+ 			PLUGIN_PROVIDE(KE, ECP_512_BP),
+@@ -701,7 +705,7 @@ METHOD(plugin_t, get_features, int,
+ 		PLUGIN_REGISTER(KE, openssl_x_diffie_hellman_create),
+ 			/* available since 1.1.0a, but we require 1.1.1 features */
+ 			PLUGIN_PROVIDE(KE, CURVE_25519),
+-#ifndef OPENSSL_IS_AWSLC
++#if !defined(OPENSSL_IS_AWSLC) && !defined(OPENSSL_IS_BORINGSSL)
+ 			/* available since 1.1.1 */
+ 			PLUGIN_PROVIDE(KE, CURVE_448),
+ #endif /* OPENSSL_IS_AWSLC */
+@@ -818,8 +822,12 @@ PLUGIN_DEFINE(openssl)
+ #if OPENSSL_VERSION_NUMBER >= 0x10100000L
+ 	/* note that we can't call OPENSSL_cleanup() when the plugin is destroyed
+ 	 * as we couldn't initialize the library again afterwards */
++#ifdef OPENSSL_IS_BORINGSSL
++	OPENSSL_init_crypto(0, NULL);
++#else
+ 	OPENSSL_init_crypto(OPENSSL_INIT_LOAD_CONFIG |
+ 						OPENSSL_INIT_ENGINE_ALL_BUILTIN, NULL);
++#endif
+ #else /* OPENSSL_VERSION_NUMBER */
+ 	threading_init();
+ #ifndef OPENSSL_IS_BORINGSSL
+diff --git a/src/libstrongswan/plugins/openssl/openssl_sha1_prf.c b/src/libstrongswan/plugins/openssl/openssl_sha1_prf.c
+index f2fc697..970bba2 100644
+--- a/src/libstrongswan/plugins/openssl/openssl_sha1_prf.c
++++ b/src/libstrongswan/plugins/openssl/openssl_sha1_prf.c
+@@ -58,7 +58,7 @@ METHOD(prf_t, get_bytes, bool,
+ 	if (bytes)
+ 	{
+ 		uint32_t *hash = (uint32_t*)bytes;
+-#ifndef OPENSSL_IS_AWSLC
++#if !defined(OPENSSL_IS_AWSLC) && !defined(OPENSSL_IS_BORINGSSL)
+ 		hash[0] = htonl(this->ctx.h0);
+ 		hash[1] = htonl(this->ctx.h1);
+ 		hash[2] = htonl(this->ctx.h2);
+@@ -111,7 +111,7 @@ METHOD(prf_t, set_key, bool,
+ 	{
+ 		return FALSE;
+ 	}
+-#ifndef OPENSSL_IS_AWSLC
++#if !defined(OPENSSL_IS_AWSLC) && !defined(OPENSSL_IS_BORINGSSL)
+ 	if (key.len >= 4)
+ 	{
+ 		this->ctx.h0 ^= untoh32(key.ptr);
+diff --git a/src/libstrongswan/plugins/openssl/openssl_util.c b/src/libstrongswan/plugins/openssl/openssl_util.c
+index ae72710..430e0ae 100644
+--- a/src/libstrongswan/plugins/openssl/openssl_util.c
++++ b/src/libstrongswan/plugins/openssl/openssl_util.c
+@@ -154,7 +154,7 @@ private_key_t *openssl_wrap_private_key(EVP_PKEY *key, bool engine)
+ #endif
+ #if OPENSSL_VERSION_NUMBER >= 0x1010100fL && !defined(OPENSSL_NO_EC)
+ 			case EVP_PKEY_ED25519:
+-#ifndef OPENSSL_IS_AWSLC
++#if !defined(OPENSSL_IS_AWSLC) && !defined(OPENSSL_IS_BORINGSSL)
+ 			case EVP_PKEY_ED448:
+ #endif
+ 				return openssl_ed_private_key_create(key, engine);
+diff --git a/src/libstrongswan/plugins/openssl/openssl_x_diffie_hellman.c b/src/libstrongswan/plugins/openssl/openssl_x_diffie_hellman.c
+index 1a75c04..42128b2 100644
+--- a/src/libstrongswan/plugins/openssl/openssl_x_diffie_hellman.c
++++ b/src/libstrongswan/plugins/openssl/openssl_x_diffie_hellman.c
+@@ -66,8 +66,10 @@ static int map_key_type(key_exchange_method_t ke)
+ 	{
+ 		case CURVE_25519:
+ 			return EVP_PKEY_X25519;
++#if !defined(OPENSSL_IS_AWSLC) && !defined(OPENSSL_IS_BORINGSSL)
+ 		case CURVE_448:
+ 			return EVP_PKEY_X448;
++#endif
+ 		default:
+ 			return 0;
+ 	}
+@@ -174,9 +176,11 @@ key_exchange_t *openssl_x_diffie_hellman_create(key_exchange_method_t ke)
+ 		case CURVE_25519:
+ 			ctx = EVP_PKEY_CTX_new_id(NID_X25519, NULL);
+ 			break;
++#if !defined(OPENSSL_IS_AWSLC) && !defined(OPENSSL_IS_BORINGSSL)
+ 		case CURVE_448:
+ 			ctx = EVP_PKEY_CTX_new_id(NID_X448, NULL);
+ 			break;
++#endif
+ 		default:
+ 			break;
+ 	}
+-- 
+2.54.0 (Apple Git-157)
+

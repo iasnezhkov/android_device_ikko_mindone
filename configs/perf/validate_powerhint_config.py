@@ -7,6 +7,7 @@ import re
 
 GPU_NODE = 'GPUMinFreqIndex'
 GPU_NODE_PATH = '/sys/kernel/ged/hal/custom_boost_gpu_freq'
+OPEN_GPU_NODE_PATH = '/sys/class/devfreq/13000000.mali/min_freq'
 GPU_HINT_PREFIX = 'MTK_GPU_MIN_'
 GPU_SEGMENT_UPBOUND = 7
 GPU_SIGNED_OPP_NUM = 45
@@ -23,6 +24,7 @@ CPU_NODES = {
 
 REFRESH_RATE_HZ = 96
 FRAME_NS = 1_000_000_000 // REFRESH_RATE_HZ
+FRAME_60_NS = 1_000_000_000 // 60
 
 
 def parse_signed_gpu_table(header_text):
@@ -90,15 +92,52 @@ def parse_resource_gpu_values(resources_text):
     return [int(value.strip()) for value in match.group(1).split(',') if value.strip()]
 
 
-def validate(config, resources_text, working_table, errors):
-    nodes = {node['Name']: node for node in config['Nodes']}
+def parse_props(text):
+    props = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, value = line.split('=', 1)
+        props[key.strip().rstrip('?')] = value.strip()
+    return props
 
+
+def validate_common_cpu_actions_adpf(config, label, errors):
+    nodes = {node['Name']: node for node in config['Nodes']}
     for name, path in CPU_NODES.items():
         node = nodes.get(name)
         if node is None:
-            errors.append(f'node {name!r} is missing')
+            errors.append(f'{label}: node {name!r} is missing')
         elif node['Paths'] != [path]:
-            errors.append(f'node {name!r} path is {node["Paths"]}, expected [{path!r}]')
+            errors.append(f'{label}: node {name!r} path is {node["Paths"]}, expected [{path!r}]')
+
+    for action in config['Actions']:
+        if action['Node'] not in nodes:
+            errors.append(
+                f'{label}: action {action["PowerHint"]!r} targets undefined node {action["Node"]!r}'
+            )
+            continue
+        if action['Value'] not in nodes[action['Node']]['Values']:
+            errors.append(
+                f'{label}: action {action["PowerHint"]!r} writes {action["Value"]!r} which is not in the '
+                f'{action["Node"]!r} value set'
+            )
+
+    for profile in config['AdpfConfig']:
+        rate = profile.get('ReportingRateLimitNs')
+        if rate is None:
+            continue
+        if rate < FRAME_NS:
+            errors.append(
+                f'{label}: AdpfConfig {profile["Name"]!r} ReportingRateLimitNs {rate} is below one '
+                f'{REFRESH_RATE_HZ} Hz frame ({FRAME_NS} ns)'
+            )
+    return nodes
+
+
+def validate(config, resources_text, working_table, errors):
+    nodes = validate_common_cpu_actions_adpf(config, 'powerhint.json', errors)
 
     gpu = nodes.get(GPU_NODE)
     if gpu is None:
@@ -137,16 +176,6 @@ def validate(config, resources_text, working_table, errors):
             f'PowerHAL writes DefaultIndex to {GPU_NODE_PATH} at startup'
         )
 
-    for action in config['Actions']:
-        if action['Node'] not in nodes:
-            errors.append(f'action {action["PowerHint"]!r} targets undefined node {action["Node"]!r}')
-            continue
-        if action['Value'] not in nodes[action['Node']]['Values']:
-            errors.append(
-                f'action {action["PowerHint"]!r} writes {action["Value"]!r} which is not in the '
-                f'{action["Node"]!r} value set'
-            )
-
     resource_values = parse_resource_gpu_values(resources_text)
     hint_values = {}
     for action in config['Actions']:
@@ -177,17 +206,6 @@ def validate(config, resources_text, working_table, errors):
                 f'after the MT6789 working-table clamp'
             )
 
-    adpf = config['AdpfConfig']
-    for profile in adpf:
-        rate = profile.get('ReportingRateLimitNs')
-        if rate is None:
-            continue
-        if rate < FRAME_NS:
-            errors.append(
-                f'AdpfConfig {profile["Name"]!r} ReportingRateLimitNs {rate} is below one '
-                f'{REFRESH_RATE_HZ} Hz frame ({FRAME_NS} ns)'
-            )
-
     if working_table is not None:
         for index in indices:
             if index >= len(working_table):
@@ -196,14 +214,171 @@ def validate(config, resources_text, working_table, errors):
                 )
 
 
+def validate_open_gpu(open_config, base_config, resources_text, working_table, errors):
+    nodes = validate_common_cpu_actions_adpf(open_config, 'powerhint-open-gpu.json', errors)
+    gpu = nodes.get(GPU_NODE)
+    if gpu is None:
+        errors.append(f'powerhint-open-gpu.json: node {GPU_NODE!r} is missing')
+        return
+    if gpu['Paths'] != [OPEN_GPU_NODE_PATH]:
+        errors.append(
+            f'powerhint-open-gpu.json: node {GPU_NODE!r} path is {gpu["Paths"]}, '
+            f'expected [{OPEN_GPU_NODE_PATH!r}]'
+        )
+
+    min_hz = GPU_WORKING_MIN_FREQ_KHZ * 1000
+    max_hz = GPU_WORKING_MAX_FREQ_KHZ * 1000
+    freqs = []
+    for raw in gpu['Values']:
+        if not re.fullmatch(r'\d+', raw):
+            errors.append(f'powerhint-open-gpu.json: {GPU_NODE} value {raw!r} is not Hz integer')
+            continue
+        hz = int(raw)
+        freqs.append(hz)
+        if not min_hz <= hz <= max_hz:
+            errors.append(
+                f'powerhint-open-gpu.json: {GPU_NODE} freq {hz} Hz outside [{min_hz}, {max_hz}]'
+            )
+    if freqs != sorted(freqs, reverse=True) or len(freqs) != len(set(freqs)):
+        errors.append(
+            f'powerhint-open-gpu.json: {GPU_NODE} values {gpu["Values"]} must be strictly descending Hz'
+        )
+    if freqs and (freqs[0] != max_hz or freqs[-1] != min_hz):
+        errors.append(
+            f'powerhint-open-gpu.json: {GPU_NODE} bounds {freqs[0]}..{freqs[-1]} Hz != {max_hz}..{min_hz} Hz'
+        )
+    default_index = gpu.get('DefaultIndex')
+    if (
+        isinstance(default_index, bool)
+        or not isinstance(default_index, int)
+        or not 0 <= default_index < len(freqs)
+    ):
+        errors.append(f'powerhint-open-gpu.json: {GPU_NODE} DefaultIndex {default_index!r} out of range')
+    elif freqs[default_index] != min_hz:
+        errors.append(
+            f'powerhint-open-gpu.json: {GPU_NODE} DefaultIndex selects {freqs[default_index]} Hz, '
+            f'expected floor {min_hz} Hz'
+        )
+    if gpu.get('ResetOnInit') is not True:
+        errors.append(f'powerhint-open-gpu.json: {GPU_NODE} ResetOnInit must be true')
+
+    resource_values = parse_resource_gpu_values(resources_text)
+    hint_freqs = {}
+    for action in open_config['Actions']:
+        if action['Node'] != GPU_NODE or not action['PowerHint'].startswith(GPU_HINT_PREFIX):
+            continue
+        suffix = action['PowerHint'][len(GPU_HINT_PREFIX):]
+        if not re.fullmatch(r'\d+', suffix):
+            errors.append(f'powerhint-open-gpu.json: hint {action["PowerHint"]!r} invalid suffix')
+            continue
+        val_str = str(action.get('Value', ''))
+        if not re.fullmatch(r'\d+', val_str):
+            errors.append(f'powerhint-open-gpu.json: hint {action["PowerHint"]!r} non-numeric Value {val_str!r}')
+            continue
+        hint_freqs[int(suffix)] = int(val_str)
+
+    for value in resource_values:
+        if value not in hint_freqs:
+            errors.append(
+                f'powerhint-open-gpu.json: missing action for {GPU_HINT_PREFIX}{value}'
+            )
+    for value in hint_freqs:
+        if value not in resource_values:
+            errors.append(
+                f'powerhint-open-gpu.json: action {GPU_HINT_PREFIX}{value} not in Resources.h'
+            )
+    if working_table is not None:
+        for requested, written_hz in sorted(hint_freqs.items()):
+            clamped = min(requested, GPU_WORKING_MIN_INDEX)
+            expected_hz = working_table[clamped] * 1000
+            if written_hz != expected_hz:
+                errors.append(
+                    f'powerhint-open-gpu.json: {GPU_HINT_PREFIX}{requested} writes {written_hz} Hz, '
+                    f'expected {expected_hz} Hz (working OPP {clamped})'
+                )
+
+    base_non_gpu_nodes = [n for n in base_config['Nodes'] if n['Name'] != GPU_NODE]
+    open_non_gpu_nodes = [n for n in open_config['Nodes'] if n['Name'] != GPU_NODE]
+    if base_non_gpu_nodes != open_non_gpu_nodes:
+        errors.append('powerhint-open-gpu.json: non-GPU Nodes diverged from powerhint.json')
+
+    base_non_gpu_actions = [a for a in base_config['Actions'] if a['Node'] != GPU_NODE]
+    open_non_gpu_actions = [a for a in open_config['Actions'] if a['Node'] != GPU_NODE]
+    if base_non_gpu_actions != open_non_gpu_actions:
+        errors.append('powerhint-open-gpu.json: non-GPU Actions diverged from powerhint.json')
+
+    if base_config['AdpfConfig'] != open_config['AdpfConfig']:
+        errors.append('powerhint-open-gpu.json: AdpfConfig diverged from powerhint.json')
+
+
+def validate_ui_props(vendor_props, product_props, errors):
+    def req_int(props, key, src):
+        if key not in props or not re.fullmatch(r'-?\d+', props[key]):
+            errors.append(f'{src}: missing or non-integer property {key}')
+            return None
+        return int(props[key])
+
+    if vendor_props.get('debug.sf.use_phase_offsets_as_durations') != '1':
+        errors.append('vendor.prop: debug.sf.use_phase_offsets_as_durations must be 1')
+    if vendor_props.get('debug.sf.enable_adpf_cpu_hint') != 'true':
+        errors.append('vendor.prop: debug.sf.enable_adpf_cpu_hint must be true')
+    if vendor_props.get('debug.hwui.use_hint_manager') != 'true':
+        errors.append('vendor.prop: debug.hwui.use_hint_manager must be true')
+
+    late_app = req_int(vendor_props, 'debug.sf.late.app.duration', 'vendor.prop')
+    late_sf = req_int(vendor_props, 'debug.sf.late.sf.duration', 'vendor.prop')
+    early_app = req_int(vendor_props, 'debug.sf.early.app.duration', 'vendor.prop')
+    early_sf = req_int(vendor_props, 'debug.sf.early.sf.duration', 'vendor.prop')
+    early_gl_app = req_int(vendor_props, 'debug.sf.earlyGl.app.duration', 'vendor.prop')
+    early_gl_sf = req_int(vendor_props, 'debug.sf.earlyGl.sf.duration', 'vendor.prop')
+    hwc_min = req_int(vendor_props, 'debug.sf.hwc.min.duration', 'vendor.prop')
+    sf_uclamp = req_int(vendor_props, 'ro.surface_flinger.uclamp.min', 'vendor.prop')
+
+    if None not in (late_app, late_sf, early_app, early_sf, early_gl_app, early_gl_sf, hwc_min):
+        for name, val in (
+            ('late.app', late_app),
+            ('early.app', early_app),
+            ('earlyGl.app', early_gl_app),
+        ):
+            if not 0 < val < FRAME_NS:
+                errors.append(
+                    f'vendor.prop: debug.sf.{name}.duration={val} must be in (0, {FRAME_NS}) for 96 Hz'
+                )
+        if late_app + late_sf > FRAME_60_NS:
+            errors.append(
+                f'vendor.prop: late.app + late.sf ({late_app + late_sf} ns) exceeds 60 Hz frame ({FRAME_60_NS} ns)'
+            )
+        if late_sf <= 0:
+            errors.append(f'vendor.prop: debug.sf.late.sf.duration={late_sf} must be > 0')
+        if hwc_min < 0:
+            errors.append(f'vendor.prop: debug.sf.hwc.min.duration={hwc_min} must be >= 0')
+        if early_gl_app + early_gl_sf + hwc_min >= 2 * FRAME_NS:
+            errors.append(
+                f'vendor.prop: earlyGl.app + earlyGl.sf + hwc.min ({early_gl_app + early_gl_sf + hwc_min} ns) '
+                f'must be < 2 * 96 Hz frame ({2 * FRAME_NS} ns)'
+            )
+        if early_sf < late_sf or early_gl_sf < early_sf:
+            errors.append('vendor.prop: expected late.sf <= early.sf <= earlyGl.sf')
+
+    if sf_uclamp is not None and not 128 <= sf_uclamp <= 512:
+        errors.append(f'vendor.prop: ro.surface_flinger.uclamp.min={sf_uclamp} outside [128, 512]')
+
+    if product_props is not None:
+        if product_props.get('persist.device_config.runtime_native.usap_pool_enabled') != 'true':
+            errors.append('product.prop: persist.device_config.runtime_native.usap_pool_enabled must be true')
+
+
 def main():
     here = Path(__file__).resolve()
     dev_root = here.parents[2]
     parser = argparse.ArgumentParser(
-        description='Validate powerhint.json GPU OPP indices against the MT6789 gpufreq working table.'
+        description='Validate powerhint configs and 60/96 Hz SurfaceFlinger phase invariants.'
     )
     parser.add_argument('--config', type=Path, default=here.parent / 'powerhint.json')
+    parser.add_argument('--open-gpu-config', type=Path, default=here.parent / 'powerhint-open-gpu.json')
     parser.add_argument('--resources', type=Path, default=dev_root / 'mtkpower/Resources.h')
+    parser.add_argument('--vendor-prop', type=Path, default=dev_root / 'vendor.prop')
+    parser.add_argument('--product-prop', type=Path, default=dev_root / 'product.prop')
     parser.add_argument('--kernel-dir', type=Path, default=None)
     args = parser.parse_args()
 
@@ -216,13 +391,35 @@ def main():
         working_table = validate_kernel_opp_table(args.kernel_dir, errors)
     validate(config, resources_text, working_table, errors)
 
+    checked_parts = ['powerhint.json']
+    if args.open_gpu_config is not None:
+        if args.open_gpu_config.is_file():
+            open_config = json.loads(args.open_gpu_config.read_text(encoding='utf-8'))
+            validate_open_gpu(open_config, config, resources_text, working_table, errors)
+            checked_parts.append('powerhint-open-gpu.json')
+        else:
+            errors.append(f'missing open-gpu config: {args.open_gpu_config}')
+    if args.vendor_prop is not None:
+        if args.vendor_prop.is_file():
+            vendor_props = parse_props(args.vendor_prop.read_text(encoding='utf-8'))
+            product_props = None
+            if args.product_prop is not None:
+                if args.product_prop.is_file():
+                    product_props = parse_props(args.product_prop.read_text(encoding='utf-8'))
+                else:
+                    errors.append(f'missing product prop: {args.product_prop}')
+            validate_ui_props(vendor_props, product_props, errors)
+            checked_parts.append('vendor.prop+product.prop' if product_props is not None else 'vendor.prop')
+        else:
+            errors.append(f'missing vendor prop: {args.vendor_prop}')
+
     if errors:
         raise SystemExit('powerhint_config_check FAILED:\n- ' + '\n- '.join(errors))
 
     scope = 'config only' if working_table is None else f'{len(working_table)} kernel working OPPs'
     print(
-        'PASS powerhint_config_check: %d nodes, %d actions, GPU floor index %d (%s)'
-        % (len(config['Nodes']), len(config['Actions']), GPU_WORKING_MIN_INDEX, scope)
+        'PASS powerhint_config_check: %s (%d nodes, %d actions, GPU floor index %d, %s)'
+        % (', '.join(checked_parts), len(config['Nodes']), len(config['Actions']), GPU_WORKING_MIN_INDEX, scope)
     )
 
 

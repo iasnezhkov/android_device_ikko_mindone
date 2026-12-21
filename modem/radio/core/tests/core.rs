@@ -664,3 +664,46 @@ fn network_command_stray_line_does_not_corrupt_queued_modem_imei() {
     assert_eq!(resps[1].0, 2);
     assert_eq!(resps[1].1, RadioError::None);
 }
+
+#[test]
+fn deferred_radio_on_survives_long_epof_without_premature_core_timeout() {
+    let mut fake = Fake::booted();
+    fake.core.on_power_predicate_changed(true, false, fake.now).unwrap();
+    fake.submit(1, power(false));
+    let (ch, tok, bytes) = fake.core.pending_writes().remove(0);
+    assert_eq!((ch, bytes.as_slice()), (8, b"AT+EFUN=0\r".as_slice()));
+    fake.core.on_written(ch, tok, bytes.len(), fake.now).unwrap();
+    fake.now = 100;
+    fake.core.on_readable(ch, b"\r\nOK\r\n", fake.now).unwrap();
+    fake.collect();
+    assert_eq!(fake.core.modem_power_state(), CoreModemPowerState::PoweringOff);
+
+    fake.now = 200;
+    fake.submit(2, power(true));
+    let (ch, tok, bytes) = fake.core.pending_writes().remove(0);
+    assert_eq!((ch, bytes.as_slice()), (8, b"AT+EMDT=0\r".as_slice()));
+    fake.core.on_written(ch, tok, bytes.len(), fake.now).unwrap();
+    fake.now = 8_000;
+    fake.core.tick(fake.now).unwrap();
+    fake.collect();
+    assert_eq!(fake.core.modem_power_state(), CoreModemPowerState::PoweringOff);
+    fake.core.on_readable(ch, b"\r\nOK\r\n", fake.now).unwrap();
+
+    let (ch, tok, bytes) = fake.core.pending_writes().remove(0);
+    assert_eq!((ch, bytes.as_slice()), (8, b"AT+EPOF\r".as_slice()));
+    fake.core.on_written(ch, tok, bytes.len(), fake.now).unwrap();
+    fake.now = 12_000;
+    fake.core.on_readable(ch, b"\r\nOK\r\n", fake.now).unwrap();
+    fake.collect();
+
+    let (ch, tok, bytes) = fake.core.pending_writes().remove(0);
+    assert_eq!((ch, bytes.as_slice()), (8, b"AT+EFUN=1\r".as_slice()));
+    fake.core.on_written(ch, tok, bytes.len(), fake.now).unwrap();
+    fake.now = 13_000;
+    fake.core.on_readable(ch, b"\r\nOK\r\n", fake.now).unwrap();
+    fake.collect();
+
+    let resps = fake.responses();
+    assert!(resps.iter().any(|r| r.0 == 2 && r.1 == RadioError::None));
+    assert_eq!(fake.core.modem_power_state(), CoreModemPowerState::On);
+}

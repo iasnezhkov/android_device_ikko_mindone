@@ -13,6 +13,7 @@
 
 #include <C2AllocatorGralloc.h>
 #include <log/log.h>
+#include <v4l2_codec2/common/DmaBufHandleSelect.h>
 #include <v4l2_codec2/common/LibyuvImageConverter.h>
 
 namespace android {
@@ -232,13 +233,13 @@ bool VideoFrame::detileFrom(ImageConverter* primaryConverter, ImageConverter* fa
     if (primaryConverter) {
         const C2Handle* const handle = mGraphicBlock->handle();
         bool queried = false;
-        struct stat info = {};
-        if (handle && handle->numFds > 1 && width > 0 && height > 0 &&
+        DmaBufSelection dmaBuf;
+        if (handle && width > 0 && height > 0 &&
             mGraphicBlock->crop().left == 0 && mGraphicBlock->crop().top == 0 &&
             static_cast<uint32_t>(width) <= mGraphicBlock->crop().width &&
             static_cast<uint32_t>(height) <= mGraphicBlock->crop().height &&
-            fstat(handle->data[1], &info) == 0 && info.st_size > 0 &&
-            static_cast<uint64_t>(info.st_size) <= std::numeric_limits<size_t>::max()) {
+            selectSingleBackingDmaBufFd(handle->data, handle->numFds, &dmaBuf)) {
+            const struct stat& info = dmaBuf.info;
             NV12PlaneGeometry geometry;
             NV12PlaneGeometryKey key;
             key.device = info.st_dev;
@@ -259,7 +260,7 @@ bool VideoFrame::detileFrom(ImageConverter* primaryConverter, ImageConverter* fa
             }
             if (geometry.valid) {
                 NV12WritableImage dst = geometry;
-                dst.dmaBufFd = handle->data[1];
+                dst.dmaBufFd = dmaBuf.fd;
                 queried = true;
                 if (primaryConverter->convertMM21ToNV12(src, dst, width, height)) {
                     return true;

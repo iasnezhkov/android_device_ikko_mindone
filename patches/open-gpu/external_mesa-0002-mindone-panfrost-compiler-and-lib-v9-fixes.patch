@@ -1,0 +1,379 @@
+From 71d66703e003457de91e12adc4a2458bc62da277 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Mon, 21 Dec 2026 06:22:15 +1000
+Subject: [PATCH] panfrost: Valhall v9 compiler and libpan indirect/query fixes
+
+---
+ .../compiler/bifrost/bi_pressure_schedule.c   | 54 +++++++++++-
+ src/panfrost/compiler/bifrost/bi_ra.c         | 11 ++-
+ .../compiler/bifrost/bifrost_compile.c        | 69 +++++++++++++++
+ src/panfrost/libpan/draw_helper.cl            | 83 +++++++++++++++++++
+ src/panfrost/libpan/indirect_dispatch.cl      | 10 ++-
+ src/panfrost/libpan/query_pool.cl             |  3 +
+ 6 files changed, 218 insertions(+), 12 deletions(-)
+
+diff --git a/src/panfrost/compiler/bifrost/bi_pressure_schedule.c b/src/panfrost/compiler/bifrost/bi_pressure_schedule.c
+index 9ed37e6..76833c8 100644
+--- a/src/panfrost/compiler/bifrost/bi_pressure_schedule.c
++++ b/src/panfrost/compiler/bifrost/bi_pressure_schedule.c
+@@ -14,6 +14,8 @@ struct sched_ctx {
+ 
+    /* Live set */
+    BITSET_WORD *live;
++
++   bool latency_tiebreak_used;
+ };
+ 
+ struct sched_node {
+@@ -201,31 +203,73 @@ calculate_pressure_delta(bi_instr *I, BITSET_WORD *live)
+    return delta;
+ }
+ 
++static bool
++is_latency_hiding_message(const bi_instr *I)
++{
++   switch (bi_get_opcode_props(I)->message) {
++   case BIFROST_MESSAGE_VARYING:
++   case BIFROST_MESSAGE_ATTRIBUTE:
++   case BIFROST_MESSAGE_TEX:
++   case BIFROST_MESSAGE_VARTEX:
++   case BIFROST_MESSAGE_LOAD:
++   case BIFROST_MESSAGE_64BIT:
++      return true;
++   default:
++      return false;
++   }
++}
++
+ /*
+  * Choose the next instruction, bottom-up. For now we use a simple greedy
+  * heuristic: choose the instruction that has the best effect on liveness.
+  */
+ static struct sched_node *
+-choose_instr(struct sched_ctx *s)
++choose_instr(struct sched_ctx *s, signed pressure, signed pressure_limit,
++             bool valhall)
+ {
+    int32_t min_delta = INT32_MAX;
++   int32_t min_non_message_delta = INT32_MAX;
+    struct sched_node *best = NULL;
++   struct sched_node *best_non_message = NULL;
++   bool used_tiebreak = false;
+ 
+    list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
+       int32_t delta = calculate_pressure_delta(n->instr, s->live);
++      bool message = is_latency_hiding_message(n->instr);
++
++      if (!message && delta < min_non_message_delta) {
++         best_non_message = n;
++         min_non_message_delta = delta;
++      }
+ 
+       if (delta < min_delta) {
+          best = n;
+          min_delta = delta;
++         used_tiebreak = false;
++      } else if (valhall && delta == min_delta && best &&
++                 is_latency_hiding_message(best->instr) && !message) {
++         best = n;
++         used_tiebreak = true;
+       }
+    }
+ 
++   if (valhall && best && is_latency_hiding_message(best->instr) &&
++       best_non_message &&
++       pressure + min_non_message_delta <= pressure_limit) {
++      best = best_non_message;
++      used_tiebreak = true;
++   }
++
++   if (used_tiebreak)
++      s->latency_tiebreak_used = true;
++
+    return best;
+ }
+ 
+ static void
+ pressure_schedule_block(bi_context *ctx, bi_block *block, struct sched_ctx *s)
+ {
++   s->latency_tiebreak_used = false;
+    /* off by a constant, that's ok */
+    signed pressure = 0;
+    signed orig_max_pressure = 0;
+@@ -250,7 +294,8 @@ pressure_schedule_block(bi_context *ctx, bi_block *block, struct sched_ctx *s)
+    nr_ins = 0;
+ 
+    while (!list_is_empty(&s->dag->heads)) {
+-      struct sched_node *node = choose_instr(s);
++      struct sched_node *node =
++         choose_instr(s, pressure, orig_max_pressure, ctx->arch >= 9);
+       pressure += calculate_pressure_delta(node->instr, s->live);
+       max_pressure = MAX2(pressure, max_pressure);
+       dag_prune_head(s->dag, &node->dag);
+@@ -259,8 +304,9 @@ pressure_schedule_block(bi_context *ctx, bi_block *block, struct sched_ctx *s)
+       bi_liveness_ins_update_ssa(s->live, node->instr);
+    }
+ 
+-   /* Bail if it looks like it's worse */
+-   if (max_pressure >= orig_max_pressure) {
++   if (max_pressure > orig_max_pressure ||
++       (max_pressure == orig_max_pressure &&
++        (ctx->arch < 9 || !s->latency_tiebreak_used))) {
+       free(schedule);
+       return;
+    }
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index c68acda..931f0da 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -704,8 +704,10 @@ bi_load_tl(bi_builder *b, unsigned bits, bi_index dst, unsigned offset)
+ {
+    if (b->shader->arch >= 9) {
+       assert(offset < 0x8000);  /* valhall has 16 bit signed offset */
+-      return bi_load_to(b, bits, dst, bi_tls_ptr(false), bi_tls_ptr(true),
+-                        BI_SEG_TL, offset);
++      bi_instr *I = bi_load_to(b, bits, dst, bi_tls_ptr(false),
++                               bi_tls_ptr(true), BI_SEG_TL, offset);
++      I->mem_access = VA_MEMORY_ACCESS_FORCE;
++      return I;
+    } else {
+       return bi_load_to(b, bits, dst, bi_imm_u32(offset), bi_zero(), BI_SEG_TL,
+                         0);
+@@ -717,8 +719,9 @@ bi_store_tl(bi_builder *b, unsigned bits, bi_index src, unsigned offset)
+ {
+    if (b->shader->arch >= 9) {
+       assert(offset < 0x8000);  /* valhall has 16 bit signed offset */
+-      bi_store(b, bits, src, bi_tls_ptr(false), bi_tls_ptr(true), BI_SEG_TL,
+-               offset);
++      bi_instr *I = bi_store(b, bits, src, bi_tls_ptr(false),
++                             bi_tls_ptr(true), BI_SEG_TL, offset);
++      I->mem_access = VA_MEMORY_ACCESS_FORCE;
+    } else {
+       bi_store(b, bits, src, bi_imm_u32(offset), bi_zero(), BI_SEG_TL, 0);
+    }
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
+index d3ec0cc..a1129ca 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -2620,6 +2620,69 @@ bi_nir_is_replicated(nir_alu_src *src)
+    return true;
+ }
+ 
++static bool
++bi_emit_shift64(bi_builder *b, nir_alu_instr *instr, bi_index dst, bi_index s0)
++{
++   assert(b->shader->arch >= 9);
++   if (!nir_src_is_const(instr->src[1].src) || instr->def.num_components != 1)
++      return false;
++
++   unsigned c = nir_alu_src_as_uint(instr->src[1]) & 63;
++   bi_index lo, hi;
++   if (nir_src_num_components(instr->src[0].src) > 1) {
++      unsigned swz = instr->src[0].swizzle[0];
++      lo = bi_extract(b, s0, swz * 2);
++      hi = bi_extract(b, s0, swz * 2 + 1);
++   } else {
++      bi_index w[4] = {bi_null(), bi_null(), bi_null(), bi_null()};
++      bi_emit_split_i32(b, w, s0, 2);
++      lo = w[0];
++      hi = w[1];
++   }
++   bi_index zero = bi_zero();
++   bi_index out[2];
++
++   switch (instr->op) {
++   case nir_op_ishl:
++      if (c == 0) {
++         out[0] = lo;
++         out[1] = hi;
++      } else if (c < 32) {
++         out[0] = bi_lshift_or_i32(b, lo, zero, bi_imm_u8(c));
++         out[1] = bi_lshift_or_i32(
++            b, hi, bi_rshift_or_i32(b, lo, zero, bi_imm_u8(32 - c), false),
++            bi_imm_u8(c));
++      } else {
++         out[0] = bi_mov_i32(b, zero);
++         out[1] = bi_lshift_or_i32(b, lo, zero, bi_imm_u8(c - 32));
++      }
++      break;
++   case nir_op_ushr:
++   case nir_op_ishr: {
++      bool arith = instr->op == nir_op_ishr;
++      if (c == 0) {
++         out[0] = lo;
++         out[1] = hi;
++      } else if (c < 32) {
++         out[0] = bi_rshift_or_i32(
++            b, lo, bi_lshift_or_i32(b, hi, zero, bi_imm_u8(32 - c)),
++            bi_imm_u8(c), false);
++         out[1] = bi_rshift_or_i32(b, hi, zero, bi_imm_u8(c), arith);
++      } else {
++         out[0] = bi_rshift_or_i32(b, hi, zero, bi_imm_u8(c - 32), arith);
++         out[1] = arith ? bi_rshift_or_i32(b, hi, zero, bi_imm_u8(31), true)
++                        : bi_mov_i32(b, zero);
++      }
++      break;
++   }
++   default:
++      UNREACHABLE("not a shift");
++   }
++
++   bi_emit_collect_to(b, dst, out, 2);
++   return true;
++}
++
+ static void
+ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
+ {
+@@ -3048,13 +3111,19 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
+       break;
+ 
+    case nir_op_ishl:
++      if (sz == 64 && bi_emit_shift64(b, instr, dst, s0))
++         break;
+       bi_lshift_or_to(b, sz, dst, s0, bi_zero(), bi_byte(s1, 0));
+       break;
+    case nir_op_ushr:
++      if (sz == 64 && bi_emit_shift64(b, instr, dst, s0))
++         break;
+       bi_rshift_or_to(b, sz, dst, s0, bi_zero(), bi_byte(s1, 0), false);
+       break;
+ 
+    case nir_op_ishr:
++      if (sz == 64 && bi_emit_shift64(b, instr, dst, s0))
++         break;
+       if (b->shader->arch >= 9)
+          bi_rshift_or_to(b, sz, dst, s0, bi_zero(), bi_byte(s1, 0), true);
+       else
+diff --git a/src/panfrost/libpan/draw_helper.cl b/src/panfrost/libpan/draw_helper.cl
+index a61aa32..7c79e48 100644
+--- a/src/panfrost/libpan/draw_helper.cl
++++ b/src/panfrost/libpan/draw_helper.cl
+@@ -642,3 +642,86 @@ panlib_draw_index_minmax_search_helper(global uint8_t *index_buffer_ptr,
+ }
+ 
+ #endif
++
++#if PAN_ARCH == 9
++KERNEL(1)
++panlib_v9_draw_indirect_patch(global uint32_t *cmd, global uint8_t *job,
++                              uint64_t index_base,
++                              global uint32_t *first_vertex_sysval,
++                              global uint32_t *base_instance_sysval,
++                              uint32_t index_size,
++                              global uint32_t *draw_count_buf,
++                              uint32_t draw_index, global uint8_t *vs_attribs,
++                              uint32_t inst_attr_mask,
++                              global uint32_t *inst_attr_info)
++{
++   const bool indexed = index_size != 0;
++   bool null_job = draw_count_buf && draw_index >= *draw_count_buf;
++   uint32_t count = 0;
++   uint32_t instance_count = 0;
++   uint32_t first_index = 0;
++   int32_t vertex_base = 0;
++   uint32_t first_instance = 0;
++
++   if (!null_job) {
++      count = cmd[0];
++      instance_count = cmd[1];
++      first_index = indexed ? cmd[2] : 0;
++      vertex_base = indexed ? (int32_t)cmd[3] : (int32_t)cmd[2];
++      first_instance = indexed ? cmd[4] : cmd[3];
++      null_job = count == 0 || instance_count == 0;
++   }
++
++   global struct mali_job_header_packed *hdr =
++      (global struct mali_job_header_packed *)job;
++   pan_unpack(hdr, JOB_HEADER, unpacked_hdr);
++   pan_pack(hdr, JOB_HEADER, cfg) {
++      memcpy(&cfg, &unpacked_hdr, sizeof(cfg));
++      cfg.type = null_job ? MALI_JOB_TYPE_NULL : MALI_JOB_TYPE_MALLOC_VERTEX;
++   }
++
++   if (null_job)
++      return;
++
++   global struct mali_primitive_packed *prim =
++      (global struct mali_primitive_packed *)(job +
++         pan_section_offset(MALLOC_VERTEX_JOB, PRIMITIVE));
++   pan_unpack(prim, PRIMITIVE, unpacked_prim);
++   pan_pack(prim, PRIMITIVE, cfg) {
++      memcpy(&cfg, &unpacked_prim, sizeof(cfg));
++      cfg.index_count = count;
++      cfg.base_vertex_offset = vertex_base;
++   }
++
++   global struct mali_count_packed *ic =
++      (global struct mali_count_packed *)(job +
++         pan_section_offset(MALLOC_VERTEX_JOB, INSTANCE_COUNT));
++   pan_pack(ic, COUNT, cfg) {
++      cfg.count = instance_count;
++   }
++
++   if (indexed) {
++      global struct mali_indices_packed *ind =
++         (global struct mali_indices_packed *)(job +
++            pan_section_offset(MALLOC_VERTEX_JOB, INDICES));
++      pan_pack(ind, INDICES, cfg) {
++         cfg.address = index_base + (uint64_t)first_index * index_size;
++      }
++   }
++
++   if (first_vertex_sysval)
++      *first_vertex_sysval = (uint32_t)vertex_base;
++   if (base_instance_sysval)
++      *base_instance_sysval = first_instance;
++
++   if (vs_attribs && inst_attr_info) {
++      for (uint32_t a = 0; a < 16; a++) {
++         if (!(inst_attr_mask & (1u << a)))
++            continue;
++         global uint32_t *ii = inst_attr_info + a * 2;
++         global int32_t *offset = (global int32_t *)(vs_attribs + a * 32 + 8);
++         *offset = (int32_t)(ii[0] + first_instance * ii[1]);
++      }
++   }
++}
++#endif
+diff --git a/src/panfrost/libpan/indirect_dispatch.cl b/src/panfrost/libpan/indirect_dispatch.cl
+index 8c206ca..a7bcf61 100644
+--- a/src/panfrost/libpan/indirect_dispatch.cl
++++ b/src/panfrost/libpan/indirect_dispatch.cl
+@@ -23,13 +23,15 @@ panlib_indirect_dispatch(constant VkDispatchIndirectCommand *cmd,
+ 
+    /* In case there is nothing to dispatch, set a null job otherwise we ensure
+     * that the type is compute */
+-   const bool is_no_op = num_x * num_y * num_z == 0;
+-   struct mali_job_header_packed job_header;
++   const bool is_no_op = num_x == 0 || num_y == 0 || num_z == 0;
++   global struct mali_job_header_packed *hdr =
++      (global struct mali_job_header_packed *)indirect_job;
+ 
+-   pan_pack(&job_header, JOB_HEADER, cfg) {
++   pan_unpack(hdr, JOB_HEADER, old_hdr);
++   pan_pack(hdr, JOB_HEADER, cfg) {
++      memcpy(&cfg, &old_hdr, sizeof(cfg));
+       cfg.type = is_no_op ? MALI_JOB_TYPE_NULL : MALI_JOB_TYPE_COMPUTE;
+    }
+-   pan_merge((global struct mali_job_header_packed *)indirect_job, &job_header, JOB_HEADER);
+ 
+    /* If there is nothing else to do, let's just return now */
+    if (is_no_op)
+diff --git a/src/panfrost/libpan/query_pool.cl b/src/panfrost/libpan/query_pool.cl
+index 8075f1c..fd6f281 100644
+--- a/src/panfrost/libpan/query_pool.cl
++++ b/src/panfrost/libpan/query_pool.cl
+@@ -130,6 +130,9 @@ panlib_copy_query_result(uint64_t pool_addr, global uint32_t *available_addr,
+       case VK_QUERY_TYPE_OCCLUSION:
+          write_occlusion_query_result(dst, 0, flags, report_addr, report_count);
+          break;
++      case VK_QUERY_TYPE_TIMESTAMP:
++         vk_write_query(dst, 0, flags, report_addr[0]);
++         break;
+       default:
+          UNREACHABLE("Unsupported query type");
+          break;
+-- 
+2.54.0 (Apple Git-157)
+

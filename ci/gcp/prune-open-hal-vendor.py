@@ -12,6 +12,7 @@ ALLOWED_FLAG_VALUES = {
     'MINDONE_OPEN_HWC': ('true', 'false'),
     'MINDONE_OPEN_GRALLOC': ('vendor', 'minigbm'),
     'MINDONE_OPEN_GPU': ('mali_ddk', 'panfrost'),
+    'MINDONE_OPEN_GPU_VULKAN': ('none', 'panvk'),
     'MINDONE_OPEN_CAMERA': ('vendor', 'open'),
     'MINDONE_OPEN_MDP_DIRECT': ('true', 'false'),
     'MINDONE_OPEN_FINGERPRINT': ('true', 'false'),
@@ -22,6 +23,7 @@ ALLOWED_FLAG_VALUES = {
     'MINDONE_OPEN_MODEM_BOOT': ('true', 'false'),
     'MINDONE_OPEN_RADIO': ('true', 'false'),
     'MINDONE_OPEN_VOWIFI': ('true', 'false'),
+    'MINDONE_OPEN_SENSORS_RUST': ('true', 'false'),
 }
 
 ACTIVE_FLAG_VALUES = {
@@ -65,6 +67,8 @@ def parse_flags(raw: str) -> dict[str, str]:
         if key in flags:
             raise ValueError(f'duplicate open_hal_flags key: {key!r}')
         flags[key] = value
+    if flags.get('MINDONE_OPEN_GPU_VULKAN') == 'panvk' and flags.get('MINDONE_OPEN_GPU') != 'panfrost':
+        raise ValueError('MINDONE_OPEN_GPU_VULKAN=panvk requires MINDONE_OPEN_GPU=panfrost')
     return flags
 
 

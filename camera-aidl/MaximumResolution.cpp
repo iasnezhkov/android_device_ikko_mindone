@@ -30,26 +30,33 @@ constexpr char kRemosaicSection[] = "com.mediatek.control.capture";
 constexpr char kRemosaicName[] = "remosaicenable";
 constexpr size_t kTrackedFrames = 64;
 
+enum class CoordKind : uint8_t {
+    CropWH = 0,
+    RectLTRB = 1,
+    Points = 2,
+};
+
 struct Coordinates {
     uint32_t tag;
     size_t stride;
     size_t count;
+    CoordKind kind;
 };
 
 constexpr Coordinates kRequestCoordinates[] = {
-        {ANDROID_SCALER_CROP_REGION, 4, 4},
-        {ANDROID_CONTROL_AE_REGIONS, 5, 4},
-        {ANDROID_CONTROL_AF_REGIONS, 5, 4},
-        {ANDROID_CONTROL_AWB_REGIONS, 5, 4},
+        {ANDROID_SCALER_CROP_REGION, 4, 4, CoordKind::CropWH},
+        {ANDROID_CONTROL_AE_REGIONS, 5, 4, CoordKind::RectLTRB},
+        {ANDROID_CONTROL_AF_REGIONS, 5, 4, CoordKind::RectLTRB},
+        {ANDROID_CONTROL_AWB_REGIONS, 5, 4, CoordKind::RectLTRB},
 };
 
 constexpr Coordinates kResultCoordinates[] = {
-        {ANDROID_SCALER_CROP_REGION, 4, 4},
-        {ANDROID_CONTROL_AE_REGIONS, 5, 4},
-        {ANDROID_CONTROL_AF_REGIONS, 5, 4},
-        {ANDROID_CONTROL_AWB_REGIONS, 5, 4},
-        {ANDROID_STATISTICS_FACE_RECTANGLES, 4, 4},
-        {ANDROID_STATISTICS_FACE_LANDMARKS, 6, 6},
+        {ANDROID_SCALER_CROP_REGION, 4, 4, CoordKind::CropWH},
+        {ANDROID_CONTROL_AE_REGIONS, 5, 4, CoordKind::RectLTRB},
+        {ANDROID_CONTROL_AF_REGIONS, 5, 4, CoordKind::RectLTRB},
+        {ANDROID_CONTROL_AWB_REGIONS, 5, 4, CoordKind::RectLTRB},
+        {ANDROID_STATISTICS_FACE_RECTANGLES, 4, 4, CoordKind::RectLTRB},
+        {ANDROID_STATISTICS_FACE_LANDMARKS, 6, 6, CoordKind::Points},
 };
 
 bool scale(camera_metadata_t* metadata, const Coordinates& coordinates, int32_t factor, bool up) {
@@ -57,8 +64,19 @@ bool scale(camera_metadata_t* metadata, const Coordinates& coordinates, int32_t 
     if (list.empty()) return true;
     if (list.size() % coordinates.stride) return false;
     for (size_t i = 0; i < list.size(); i += coordinates.stride) {
+        const bool nonEmptyRect = coordinates.kind == CoordKind::RectLTRB &&
+                                  list[i + 2] > list[i] && list[i + 3] > list[i + 1];
+        const bool nonEmptyCrop = coordinates.kind == CoordKind::CropWH && list[i + 2] > 0 &&
+                                  list[i + 3] > 0;
         for (size_t j = 0; j < coordinates.count; ++j) {
             list[i + j] = up ? list[i + j] * factor : list[i + j] / factor;
+        }
+        if (!up && nonEmptyRect) {
+            if (list[i + 2] <= list[i]) list[i + 2] = list[i] + 1;
+            if (list[i + 3] <= list[i + 1]) list[i + 3] = list[i + 1] + 1;
+        } else if (!up && nonEmptyCrop) {
+            if (list[i + 2] <= 0) list[i + 2] = 1;
+            if (list[i + 3] <= 0) list[i + 3] = 1;
         }
     }
     return store(metadata, coordinates.tag, list.data(), list.size());

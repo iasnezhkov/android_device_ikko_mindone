@@ -310,6 +310,8 @@ jobs:
           "$RUNNER_TEMP/camera_aidl_test"
           clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Icamera-pq camera-pq/tests/camera_pq_test.cpp -o "$RUNNER_TEMP/camera_pq_test"
           "$RUNNER_TEMP/camera_pq_test"
+          clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -DMINDONE_PQ_V2_0_HOST_ABI -Icamera-pq/tests -Icamera-pq camera-pq/tests/camera_pq_test.cpp -o "$RUNNER_TEMP/camera_pq_shim_test"
+          "$RUNNER_TEMP/camera_pq_shim_test"
           clang++ -std=c++20 -Wall -Wextra -Werror -Wno-unused-parameter -Wthread-safety "${SAN[@]}" -Icodec2/tests/host_inc -Icodec2/compat/include -Icodec2/common/include -Icodec2/components/include -Icodec2/v4l2/include codec2/common/VideoPixelFormat.cpp codec2/components/VideoFramePool.cpp codec2/v4l2/MdpReplay.cpp codec2/v4l2/MdpDirectBlit.cpp codec2/tests/codec2_test.cpp -o "$RUNNER_TEMP/codec2_test" -pthread
           "$RUNNER_TEMP/codec2_test"
           clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Ignss-aidl/tests/host_inc -Ignss-aidl gnss-aidl/tests/gnss_aidl_test.cpp -o "$RUNNER_TEMP/gnss_aidl_test" -pthread
@@ -330,13 +332,15 @@ jobs:
           "$RUNNER_TEMP/modem_power_shim_test"
           clang++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror "${SAN[@]}" -Irild-mindone rild-mindone/tests/main_protocol_fix_test.cpp -o "$RUNNER_TEMP/main_protocol_fix_test" -pthread
           "$RUNNER_TEMP/main_protocol_fix_test"
-          clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Ibridges/fingerprint/tests/stub -Ibridges/fingerprint bridges/fingerprint/TkTeecClient.cpp bridges/fingerprint/SileadDevice.cpp bridges/fingerprint/SileadTaProtocol.cpp bridges/fingerprint/SileadBackend.cpp bridges/fingerprint/tests/silead_direct_test.cpp -o "$RUNNER_TEMP/silead_direct_test" -pthread
+          clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Ibridges/fingerprint/tests/stub -Ibridges/fingerprint bridges/fingerprint/TkTeecClient.cpp bridges/fingerprint/TkKeyMintHatVerifier.cpp bridges/fingerprint/SileadDevice.cpp bridges/fingerprint/SileadTaProtocol.cpp bridges/fingerprint/SileadBackend.cpp bridges/fingerprint/tests/silead_direct_test.cpp -o "$RUNNER_TEMP/silead_direct_test" -pthread
           "$RUNNER_TEMP/silead_direct_test"
           cargo build --manifest-path trustkernel-ree/Cargo.toml -p mindone_gatekeeper_core --target-dir "$RUNNER_TEMP/cargo-trustkernel-ree"
           clang++ -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -Itrustkernel-ree/include -Itrustkernel-ree/gatekeeper/src trustkernel-ree/gatekeeper/src/gatekeeper_test.cpp "$RUNNER_TEMP/cargo-trustkernel-ree/debug/libmindone_gatekeeper_core.a" -o "$RUNNER_TEMP/gatekeeper_test" -pthread -ldl -lm
           "$RUNNER_TEMP/gatekeeper_test"
           clang++ -std=c++20 -Wall -Wextra -Werror -DOPENSSL_SUPPRESS_DEPRECATED "${SAN[@]}" -Itrustkernel-ree/include -Itrustkernel-ree/keymint/src trustkernel-ree/keymint/src/KeyMintPkcs8.cpp trustkernel-ree/keymint/src/KeyMintWire.cpp trustkernel-ree/keymint/src/KeyMintTaClient.cpp trustkernel-ree/keymint/src/keymint_test.cpp -lcrypto -o "$RUNNER_TEMP/keymint_test"
           "$RUNNER_TEMP/keymint_test"
+          clang -std=gnu11 -Wall -Wextra -Werror "${SAN[@]}" -Ivowifi-open/strongswan vowifi-open/strongswan/plugins/wod_attr/wod_attr_store.c vowifi-open/strongswan/plugins/eap_simaka_wod/eap_simaka_wod_proto.c vowifi-open/strongswan/tests/strongswan_plugins_test.c -o "$RUNNER_TEMP/strongswan_plugins_test" -pthread
+          "$RUNNER_TEMP/strongswan_plugins_test"
           python3 -B wfca/tests/wfca_check.py
 
       - name: Audio, fingerprint, sensors, and VoLTE host checks
@@ -349,8 +353,11 @@ jobs:
           python3 -B audio-hf/tests/mixer_policy_check.py
           python3 -B bridges/audio/tests/sco_check.py
           python3 -B bridges/fingerprint/tests/lockout-persistence-check.py
+          python3 -B bridges/fingerprint/tests/reset-contract-check.py
+          python3 -B configs/perf/validate_powerhint_config.py
           python3 -B sensors-hf/tests/batch_check.py
           python3 -B sensors-hf/tests/state_check.py
+          python3 -B sensors-hf/tests/lifecycle_check.py
           python3 -B volte_md_status/tests/check.py
           python3 -B ci/r2-release-check.py
 

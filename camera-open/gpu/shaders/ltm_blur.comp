@@ -4,6 +4,8 @@
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint kMode = 0u;
+
 layout(std430, set = 0, binding = 0) readonly buffer CamRgbIn {
     uvec2 cam_rgb[];
 };
@@ -75,7 +77,9 @@ vec4 ccmSatDespillAt(uint idx) {
     float y_post = dot(sat_c, vec3(0.2126, 0.7152, 0.0722));
     float mag_excess = min(sat_c.r, sat_c.b) - sat_c.g;
     float despill_thresh = (u.color_params.z > 0.1) ? u.color_params.z : (190.0 / 255.0);
-    if (mag_excess > 0.0) {
+    float despill_gate =
+        (u.color_params.w > 0.0) ? u.color_params.w : (despill_thresh * despill_thresh * 0.78);
+    if (mag_excess > 0.0 && despill_thresh < 1.0 && y_post > despill_gate) {
         float y_clamped = clamp(y_post, 0.0, 1.0);
         float srgb_l = (y_clamped <= 0.0031308)
                            ? (12.92 * y_clamped)
@@ -107,7 +111,7 @@ void main() {
     uint lx = gl_LocalInvocationID.x;
     uint ly = gl_LocalInvocationID.y;
 
-    if (pc.mode == 0u) {
+    if (kMode == 0u) {
         if (dx >= pc.ds_w || dy >= pc.ds_h) {
             return;
         }
@@ -129,7 +133,7 @@ void main() {
         return;
     }
 
-    if (pc.mode == 4u) {
+    if (kMode == 4u) {
         int base_x = int(gl_WorkGroupID.x * 16u) - 2;
         int base_y = int(gl_WorkGroupID.y * 16u) - 2;
         bool interior = (base_x >= 0) && (base_x + 20 <= int(pc.full_w)) &&
@@ -172,7 +176,7 @@ void main() {
         return;
     }
 
-    if (pc.mode == 5u) {
+    if (kMode == 5u) {
         if (dx >= pc.ds_w || dy >= pc.ds_h) {
             return;
         }
@@ -189,7 +193,7 @@ void main() {
     int r = clamp(pc.radius, 1, 16);
     float inv_span = 1.0 / float(2 * r + 1);
 
-    if (pc.mode == 1u) {
+    if (kMode == 1u) {
         int base_x = int(gl_WorkGroupID.x * 16u) - 16;
         int cy = clamp(int(dy), 0, int(pc.ds_h) - 1);
         uint row_off = uint(cy) * pc.ds_w;

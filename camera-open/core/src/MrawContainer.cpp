@@ -6,7 +6,9 @@
 #include "mindone/cam/MrawContainer.h"
 #include "mindone/cam/RawUnpacker.h"
 
+#include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 
 namespace mindone::cam {
@@ -50,6 +52,7 @@ Status writeMrawFile(const std::string& path, const MrawBurstContainer& burst) {
     writePod(f, flags);
     writePod(f, frame_count);
 
+    std::vector<uint8_t> packed;
     for (const auto& rec : burst.frames) {
         if (!rec.raw.valid()) {
             return Status::Error(ErrorCode::InvalidArgument, "invalid frame inside MRAW burst");
@@ -84,7 +87,6 @@ Status writeMrawFile(const std::string& path, const MrawBurstContainer& burst) {
         uint8_t frame_packed = can_pack ? 1U : 0U;
         writePod(f, frame_packed);
         if (can_pack) {
-            std::vector<uint8_t> packed;
             Status st = packMipiRaw10(rec.raw.pixels.data(), rec.raw.width, rec.raw.height, &packed);
             if (!st.ok()) {
                 return st;
@@ -124,10 +126,22 @@ Status readMrawFile(const std::string& path, MrawBurstContainer* out_burst) {
     if (!out_burst) {
         return Status::Error(ErrorCode::InvalidArgument, "out_burst is null");
     }
+    std::error_code fsz_ec;
+    const uint64_t file_size = std::filesystem::file_size(path, fsz_ec);
+    if (fsz_ec || file_size < 20ULL) {
+        return Status::Error(ErrorCode::NotFound, "failed opening MRAW file: " + path);
+    }
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) {
         return Status::Error(ErrorCode::NotFound, "failed opening MRAW file: " + path);
     }
+    auto remainingBytes = [&]() -> uint64_t {
+        std::streampos pos = f.tellg();
+        if (pos < 0 || static_cast<uint64_t>(pos) > file_size) {
+            return 0ULL;
+        }
+        return file_size - static_cast<uint64_t>(pos);
+    };
 
     uint32_t magic = 0;
     uint32_t version = 0;
@@ -154,6 +168,9 @@ Status readMrawFile(const std::string& path, MrawBurstContainer* out_burst) {
     burst.packed_raw10 = (flags & 1U) != 0;
     burst.frames.resize(frame_count);
 
+    uint64_t total_alloc_bytes = 0ULL;
+    constexpr uint64_t kMaxTotalBurstBytes = 1024ULL * 1024ULL * 1024ULL;
+    std::vector<uint8_t> packed;
     for (uint32_t i = 0; i < frame_count; ++i) {
         auto& rec = burst.frames[i];
         uint8_t cfa = 0;
@@ -174,15 +191,28 @@ Status readMrawFile(const std::string& path, MrawBurstContainer* out_burst) {
             !readPod(f, &nbytes)) {
             return Status::Error(ErrorCode::IoError, "truncated MRAW frame header");
         }
-        if (cfa > 3U || rec.raw.width < 4 || rec.raw.height < 4 || rec.raw.width > 32768U ||
-            rec.raw.height > 32768U || !std::isfinite(rec.raw.white_level) ||
-            rec.raw.white_level <= 0.0f || nbytes > 256ULL * 1024ULL * 1024ULL) {
+        bool meta_finite = std::isfinite(rec.analog_gain) && std::isfinite(rec.sensor_temp_c) &&
+                           std::isfinite(rec.ois_pos_x_rad) && std::isfinite(rec.ois_pos_y_rad) &&
+                           std::isfinite(rec.raw.white_level) &&
+                           std::isfinite(rec.accel_mps2.x) && std::isfinite(rec.accel_mps2.y) &&
+                           std::isfinite(rec.accel_mps2.z) && std::isfinite(rec.gyro_rps.x) &&
+                           std::isfinite(rec.gyro_rps.y) && std::isfinite(rec.gyro_rps.z);
+        for (float v : rec.raw.black_level) meta_finite = meta_finite && std::isfinite(v);
+        if (!meta_finite || cfa > 3U || rec.raw.width < 4 || rec.raw.height < 4 ||
+            rec.raw.width > 16384U || rec.raw.height > 16384U || rec.raw.white_level <= 0.0f ||
+            nbytes > 256ULL * 1024ULL * 1024ULL || nbytes > remainingBytes()) {
             return Status::Error(ErrorCode::UnsupportedFormat, "invalid MRAW frame metadata");
         }
+        uint64_t frame_pixel_bytes = static_cast<uint64_t>(rec.raw.width) *
+                                     static_cast<uint64_t>(rec.raw.height) * sizeof(uint16_t);
+        if (frame_pixel_bytes > kMaxTotalBurstBytes - total_alloc_bytes) {
+            return Status::Error(ErrorCode::UnsupportedFormat, "MRAW burst exceeds memory cap");
+        }
+        total_alloc_bytes += frame_pixel_bytes;
         rec.raw.cfa = static_cast<CfaPattern>(cfa);
         rec.raw.is_quad_bayer = (quad != 0);
         if (frame_packed) {
-            std::vector<uint8_t> packed(static_cast<size_t>(nbytes));
+            packed.resize(static_cast<size_t>(nbytes));
             f.read(reinterpret_cast<char*>(packed.data()), static_cast<std::streamsize>(nbytes));
             if (f.gcount() != static_cast<std::streamsize>(nbytes)) {
                 return Status::Error(ErrorCode::IoError, "truncated MRAW packed frame");
@@ -193,9 +223,7 @@ Status readMrawFile(const std::string& path, MrawBurstContainer* out_burst) {
                 return st;
             }
         } else {
-            uint64_t expect = static_cast<uint64_t>(rec.raw.width) *
-                              static_cast<uint64_t>(rec.raw.height) * sizeof(uint16_t);
-            if (nbytes != expect) {
+            if (nbytes != frame_pixel_bytes) {
                 return Status::Error(ErrorCode::UnsupportedFormat, "MRAW frame byte size mismatch");
             }
             rec.raw.pixels.resize(static_cast<size_t>(rec.raw.width) * rec.raw.height);
@@ -211,11 +239,18 @@ Status readMrawFile(const std::string& path, MrawBurstContainer* out_burst) {
         if (!readPod(f, &pdaf_w) || !readPod(f, &pdaf_h) || !readPod(f, &rec.pdaf.dcc_coeff)) {
             return Status::Error(ErrorCode::IoError, "truncated MRAW PDAF header");
         }
+        if (!std::isfinite(rec.pdaf.dcc_coeff)) {
+            return Status::Error(ErrorCode::UnsupportedFormat, "invalid MRAW PDAF dcc_coeff");
+        }
         if (pdaf_w > 0 && pdaf_h > 0) {
-            size_t cnt = static_cast<size_t>(pdaf_w) * pdaf_h;
-            if (cnt > 4U * 1024U * 1024U) {
+            uint64_t cnt64 = static_cast<uint64_t>(pdaf_w) * static_cast<uint64_t>(pdaf_h);
+            uint64_t pdaf_bytes = cnt64 * 2ULL * sizeof(float);
+            if (cnt64 > 4ULL * 1024ULL * 1024ULL || pdaf_bytes > remainingBytes() ||
+                pdaf_bytes > kMaxTotalBurstBytes - total_alloc_bytes) {
                 return Status::Error(ErrorCode::UnsupportedFormat, "MRAW PDAF buffer too large");
             }
+            total_alloc_bytes += pdaf_bytes;
+            size_t cnt = static_cast<size_t>(cnt64);
             rec.pdaf.width = pdaf_w;
             rec.pdaf.height = pdaf_h;
             rec.pdaf.left.resize(cnt);
@@ -226,6 +261,11 @@ Status readMrawFile(const std::string& path, MrawBurstContainer* out_burst) {
                    static_cast<std::streamsize>(cnt * sizeof(float)));
             if (!f.good()) {
                 return Status::Error(ErrorCode::IoError, "truncated MRAW PDAF payload");
+            }
+            for (size_t k = 0; k < cnt; ++k) {
+                if (!std::isfinite(rec.pdaf.left[k]) || !std::isfinite(rec.pdaf.right[k])) {
+                    return Status::Error(ErrorCode::UnsupportedFormat, "non-finite MRAW PDAF sample");
+                }
             }
         }
     }

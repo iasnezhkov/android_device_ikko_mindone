@@ -38,6 +38,7 @@ struct BurstAlignConfig {
     float sensor_temp_c = 35.0f;
     int32_t ref_frame_index = -1;
     bool subpixel_refine = true;
+    bool enable_spatial_wiener = true;
 };
 
 struct BurstMergeResult {

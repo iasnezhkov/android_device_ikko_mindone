@@ -113,6 +113,7 @@ class HfManagerClient {
     bool setEnable(uint8_t sensorType, bool enabled, int64_t delayNs, int64_t latencyNs);
     bool requestFlush(uint8_t sensorType);
     bool configCalibration(uint8_t sensorType, const void* data, uint8_t length);
+    bool setRawData(uint8_t sensorType, bool enable);
     bool waitAndReadEvents(int timeoutMs, std::vector<hf_manager_event>* out);
 
   private:
@@ -161,6 +162,11 @@ void commands_and_events() {
                "Rust calibration accepted");
         expect(std::equal(written.begin(), written.end(), command.begin() + 1),
                "Rust calibration matches exact production command bytes");
+        expect(client.setRawData(sensor, enabled != 0), "production rawdata accepted");
+        expect(mindone_hf_raw_data_command(sensor, enabled, command.data() + 1, 52) == 0,
+               "Rust rawdata accepted");
+        expect(std::equal(written.begin(), written.end(), command.begin() + 1),
+               "Rust rawdata matches exact production command bytes");
 
         mindone::hf::hf_manager_event raw{};
         raw.timestamp = static_cast<int64_t>((uint64_t{random_word()} << 32) | random_word());
@@ -213,6 +219,14 @@ void ffi_rejects_invalid_pointers_and_lengths() {
            "null nonempty calibration input rejected");
     expect(mindone_hf_calibration_command(1, raw.data(), 49, storage.data(), 52) == -1,
            "oversized calibration input rejected");
+    expect(mindone_hf_raw_data_command(1, 2, storage.data(), 52) == -1,
+           "nonboolean rawdata rejected");
+    expect(mindone_hf_raw_data_command(0, 1, storage.data(), 52) == -2,
+           "invalid rawdata sensor rejected");
+    expect(mindone_hf_raw_data_command(1, 1, storage.data(), 51) == -1,
+           "short rawdata output rejected");
+    expect(mindone_hf_raw_data_command(1, 1, nullptr, 52) == -1,
+           "null rawdata output rejected");
     expect(std::all_of(storage.begin(), storage.end(), [](uint8_t v) { return v == 0xa5; }),
            "all FFI failures preserve caller output");
     expect(mindone_hf_calibration_command(1, nullptr, 0, storage.data(), 52) == 0,

@@ -33,7 +33,6 @@ using ndk::ScopedAStatus;
 
 constexpr char kFlipSwitch[] = "persist.vendor.camera.flip_exclusive";
 constexpr char kHallPosition[] = "/sys/devices/platform/soc/10010000.kp/hall_position";
-constexpr char kInputDir[] = "/dev/input";
 
 struct FlipLinks {
     std::mutex mutex;
@@ -206,7 +205,7 @@ static std::shared_ptr<FlipWatcher> createFlip(
         });
         return true;
     };
-    return FlipWatcher::create(kHallPosition, kInputDir, std::move(hooks));
+    return FlipWatcher::create(kHallPosition, std::move(hooks));
 }
 
 static SensorOwner::Timing loadSensorTiming() {

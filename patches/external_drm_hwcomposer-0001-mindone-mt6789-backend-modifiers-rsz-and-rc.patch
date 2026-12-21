@@ -1,0 +1,3555 @@
+From 82cbe75bf19a8a2ee83fbecc1c18dc5a55c3b1dc Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Sun, 20 Dec 2026 17:10:12 +1000
+Subject: [PATCH] drm_hwcomposer: add MT6789 backend, MDP blitter, IN_FORMATS,
+ seamless VFP, and rc
+
+Add a dedicated "mediatek" backend, zero-blob /dev/mtk_mdp hardware
+blitter, and composition planner for MT6789 standard atomic KMS
+(mediatek_drm_v2) alongside generic upstream fixes:
+
+- DrmPlane: parse IN_FORMATS modifier blobs with full bounds checking
+  and validate (format, modifier) pairs in IsValidForLayer (falling back
+  to format-only when IN_FORMATS is absent, preserving unit tests).
+- DrmDisplayPipeline: add max_usable_planes cap (default 0 = unlimited)
+  enforcing both plane count and immutable zpos bounds in
+  GetUsablePlanes so MT6789 uses its 6 real hardware OVL windows instead
+  of failing TEST_ONLY on virtual planes 6..15, and own an optional
+  LayerPreprocessor destroyed after atomic_commit_sink.
+- LayerPreprocessor + MediatekMdpBlitter: add a direct /dev/mtk_mdp
+  CMDQ_IOCTL_ASYNC_EXEC/WAIT + /dev/dma_heap/mtk_mm-uncached hardware
+  blitter (zero libdpframework.so) supporting NV12/NV21/YV12/YUV420/
+  XBGR8888/opaque-ABGR8888, 1:1 direct RDMA0->WROT0 and tiled
+  RDMA0->HDR0->AAL0->RSZ0->TDSHP0->WROT0 scaling (including MT6789
+  PRZ_CONTROL_2 vertical cubic truncation and dual-axis RSZ enable),
+  BT.601/BT.709 limited/full CSC, all 8 HWC transforms (flip-before-rot
+  to WROT0 flip-after-rot dihedral mapping), PMQoS DVFS boost without
+  persistent IOVA pinning, LRU DMA-heap ring pool guarded by fb
+  use_count, and vendor.hwc.drm.mdp_offload kill-switch (default 1).
+- MediatekBackend + MediatekCompositionPlanner (driver "mediatek"):
+  set max_usable_planes=6, attach MediatekMdpBlitter, pre-filter
+  per-layer MT6789 OVL constraints so incompatible layers fall back
+  individually instead of flattening the frame, prioritize OVL direct
+  -> inline DISP_RSZ0 (z=0 1x..4x upscale, 5-window cap) -> MDP offload
+  (up to 2 layers / 2.5M multi-layer work-pixel budget, skipping forced
+  client Z-span) -> GPU with non-redundant fallback retries.
+- HwcLayer + HwcDisplay + DrmAtomicStateManager: preserve BufferInfo
+  eligibility (HasBufferInfo) for AddFB2-less YUV layers, track
+  NeedsPreprocessing across skipValidate frames, avoid caching
+  composition_plan for preprocessed frames, execute MDP blits on live
+  commits after WaitLastFrame and preview fb release, release idle MDP
+  buffers on teardown and PowerMode::kOff, store the actual plan vector
+  index in client_z_order, check matrix[14] in TransformHasOffsetValue,
+  use int64_t for VSyncWorker::GetLastVsyncTimestamp(), and disable
+  VSyncWorker timestamp tracking on SetConfig() and SetPowerMode(kOff).
+- ComposerClient: stop unconditionally rejecting constraints.seamlessRequired
+  in setActiveConfigWithConstraints, guard blocking SetConfig fallback
+  with !seamlessRequired, and only clear client framebuffer cache slots
+  after a resolution-changing config switch succeeds.
+- hwc3-drm.rc: raise task_profiles from ServiceCapacityLow to
+  ProcessCapacityHigh HighPerformance for 96 Hz scheduling stability.
+---
+ Android.bp                             |    2 +
+ backend/MediatekBackend.cpp            |  784 ++++++++++++
+ backend/MediatekBackend.h              |   37 +
+ backend/MediatekMdpBlitter.cpp         | 1523 ++++++++++++++++++++++++
+ backend/MediatekMdpBlitter.h           |  153 +++
+ compositor/CompositionPlanner.h        |    2 +
+ compositor/GenericCompositionPlanner.h |    2 +-
+ compositor/ICompositorDisplay.h        |    5 +
+ compositor/LayerPreprocessor.h         |   33 +
+ compositor/LayerToPlaneJoiningPlan.h   |    2 +
+ drm/DrmAtomicStateManager.cpp          |   55 +-
+ drm/DrmAtomicStateManager.h            |    5 +-
+ drm/DrmDisplayPipeline.cpp             |   13 +
+ drm/DrmDisplayPipeline.h               |    5 +
+ drm/DrmPlane.cpp                       |   85 +-
+ drm/DrmPlane.h                         |    4 +
+ drm/VSyncWorker.cpp                    |    2 +-
+ drm/VSyncWorker.h                      |    2 +-
+ hwc/HwcDisplay.cpp                     |  156 ++-
+ hwc/HwcDisplay.h                       |    6 +-
+ hwc/HwcLayer.h                         |   10 +
+ hwc3/ComposerClient.cpp                |   40 +-
+ hwc3/hwc3-drm.rc                       |    2 +-
+ utils/properties.cpp                   |    4 +
+ utils/properties.h                     |    1 +
+ 25 files changed, 2858 insertions(+), 75 deletions(-)
+ create mode 100644 backend/MediatekBackend.cpp
+ create mode 100644 backend/MediatekBackend.h
+ create mode 100644 backend/MediatekMdpBlitter.cpp
+ create mode 100644 backend/MediatekMdpBlitter.h
+ create mode 100644 compositor/LayerPreprocessor.h
+
+diff --git a/Android.bp b/Android.bp
+index 4183e34..d09bcb6 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -126,6 +126,8 @@ filegroup {
+         "backend/BackendManager.cpp",
+         "backend/ClientBackend.cpp",
+         "backend/GenericBackend.cpp",
++        "backend/MediatekBackend.cpp",
++        "backend/MediatekMdpBlitter.cpp",
+ 
+         "hwc/HwcBufferCache.cpp",
+         "hwc/HwcDisplay.cpp",
+diff --git a/backend/MediatekBackend.cpp b/backend/MediatekBackend.cpp
+new file mode 100644
+index 0000000..4aec066
+--- /dev/null
++++ b/backend/MediatekBackend.cpp
+@@ -0,0 +1,784 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright (C) 2026 The Android Open Source Project
++
++#include "backend/MediatekBackend.h"
++
++#include <drm/drm_fourcc.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <set>
++#include <tuple>
++#include <vector>
++
++#include "backend/MediatekMdpBlitter.h"
++#include "compositor/FlatteningController.h"
++#include "compositor/GenericLayerMapperCompositionPlanner.h"
++#include "compositor/ICompositorDisplay.h"
++#include "compositor/LayerData.h"
++#include "compositor/LayerPreprocessor.h"
++#include "drm/DrmConnector.h"
++#include "drm/DrmDisplayPipeline.h"
++#include "drm/DrmPlane.h"
++#include "hwc/HwcLayer.h"
++#include "utils/log.h"
++#include "utils/properties.h"
++
++namespace android::drm_hwcomposer {
++
++namespace {
++
++constexpr size_t kMtkRszMaxPlanes = 5;
++constexpr size_t kMtkMaxMdpLayers = 2;
++constexpr uint64_t kMtkMdpMultiLayerPixelBudget = 2500000ULL;
++constexpr int32_t kMtkRszMinInput = 5;
++constexpr int32_t kMtkRszMaxInputWidth = 1200;
++constexpr int32_t kMtkRszMaxInputHeight = 4096;
++constexpr int64_t kMtkRszMaxScaleFactor = 4;
++constexpr float kMaxFixedPointCoord = 32767.0F;
++constexpr uint64_t kMtkAfbc32x8Modifier = DRM_FORMAT_MOD_ARM_AFBC(
++    AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 | AFBC_FORMAT_MOD_YTR |
++    AFBC_FORMAT_MOD_SPLIT | AFBC_FORMAT_MOD_SPARSE);
++
++uint64_t AlignUp(uint64_t value, uint64_t alignment) {
++  return (value + alignment - 1ULL) & ~(alignment - 1ULL);
++}
++
++int32_t To1616FixPt(float value) {
++  constexpr float kScale = 65536.0F;
++  return static_cast<int32_t>(value * kScale);
++}
++
++bool HasAnyTransform(const LayerTransform& transform) {
++  return transform.hflip || transform.vflip || transform.rotate90;
++}
++
++bool IsMtkOvlFormat(uint32_t format) {
++  switch (format) {
++    case DRM_FORMAT_XRGB8888:
++    case DRM_FORMAT_XBGR8888:
++    case DRM_FORMAT_ARGB8888:
++    case DRM_FORMAT_ABGR8888:
++    case DRM_FORMAT_BGRX8888:
++    case DRM_FORMAT_RGBX8888:
++    case DRM_FORMAT_BGRA8888:
++    case DRM_FORMAT_RGBA8888:
++    case DRM_FORMAT_BGR888:
++    case DRM_FORMAT_RGB888:
++    case DRM_FORMAT_BGR565:
++    case DRM_FORMAT_RGB565:
++    case DRM_FORMAT_YUYV:
++    case DRM_FORMAT_UYVY:
++    case DRM_FORMAT_ABGR2101010:
++      return true;
++    default:
++      return false;
++  }
++}
++
++bool IsMtkAfbcFormat(uint32_t format) {
++  switch (format) {
++    case DRM_FORMAT_ABGR8888:
++    case DRM_FORMAT_XBGR8888:
++    case DRM_FORMAT_BGR888:
++    case DRM_FORMAT_ABGR2101010:
++      return true;
++    default:
++      return false;
++  }
++}
++
++bool IsMtkYuvFormat(uint32_t format) {
++  return format == DRM_FORMAT_YUYV || format == DRM_FORMAT_UYVY;
++}
++
++bool IsMtkPaddedAlphaFormat(uint32_t format) {
++  switch (format) {
++    case DRM_FORMAT_XRGB8888:
++    case DRM_FORMAT_XBGR8888:
++    case DRM_FORMAT_RGBX8888:
++    case DRM_FORMAT_BGRX8888:
++      return true;
++    default:
++      return false;
++  }
++}
++
++bool HasAlphaChannel(uint32_t format) {
++  switch (format) {
++    case DRM_FORMAT_ARGB8888:
++    case DRM_FORMAT_ABGR8888:
++    case DRM_FORMAT_BGRA8888:
++    case DRM_FORMAT_RGBA8888:
++    case DRM_FORMAT_ABGR2101010:
++      return true;
++    default:
++      return false;
++  }
++}
++
++bool HasOpaqueTwin(uint32_t format) {
++  switch (format) {
++    case DRM_FORMAT_ARGB8888:
++    case DRM_FORMAT_ABGR8888:
++    case DRM_FORMAT_BGRA8888:
++    case DRM_FORMAT_RGBA8888:
++      return true;
++    default:
++      return false;
++  }
++}
++
++uint32_t FormatBpp(uint32_t format) {
++  switch (format) {
++    case DRM_FORMAT_RGB565:
++    case DRM_FORMAT_BGR565:
++    case DRM_FORMAT_YUYV:
++    case DRM_FORMAT_UYVY:
++      return 2;
++    case DRM_FORMAT_RGB888:
++    case DRM_FORMAT_BGR888:
++      return 3;
++    case DRM_FORMAT_XRGB8888:
++    case DRM_FORMAT_XBGR8888:
++    case DRM_FORMAT_ARGB8888:
++    case DRM_FORMAT_ABGR8888:
++    case DRM_FORMAT_BGRX8888:
++    case DRM_FORMAT_RGBX8888:
++    case DRM_FORMAT_BGRA8888:
++    case DRM_FORMAT_RGBA8888:
++    case DRM_FORMAT_ABGR2101010:
++      return 4;
++    default:
++      return 0;
++  }
++}
++
++bool IsMtkAfbcLayoutValid(const BufferInfo& bi) {
++  if (!IsMtkAfbcFormat(bi.format) || bi.offsets[0] != 0) {
++    return false;
++  }
++
++  const uint32_t bpp = FormatBpp(bi.format);
++  const uint32_t pitch = bi.pitches[0];
++  if (bpp == 0 || bi.width == 0 || bi.height == 0 || pitch == 0 ||
++      pitch > 0xffffU) {
++    return false;
++  }
++  if ((pitch % (32U * bpp)) != 0U) {
++    return false;
++  }
++  const uint64_t min_pitch = AlignUp(bi.width, 32ULL) * bpp;
++  if (pitch < min_pitch) {
++    return false;
++  }
++
++  const uint64_t tiles_x = static_cast<uint64_t>(pitch / bpp) / 32ULL;
++  const uint64_t tiles_y = AlignUp(bi.height, 16ULL) / 8ULL;
++  const uint64_t tiles = tiles_x * tiles_y;
++  if (tiles == 0) {
++    return false;
++  }
++
++  const uint64_t hdr_bytes = AlignUp(tiles * 16ULL, 1024ULL);
++  const uint64_t body_bytes = tiles * 32ULL * 8ULL * bpp;
++  const uint64_t min_size = hdr_bytes + body_bytes;
++  if (bi.sizes[0] > 0 && static_cast<uint64_t>(bi.sizes[0]) < min_size) {
++    return false;
++  }
++
++  return true;
++}
++
++bool ResolveRects(const ICompositorDisplay* display, const LayerData& ld,
++                  FRect& src_out, IRect& dst_out) {
++  if (!ld.bi) {
++    return false;
++  }
++
++  const auto& bi = *ld.bi;
++  if (ld.pi.source_crop.f_rect) {
++    src_out = *ld.pi.source_crop.f_rect;
++  } else {
++    src_out = {0.0F, 0.0F, static_cast<float>(bi.width),
++               static_cast<float>(bi.height)};
++  }
++
++  if (!std::isfinite(src_out.left) || !std::isfinite(src_out.top) ||
++      !std::isfinite(src_out.right) || !std::isfinite(src_out.bottom)) {
++    return false;
++  }
++
++  src_out.left = std::max(src_out.left, 0.0F);
++  src_out.top = std::max(src_out.top, 0.0F);
++  src_out.right = std::min(src_out.right, static_cast<float>(bi.width));
++  src_out.bottom = std::min(src_out.bottom, static_cast<float>(bi.height));
++
++  if (src_out.left > kMaxFixedPointCoord || src_out.top > kMaxFixedPointCoord ||
++      src_out.right > kMaxFixedPointCoord ||
++      src_out.bottom > kMaxFixedPointCoord) {
++    return false;
++  }
++
++  if (ld.pi.display_frame.i_rect) {
++    dst_out = *ld.pi.display_frame.i_rect;
++  } else {
++    const auto [disp_w, disp_h] = display->GetSize();
++    dst_out = {0, 0, static_cast<int32_t>(disp_w),
++               static_cast<int32_t>(disp_h)};
++  }
++
++  return src_out.Width() > 0.0F && src_out.Height() > 0.0F &&
++         dst_out.Width() > 0 && dst_out.Height() > 0;
++}
++
++bool HasIntegerSrcCoords(const FRect& src) {
++  const int32_t sx = To1616FixPt(src.left);
++  const int32_t sy = To1616FixPt(src.top);
++  const int32_t sw = To1616FixPt(src.Width());
++  const int32_t sh = To1616FixPt(src.Height());
++  return ((sx | sy | sw | sh) & 0xffff) == 0;
++}
++
++bool IsScalingOrPhasing(const FRect& src, const IRect& dst,
++                        bool rotate90 = false) {
++  if (!HasIntegerSrcCoords(src)) {
++    return true;
++  }
++  const int32_t src_w = To1616FixPt(src.Width()) >> 16;
++  const int32_t src_h = To1616FixPt(src.Height()) >> 16;
++  const int32_t dst_w = rotate90 ? dst.Height() : dst.Width();
++  const int32_t dst_h = rotate90 ? dst.Width() : dst.Height();
++  return src_w != dst_w || src_h != dst_h;
++}
++
++bool CanUseMtkRsz0(const ICompositorDisplay* display, const HwcLayer* layer,
++                   const FRect& src, const IRect& dst) {
++  if (display->ForcedScalingWithGpu() ||
++      layer->GetSfType() != CompositionType::kDevice) {
++    return false;
++  }
++
++  const auto& ld = layer->GetLayerData();
++  if (HasAnyTransform(ld.pi.transform) || !HasIntegerSrcCoords(src)) {
++    return false;
++  }
++
++  const int32_t src_w = To1616FixPt(src.Width()) >> 16;
++  const int32_t src_h = To1616FixPt(src.Height()) >> 16;
++  const int32_t dst_w = dst.Width();
++  const int32_t dst_h = dst.Height();
++
++  if (src_w < kMtkRszMinInput || src_h < kMtkRszMinInput ||
++      src_w > kMtkRszMaxInputWidth || src_h > kMtkRszMaxInputHeight) {
++    return false;
++  }
++  if (dst_w <= 1 || dst_h <= 1 || src_w > dst_w || src_h > dst_h) {
++    return false;
++  }
++  if (static_cast<int64_t>(dst_w) >
++          static_cast<int64_t>(src_w) * kMtkRszMaxScaleFactor ||
++      static_cast<int64_t>(dst_h) >
++          static_cast<int64_t>(src_h) * kMtkRszMaxScaleFactor) {
++    return false;
++  }
++
++  const auto [disp_w, disp_h] = display->GetSize();
++  if (disp_w == 0 || disp_h == 0) {
++    return false;
++  }
++  if (dst.left < 0 || dst.top < 0 ||
++      dst.right > static_cast<int32_t>(disp_w) ||
++      dst.bottom > static_cast<int32_t>(disp_h)) {
++    return false;
++  }
++
++  return true;
++}
++
++const HwcLayer* GetCursorLayer(const std::vector<const HwcLayer*>& layers) {
++  auto it = std::find_if(layers.begin(), layers.end(), [](const auto* layer) {
++    return layer->GetSfType() == CompositionType::kCursor;
++  });
++  return it == layers.end() ? nullptr : *it;
++}
++
++bool IsMediatekClientLayer(const ICompositorDisplay* display, const HwcLayer* layer,
++                      size_t z_index, bool allow_rsz0, bool& uses_rsz0) {
++  uses_rsz0 = false;
++  const auto sf_type = layer->GetSfType();
++  if ((sf_type != CompositionType::kDevice &&
++       sf_type != CompositionType::kCursor) ||
++      !layer->IsLayerUsableAsDevice() || display->CtmByGpu()) {
++    return true;
++  }
++
++  const auto& ld = layer->GetLayerData();
++  if (!ld.bi) {
++    return true;
++  }
++
++  const auto& bi = *ld.bi;
++  if (!IsMtkOvlFormat(bi.format)) {
++    return true;
++  }
++
++  if (ld.pi.transform.rotate90) {
++    return true;
++  }
++  if (IsMtkYuvFormat(bi.format) &&
++      (HasAnyTransform(ld.pi.transform) ||
++       bi.color_encoding == BufferColorEncoding::kItuRec2020)) {
++    return true;
++  }
++  if (bi.blend_mode == BufferBlendMode::kUndefined) {
++    return true;
++  }
++
++  if (!std::isfinite(ld.pi.alpha)) {
++    return true;
++  }
++  const long alpha_u16 = std::lround(ld.pi.alpha *
++                                     static_cast<float>(UINT16_MAX));
++  const bool is_opaque = alpha_u16 == UINT16_MAX;
++  if (!is_opaque && IsMtkPaddedAlphaFormat(bi.format)) {
++    return true;
++  }
++  if (bi.blend_mode == BufferBlendMode::kNone && HasAlphaChannel(bi.format)) {
++    if (!is_opaque) {
++      return true;
++    }
++    if (bi.format != DRM_FORMAT_ABGR2101010 && !HasOpaqueTwin(bi.format)) {
++      return true;
++    }
++  }
++
++  FRect src{};
++  IRect dst{};
++  if (!ResolveRects(display, ld, src, dst)) {
++    return true;
++  }
++
++  uint64_t mod = bi.modifiers[0];
++  if (mod == DRM_FORMAT_MOD_INVALID) {
++    mod = DRM_FORMAT_MOD_LINEAR;
++  }
++  if (mod == kMtkAfbc32x8Modifier) {
++    if (!IsMtkAfbcLayoutValid(bi) || HasAnyTransform(ld.pi.transform) ||
++        !HasIntegerSrcCoords(src)) {
++      return true;
++    }
++  } else if (mod != DRM_FORMAT_MOD_LINEAR) {
++    return true;
++  }
++
++  if (!IsScalingOrPhasing(src, dst)) {
++    return false;
++  }
++
++  if (allow_rsz0 && z_index == 0 && CanUseMtkRsz0(display, layer, src, dst)) {
++    uses_rsz0 = true;
++    return false;
++  }
++
++  return true;
++}
++
++uint64_t CalcRangePixOps(const std::vector<const HwcLayer*>& layers,
++                         size_t first_z, size_t size) {
++  uint64_t pixops = 0;
++  for (size_t z = first_z; z < std::min(first_z + size, layers.size()); ++z) {
++    pixops += layers[z]->GetPixOps();
++  }
++  return pixops;
++}
++
++bool CanUseMtkMdp(const ICompositorDisplay* display, const HwcLayer* layer,
++                  const LayerPreprocessor* preprocessor) {
++  if (preprocessor == nullptr || !preprocessor->IsAvailable() ||
++      display->CtmByGpu() || layer->GetSfType() != CompositionType::kDevice ||
++      !layer->HasBufferInfo()) {
++    return false;
++  }
++
++  const auto& ld = layer->GetLayerData();
++  FRect src{};
++  IRect dst{};
++  if (!ResolveRects(display, ld, src, dst)) {
++    return false;
++  }
++
++  if (display->ForcedScalingWithGpu() &&
++      IsScalingOrPhasing(src, dst, ld.pi.transform.rotate90)) {
++    return false;
++  }
++
++  const auto [disp_w, disp_h] = display->GetSize();
++  return preprocessor->CanPreprocess(ld, disp_w, disp_h);
++}
++
++uint64_t MdpLayerWorkPixels(const ICompositorDisplay* display,
++                            const HwcLayer* layer) {
++  FRect src{};
++  IRect dst{};
++  if (!ResolveRects(display, layer->GetLayerData(), src, dst)) {
++    return layer->GetPixOps();
++  }
++  const uint64_t src_px = static_cast<uint64_t>(std::max(0.0F, src.Width())) *
++                          static_cast<uint64_t>(std::max(0.0F, src.Height()));
++  const uint64_t dst_px = static_cast<uint64_t>(std::max(0, dst.Width())) *
++                          static_cast<uint64_t>(std::max(0, dst.Height()));
++  return std::max(src_px, dst_px);
++}
++
++std::tuple<size_t, size_t> ComputeMediatekClientRange(
++    const ICompositorDisplay* display,
++    const std::vector<const HwcLayer*>& layers, bool use_cursor_plane,
++    bool allow_rsz0, bool allow_mdp, bool& using_rsz0,
++    std::set<const HwcLayer*>& mdp_layers) {
++  size_t client_start = 0;
++  size_t client_size = 0;
++  using_rsz0 = false;
++  mdp_layers.clear();
++
++  size_t layers_size = layers.size();
++  if (use_cursor_plane && layers_size > 0) {
++    --layers_size;
++  }
++
++  const LayerPreprocessor* preprocessor =
++      allow_mdp ? display->GetLayerPreprocessor() : nullptr;
++
++  std::vector<bool> forced_client(layers_size, false);
++  std::vector<size_t> mdp_candidates;
++  size_t forced_min = layers_size;
++  size_t forced_max = 0;
++  bool has_forced_client = false;
++
++  for (size_t z_order = 0; z_order < layers_size; ++z_order) {
++    bool layer_uses_rsz = false;
++    if (!IsMediatekClientLayer(display, layers[z_order], z_order, allow_rsz0,
++                          layer_uses_rsz)) {
++      if (z_order == 0 && layer_uses_rsz) {
++        using_rsz0 = true;
++      }
++      continue;
++    }
++
++    if (CanUseMtkMdp(display, layers[z_order], preprocessor)) {
++      mdp_candidates.push_back(z_order);
++    } else {
++      forced_client[z_order] = true;
++      has_forced_client = true;
++      forced_min = std::min(forced_min, z_order);
++      forced_max = std::max(forced_max, z_order);
++    }
++  }
++
++  std::vector<size_t> outside_candidates;
++  for (size_t z_order : mdp_candidates) {
++    if (has_forced_client && z_order >= forced_min && z_order <= forced_max) {
++      forced_client[z_order] = true;
++    } else {
++      outside_candidates.push_back(z_order);
++    }
++  }
++
++  if (!outside_candidates.empty()) {
++    const size_t cand_n = outside_candidates.size();
++    std::vector<uint64_t> work_px(cand_n, 0);
++    std::vector<uint64_t> pixops(cand_n, 0);
++    for (size_t i = 0; i < cand_n; ++i) {
++      work_px[i] = MdpLayerWorkPixels(display, layers[outside_candidates[i]]);
++      pixops[i] = layers[outside_candidates[i]]->GetPixOps();
++    }
++
++    auto is_non_straddling = [&](size_t pick_count, const size_t* picks) -> bool {
++      size_t span_min = has_forced_client ? forced_min : layers_size;
++      size_t span_max = has_forced_client ? forced_max : 0;
++      bool span_valid = has_forced_client;
++      for (size_t z : outside_candidates) {
++        bool picked = false;
++        for (size_t k = 0; k < pick_count; ++k) {
++          if (picks[k] == z) {
++            picked = true;
++            break;
++          }
++        }
++        if (picked) {
++          continue;
++        }
++        if (!span_valid) {
++          span_min = z;
++          span_max = z;
++          span_valid = true;
++        } else {
++          span_min = std::min(span_min, z);
++          span_max = std::max(span_max, z);
++        }
++      }
++      if (!span_valid) {
++        return true;
++      }
++      for (size_t k = 0; k < pick_count; ++k) {
++        if (picks[k] >= span_min && picks[k] <= span_max) {
++          return false;
++        }
++      }
++      return true;
++    };
++
++    size_t best_count = 0;
++    size_t best_picks[kMtkMaxMdpLayers] = {};
++    uint64_t best_pixops = 0;
++
++    for (size_t i = 0; i < cand_n; ++i) {
++      const size_t p1[1] = {outside_candidates[i]};
++      if (is_non_straddling(1, p1) &&
++          (best_count == 0 || pixops[i] > best_pixops)) {
++        best_count = 1;
++        best_picks[0] = p1[0];
++        best_pixops = pixops[i];
++      }
++    }
++
++    if (kMtkMaxMdpLayers >= 2) {
++      for (size_t i = 0; i < cand_n; ++i) {
++        for (size_t j = i + 1; j < cand_n; ++j) {
++          if (work_px[i] + work_px[j] > kMtkMdpMultiLayerPixelBudget) {
++            continue;
++          }
++          const size_t p2[2] = {outside_candidates[i], outside_candidates[j]};
++          const uint64_t pair_po = pixops[i] + pixops[j];
++          if (is_non_straddling(2, p2) &&
++              (best_count == 0 || pair_po > best_pixops ||
++               (pair_po == best_pixops && best_count < 2))) {
++            best_count = 2;
++            best_picks[0] = p2[0];
++            best_picks[1] = p2[1];
++            best_pixops = pair_po;
++          }
++        }
++      }
++    }
++
++    for (size_t k = 0; k < best_count; ++k) {
++      mdp_layers.insert(layers[best_picks[k]]);
++    }
++    for (size_t z_order : outside_candidates) {
++      if (mdp_layers.count(layers[z_order]) == 0) {
++        forced_client[z_order] = true;
++      }
++    }
++  }
++
++  for (size_t z_order = 0; z_order < layers_size; ++z_order) {
++    if (forced_client[z_order]) {
++      if (client_size == 0) {
++        client_start = z_order;
++      }
++      client_size = (z_order - client_start) + 1;
++    }
++  }
++
++  size_t avail_planes = display->GetNumAvailablePlanes();
++  size_t min_start = 0;
++  if (using_rsz0) {
++    if (avail_planes > 0) {
++      avail_planes = std::min(avail_planes, kMtkRszMaxPlanes);
++      min_start = 1;
++    } else {
++      using_rsz0 = false;
++    }
++  }
++
++  if (avail_planes > 0 && avail_planes < layers_size) {
++    --avail_planes;
++  }
++
++  if (!use_cursor_plane && avail_planes > 0 && layers_size > 0 &&
++      client_start + client_size < layers_size &&
++      layers.back()->GetSfType() == CompositionType::kCursor) {
++    --avail_planes;
++    --layers_size;
++  }
++
++  if (layers_size > client_size && layers_size - client_size > avail_planes) {
++    const size_t extra_client = (layers_size - client_size) - avail_planes;
++    const size_t new_size = client_size + extra_client;
++    if (min_start > 0 && new_size > layers_size - min_start) {
++      return ComputeMediatekClientRange(display, layers, use_cursor_plane, false,
++                                   allow_mdp, using_rsz0, mdp_layers);
++    }
++
++    size_t win_min = min_start;
++    size_t win_max = layers_size - new_size;
++    if (client_size != 0) {
++      win_min = client_start > min_start + extra_client
++                    ? client_start - extra_client
++                    : min_start;
++      win_max = std::min(client_start, layers_size - new_size);
++    }
++
++    uint64_t gpu_pixops = UINT64_MAX;
++    client_size = new_size;
++    client_start = win_min;
++    for (size_t pos = win_min; pos <= win_max; ++pos) {
++      const uint64_t po = CalcRangePixOps(layers, pos, client_size);
++      if (pos == win_min || po < gpu_pixops) {
++        gpu_pixops = po;
++        client_start = pos;
++      }
++    }
++  }
++
++  for (size_t z_order = client_start; z_order < client_start + client_size;
++       ++z_order) {
++    if (z_order < layers.size()) {
++      mdp_layers.erase(layers[z_order]);
++    }
++  }
++
++  return std::make_tuple(client_start, client_size);
++}
++
++}
++
++auto MediatekCompositionPlanner::ValidateDisplay(
++    const ICompositorDisplay* display) -> ValidatedComposition {
++  const auto layers = display->GetOrderLayersByZPos();
++  if (layers.empty()) {
++    return {};
++  }
++
++  const FlatteningController* flatcon = display->GetFlatCon();
++  if (flatcon != nullptr && flatcon->ShouldFlatten()) {
++    return GetFlattenedComposition(layers, FlattenReason::kStaticScene);
++  }
++
++  if (display->CtmByGpu()) {
++    return GetFlattenedComposition(layers, FlattenReason::kCtmWithOffset);
++  }
++
++  bool use_cursor_plane = false;
++  const auto* cursor_layer = GetCursorLayer(layers);
++  const auto cursor_plane = display->GetCursorPlane();
++  if (cursor_layer != nullptr && cursor_plane != nullptr) {
++    bool cursor_uses_rsz = false;
++    if (!IsMediatekClientLayer(display, cursor_layer, layers.size() - 1, false,
++                          cursor_uses_rsz) &&
++        cursor_plane->Get()->IsValidForLayer(&cursor_layer->GetLayerData())) {
++      ValidatedComposition cursor_composition{
++          .composition_types = GetCompositionTypes(layers, 0, layers.size() - 1,
++                                                   true)};
++      use_cursor_plane = display->TestComposition(cursor_composition);
++    }
++  }
++
++  size_t client_start = 0;
++  size_t client_size = 0;
++  ValidatedComposition validated_composition{};
++
++  auto validate_and_test = [&](const std::set<const HwcLayer*>& mdp_set) -> bool {
++    validated_composition.composition_types =
++        GetCompositionTypes(layers, client_start, client_size, use_cursor_plane);
++    validated_composition.preprocessed_layers.clear();
++    for (const auto* layer : mdp_set) {
++      auto it = validated_composition.composition_types.find(layer);
++      if (it != validated_composition.composition_types.end() &&
++          it->second == CompositionType::kDevice) {
++        validated_composition.preprocessed_layers.insert(layer);
++      }
++    }
++    validated_composition.composition_plan.reset();
++    const bool testing_needed = client_start != 0 ||
++                                client_size != layers.size();
++    if (testing_needed) {
++      return display->TestComposition(validated_composition);
++    }
++    return true;
++  };
++
++  bool using_rsz0 = false;
++  std::set<const HwcLayer*> mdp_layers;
++  std::tie(client_start, client_size) = ComputeMediatekClientRange(
++      display, layers, use_cursor_plane, true, true, using_rsz0, mdp_layers);
++  const bool initial_had_mdp = !mdp_layers.empty();
++  bool success = validate_and_test(mdp_layers);
++
++  bool retry_had_mdp = false;
++  if (!success && using_rsz0) {
++    bool retry_rsz0 = false;
++    std::tie(client_start, client_size) = ComputeMediatekClientRange(
++        display, layers, use_cursor_plane, false, true, retry_rsz0, mdp_layers);
++    retry_had_mdp = !mdp_layers.empty();
++    success = validate_and_test(mdp_layers);
++  }
++
++  if (!success && (initial_had_mdp || retry_had_mdp)) {
++    bool retry_rsz0 = false;
++    if (initial_had_mdp) {
++      std::tie(client_start, client_size) = ComputeMediatekClientRange(
++          display, layers, use_cursor_plane, true, false, retry_rsz0,
++          mdp_layers);
++      success = validate_and_test(mdp_layers);
++    }
++    if (!success && (!initial_had_mdp || retry_rsz0)) {
++      bool retry2_rsz0 = false;
++      std::tie(client_start, client_size) =
++          ComputeMediatekClientRange(display, layers, use_cursor_plane, false, false,
++                                retry2_rsz0, mdp_layers);
++      success = validate_and_test(mdp_layers);
++    }
++  }
++
++  if (!success && cursor_layer != nullptr) {
++    if (layers.back()->GetSfType() != CompositionType::kCursor) {
++      ALOGE("Cursor layer was not found at highest z-order");
++    } else {
++      client_start = 0;
++      client_size = layers.size() - 1;
++      success = validate_and_test({});
++    }
++  }
++
++  if (!success) {
++    validated_composition =
++        GetFlattenedComposition(layers, FlattenReason::kValidateFailed);
++  }
++
++  if (use_cursor_plane) {
++    validated_composition.cursor_plane_validated = success;
++  }
++
++  return validated_composition;
++}
++
++MediatekBackend::MediatekBackend() : GenericBackend("mediatek") {
++}
++
++std::unique_ptr<DrmDisplayPipeline> MediatekBackend::CreatePipeline(
++    DrmConnector& connector) {
++  auto pipeline = GenericBackend::CreatePipeline(connector);
++  if (pipeline) {
++    pipeline->max_usable_planes = kPrimaryOvlPlanes;
++    pipeline->layer_preprocessor =
++        MediatekMdpBlitter::CreateInstance(pipeline->importer);
++  }
++  return pipeline;
++}
++
++std::unique_ptr<CompositionPlanner>
++MediatekBackend::CreateCompositionPlanner() {
++  if (Properties::ForcedHolePunchingEnabled()) {
++    return std::make_unique<GenericLayerMapperCompositionPlanner>();
++  }
++
++  return std::make_unique<MediatekCompositionPlanner>();
++}
++
++MediatekBackend MediatekBackend::instance;
++
++}
+diff --git a/backend/MediatekBackend.h b/backend/MediatekBackend.h
+new file mode 100644
+index 0000000..b7fd791
+--- /dev/null
++++ b/backend/MediatekBackend.h
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright (C) 2026 The Android Open Source Project
++
++#pragma once
++
++#include <cstddef>
++#include <memory>
++
++#include "backend/GenericBackend.h"
++#include "compositor/GenericCompositionPlanner.h"
++
++namespace android::drm_hwcomposer {
++
++class MediatekCompositionPlanner : public GenericCompositionPlanner {
++ public:
++  ~MediatekCompositionPlanner() override = default;
++
++  ValidatedComposition ValidateDisplay(
++      const ICompositorDisplay* display) override;
++};
++
++class MediatekBackend : public GenericBackend {
++ public:
++  static constexpr size_t kPrimaryOvlPlanes = 6;
++
++  std::unique_ptr<DrmDisplayPipeline> CreatePipeline(
++      DrmConnector& connector) override;
++
++ protected:
++  std::unique_ptr<CompositionPlanner> CreateCompositionPlanner() override;
++
++ private:
++  MediatekBackend();
++  static MediatekBackend instance;
++};
++
++}
+diff --git a/backend/MediatekMdpBlitter.cpp b/backend/MediatekMdpBlitter.cpp
+new file mode 100644
+index 0000000..334094e
+--- /dev/null
++++ b/backend/MediatekMdpBlitter.cpp
+@@ -0,0 +1,1523 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright (C) 2026 The Android Open Source Project
++
++#include "backend/MediatekMdpBlitter.h"
++
++#include <drm/drm_fourcc.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <sys/ioctl.h>
++#include <time.h>
++#include <unistd.h>
++
++#ifdef __linux__
++#include <linux/types.h>
++#endif
++
++#include <algorithm>
++#include <cerrno>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <utility>
++
++#include "utils/log.h"
++#include "utils/properties.h"
++
++namespace android::drm_hwcomposer {
++
++namespace {
++
++constexpr size_t kMaxPoolGeometries = 4;
++constexpr size_t kMaxSlotsPerGeometry = 4;
++constexpr uint32_t kMinMdpDim = 16;
++constexpr uint32_t kMaxMdpDim = 4096;
++constexpr uint32_t kMaxScaleFactor = 16;
++constexpr int kAcquireFenceTimeoutMs = 500;
++constexpr float kMaxFixedPointCoord = 32767.0F;
++
++struct DmaHeapAllocationData {
++  uint64_t len;
++  uint32_t fd;
++  uint32_t fd_flags;
++  uint64_t heap_flags;
++};
++
++constexpr unsigned int kDmaHeapIoctlAlloc = static_cast<unsigned int>(
++    _IOWR('H', 0x0, DmaHeapAllocationData));
++
++struct CmdqMetaBuf {
++  uint64_t va;
++  uint64_t size;
++};
++
++struct CmdqSecIspMeta {
++  CmdqMetaBuf isp_bufs[8];
++  uint64_t cq_sec_handle;
++  uint32_t cq_sec_size;
++  uint32_t cq_des_oft;
++  uint32_t cq_virt_oft;
++  uint64_t tpipe_sec_handle;
++  uint32_t tpipe_sec_size;
++  uint32_t tpipe_oft;
++  uint64_t bpci_handle;
++  uint64_t lsci_handle;
++  uint64_t lcei_handle;
++  uint64_t depi_handle;
++  uint64_t dmgi_handle;
++};
++
++struct CmdqSecDataStruct {
++  bool is_secure;
++  uint32_t addr_metadata_count;
++  uint64_t addr_metadatas;
++  uint32_t addr_metadata_max_count;
++  uint64_t engines_need_dapc;
++  uint64_t engines_need_port_security;
++  int32_t wait_cookie;
++  bool reset_exec_cnt;
++  CmdqSecIspMeta isp_meta;
++  uint64_t extension;
++};
++
++struct MdpSubmit {
++  uint64_t metas;
++  uint32_t meta_count;
++  uint32_t priority;
++  uint64_t engine_flag;
++  uint32_t prop_size;
++  uint64_t prop_addr;
++  uint64_t readback_ext;
++  uint32_t read_count_v1;
++  uint64_t hw_metas_read_v1;
++  uint64_t job_id;
++  CmdqSecDataStruct sec_data;
++};
++
++struct MdpReadV1 {
++  uint32_t count;
++  uint64_t ret_values;
++};
++
++struct MdpReadReadback {
++  uint32_t count;
++  uint64_t ids;
++  uint64_t ret_values;
++};
++
++struct MdpWait {
++  uint64_t job_id;
++  MdpReadV1 r1;
++  MdpReadReadback r2;
++};
++
++struct MdpPmqos {
++  uint32_t isp_total_datasize;
++  uint32_t isp_total_pixel;
++  uint32_t mdp_total_datasize;
++  uint32_t mdp_total_pixel;
++  uint32_t qos2_isp_bandwidth[16];
++  uint32_t qos2_isp_total_pixel[16];
++  uint32_t qos2_isp_port[16];
++  uint32_t qos2_isp_count;
++  uint32_t qos2_mdp_bandwidth[4];
++  uint32_t qos2_mdp_total_pixel[4];
++  uint32_t qos2_mdp_port[4];
++  uint32_t qos2_mdp_count;
++  uint64_t tv_sec;
++  uint64_t tv_usec;
++  uint64_t isp_met_string;
++  uint32_t isp_met_string_size;
++  uint64_t mdp_met_string;
++  uint32_t mdp_met_string_size;
++  uint64_t mdp_mmpath_string;
++  uint32_t mdp_mmpath_string_size;
++};
++
++static_assert(sizeof(MdpSubmit) == 336);
++static_assert(sizeof(MdpWait) == 48);
++
++constexpr unsigned int kMdpIoctlExec = static_cast<unsigned int>(
++    _IOW('x', 20, MdpSubmit));
++constexpr unsigned int kMdpIoctlWait = static_cast<unsigned int>(
++    _IOR('x', 21, MdpWait));
++
++enum MdpEngine : uint16_t {
++  kEngMmsys = 0,
++  kEngRdma0 = 1,
++  kEngAal0 = 2,
++  kEngHdr0 = 3,
++  kEngRsz0 = 4,
++  kEngWrot0 = 6,
++  kEngTdshp0 = 8,
++  kEngMutex = 9,
++};
++
++constexpr uint32_t kMaskAll = 0xffffffffU;
++constexpr uint8_t kOpWr = 0;
++constexpr uint8_t kOpWait = 3;
++constexpr uint8_t kOpClr = 5;
++constexpr uint8_t kOpWrFd = 8;
++
++constexpr uint16_t kEvRdma0Sof = 0;
++constexpr uint16_t kEvWrot0Sof = 14;
++constexpr uint16_t kEvRdma0Eof = 19;
++constexpr uint16_t kEvWrot0Eof = 33;
++
++class DmabufOwner : public PrimeFdsSharedBase {
++ public:
++  explicit DmabufOwner(UniqueFd fd) : fd_(std::move(fd)) {
++  }
++
++  int Get() const {
++    return *fd_;
++  }
++
++ private:
++  UniqueFd fd_;
++};
++
++uint32_t AlignUp32(uint32_t value, uint32_t align) {
++  return (value + align - 1U) & ~(align - 1U);
++}
++
++uint64_t AlignUp64(uint64_t value, uint64_t align) {
++  return (value + align - 1ULL) & ~(align - 1ULL);
++}
++
++int32_t To1616FixPt(float value) {
++  constexpr float kScale = 65536.0F;
++  return static_cast<int32_t>(value * kScale);
++}
++
++bool HasIntegerSrcCoords(const FRect& src) {
++  const int32_t sx = To1616FixPt(src.left);
++  const int32_t sy = To1616FixPt(src.top);
++  const int32_t sw = To1616FixPt(src.Width());
++  const int32_t sh = To1616FixPt(src.Height());
++  return ((sx | sy | sw | sh) & 0xffff) == 0;
++}
++
++bool IsSupportedSrcFormat(uint32_t fmt) {
++  switch (fmt) {
++    case DRM_FORMAT_NV12:
++    case DRM_FORMAT_NV21:
++    case DRM_FORMAT_YVU420:
++    case DRM_FORMAT_YUV420:
++    case DRM_FORMAT_XBGR8888:
++    case DRM_FORMAT_ABGR8888:
++      return true;
++    default:
++      return false;
++  }
++}
++
++bool IsSupportedDstFormat(uint32_t fmt) {
++  return fmt == DRM_FORMAT_XBGR8888 || fmt == DRM_FORMAT_YUYV;
++}
++
++bool IsYuvFormat(uint32_t fmt) {
++  switch (fmt) {
++    case DRM_FORMAT_NV12:
++    case DRM_FORMAT_NV21:
++    case DRM_FORMAT_YVU420:
++    case DRM_FORMAT_YUV420:
++    case DRM_FORMAT_YUYV:
++      return true;
++    default:
++      return false;
++  }
++}
++
++bool IsSemiPlanarYuv420(uint32_t fmt) {
++  return fmt == DRM_FORMAT_NV12 || fmt == DRM_FORMAT_NV21;
++}
++
++bool IsTriPlanarYuv420(uint32_t fmt) {
++  return fmt == DRM_FORMAT_YVU420 || fmt == DRM_FORMAT_YUV420;
++}
++
++uint32_t RdmaSrcCon(uint32_t fmt) {
++  switch (fmt) {
++    case DRM_FORMAT_NV12:
++      return 0x0002040cU;
++    case DRM_FORMAT_NV21:
++      return 0x0002440cU;
++    case DRM_FORMAT_YVU420:
++      return 0x00024408U;
++    case DRM_FORMAT_YUV420:
++      return 0x00020408U;
++    case DRM_FORMAT_XBGR8888:
++    case DRM_FORMAT_ABGR8888:
++      return 0x00024602U;
++    default:
++      return 0U;
++  }
++}
++
++uint32_t WrotCtrl(uint32_t fmt, uint32_t rot_deg, bool flip_h) {
++  const uint32_t rot_bits = ((rot_deg / 90U) & 3U) << 20;
++  const uint32_t flip_bit = flip_h ? (1U << 24) : 0U;
++  if (fmt == DRM_FORMAT_YUYV) {
++    return 0x80005005U | rot_bits | flip_bit;
++  }
++  return 0xa0005102U | rot_bits | flip_bit;
++}
++
++uint32_t WrotMatCtrl(const MdpBlitRequest& req) {
++  const bool src_yuv = IsYuvFormat(req.src_format);
++  const bool dst_yuv = IsYuvFormat(req.dst_format);
++  if (src_yuv && dst_yuv) {
++    return 0x000000f1U;
++  }
++  if (!src_yuv && !dst_yuv) {
++    return 0x00000051U;
++  }
++  if (req.color_encoding == BufferColorEncoding::kItuRec709) {
++    return 0x00000071U;
++  }
++  if (req.color_encoding == BufferColorEncoding::kItuRec601) {
++    return req.sample_range == BufferSampleRange::kFullRange ? 0x00000041U
++                                                             : 0x00000061U;
++  }
++  if (req.src_width >= 1280U || req.src_height >= 720U) {
++    return 0x00000071U;
++  }
++  return req.sample_range == BufferSampleRange::kFullRange ? 0x00000041U
++                                                           : 0x00000061U;
++}
++
++uint32_t WrotMainBufH(uint32_t tile_w, uint32_t bpp) {
++  if (tile_w == 0U) {
++    return 4U;
++  }
++  uint32_t h = 32U;
++  while (h > 4U && (static_cast<uint64_t>(tile_w) * h * bpp) > 65536ULL) {
++    h -= 4U;
++  }
++  return h;
++}
++
++uint32_t WrotOutOffset(uint32_t out_x, uint32_t pre_rot_w, uint32_t pre_rot_h,
++                       uint32_t dst_stride, uint32_t bpp, uint32_t rot_deg,
++                       bool flip_h) {
++  if (!flip_h) {
++    switch (rot_deg) {
++      case 0:
++        return out_x * bpp;
++      case 90:
++        return out_x * dst_stride + pre_rot_h * bpp - 1U;
++      case 180:
++        return (pre_rot_h - 1U) * dst_stride +
++               (pre_rot_w - 1U - out_x) * bpp + (bpp - 1U);
++      case 270:
++        return (pre_rot_w - 1U - out_x) * dst_stride;
++      default:
++        return out_x * bpp;
++    }
++  }
++  switch (rot_deg) {
++    case 0:
++      return (pre_rot_w - 1U - out_x) * bpp + (bpp - 1U);
++    case 90:
++      return out_x * dst_stride;
++    case 180:
++      return (pre_rot_h - 1U) * dst_stride + out_x * bpp;
++    case 270:
++      return (pre_rot_w - 1U - out_x) * dst_stride + pre_rot_h * bpp - 1U;
++    default:
++      return out_x * bpp;
++  }
++}
++
++void Wr(std::vector<MdpOpMeta>& ops, uint16_t eng, uint16_t off, uint32_t val,
++        uint32_t mask = kMaskAll) {
++  MdpOpMeta o{};
++  o.op = kOpWr;
++  o.engine = eng;
++  o.offset = off;
++  o.value = val;
++  o.mask = mask;
++  ops.push_back(o);
++}
++
++void WrFd(std::vector<MdpOpMeta>& ops, uint16_t eng, uint16_t off, int fd,
++          uint32_t fd_off) {
++  MdpOpMeta o{};
++  o.op = kOpWrFd;
++  o.engine = eng;
++  o.offset = off;
++  o.fd = static_cast<uint32_t>(fd);
++  o.fd_offset = fd_off;
++  ops.push_back(o);
++}
++
++void Ev(std::vector<MdpOpMeta>& ops, uint8_t op, uint16_t ev) {
++  MdpOpMeta o{};
++  o.op = op;
++  o.event = ev;
++  ops.push_back(o);
++}
++
++struct AxisRsz {
++  bool enable = false;
++  bool down = false;
++  bool unity = false;
++  uint32_t step = 0;
++  uint32_t init_sub = 0;
++};
++
++AxisRsz CalcAxis(uint32_t src_len, uint32_t dst_len) {
++  AxisRsz a{};
++  if (src_len == dst_len) {
++    a.unity = true;
++    a.step = 0x8000U;
++    return a;
++  }
++  a.enable = true;
++  if (dst_len < src_len) {
++    a.down = true;
++    const uint64_t num = static_cast<uint64_t>(dst_len - 1U) << 20;
++    const uint64_t den = static_cast<uint64_t>(src_len - 1U);
++    a.step = static_cast<uint32_t>((num + den - 1U) / den);
++    const uint64_t prod = den * a.step;
++    a.init_sub = static_cast<uint32_t>((prod - num) / 2U);
++  } else {
++    a.down = false;
++    const uint64_t num = static_cast<uint64_t>(src_len - 1U) << 15;
++    const uint64_t den = static_cast<uint64_t>(dst_len - 1U);
++    a.step = static_cast<uint32_t>(num / den);
++    a.init_sub = static_cast<uint32_t>((num - den * a.step) / 2U);
++  }
++  return a;
++}
++
++uint32_t CalcRszControl2Frame(const AxisRsz& ax_h, const AxisRsz& ax_v,
++                              uint32_t crop_w, uint32_t crop_h,
++                              uint32_t pre_rot_w, uint32_t pre_rot_h) {
++  uint32_t c2 = 0U;
++  if (!ax_h.down && !ax_v.down) {
++    c2 |= 0x00000080U;
++  }
++  if (ax_v.down && (static_cast<uint64_t>(pre_rot_w) * 2ULL > crop_w)) {
++    const double rv = static_cast<double>(pre_rot_h) /
++                      static_cast<double>(crop_h);
++    uint32_t luma_trunc = 0U;
++    uint32_t chroma_trunc = 0U;
++    if (rv > 0.5) {
++      luma_trunc = 4U;
++      chroma_trunc = 2U;
++    } else if (rv > 0.25) {
++      luma_trunc = 5U;
++      chroma_trunc = 3U;
++    } else if (rv > 0.125) {
++      luma_trunc = 6U;
++      chroma_trunc = 4U;
++    } else if (rv > 0.0625) {
++      luma_trunc = 7U;
++      chroma_trunc = 5U;
++    }
++    if (luma_trunc > 0U) {
++      c2 |= (1U << 27) | (luma_trunc << 24) | (chroma_trunc << 21);
++    }
++  }
++  return c2;
++}
++
++bool WaitFenceWithTimeout(int fd, int timeout_ms) {
++  if (fd < 0) {
++    return true;
++  }
++  timespec start{};
++  clock_gettime(CLOCK_MONOTONIC, &start);
++  const int64_t deadline_ms = static_cast<int64_t>(start.tv_sec) * 1000LL +
++                              static_cast<int64_t>(start.tv_nsec) / 1000000LL +
++                              timeout_ms;
++  while (true) {
++    timespec now{};
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    const int64_t now_ms = static_cast<int64_t>(now.tv_sec) * 1000LL +
++                           static_cast<int64_t>(now.tv_nsec) / 1000000LL;
++    const int64_t rem = deadline_ms - now_ms;
++    if (rem <= 0) {
++      errno = ETIME;
++      return false;
++    }
++    pollfd pfd{};
++    pfd.fd = fd;
++    pfd.events = POLLIN;
++    const int rc = poll(&pfd, 1, static_cast<int>(rem));
++    if (rc > 0) {
++      if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
++        errno = EINVAL;
++        return false;
++      }
++      return true;
++    }
++    if (rc == 0) {
++      errno = ETIME;
++      return false;
++    }
++    if (errno != EINTR) {
++      return false;
++    }
++  }
++}
++
++UniqueFd OpenDmaHeap() {
++  static constexpr const char* kHeapPaths[] = {
++      "/dev/dma_heap/mtk_mm-uncached",
++      "/dev/dma_heap/mtk_mm",
++      "/dev/dma_heap/system",
++  };
++  for (const char* path : kHeapPaths) {
++    int fd = open(path, O_RDONLY | O_CLOEXEC);
++    if (fd >= 0) {
++      return MakeUniqueFd(fd);
++    }
++  }
++  return MakeUniqueFd(-1);
++}
++
++uint32_t EstimateSrcBytes(const MdpBlitRequest& req) {
++  if (IsYuvFormat(req.src_format)) {
++    const uint64_t luma = static_cast<uint64_t>(req.src_pitches[0]) *
++                          req.crop_h;
++    const uint64_t chroma_mult = IsTriPlanarYuv420(req.src_format) ? 2ULL
++                                                                   : 1ULL;
++    const uint64_t chroma = static_cast<uint64_t>(req.src_pitches[1]) *
++                            (req.crop_h / 2U) * chroma_mult;
++    return static_cast<uint32_t>(
++        std::min<uint64_t>(luma + chroma, std::numeric_limits<uint32_t>::max()));
++  }
++  const uint64_t bytes = static_cast<uint64_t>(req.src_pitches[0]) * req.crop_h;
++  return static_cast<uint32_t>(
++      std::min<uint64_t>(bytes, std::numeric_limits<uint32_t>::max()));
++}
++
++}
++
++void MediatekMdpBlitter::MapTransform(const LayerTransform& transform,
++                                      uint32_t& rot_deg, bool& flip_h) {
++  if (!transform.rotate90) {
++    if (!transform.hflip && !transform.vflip) {
++      rot_deg = 0U;
++      flip_h = false;
++    } else if (transform.hflip && !transform.vflip) {
++      rot_deg = 0U;
++      flip_h = true;
++    } else if (!transform.hflip && transform.vflip) {
++      rot_deg = 180U;
++      flip_h = true;
++    } else {
++      rot_deg = 180U;
++      flip_h = false;
++    }
++    return;
++  }
++
++  if (!transform.hflip && !transform.vflip) {
++    rot_deg = 90U;
++    flip_h = false;
++  } else if (transform.hflip && transform.vflip) {
++    rot_deg = 270U;
++    flip_h = false;
++  } else if (transform.hflip && !transform.vflip) {
++    rot_deg = 270U;
++    flip_h = true;
++  } else {
++    rot_deg = 90U;
++    flip_h = true;
++  }
++}
++
++bool MediatekMdpBlitter::CanBlitLayer(const LayerData& layer,
++                                      uint32_t display_width,
++                                      uint32_t display_height,
++                                      MdpGeometry* out_geom) {
++  if (!layer.bi || display_width == 0U || display_height == 0U) {
++    return false;
++  }
++
++  const auto& bi = *layer.bi;
++  if (!IsSupportedSrcFormat(bi.format)) {
++    return false;
++  }
++
++  const uint64_t mod = bi.modifiers[0];
++  if (mod != DRM_FORMAT_MOD_LINEAR && mod != DRM_FORMAT_MOD_INVALID) {
++    return false;
++  }
++
++  if (bi.color_encoding == BufferColorEncoding::kItuRec2020 ||
++      layer.transfer_func == TransferFunction::kPq) {
++    return false;
++  }
++  if (IsYuvFormat(bi.format) &&
++      bi.color_encoding == BufferColorEncoding::kItuRec709 &&
++      bi.sample_range == BufferSampleRange::kFullRange) {
++    return false;
++  }
++
++  if (bi.blend_mode == BufferBlendMode::kUndefined) {
++    return false;
++  }
++
++  if (!std::isfinite(layer.pi.alpha)) {
++    return false;
++  }
++  const long alpha_u16 =
++      std::lround(layer.pi.alpha * static_cast<float>(UINT16_MAX));
++  if (alpha_u16 != UINT16_MAX) {
++    return false;
++  }
++
++  if (bi.format == DRM_FORMAT_ABGR8888 &&
++      bi.blend_mode != BufferBlendMode::kNone) {
++    return false;
++  }
++
++  if (bi.width < kMinMdpDim || bi.height < kMinMdpDim ||
++      bi.width > kMaxMdpDim || bi.height > kMaxMdpDim) {
++    return false;
++  }
++
++  if (bi.prime_fds[0] <= 0 || bi.pitches[0] > 0x001fffffU) {
++    return false;
++  }
++
++  if (IsSemiPlanarYuv420(bi.format)) {
++    if ((bi.width & 1U) != 0U || (bi.height & 1U) != 0U ||
++        bi.prime_fds[1] <= 0 || bi.pitches[0] < bi.width ||
++        bi.pitches[1] < bi.width || bi.pitches[1] > 0x001fffffU) {
++      return false;
++    }
++  } else if (IsTriPlanarYuv420(bi.format)) {
++    if ((bi.width & 1U) != 0U || (bi.height & 1U) != 0U ||
++        bi.prime_fds[1] <= 0 || bi.prime_fds[2] <= 0 ||
++        bi.pitches[0] < bi.width || bi.pitches[1] < (bi.width / 2U) ||
++        bi.pitches[2] != bi.pitches[1] || bi.pitches[1] > 0x001fffffU) {
++      return false;
++    }
++  } else {
++    if (bi.pitches[0] < bi.width * 4U) {
++      return false;
++    }
++  }
++
++  FRect src{};
++  if (layer.pi.source_crop.f_rect) {
++    src = *layer.pi.source_crop.f_rect;
++  } else {
++    src = {0.0F, 0.0F, static_cast<float>(bi.width),
++           static_cast<float>(bi.height)};
++  }
++
++  if (!std::isfinite(src.left) || !std::isfinite(src.top) ||
++      !std::isfinite(src.right) || !std::isfinite(src.bottom)) {
++    return false;
++  }
++  if (src.left < 0.0F || src.top < 0.0F ||
++      src.right > static_cast<float>(bi.width) ||
++      src.bottom > static_cast<float>(bi.height)) {
++    return false;
++  }
++  if (src.left > kMaxFixedPointCoord || src.top > kMaxFixedPointCoord ||
++      src.right > kMaxFixedPointCoord || src.bottom > kMaxFixedPointCoord) {
++    return false;
++  }
++  if (!HasIntegerSrcCoords(src)) {
++    return false;
++  }
++
++  const int32_t crop_x_i = To1616FixPt(src.left) >> 16;
++  const int32_t crop_y_i = To1616FixPt(src.top) >> 16;
++  const int32_t crop_w_i = To1616FixPt(src.Width()) >> 16;
++  const int32_t crop_h_i = To1616FixPt(src.Height()) >> 16;
++  if (crop_x_i < 0 || crop_y_i < 0 || crop_w_i < static_cast<int32_t>(kMinMdpDim) ||
++      crop_h_i < static_cast<int32_t>(kMinMdpDim) ||
++      crop_x_i + crop_w_i > static_cast<int32_t>(bi.width) ||
++      crop_y_i + crop_h_i > static_cast<int32_t>(bi.height)) {
++    return false;
++  }
++
++  const uint32_t crop_x = static_cast<uint32_t>(crop_x_i);
++  const uint32_t crop_y = static_cast<uint32_t>(crop_y_i);
++  const uint32_t crop_w = static_cast<uint32_t>(crop_w_i);
++  const uint32_t crop_h = static_cast<uint32_t>(crop_h_i);
++
++  if (IsYuvFormat(bi.format) &&
++      (((crop_x | crop_y | crop_w | crop_h) & 1U) != 0U)) {
++    return false;
++  }
++
++  IRect dst{};
++  if (layer.pi.display_frame.i_rect) {
++    dst = *layer.pi.display_frame.i_rect;
++  } else {
++    dst = {0, 0, static_cast<int32_t>(display_width),
++           static_cast<int32_t>(display_height)};
++  }
++
++  if (dst.left < 0 || dst.top < 0 ||
++      dst.right > static_cast<int32_t>(display_width) ||
++      dst.bottom > static_cast<int32_t>(display_height)) {
++    return false;
++  }
++
++  const int32_t dst_w_i = dst.Width();
++  const int32_t dst_h_i = dst.Height();
++  if (dst_w_i < static_cast<int32_t>(kMinMdpDim) ||
++      dst_h_i < static_cast<int32_t>(kMinMdpDim) ||
++      dst_w_i > static_cast<int32_t>(kMaxMdpDim) ||
++      dst_h_i > static_cast<int32_t>(kMaxMdpDim)) {
++    return false;
++  }
++
++  uint32_t rot_deg = 0U;
++  bool flip_h = false;
++  MapTransform(layer.pi.transform, rot_deg, flip_h);
++
++  const uint32_t dst_w = static_cast<uint32_t>(dst_w_i);
++  const uint32_t dst_h = static_cast<uint32_t>(dst_h_i);
++  const uint32_t pre_rot_w = (rot_deg == 90U || rot_deg == 270U) ? dst_h
++                                                                 : dst_w;
++  const uint32_t pre_rot_h = (rot_deg == 90U || rot_deg == 270U) ? dst_w
++                                                                 : dst_h;
++
++  if (static_cast<uint64_t>(pre_rot_w) * kMaxScaleFactor <= crop_w ||
++      static_cast<uint64_t>(crop_w) * kMaxScaleFactor < pre_rot_w ||
++      static_cast<uint64_t>(pre_rot_h) * kMaxScaleFactor <= crop_h ||
++      static_cast<uint64_t>(crop_h) * kMaxScaleFactor < pre_rot_h) {
++    return false;
++  }
++
++  if (out_geom != nullptr) {
++    out_geom->crop_x = crop_x;
++    out_geom->crop_y = crop_y;
++    out_geom->crop_w = crop_w;
++    out_geom->crop_h = crop_h;
++    out_geom->dst_rect = dst;
++    out_geom->rot_deg = rot_deg;
++    out_geom->flip_h = flip_h;
++  }
++  return true;
++}
++
++bool MediatekMdpBlitter::BuildMdpOps(const MdpBlitRequest& req,
++                                     std::vector<MdpOpMeta>& ops,
++                                     uint64_t& engine_flag) {
++  ops.clear();
++  if (!IsSupportedSrcFormat(req.src_format) ||
++      !IsSupportedDstFormat(req.dst_format)) {
++    return false;
++  }
++  if (req.src_fds[0] <= 0 || req.dst_fd <= 0) {
++    return false;
++  }
++  if (req.rot_deg != 0U && req.rot_deg != 90U && req.rot_deg != 180U &&
++      req.rot_deg != 270U) {
++    return false;
++  }
++  if (req.src_width < kMinMdpDim || req.src_height < kMinMdpDim ||
++      req.src_width > kMaxMdpDim || req.src_height > kMaxMdpDim ||
++      req.crop_w < kMinMdpDim || req.crop_h < kMinMdpDim ||
++      req.dst_width < kMinMdpDim || req.dst_height < kMinMdpDim ||
++      req.dst_width > kMaxMdpDim || req.dst_height > kMaxMdpDim ||
++      static_cast<uint64_t>(req.crop_x) + req.crop_w > req.src_width ||
++      static_cast<uint64_t>(req.crop_y) + req.crop_h > req.src_height) {
++    return false;
++  }
++
++  const uint32_t pre_rot_w = (req.rot_deg == 90U || req.rot_deg == 270U)
++                                 ? req.dst_height
++                                 : req.dst_width;
++  const uint32_t pre_rot_h = (req.rot_deg == 90U || req.rot_deg == 270U)
++                                 ? req.dst_width
++                                 : req.dst_height;
++  const bool need_scale = (req.crop_w != pre_rot_w) ||
++                          (req.crop_h != pre_rot_h);
++  const bool use_direct = !need_scale;
++  const bool src_rgb = !IsYuvFormat(req.src_format);
++  const bool dst_rgb = !IsYuvFormat(req.dst_format);
++  const uint32_t src_bpp = src_rgb ? 4U : 1U;
++  const uint32_t dst_bpp = dst_rgb ? 4U : 2U;
++
++  if (src_rgb && !dst_rgb) {
++    return false;
++  }
++  if (!dst_rgb && ((req.dst_width & 1U) != 0U || (pre_rot_w & 1U) != 0U)) {
++    return false;
++  }
++  if (req.dst_pitch > 0xffffU ||
++      static_cast<uint64_t>(req.dst_pitch) <
++          static_cast<uint64_t>(req.dst_width) * dst_bpp) {
++    return false;
++  }
++  if (req.src_pitches[0] > 0x001fffffU ||
++      (!src_rgb && req.src_pitches[1] > 0x001fffffU)) {
++    return false;
++  }
++  if (static_cast<uint64_t>(req.src_height) * req.src_pitches[0] >
++      std::numeric_limits<uint32_t>::max()) {
++    return false;
++  }
++
++  if (IsSemiPlanarYuv420(req.src_format)) {
++    if (req.src_fds[1] <= 0 || req.src_pitches[0] < req.src_width ||
++        req.src_pitches[1] < req.src_width ||
++        (((req.crop_x | req.crop_y | req.crop_w | req.crop_h) & 1U) != 0U)) {
++      return false;
++    }
++  } else if (IsTriPlanarYuv420(req.src_format)) {
++    if (req.src_fds[1] <= 0 || req.src_fds[2] <= 0 ||
++        req.src_pitches[0] < req.src_width ||
++        req.src_pitches[1] < (req.src_width / 2U) ||
++        req.src_pitches[2] != req.src_pitches[1] ||
++        (((req.crop_x | req.crop_y | req.crop_w | req.crop_h) & 1U) != 0U)) {
++      return false;
++    }
++  } else if (req.src_pitches[0] < req.src_width * 4U) {
++    return false;
++  }
++
++  if (static_cast<uint64_t>(pre_rot_w) * kMaxScaleFactor <= req.crop_w ||
++      static_cast<uint64_t>(req.crop_w) * kMaxScaleFactor < pre_rot_w ||
++      static_cast<uint64_t>(pre_rot_h) * kMaxScaleFactor <= req.crop_h ||
++      static_cast<uint64_t>(req.crop_h) * kMaxScaleFactor < pre_rot_h) {
++    return false;
++  }
++
++  engine_flag = use_direct ? kEngFlagDirect : kEngFlagScaled;
++
++  const AxisRsz ax_h = CalcAxis(req.crop_w, pre_rot_w);
++  const AxisRsz ax_v = CalcAxis(req.crop_h, pre_rot_h);
++
++  if (!use_direct) {
++    Wr(ops, kEngHdr0, 0x0000, 1U, 1U);
++    Wr(ops, kEngAal0, 0x0000, 1U);
++    Wr(ops, kEngRsz0, 0x0000, 0x00010000U, 0x00010000U);
++    Wr(ops, kEngRsz0, 0x0000, 0x00000000U, 0x00010000U);
++    Wr(ops, kEngRsz0, 0x0000, 0x00000001U, 0x00000001U);
++    Wr(ops, kEngTdshp0, 0x0100, 1U, 1U);
++    Wr(ops, kEngTdshp0, 0x0110, 2U, 2U);
++  }
++
++  Wr(ops, kEngRdma0, 0x02a8, 0U, 0x7U);
++  Wr(ops, kEngRdma0, 0x0028, 0x00010371U, 0x00030071U);
++  Wr(ops, kEngRdma0, 0x0030, RdmaSrcCon(req.src_format), 0x038cfe0fU);
++  Wr(ops, kEngRdma0, 0x0038, 0x060b0800U, 0xb0000000U);
++  Wr(ops, kEngRdma0, 0x0020, use_direct ? 0x00000030U : 0x00001030U);
++  WrFd(ops, kEngRdma0, 0x0f00, req.src_fds[0], req.src_offsets[0]);
++  if (IsSemiPlanarYuv420(req.src_format) || IsTriPlanarYuv420(req.src_format)) {
++    WrFd(ops, kEngRdma0, 0x0f08, req.src_fds[1], req.src_offsets[1]);
++  } else {
++    Wr(ops, kEngRdma0, 0x0f08, 0U);
++  }
++  if (IsTriPlanarYuv420(req.src_format)) {
++    WrFd(ops, kEngRdma0, 0x0f10, req.src_fds[2], req.src_offsets[2]);
++  } else {
++    Wr(ops, kEngRdma0, 0x0f10, 0U);
++  }
++  Wr(ops, kEngRdma0, 0x0060, req.src_pitches[0], 0x001fffffU);
++  Wr(ops, kEngRdma0, 0x0090, src_rgb ? 0U : req.src_pitches[1], 0x001fffffU);
++  Wr(ops, kEngRdma0, 0x0200, src_rgb ? 0x00810000U : 0U, 0x0f810000U);
++  Wr(ops, kEngRdma0, 0x0240, 0x03000020U, 0x07ff007fU);
++  if (IsSemiPlanarYuv420(req.src_format)) {
++    Wr(ops, kEngRdma0, 0x0258, 0x01000014U, 0x077f003fU);
++    Wr(ops, kEngRdma0, 0x0270, 0U, 0x073f003fU);
++  } else if (IsTriPlanarYuv420(req.src_format)) {
++    Wr(ops, kEngRdma0, 0x0258, 0x00000014U, 0x077f003fU);
++    Wr(ops, kEngRdma0, 0x0270, 0x00000014U, 0x073f003fU);
++  } else {
++    Wr(ops, kEngRdma0, 0x0258, 0U, 0x077f003fU);
++    Wr(ops, kEngRdma0, 0x0270, 0U, 0x073f003fU);
++  }
++  Wr(ops, kEngRdma0, 0x0288, 0U, 0x073f003fU);
++
++  if (!use_direct) {
++    Wr(ops, kEngHdr0, 0x0004, 1U);
++    Wr(ops, kEngRsz0, 0x022c, 0U);
++    uint32_t c1 = 0x3U;
++    const uint32_t h_table = ax_h.down ? 17U : (ax_h.unity ? 7U : 9U);
++    const uint32_t v_table = ax_v.down ? 17U : (ax_v.unity ? 7U : 9U);
++    c1 |= ax_h.down ? (2U << 5) : (0U << 5);
++    c1 |= ax_v.down ? (2U << 7) : (0U << 7);
++    c1 |= (h_table << 16) | (v_table << 21);
++    if (!ax_h.down) {
++      c1 |= (1U << 4);
++    }
++    const uint32_t c2_frame = CalcRszControl2Frame(ax_h, ax_v, req.crop_w,
++                                                   req.crop_h, pre_rot_w,
++                                                   pre_rot_h);
++    Wr(ops, kEngRsz0, 0x0050,
++       (!ax_h.down && !ax_v.down) ? 0x00040200U : 0x00040180U, 0x000ffffcU);
++    Wr(ops, kEngRsz0, 0x0004, c1, 0x03fffdf3U);
++    Wr(ops, kEngRsz0, 0x0008, c2_frame, 0x0fffc290U);
++    Wr(ops, kEngRsz0, 0x0018, ax_h.step);
++    Wr(ops, kEngRsz0, 0x001c, ax_v.step);
++    Wr(ops, kEngRsz0, 0x004c, (!ax_h.down && !ax_v.down) ? 5U : 8U, 0xfU);
++    Wr(ops, kEngRsz0, 0x0004, src_rgb ? 0x04000000U : 0U, 0x04000000U);
++    Wr(ops, kEngTdshp0, 0x0110, 1U, 1U);
++  }
++
++  WrFd(ops, kEngWrot0, 0x0f00, req.dst_fd, 0U);
++  Wr(ops, kEngWrot0, 0x0f04, 0U);
++  Wr(ops, kEngWrot0, 0x0f08, 0U);
++  Wr(ops, kEngWrot0, 0x0000, WrotCtrl(req.dst_format, req.rot_deg, req.flip_h),
++     0xf131510fU);
++  Wr(ops, kEngWrot0, 0x00dc, 0U);
++  Wr(ops, kEngWrot0, 0x00e0, 0U);
++  Wr(ops, kEngWrot0, 0x0048, 0U, 0x7U);
++  Wr(ops, kEngWrot0, 0x0074, dst_rgb ? 0x00060010U : 0x000b0088U);
++  Wr(ops, kEngWrot0, 0x0030, req.dst_pitch);
++  Wr(ops, kEngWrot0, 0x003c, 0U);
++  Wr(ops, kEngWrot0, 0x006c, 0U);
++  Wr(ops, kEngWrot0, 0x0058, 0U);
++  Wr(ops, kEngWrot0, 0x0084, WrotMatCtrl(req));
++  Wr(ops, kEngWrot0, 0x0054, 0xff000000U);
++  Wr(ops, kEngWrot0, 0x0070, 0x80000000U, 0x80000000U);
++  Wr(ops, kEngWrot0, 0x0080, 0x00000100U);
++  Wr(ops, kEngWrot0, 0x0008, 0U, 0x00000077U);
++  Wr(ops, kEngWrot0, 0x007c, 0x00900000U, 0x00900000U);
++  if (!use_direct) {
++    Wr(ops, kEngAal0, 0x0020, 1U, 1U);
++  }
++
++  if (use_direct) {
++    constexpr uint32_t kMaxDirectTileW = 512U;
++    uint32_t out_x = 0U;
++    while (out_x < pre_rot_w) {
++      uint32_t tw = std::min(kMaxDirectTileW, pre_rot_w - out_x);
++      if (out_x + tw < pre_rot_w) {
++        if (pre_rot_w - (out_x + tw) < 4U && tw > 4U) {
++          tw -= 4U;
++        }
++        if ((tw & 1U) != 0U) {
++          tw -= 1U;
++        }
++      }
++      if (tw == 0U) {
++        return false;
++      }
++      const uint32_t src_x = req.crop_x + out_x;
++      const uint32_t src_y = req.crop_y;
++      const uint32_t rd_off0 = src_y * req.src_pitches[0] + src_x * src_bpp;
++      const uint32_t rd_off1 = IsTriPlanarYuv420(req.src_format)
++                                   ? ((src_y >> 1) * req.src_pitches[1] +
++                                      (src_x >> 1))
++                                   : ((src_y >> 1) * req.src_pitches[1] +
++                                      (src_x & ~1U));
++      const uint32_t w_off = WrotOutOffset(out_x, pre_rot_w, pre_rot_h,
++                                           req.dst_pitch, dst_bpp, req.rot_deg,
++                                           req.flip_h);
++      const uint32_t sz = (pre_rot_h << 16) | tw;
++      const uint32_t mb_h = WrotMainBufH(tw, dst_bpp);
++
++      Wr(ops, kEngMutex, 0x0090, (1U << 0) | (1U << 7));
++      Wr(ops, kEngMutex, 0x0094, 0U);
++      Wr(ops, kEngMutex, 0x008c, 0U, 0x7U);
++      Wr(ops, kEngMmsys, 0x0f20, 0x2U);
++      Wr(ops, kEngMmsys, 0x0f70, 0x0U);
++
++      Wr(ops, kEngWrot0, 0x002c, w_off);
++      Wr(ops, kEngWrot0, 0x0038, 0U);
++      Wr(ops, kEngWrot0, 0x0068, 0U);
++      Wr(ops, kEngWrot0, 0x0078, sz);
++      Wr(ops, kEngWrot0, 0x0024, sz);
++      Wr(ops, kEngWrot0, 0x0020, 0U);
++      Wr(ops, kEngWrot0, 0x0008, (tw << 16) | (mb_h << 8), 0xffff7f00U);
++      Wr(ops, kEngWrot0, 0x001c, 1U);
++      Wr(ops, kEngWrot0, 0x007c, 1U, 1U);
++
++      Wr(ops, kEngRdma0, 0x0000, 1U, 1U);
++      Wr(ops, kEngRdma0, 0x0118, rd_off0);
++      Wr(ops, kEngRdma0, 0x0120, src_rgb ? 0U : rd_off1);
++      Wr(ops, kEngRdma0, 0x0128, src_rgb ? 0U : rd_off1);
++      Wr(ops, kEngRdma0, 0x0070, sz);
++      Wr(ops, kEngRdma0, 0x0078, sz);
++      Wr(ops, kEngRdma0, 0x0080, 0U);
++
++      Ev(ops, kOpClr, kEvRdma0Sof);
++      Ev(ops, kOpClr, kEvWrot0Sof);
++      Wr(ops, kEngMutex, 0x0080, 1U);
++      Ev(ops, kOpWait, kEvRdma0Sof);
++      Ev(ops, kOpWait, kEvWrot0Sof);
++      Ev(ops, kOpWait, kEvRdma0Eof);
++      Ev(ops, kOpWait, kEvWrot0Eof);
++      Wr(ops, kEngWrot0, 0x007c, 0U, 1U);
++      Wr(ops, kEngMmsys, 0x0f20, 0U);
++      Wr(ops, kEngMmsys, 0x0f70, 0U);
++      out_x += tw;
++    }
++    return true;
++  }
++
++  constexpr uint32_t kMaxRszInW = 544U;
++  constexpr uint32_t kMaxRszOutW = 544U;
++  constexpr uint32_t kAalMargin = 8U;
++  uint32_t out_x = 0U;
++  while (out_x < pre_rot_w) {
++    const bool is_first = (out_x == 0U);
++    const uint32_t wrot_crop = is_first ? 0U : 1U;
++    const uint32_t rsz_out_start = out_x - wrot_crop;
++
++    uint32_t rsz_in_start = 0U;
++    uint32_t luma_int = 0U;
++    uint32_t luma_sub = ax_h.init_sub;
++    uint32_t c2_left_bit = 0U;
++
++    if (!is_first) {
++      if (ax_h.down) {
++        if (rsz_out_start < 2U) {
++          return false;
++        }
++        const uint64_t pos =
++            (static_cast<uint64_t>(rsz_out_start - 2U) << 20) + ax_h.init_sub;
++        const uint32_t x_start = static_cast<uint32_t>(pos / ax_h.step);
++        luma_sub = static_cast<uint32_t>(pos - static_cast<uint64_t>(x_start) *
++                                                   ax_h.step);
++        if (src_rgb) {
++          if (x_start < 2U) {
++            return false;
++          }
++          rsz_in_start = x_start - 2U;
++          luma_int = 2U;
++          c2_left_bit = 0x0800U;
++        } else {
++          rsz_in_start = x_start;
++          if ((rsz_in_start & 1U) != 0U) {
++            rsz_in_start -= 1U;
++            luma_int = 3U;
++          } else {
++            luma_int = 2U;
++          }
++          c2_left_bit = 0U;
++        }
++      } else {
++        const uint64_t pos =
++            static_cast<uint64_t>(rsz_out_start) * ax_h.step + ax_h.init_sub;
++        const uint32_t x_start = static_cast<uint32_t>(pos >> 15);
++        luma_sub = static_cast<uint32_t>(pos & 0x7fffU);
++        rsz_in_start = (x_start > 8U) ? ((x_start - 8U) & ~1U) : 0U;
++        luma_int = x_start - rsz_in_start;
++        c2_left_bit = 0U;
++      }
++    }
++
++    const uint32_t max_rsz_in_end = std::min(req.crop_w,
++                                             rsz_in_start + kMaxRszInW);
++    uint32_t rsz_out_end = pre_rot_w;
++    if (max_rsz_in_end < req.crop_w) {
++      if (ax_h.down) {
++        const uint32_t usable_in = (max_rsz_in_end > 8U)
++                                       ? (max_rsz_in_end - 8U)
++                                       : max_rsz_in_end;
++        const uint64_t acc = static_cast<uint64_t>(usable_in) * ax_h.step +
++                             ax_h.init_sub;
++        rsz_out_end = std::min(pre_rot_w, static_cast<uint32_t>(acc >> 20));
++      } else {
++        const uint32_t usable_in = (max_rsz_in_end > 8U)
++                                       ? (max_rsz_in_end - 8U)
++                                       : max_rsz_in_end;
++        const uint64_t max_pos = static_cast<uint64_t>(usable_in) << 15;
++        const uint32_t out_lim =
++            (max_pos > ax_h.init_sub)
++                ? static_cast<uint32_t>((max_pos - ax_h.init_sub) / ax_h.step)
++                : (out_x + 1U);
++        rsz_out_end = std::min(pre_rot_w, out_lim);
++      }
++    }
++    if (rsz_out_end <= out_x) {
++      return false;
++    }
++    if (rsz_out_end - out_x + wrot_crop > kMaxRszOutW) {
++      rsz_out_end = out_x + (kMaxRszOutW - wrot_crop);
++    }
++    uint32_t wrot_tar_w = rsz_out_end - out_x;
++    if (rsz_out_end < pre_rot_w && pre_rot_w - rsz_out_end < 4U &&
++        wrot_tar_w > 6U) {
++      wrot_tar_w -= 4U;
++      rsz_out_end = out_x + wrot_tar_w;
++    }
++    if (dst_bpp == 2U && rsz_out_end < pre_rot_w && (wrot_tar_w & 1U) != 0U) {
++      wrot_tar_w -= 1U;
++      rsz_out_end = out_x + wrot_tar_w;
++    }
++    if (wrot_tar_w == 0U) {
++      return false;
++    }
++    const bool is_last = (rsz_out_end == pre_rot_w);
++    const uint32_t rsz_out_w = wrot_tar_w + wrot_crop;
++
++    uint32_t rsz_in_end = is_last ? req.crop_w : max_rsz_in_end;
++    if (!is_last && !ax_h.down) {
++      const uint64_t end_pos =
++          static_cast<uint64_t>(rsz_out_end - 1U) * ax_h.step + ax_h.init_sub;
++      uint32_t need_in = static_cast<uint32_t>(end_pos >> 15) + 8U;
++      need_in = (need_in + 1U) & ~1U;
++      rsz_in_end = std::min(max_rsz_in_end,
++                            std::max(need_in, rsz_in_start + 16U));
++    }
++    if (!is_last && !src_rgb && (rsz_in_end & 1U) != 0U) {
++      rsz_in_end -= 1U;
++    }
++    if (rsz_in_end <= rsz_in_start) {
++      return false;
++    }
++    const uint32_t rsz_in_w = rsz_in_end - rsz_in_start;
++
++    uint32_t aal_crop_left = (rsz_in_start >= kAalMargin) ? kAalMargin
++                                                          : rsz_in_start;
++    uint32_t rdma_start_rel = rsz_in_start - aal_crop_left;
++    if (!src_rgb && (rdma_start_rel & 1U) != 0U) {
++      rdma_start_rel -= 1U;
++      aal_crop_left += 1U;
++    }
++    const uint32_t aal_pad_right = is_last
++                                       ? 0U
++                                       : std::min(kAalMargin,
++                                                  req.crop_w - rsz_in_end);
++    uint32_t rdma_w = rsz_in_w + aal_crop_left + aal_pad_right;
++    if (!src_rgb && (rdma_w & 1U) != 0U &&
++        (rdma_start_rel + rdma_w < req.crop_w)) {
++      rdma_w += 1U;
++    }
++
++    const uint32_t rdma_global_x = req.crop_x + rdma_start_rel;
++    const uint32_t rdma_global_y = req.crop_y;
++    const uint32_t rd_off0 = rdma_global_y * req.src_pitches[0] +
++                             rdma_global_x * src_bpp;
++    const uint32_t rd_off1 = IsTriPlanarYuv420(req.src_format)
++                                 ? ((rdma_global_y >> 1) * req.src_pitches[1] +
++                                    (rdma_global_x >> 1))
++                                 : ((rdma_global_y >> 1) * req.src_pitches[1] +
++                                    (rdma_global_x & ~1U));
++    const uint32_t w_off = WrotOutOffset(out_x, pre_rot_w, pre_rot_h,
++                                         req.dst_pitch, dst_bpp, req.rot_deg,
++                                         req.flip_h);
++    const uint32_t mb_h = WrotMainBufH(wrot_tar_w, dst_bpp);
++    const uint32_t rsz_c2_tile = 0x1000U | (is_last ? 0U : 0x2000U) |
++                                 c2_left_bit;
++
++    Wr(ops, kEngMutex, 0x0090, 0x000002b5U);
++    Wr(ops, kEngMutex, 0x0094, 0U);
++    Wr(ops, kEngMutex, 0x008c, 0U, 0x7U);
++    Wr(ops, kEngMmsys, 0x0f20, 1U);
++    Wr(ops, kEngMmsys, 0x0f28, 1U);
++    Wr(ops, kEngMmsys, 0x0f30, 0U);
++    Wr(ops, kEngMmsys, 0x0f70, 1U);
++    Wr(ops, kEngMmsys, 0x0f80, 0U);
++
++    Wr(ops, kEngWrot0, 0x002c, w_off);
++    Wr(ops, kEngWrot0, 0x0038, 0U);
++    Wr(ops, kEngWrot0, 0x0068, 0U);
++    Wr(ops, kEngWrot0, 0x0078, (pre_rot_h << 16) | rsz_out_w);
++    Wr(ops, kEngWrot0, 0x0024, (pre_rot_h << 16) | wrot_tar_w);
++    Wr(ops, kEngWrot0, 0x0020, wrot_crop);
++    Wr(ops, kEngWrot0, 0x0008, (wrot_tar_w << 16) | (mb_h << 8), 0xffff7f00U);
++    Wr(ops, kEngWrot0, 0x001c, 1U);
++    Wr(ops, kEngWrot0, 0x007c, 1U, 1U);
++
++    Wr(ops, kEngTdshp0, 0x0120, (rsz_out_w << 16) | pre_rot_h);
++    Wr(ops, kEngTdshp0, 0x0124, 0U);
++    Wr(ops, kEngTdshp0, 0x0128, (rsz_out_w << 16) | pre_rot_h);
++    Wr(ops, kEngTdshp0, 0x0064, ((rsz_out_w - 1U) << 16) | wrot_crop);
++    Wr(ops, kEngTdshp0, 0x0068, ((pre_rot_h - 1U) << 16) | 0U);
++
++    Wr(ops, kEngRsz0, 0x0008, rsz_c2_tile, 0x00003800U);
++    Wr(ops, kEngRsz0, 0x0010, (req.crop_h << 16) | rsz_in_w);
++    Wr(ops, kEngRsz0, 0x0020, luma_int);
++    Wr(ops, kEngRsz0, 0x0024, luma_sub);
++    Wr(ops, kEngRsz0, 0x0028, 0U);
++    Wr(ops, kEngRsz0, 0x002c, ax_v.init_sub);
++    Wr(ops, kEngRsz0, 0x0030, luma_int);
++    Wr(ops, kEngRsz0, 0x0034, luma_sub);
++    Wr(ops, kEngRsz0, 0x0014, (pre_rot_h << 16) | rsz_out_w);
++
++    Wr(ops, kEngAal0, 0x0030, (rdma_w << 16) | req.crop_h);
++    Wr(ops, kEngAal0, 0x0038, (aal_crop_left << 16) | 0U);
++    Wr(ops, kEngAal0, 0x0034, (rsz_in_w << 16) | req.crop_h);
++
++    Wr(ops, kEngHdr0, 0x0118, rdma_global_x);
++    Wr(ops, kEngHdr0, 0x0014, (req.crop_h << 16) | rdma_w);
++    Wr(ops, kEngHdr0, 0x0018, ((rdma_w - 1U) << 16) | 0U);
++    Wr(ops, kEngHdr0, 0x001c, ((req.crop_h - 1U) << 16) | 0U);
++
++    Wr(ops, kEngRdma0, 0x0000, 1U, 1U);
++    Wr(ops, kEngRdma0, 0x0118, rd_off0);
++    Wr(ops, kEngRdma0, 0x0120, src_rgb ? 0U : rd_off1);
++    Wr(ops, kEngRdma0, 0x0128, src_rgb ? 0U : rd_off1);
++    Wr(ops, kEngRdma0, 0x0070, (req.crop_h << 16) | rdma_w);
++    Wr(ops, kEngRdma0, 0x0078, (req.crop_h << 16) | rdma_w);
++    Wr(ops, kEngRdma0, 0x0080, 0U);
++
++    Ev(ops, kOpClr, kEvRdma0Sof);
++    Ev(ops, kOpClr, kEvWrot0Sof);
++    Wr(ops, kEngMutex, 0x0080, 1U);
++    Ev(ops, kOpWait, kEvRdma0Sof);
++    Ev(ops, kOpWait, kEvWrot0Sof);
++    Ev(ops, kOpWait, kEvRdma0Eof);
++    Ev(ops, kOpWait, kEvWrot0Eof);
++    Wr(ops, kEngWrot0, 0x007c, 0U, 1U);
++    Wr(ops, kEngMmsys, 0x0f20, 0U);
++    Wr(ops, kEngMmsys, 0x0f28, 0U);
++    Wr(ops, kEngMmsys, 0x0f30, 0U);
++    Wr(ops, kEngMmsys, 0x0f70, 0U);
++    Wr(ops, kEngMmsys, 0x0f80, 0U);
++
++    out_x = rsz_out_end;
++  }
++
++  return true;
++}
++
++std::unique_ptr<MediatekMdpBlitter> MediatekMdpBlitter::CreateInstance(
++    DrmFbImporter* importer) {
++  if (importer == nullptr || !Properties::UseMdpOffload()) {
++    return nullptr;
++  }
++  int raw_mdp = open("/dev/mtk_mdp", O_RDWR | O_CLOEXEC);
++  if (raw_mdp < 0) {
++    ALOGI("MediatekMdpBlitter: /dev/mtk_mdp unavailable (errno=%d)", errno);
++    return nullptr;
++  }
++  UniqueFd mdp_fd = MakeUniqueFd(raw_mdp);
++  UniqueFd heap_fd = OpenDmaHeap();
++  if (!heap_fd) {
++    ALOGW("MediatekMdpBlitter: dma_heap unavailable (errno=%d)", errno);
++    return nullptr;
++  }
++  ALOGI("MediatekMdpBlitter: enabled direct /dev/mtk_mdp offload");
++  return std::unique_ptr<MediatekMdpBlitter>(
++      new MediatekMdpBlitter(importer, std::move(mdp_fd), std::move(heap_fd)));
++}
++
++MediatekMdpBlitter::MediatekMdpBlitter(DrmFbImporter* importer, UniqueFd mdp_fd,
++                                       UniqueFd heap_fd)
++    : importer_(importer),
++      mdp_fd_(std::move(mdp_fd)),
++      heap_fd_(std::move(heap_fd)) {
++  scratch_ops_.reserve(512);
++}
++
++MediatekMdpBlitter::~MediatekMdpBlitter() {
++  ReleaseBuffers();
++}
++
++bool MediatekMdpBlitter::IsAvailable() const {
++  return static_cast<bool>(mdp_fd_) && static_cast<bool>(heap_fd_) &&
++         importer_ != nullptr;
++}
++
++bool MediatekMdpBlitter::CanPreprocess(const LayerData& layer,
++                                       uint32_t display_width,
++                                       uint32_t display_height) const {
++  if (!IsAvailable()) {
++    return false;
++  }
++  return CanBlitLayer(layer, display_width, display_height, nullptr);
++}
++
++std::optional<MediatekMdpBlitter::PoolSlot>
++MediatekMdpBlitter::AllocateSlotLocked(const PoolKey& key) {
++  const uint32_t bpp = key.format == DRM_FORMAT_YUYV ? 2U : 4U;
++  const uint32_t pitch = AlignUp32(key.width * bpp, 64U);
++  const uint64_t size =
++      AlignUp64(static_cast<uint64_t>(pitch) * key.height, 4096ULL);
++  if (size == 0ULL || size > std::numeric_limits<uint32_t>::max()) {
++    return std::nullopt;
++  }
++
++  DmaHeapAllocationData alloc{};
++  alloc.len = size;
++  alloc.fd_flags = O_RDWR | O_CLOEXEC;
++  if (ioctl(*heap_fd_, kDmaHeapIoctlAlloc, &alloc) < 0) {
++    ALOGE("MediatekMdpBlitter: dma_heap alloc %ux%u failed (errno=%d)",
++          key.width, key.height, errno);
++    return std::nullopt;
++  }
++
++  auto owner = std::make_shared<DmabufOwner>(
++      MakeUniqueFd(static_cast<int>(alloc.fd)));
++
++  PoolSlot slot{};
++  slot.bi.width = key.width;
++  slot.bi.height = key.height;
++  slot.bi.format = key.format;
++  slot.bi.pitches[0] = pitch;
++  slot.bi.offsets[0] = 0U;
++  slot.bi.sizes[0] = static_cast<uint32_t>(size);
++  slot.bi.prime_fds[0] = owner->Get();
++  slot.bi.modifiers[0] = DRM_FORMAT_MOD_LINEAR;
++  slot.bi.color_encoding = BufferColorEncoding::kUndefined;
++  slot.bi.sample_range = BufferSampleRange::kUndefined;
++  slot.bi.blend_mode = BufferBlendMode::kNone;
++  slot.bi.fds_shared = owner;
++
++  slot.fb = importer_->GetOrCreateFbId(&slot.bi);
++  if (!slot.fb) {
++    ALOGE("MediatekMdpBlitter: failed to import DRM FB for %ux%u", key.width,
++          key.height);
++    return std::nullopt;
++  }
++  return slot;
++}
++
++void MediatekMdpBlitter::EvictLruBucketsLocked(const PoolKey& keep_key) {
++  while (pool_.size() > kMaxPoolGeometries) {
++    auto victim = pool_.end();
++    for (auto it = pool_.begin(); it != pool_.end(); ++it) {
++      if (!(it->first < keep_key) && !(keep_key < it->first)) {
++        continue;
++      }
++      const bool all_idle = std::all_of(
++          it->second.slots.begin(), it->second.slots.end(),
++          [](const PoolSlot& s) { return !s.fb || s.fb.use_count() == 1; });
++      if (!all_idle) {
++        continue;
++      }
++      if (victim == pool_.end() ||
++          it->second.last_used_seq < victim->second.last_used_seq) {
++        victim = it;
++      }
++    }
++    if (victim == pool_.end()) {
++      break;
++    }
++    pool_.erase(victim);
++  }
++}
++
++MediatekMdpBlitter::PoolSlot* MediatekMdpBlitter::AcquireSlotLocked(
++    const PoolKey& key, bool require_idle) {
++  auto& bucket = pool_[key];
++  bucket.last_used_seq = ++use_seq_;
++  EvictLruBucketsLocked(key);
++
++  for (auto& slot : bucket.slots) {
++    if (slot.fb && (!require_idle || slot.fb.use_count() == 1)) {
++      return &slot;
++    }
++  }
++
++  if (bucket.slots.size() < kMaxSlotsPerGeometry) {
++    auto created = AllocateSlotLocked(key);
++    if (!created) {
++      if (bucket.slots.empty()) {
++        pool_.erase(key);
++      }
++      return nullptr;
++    }
++    bucket.slots.emplace_back(std::move(*created));
++    return &bucket.slots.back();
++  }
++
++  return nullptr;
++}
++
++LayerData MediatekMdpBlitter::BuildOutputLayerData(const LayerData& src_layer,
++                                                   const PoolSlot& slot,
++                                                   const MdpGeometry& geom) {
++  LayerData out{};
++  out.bi = slot.bi;
++  out.fb = slot.fb;
++  out.pi.transform = {false, false, false};
++  out.pi.alpha = kAlphaOpaque;
++  out.pi.source_crop.f_rect = {0.0F, 0.0F, static_cast<float>(slot.bi.width),
++                               static_cast<float>(slot.bi.height)};
++  out.pi.display_frame.i_rect = geom.dst_rect;
++  if (slot.bi.format == DRM_FORMAT_XBGR8888 &&
++      (src_layer.colorspace == Colorspace::kBt709Ycc ||
++       src_layer.colorspace == Colorspace::kBt601Ycc ||
++       src_layer.colorspace == Colorspace::kSmpte170MYcc ||
++       src_layer.colorspace == Colorspace::kXvycc601 ||
++       src_layer.colorspace == Colorspace::kXvycc709 ||
++       src_layer.colorspace == Colorspace::kSycc601 ||
++       src_layer.colorspace == Colorspace::kOpycc601)) {
++    out.colorspace = Colorspace::kDefault;
++  } else {
++    out.colorspace = src_layer.colorspace;
++  }
++  out.transfer_func = src_layer.transfer_func;
++  return out;
++}
++
++std::optional<LayerData> MediatekMdpBlitter::PrepareForTest(
++    const LayerData& src_layer, uint32_t display_width,
++    uint32_t display_height) {
++  MdpGeometry geom{};
++  if (!CanBlitLayer(src_layer, display_width, display_height, &geom)) {
++    return std::nullopt;
++  }
++
++  const PoolKey key{static_cast<uint32_t>(geom.dst_rect.Width()),
++                    static_cast<uint32_t>(geom.dst_rect.Height()),
++                    DRM_FORMAT_XBGR8888};
++
++  std::lock_guard<std::mutex> lock(mutex_);
++  if (!IsAvailable()) {
++    return std::nullopt;
++  }
++  PoolSlot* slot = AcquireSlotLocked(key, false);
++  if (slot == nullptr) {
++    return std::nullopt;
++  }
++  return BuildOutputLayerData(src_layer, *slot, geom);
++}
++
++bool MediatekMdpBlitter::SubmitBlitLocked(const MdpBlitRequest& req,
++                                          const std::vector<MdpOpMeta>& ops,
++                                          uint64_t engine_flag) {
++  const uint32_t src_pixels = req.crop_w * req.crop_h;
++  const uint32_t dst_pixels = req.dst_width * req.dst_height;
++  const uint32_t total_pixels = std::max(src_pixels, dst_pixels);
++  const uint32_t src_bytes = EstimateSrcBytes(req);
++  const uint32_t dst_bytes = req.dst_pitch * req.dst_height;
++
++  timespec rt{};
++  clock_gettime(CLOCK_REALTIME, &rt);
++  const uint64_t target_us = static_cast<uint64_t>(rt.tv_sec) * 1000000ULL +
++                             static_cast<uint64_t>(rt.tv_nsec) / 1000ULL +
++                             2000ULL;
++
++  MdpPmqos pmqos{};
++  pmqos.mdp_total_pixel = total_pixels;
++  pmqos.mdp_total_datasize = static_cast<uint32_t>(
++      std::min<uint64_t>(static_cast<uint64_t>(src_bytes) + dst_bytes,
++                         std::numeric_limits<uint32_t>::max()));
++  pmqos.qos2_mdp_port[0] = 8U;
++  pmqos.qos2_mdp_bandwidth[0] = src_bytes;
++  pmqos.qos2_mdp_total_pixel[0] = total_pixels;
++  pmqos.qos2_mdp_port[1] = 14U;
++  pmqos.qos2_mdp_bandwidth[1] = dst_bytes;
++  pmqos.qos2_mdp_total_pixel[1] = total_pixels;
++  pmqos.qos2_mdp_count = 2U;
++  pmqos.tv_sec = target_us / 1000000ULL;
++  pmqos.tv_usec = target_us % 1000000ULL;
++
++  MdpSubmit submit{};
++  submit.metas =
++      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ops.data()));
++  submit.meta_count = static_cast<uint32_t>(ops.size());
++  submit.priority = 20U;
++  submit.engine_flag = engine_flag;
++  submit.prop_size = sizeof(MdpPmqos);
++  submit.prop_addr =
++      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&pmqos));
++
++  int rc = 0;
++  do {
++    rc = ioctl(*mdp_fd_, kMdpIoctlExec, &submit);
++  } while (rc < 0 && errno == EINTR);
++  if (rc < 0) {
++    ALOGE("MediatekMdpBlitter: CMDQ_IOCTL_ASYNC_EXEC failed (errno=%d)", errno);
++    return false;
++  }
++
++  MdpWait wait{};
++  wait.job_id = submit.job_id;
++  do {
++    rc = ioctl(*mdp_fd_, kMdpIoctlWait, &wait);
++  } while (rc < 0 && errno == EINTR);
++  if (rc < 0) {
++    ALOGE("MediatekMdpBlitter: CMDQ_IOCTL_ASYNC_WAIT failed (errno=%d)", errno);
++    return false;
++  }
++  return true;
++}
++
++std::optional<LayerData> MediatekMdpBlitter::Execute(const LayerData& src_layer,
++                                                     uint32_t display_width,
++                                                     uint32_t display_height) {
++  MdpGeometry geom{};
++  if (!CanBlitLayer(src_layer, display_width, display_height, &geom)) {
++    return std::nullopt;
++  }
++
++  if (src_layer.acquire_fence &&
++      !WaitFenceWithTimeout(*src_layer.acquire_fence, kAcquireFenceTimeoutMs)) {
++    ALOGE("MediatekMdpBlitter: acquire fence wait failed (fd=%d errno=%d)",
++          *src_layer.acquire_fence, errno);
++    return std::nullopt;
++  }
++
++  const PoolKey key{static_cast<uint32_t>(geom.dst_rect.Width()),
++                    static_cast<uint32_t>(geom.dst_rect.Height()),
++                    DRM_FORMAT_XBGR8888};
++
++  std::lock_guard<std::mutex> lock(mutex_);
++  if (!IsAvailable()) {
++    return std::nullopt;
++  }
++
++  PoolSlot* slot = AcquireSlotLocked(key, true);
++  if (slot == nullptr) {
++    ALOGW("MediatekMdpBlitter: no idle output slot for %ux%u", key.width,
++          key.height);
++    return std::nullopt;
++  }
++
++  const auto& sbi = *src_layer.bi;
++  MdpBlitRequest req{};
++  req.src_format = sbi.format;
++  req.dst_format = slot->bi.format;
++  req.color_encoding = sbi.color_encoding;
++  req.sample_range = sbi.sample_range;
++  req.src_width = sbi.width;
++  req.src_height = sbi.height;
++  req.src_pitches[0] = sbi.pitches[0];
++  req.src_pitches[1] = sbi.pitches[1];
++  req.src_pitches[2] = sbi.pitches[2];
++  req.src_offsets[0] = sbi.offsets[0];
++  req.src_offsets[1] = sbi.offsets[1];
++  req.src_offsets[2] = sbi.offsets[2];
++  req.src_fds[0] = sbi.prime_fds[0];
++  req.src_fds[1] = sbi.prime_fds[1];
++  req.src_fds[2] = sbi.prime_fds[2];
++  req.crop_x = geom.crop_x;
++  req.crop_y = geom.crop_y;
++  req.crop_w = geom.crop_w;
++  req.crop_h = geom.crop_h;
++  req.dst_width = slot->bi.width;
++  req.dst_height = slot->bi.height;
++  req.dst_pitch = slot->bi.pitches[0];
++  req.rot_deg = geom.rot_deg;
++  req.flip_h = geom.flip_h;
++  req.dst_fd = slot->bi.prime_fds[0];
++
++  uint64_t engine_flag = 0ULL;
++  if (!BuildMdpOps(req, scratch_ops_, engine_flag)) {
++    ALOGE("MediatekMdpBlitter: failed to build MDP ops for %ux%u -> %ux%u",
++          req.crop_w, req.crop_h, req.dst_width, req.dst_height);
++    return std::nullopt;
++  }
++
++  if (!SubmitBlitLocked(req, scratch_ops_, engine_flag)) {
++    return std::nullopt;
++  }
++
++  return BuildOutputLayerData(src_layer, *slot, geom);
++}
++
++void MediatekMdpBlitter::ReleaseBuffers() {
++  std::lock_guard<std::mutex> lock(mutex_);
++  for (auto it = pool_.begin(); it != pool_.end();) {
++    auto& slots = it->second.slots;
++    slots.erase(
++        std::remove_if(slots.begin(), slots.end(),
++                       [](const PoolSlot& s) {
++                         return !s.fb || s.fb.use_count() == 1;
++                       }),
++        slots.end());
++    if (slots.empty()) {
++      it = pool_.erase(it);
++    } else {
++      ++it;
++    }
++  }
++}
++
++}
+diff --git a/backend/MediatekMdpBlitter.h b/backend/MediatekMdpBlitter.h
+new file mode 100644
+index 0000000..5894084
+--- /dev/null
++++ b/backend/MediatekMdpBlitter.h
+@@ -0,0 +1,153 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright (C) 2026 The Android Open Source Project
++
++#pragma once
++
++#include <cstdint>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <vector>
++
++#include "compositor/LayerPreprocessor.h"
++#include "drm/DrmFbImporter.h"
++#include "utils/fd.h"
++
++namespace android::drm_hwcomposer {
++
++struct MdpOpMeta {
++  uint8_t op;
++  uint16_t engine;
++  union {
++    uint16_t offset;
++    uint16_t event;
++  };
++  union {
++    uint32_t value;
++    uint32_t fd;
++  };
++  union {
++    uint32_t mask;
++    uint32_t fd_offset;
++  };
++};
++
++static_assert(sizeof(MdpOpMeta) == 16);
++
++struct MdpBlitRequest {
++  uint32_t src_format = 0;
++  uint32_t dst_format = 0;
++  BufferColorEncoding color_encoding = BufferColorEncoding::kUndefined;
++  BufferSampleRange sample_range = BufferSampleRange::kUndefined;
++  uint32_t src_width = 0;
++  uint32_t src_height = 0;
++  uint32_t src_pitches[3] = {};
++  uint32_t src_offsets[3] = {};
++  int src_fds[3] = {-1, -1, -1};
++  uint32_t crop_x = 0;
++  uint32_t crop_y = 0;
++  uint32_t crop_w = 0;
++  uint32_t crop_h = 0;
++  uint32_t dst_width = 0;
++  uint32_t dst_height = 0;
++  uint32_t dst_pitch = 0;
++  uint32_t rot_deg = 0;
++  bool flip_h = false;
++  int dst_fd = -1;
++};
++
++struct MdpGeometry {
++  uint32_t crop_x = 0;
++  uint32_t crop_y = 0;
++  uint32_t crop_w = 0;
++  uint32_t crop_h = 0;
++  IRect dst_rect{};
++  uint32_t rot_deg = 0;
++  bool flip_h = false;
++};
++
++class MediatekMdpBlitter : public LayerPreprocessor {
++ public:
++  static constexpr uint64_t kEngFlagDirect = (1ULL << 8) | (1ULL << 14);
++  static constexpr uint64_t kEngFlagScaled =
++      (1ULL << 8) | (1ULL << 9) | (1ULL << 10) | (1ULL << 11) | (1ULL << 13) |
++      (1ULL << 14);
++
++  static std::unique_ptr<MediatekMdpBlitter> CreateInstance(
++      DrmFbImporter* importer);
++
++  static void MapTransform(const LayerTransform& transform, uint32_t& rot_deg,
++                           bool& flip_h);
++
++  static bool CanBlitLayer(const LayerData& layer, uint32_t display_width,
++                           uint32_t display_height,
++                           MdpGeometry* out_geom = nullptr);
++
++  static bool BuildMdpOps(const MdpBlitRequest& req,
++                          std::vector<MdpOpMeta>& ops, uint64_t& engine_flag);
++
++  ~MediatekMdpBlitter() override;
++
++  bool IsAvailable() const override;
++
++  bool CanPreprocess(const LayerData& layer, uint32_t display_width,
++                     uint32_t display_height) const override;
++
++  std::optional<LayerData> PrepareForTest(const LayerData& src_layer,
++                                          uint32_t display_width,
++                                          uint32_t display_height) override;
++
++  std::optional<LayerData> Execute(const LayerData& src_layer,
++                                   uint32_t display_width,
++                                   uint32_t display_height) override;
++
++  void ReleaseBuffers() override;
++
++ private:
++  struct PoolKey {
++    uint32_t width;
++    uint32_t height;
++    uint32_t format;
++
++    bool operator<(const PoolKey& rhs) const {
++      if (width != rhs.width) return width < rhs.width;
++      if (height != rhs.height) return height < rhs.height;
++      return format < rhs.format;
++    }
++  };
++
++  struct PoolSlot {
++    BufferInfo bi{};
++    std::shared_ptr<DrmFbIdHandle> fb;
++  };
++
++  struct PoolBucket {
++    std::vector<PoolSlot> slots;
++    uint64_t last_used_seq = 0;
++  };
++
++  MediatekMdpBlitter(DrmFbImporter* importer, UniqueFd mdp_fd,
++                     UniqueFd heap_fd);
++
++  PoolSlot* AcquireSlotLocked(const PoolKey& key, bool require_idle);
++  std::optional<PoolSlot> AllocateSlotLocked(const PoolKey& key);
++  void EvictLruBucketsLocked(const PoolKey& keep_key);
++  bool SubmitBlitLocked(const MdpBlitRequest& req,
++                        const std::vector<MdpOpMeta>& ops,
++                        uint64_t engine_flag);
++  static LayerData BuildOutputLayerData(const LayerData& src_layer,
++                                        const PoolSlot& slot,
++                                        const MdpGeometry& geom);
++
++  DrmFbImporter* const importer_;
++  UniqueFd mdp_fd_;
++  UniqueFd heap_fd_;
++
++  std::mutex mutex_;
++  std::map<PoolKey, PoolBucket> pool_;
++  std::vector<MdpOpMeta> scratch_ops_;
++  uint64_t use_seq_ = 0;
++};
++
++}
+diff --git a/compositor/CompositionPlanner.h b/compositor/CompositionPlanner.h
+index e7bcc63..b326bf8 100644
+--- a/compositor/CompositionPlanner.h
++++ b/compositor/CompositionPlanner.h
+@@ -19,6 +19,7 @@
+ #include <map>
+ #include <memory>
+ #include <optional>
++#include <set>
+ #include <vector>
+ 
+ namespace android::drm_hwcomposer {
+@@ -58,6 +59,7 @@ class CompositionPlanner {
+     // Whether the cursor plane was successfully validated, or |nullopt| if it
+     // wasn't attempted.
+     std::optional<bool> cursor_plane_validated = std::nullopt;
++    std::set<const HwcLayer*> preprocessed_layers{};
+   };
+ 
+   virtual ~CompositionPlanner() = default;
+diff --git a/compositor/GenericCompositionPlanner.h b/compositor/GenericCompositionPlanner.h
+index be71b82..24063e6 100644
+--- a/compositor/GenericCompositionPlanner.h
++++ b/compositor/GenericCompositionPlanner.h
+@@ -31,7 +31,7 @@ class GenericCompositionPlanner : public CompositionPlanner {
+   ValidatedComposition ValidateDisplay(
+       const ICompositorDisplay* display) override;
+ 
+- private:
++ protected:
+   static std::tuple<size_t, size_t> GetClientLayers(
+       const ICompositorDisplay* display,
+       const std::vector<const HwcLayer*>& layers, bool use_cursor_plane);
+diff --git a/compositor/ICompositorDisplay.h b/compositor/ICompositorDisplay.h
+index 0e6df24..131b87a 100644
+--- a/compositor/ICompositorDisplay.h
++++ b/compositor/ICompositorDisplay.h
+@@ -27,6 +27,7 @@ namespace android::drm_hwcomposer {
+ 
+ class DrmPlane;
+ class FlatteningController;
++class LayerPreprocessor;
+ 
+ // ICompositorDisplay exists purely to isolate methods in HwcDisplay used inside
+ // the compositor/ directory. HwcDisplay has many Android-specific dependencies
+@@ -51,6 +52,10 @@ class ICompositorDisplay {
+ 
+   // Returns the currently configured display resolution as {width, height}.
+   virtual std::pair<uint32_t, uint32_t> GetSize() const = 0;
++
++  virtual const LayerPreprocessor *GetLayerPreprocessor() const {
++    return nullptr;
++  }
+ };
+ 
+ }  // namespace android::drm_hwcomposer
+\ No newline at end of file
+diff --git a/compositor/LayerPreprocessor.h b/compositor/LayerPreprocessor.h
+new file mode 100644
+index 0000000..95cb4b1
+--- /dev/null
++++ b/compositor/LayerPreprocessor.h
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright (C) 2026 The Android Open Source Project
++
++#pragma once
++
++#include <cstdint>
++#include <optional>
++
++#include "compositor/LayerData.h"
++
++namespace android::drm_hwcomposer {
++
++class LayerPreprocessor {
++ public:
++  virtual ~LayerPreprocessor() = default;
++
++  virtual bool IsAvailable() const = 0;
++
++  virtual bool CanPreprocess(const LayerData& layer, uint32_t display_width,
++                             uint32_t display_height) const = 0;
++
++  virtual std::optional<LayerData> PrepareForTest(const LayerData& src_layer,
++                                                  uint32_t display_width,
++                                                  uint32_t display_height) = 0;
++
++  virtual std::optional<LayerData> Execute(const LayerData& src_layer,
++                                           uint32_t display_width,
++                                           uint32_t display_height) = 0;
++
++  virtual void ReleaseBuffers() = 0;
++};
++
++}
+diff --git a/compositor/LayerToPlaneJoiningPlan.h b/compositor/LayerToPlaneJoiningPlan.h
+index 1bd58f1..7c85530 100644
+--- a/compositor/LayerToPlaneJoiningPlan.h
++++ b/compositor/LayerToPlaneJoiningPlan.h
+@@ -17,6 +17,7 @@
+ #pragma once
+ 
+ #include <memory>
++#include <optional>
+ #include <vector>
+ 
+ #include "LayerData.h"
+@@ -33,6 +34,7 @@ struct LayerToPlaneJoiningPlan {
+     LayerData layer;
+     std::shared_ptr<BindingOwner<DrmPlane>> plane;
+     int z_pos;
++    std::optional<LayerData> preprocessed_source;
+   };
+ 
+   std::vector<LayerToPlaneJoining> plan;
+diff --git a/drm/DrmAtomicStateManager.cpp b/drm/DrmAtomicStateManager.cpp
+index 99d646f..5558d79 100644
+--- a/drm/DrmAtomicStateManager.cpp
++++ b/drm/DrmAtomicStateManager.cpp
+@@ -28,6 +28,7 @@
+ #include <cassert>
+ 
+ #include "compositor/LayerData.h"
++#include "compositor/LayerPreprocessor.h"
+ #include "compositor/LayerToPlaneJoiningPlan.h"
+ #include "drm/DrmConnector.h"
+ #include "drm/DrmCrtc.h"
+@@ -98,7 +99,7 @@ void DrmAtomicStateManager::CleanFailedCommit() {
+ 
+ // NOLINTNEXTLINE (readability-function-cognitive-complexity): Fixme
+ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+-    AtomicCommitArgs &args, bool test_only) {
++    AtomicCommitArgs &args, bool test_only, bool *preprocess_failed) {
+   // NOLINTNEXTLINE(misc-const-correctness)
+   ATRACE_CALL();
+ 
+@@ -111,11 +112,46 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+   }
+ 
+   if (!committed_frame_state_.crtc_active_state) {
+-    // Force args.power_mode if the display is not active and there are other
+-    // things to commit.
+     args.power_mode = HwcDisplay::PowerMode::kOn;
+   }
+ 
++  if (!test_only) {
++    WaitLastFrame();
++    if (args.composition && pipe_->layer_preprocessor) {
++      uint32_t disp_w = 0U;
++      uint32_t disp_h = 0U;
++      if (args.display_mode) {
++        const auto raw_mode = args.display_mode.value().GetRawMode();
++        disp_w = raw_mode.hdisplay;
++        disp_h = raw_mode.vdisplay;
++      } else if (whole_display_rect_.i_rect) {
++        disp_w = static_cast<uint32_t>(whole_display_rect_.i_rect->Width());
++        disp_h = static_cast<uint32_t>(whole_display_rect_.i_rect->Height());
++      }
++      for (auto &joining : args.composition->plan) {
++        if (joining.preprocessed_source.has_value()) {
++          joining.layer.fb.reset();
++        }
++      }
++      for (auto &joining : args.composition->plan) {
++        if (!joining.preprocessed_source.has_value()) {
++          continue;
++        }
++        auto blitted = pipe_->layer_preprocessor->Execute(
++            *joining.preprocessed_source, disp_w, disp_h);
++        if (!blitted) {
++          ALOGE("Failed to preprocess layer for commit");
++          if (preprocess_failed != nullptr) {
++            *preprocess_failed = true;
++          }
++          return std::nullopt;
++        }
++        joining.layer = std::move(*blitted);
++        joining.preprocessed_source.reset();
++      }
++    }
++  }
++
+   auto atomic_request = GetAtomicModeReqForArgs(args);
+   if (!atomic_request) {
+     ALOGE("Failed to get property set");
+@@ -200,6 +236,12 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+     frame_objects_.emplace(std::move(atomic_request->used_kms_objects));
+   }
+ 
++  if ((args.teardown ||
++       (args.power_mode && *args.power_mode == HwcDisplay::PowerMode::kOff)) &&
++      pipe_->layer_preprocessor) {
++    pipe_->layer_preprocessor->ReleaseBuffers();
++  }
++
+   return result;
+ }
+ 
+@@ -667,14 +709,17 @@ bool DrmAtomicStateManager::TestAtomicCommit(AtomicCommitArgs &args) {
+ 
+ std::optional<AtomicCommitResult> DrmAtomicStateManager::ExecuteAtomicCommit(
+     AtomicCommitArgs &args) {
+-  auto result = CommitFrame(args, /* test_only */ false);
++  bool preprocess_failed = false;
++  auto result = CommitFrame(args, false, &preprocess_failed);
+   if (result) {
+     return result;
+   }
+ 
+   ALOGE("Composite failed for pipeline %s",
+         pipe_->connector->Get()->GetName().c_str());
+-  CleanFailedCommit();
++  if (!preprocess_failed) {
++    CleanFailedCommit();
++  }
+   return std::nullopt;
+ }
+ 
+diff --git a/drm/DrmAtomicStateManager.h b/drm/DrmAtomicStateManager.h
+index 4e1eb9e..d7661cf 100644
+--- a/drm/DrmAtomicStateManager.h
++++ b/drm/DrmAtomicStateManager.h
+@@ -107,8 +107,9 @@ class DrmAtomicStateManager : public DrmAtomicCommitSink {
+   void ThreadFn();
+ 
+   DrmAtomicStateManager() = default;
+-  std::optional<AtomicCommitResult> CommitFrame(AtomicCommitArgs &args,
+-                                                bool test_only);
++  std::optional<AtomicCommitResult> CommitFrame(
++      AtomicCommitArgs &args, bool test_only,
++      bool *preprocess_failed = nullptr);
+ 
+   // Only accessed from main thread.
+   DrmDisplayPipeline *pipe_{};
+diff --git a/drm/DrmDisplayPipeline.cpp b/drm/DrmDisplayPipeline.cpp
+index 1c5b7e1..3506464 100644
+--- a/drm/DrmDisplayPipeline.cpp
++++ b/drm/DrmDisplayPipeline.cpp
+@@ -17,6 +17,7 @@
+ #include "DrmDisplayPipeline.h"
+ 
+ #include "compositor/CompositionPlanner.h"
++#include "compositor/LayerPreprocessor.h"
+ #include "drm/DrmAtomicCommitSink.h"
+ #include "drm/DrmConnector.h"
+ #include "drm/DrmCrtc.h"
+@@ -147,8 +148,20 @@ auto DrmDisplayPipeline::GetUsablePlanes() const -> UsablePlanes {
+ 
+   for (const auto &plane : device->GetPlanes()) {
+     if (plane->IsCrtcSupported(*crtc->Get())) {
++      if (max_usable_planes > 0) {
++        const auto &zpos_prop = plane->GetZPosProperty();
++        if (zpos_prop && zpos_prop.IsImmutable()) {
++          auto zpos = zpos_prop.GetValue();
++          if (zpos && *zpos >= max_usable_planes) {
++            continue;
++          }
++        }
++      }
+       if (Properties::UseOverlayPlanes() &&
+           plane->GetType() == DRM_PLANE_TYPE_OVERLAY) {
++        if (max_usable_planes > 0 && planes.size() >= max_usable_planes) {
++          continue;
++        }
+         auto op = plane->BindPipeline(this, true);
+         if (op) {
+           planes.emplace_back(op);
+diff --git a/drm/DrmDisplayPipeline.h b/drm/DrmDisplayPipeline.h
+index 00da5d6..8fd3213 100644
+--- a/drm/DrmDisplayPipeline.h
++++ b/drm/DrmDisplayPipeline.h
+@@ -16,6 +16,7 @@
+ 
+ #pragma once
+ 
++#include <cstddef>
+ #include <memory>
+ #include <vector>
+ 
+@@ -29,6 +30,7 @@ class DrmDevice;
+ class DrmEncoder;
+ class DrmFbImporter;
+ class DrmPlane;
++class LayerPreprocessor;
+ 
+ struct DrmDisplayPipeline;
+ 
+@@ -107,8 +109,11 @@ struct DrmDisplayPipeline {
+   std::shared_ptr<BindingOwner<DrmCrtc>> crtc;
+   std::shared_ptr<BindingOwner<DrmPlane>> primary_plane;
+ 
++  std::unique_ptr<LayerPreprocessor> layer_preprocessor;
+   std::unique_ptr<DrmAtomicCommitSink> atomic_commit_sink;
+   std::unique_ptr<CompositionPlanner> planner;
++
++  size_t max_usable_planes = 0;
+ };
+ 
+ }  // namespace android::drm_hwcomposer
+diff --git a/drm/DrmPlane.cpp b/drm/DrmPlane.cpp
+index dc8ec8d..05ce16a 100644
+--- a/drm/DrmPlane.cpp
++++ b/drm/DrmPlane.cpp
+@@ -16,10 +16,14 @@
+ 
+ #include "DrmPlane.h"
+ 
++#include <drm/drm_fourcc.h>
++#include <drm/drm_mode.h>
++
+ #include <algorithm>
+ #include <cerrno>
+ #include <cinttypes>
+ #include <cstdint>
++#include <cstring>
+ 
+ #include "bufferinfo/BufferInfoGetter.h"
+ #include "drm/DrmColorOp.h"
+@@ -264,8 +268,65 @@ int DrmPlane::Init() {
+   GetPlaneProperty("FB_DAMAGE_CLIPS", fb_damage_clips_property_,
+                    Presence::kOptional);
+ 
++  DrmProperty in_formats_property;
++  if (GetPlaneProperty("IN_FORMATS", in_formats_property,
++                       Presence::kOptional)) {
++    ParseInFormatsBlob(in_formats_property);
++  }
++
+   return 0;
+ }
++
++void DrmPlane::ParseInFormatsBlob(const DrmProperty &in_formats_property) {
++  std::vector<uint8_t> blob_data;
++  if (!in_formats_property.GetBlobData(blob_data) ||
++      blob_data.size() < sizeof(drm_format_modifier_blob)) {
++    return;
++  }
++
++  drm_format_modifier_blob header{};
++  std::memcpy(&header, blob_data.data(), sizeof(header));
++  if (header.version != FORMAT_BLOB_CURRENT || header.count_formats == 0 ||
++      header.count_modifiers == 0) {
++    return;
++  }
++
++  const uint64_t formats_bytes = static_cast<uint64_t>(header.count_formats) *
++                                 sizeof(uint32_t);
++  const uint64_t modifiers_bytes =
++      static_cast<uint64_t>(header.count_modifiers) *
++      sizeof(drm_format_modifier);
++  if (header.formats_offset > blob_data.size() ||
++      formats_bytes > blob_data.size() - header.formats_offset ||
++      header.modifiers_offset > blob_data.size() ||
++      modifiers_bytes > blob_data.size() - header.modifiers_offset) {
++    return;
++  }
++
++  std::vector<uint32_t> blob_formats(header.count_formats);
++  std::memcpy(blob_formats.data(), blob_data.data() + header.formats_offset,
++              static_cast<size_t>(formats_bytes));
++
++  format_modifiers_.clear();
++  for (uint32_t i = 0; i < header.count_modifiers; ++i) {
++    drm_format_modifier mod{};
++    std::memcpy(&mod,
++                blob_data.data() + header.modifiers_offset +
++                    static_cast<size_t>(i) * sizeof(mod),
++                sizeof(mod));
++    for (uint32_t bit = 0; bit < 64; ++bit) {
++      if ((mod.formats & (1ULL << bit)) == 0) {
++        continue;
++      }
++      const uint64_t fmt_index = static_cast<uint64_t>(mod.offset) + bit;
++      if (fmt_index >= blob_formats.size()) {
++        break;
++      }
++      format_modifiers_[blob_formats[static_cast<size_t>(fmt_index)]]
++          .push_back(mod.modifier);
++    }
++  }
++}
+ // NOLINTEND(readability-function-cognitive-complexity)
+ 
+ bool DrmPlane::IsCrtcSupported(const DrmCrtc &crtc) const {
+@@ -335,9 +396,10 @@ bool DrmPlane::IsValidForLayer(const LayerData *layer) {
+   }
+ 
+   auto format = layer->bi->format;
+-  if (!IsFormatSupported(format)) {
+-    ALOGV("Plane %d does not supports %c%c%c%c format", GetId(), format,
+-          format >> 8, format >> 16, format >> 24);
++  auto modifier = layer->bi->modifiers[0];
++  if (!IsFormatModifierSupported(format, modifier)) {
++    ALOGV("Plane %d does not support %c%c%c%c format with modifier 0x%" PRIx64,
++          GetId(), format, format >> 8, format >> 16, format >> 24, modifier);
+     return false;
+   }
+ 
+@@ -349,6 +411,23 @@ bool DrmPlane::IsFormatSupported(uint32_t format) const {
+          std::end(formats_);
+ }
+ 
++bool DrmPlane::IsFormatModifierSupported(uint32_t format,
++                                         uint64_t modifier) const {
++  if (format_modifiers_.empty()) {
++    return IsFormatSupported(format);
++  }
++
++  const uint64_t effective_modifier = modifier == DRM_FORMAT_MOD_INVALID
++                                          ? DRM_FORMAT_MOD_LINEAR
++                                          : modifier;
++  auto it = format_modifiers_.find(format);
++  if (it == format_modifiers_.end()) {
++    return false;
++  }
++  return std::find(it->second.begin(), it->second.end(), effective_modifier) !=
++         it->second.end();
++}
++
+ bool DrmPlane::HasNonRgbFormat() const {
+   return std::find_if_not(std::begin(formats_), std::end(formats_),
+                           [](uint32_t format) {
+diff --git a/drm/DrmPlane.h b/drm/DrmPlane.h
+index 083d113..3298600 100644
+--- a/drm/DrmPlane.h
++++ b/drm/DrmPlane.h
+@@ -19,6 +19,7 @@
+ #include <xf86drmMode.h>
+ 
+ #include <cstdint>
++#include <map>
+ #include <vector>
+ 
+ #include "compositor/LayerData.h"
+@@ -72,6 +73,7 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
+   }
+ 
+   bool IsFormatSupported(uint32_t format) const;
++  bool IsFormatModifierSupported(uint32_t format, uint64_t modifier) const;
+   bool HasNonRgbFormat() const;
+ 
+   auto AtomicSetState(drmModeAtomicReq &pset, LayerData &layer, uint32_t zpos,
+@@ -109,12 +111,14 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
+   enum class Presence { kOptional, kMandatory };
+ 
+   auto Init() -> int;
++  void ParseInFormatsBlob(const DrmProperty &in_formats_property);
+   auto GetPlaneProperty(const char *prop_name, DrmProperty &property,
+                         Presence presence = Presence::kMandatory) -> bool;
+ 
+   uint32_t type_{};
+ 
+   std::vector<uint32_t> formats_;
++  std::map<uint32_t, std::vector<uint64_t>> format_modifiers_;
+ 
+   DrmProperty crtc_property_;
+   DrmProperty fb_property_;
+diff --git a/drm/VSyncWorker.cpp b/drm/VSyncWorker.cpp
+index 272febb..1b71635 100644
+--- a/drm/VSyncWorker.cpp
++++ b/drm/VSyncWorker.cpp
+@@ -114,7 +114,7 @@ void VSyncWorker::SetVsyncTimestampTracking(bool enabled) {
+   UpdateVSyncControl();
+ }
+ 
+-uint32_t VSyncWorker::GetLastVsyncTimestamp() {
++int64_t VSyncWorker::GetLastVsyncTimestamp() {
+   const std::lock_guard<std::mutex> lock(mutex_);
+   return last_timestamp_is_fresh_ ? last_timestamp_.value_or(0) : 0;
+ }
+diff --git a/drm/VSyncWorker.h b/drm/VSyncWorker.h
+index 9ab3480..f25ae74 100644
+--- a/drm/VSyncWorker.h
++++ b/drm/VSyncWorker.h
+@@ -51,7 +51,7 @@ class VSyncWorker {
+   // vsync tracking is disabled, or if no vsync has happened since it was
+   // enabled.
+   void SetVsyncTimestampTracking(bool enabled);
+-  uint32_t GetLastVsyncTimestamp();
++  int64_t GetLastVsyncTimestamp();
+ 
+   void AddLastPresentFence(SharedFd &fence);
+ 
+diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+index 7f3b7ee..053b0be 100644
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -31,6 +31,7 @@
+ #include "compositor/DisplayInfo.h"
+ #include "compositor/FlatteningController.h"
+ #include "compositor/HdcpController.h"
++#include "compositor/LayerPreprocessor.h"
+ #include "compositor/LayerToPlaneJoiningPlan.h"
+ #include "drm/DrmAtomicStateManager.h"
+ #include "drm/DrmConnector.h"
+@@ -67,7 +68,7 @@ bool float_equals(float a, float b) {
+ }
+ 
+ bool TransformHasOffsetValue(const float *matrix) {
+-  for (int i = 12; i < 14; i++) {
++  for (int i = 12; i < 15; i++) {
+     if (!float_equals(matrix[i], 0.F)) {
+       return true;
+     }
+@@ -219,6 +220,10 @@ HwcDisplay::ConfigError HwcDisplay::SetConfig(ConfigId config) {
+   }
+   if (IsInHeadlessMode()) {
+     configs_.active_config_id = config;
++    staged_mode_config_id_.reset();
++    if (vsync_worker_) {
++      vsync_worker_->SetVsyncTimestampTracking(false);
++    }
+     return ConfigError::kNone;
+   }
+ 
+@@ -240,6 +245,9 @@ HwcDisplay::ConfigError HwcDisplay::SetConfig(ConfigId config) {
+   ALOGV("Blocking config succeeded.");
+   configs_.active_config_id = config;
+   staged_mode_config_id_.reset();
++  if (vsync_worker_) {
++    vsync_worker_->SetVsyncTimestampTracking(false);
++  }
+   vsync_worker_->SetVsyncPeriodNs(new_config->mode.GetVSyncPeriodNs());
+   // set new vsync period
+   return ConfigError::kNone;
+@@ -326,6 +334,8 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
+     if (it != validated_composition_->composition_types.end()) {
+       layer.SetValidatedType(it->second);
+     }
++    layer.SetNeedsPreprocessing(
++        validated_composition_->preprocessed_layers.count(&layer) != 0);
+     if (layer.IsTypeChanged()) {
+       changed_layers.emplace_back(id, layer.GetValidatedType());
+     }
+@@ -420,6 +430,10 @@ auto HwcDisplay::PresentStagedComposition(
+     for (const auto &[id, layer] : layers_) {
+       validated_composition_->composition_types
+           .emplace(&layer, layer.GetValidatedType());
++      if (layer.NeedsPreprocessing() &&
++          layer.GetValidatedType() == CompositionType::kDevice) {
++        validated_composition_->preprocessed_layers.insert(&layer);
++      }
+     }
+   }
+ 
+@@ -638,6 +652,9 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
+   if (!commit_success && !enabled) {
+     return HwcDisplay::Error::kBadParameter;
+   }
++  if (!enabled && vsync_worker_) {
++    vsync_worker_->SetVsyncTimestampTracking(false);
++  }
+   return HwcDisplay::Error::kNone;
+ }
+ 
+@@ -1021,9 +1038,9 @@ bool HwcDisplay::TestComposition(
+     return false;
+   }
+   if (GetPipe().atomic_commit_sink->TestAtomicCommit(*a_args)) {
+-    // Put the composition plan into the newly-validated composition. Its owner
+-    // is responsible for keeping it alive until commit.
+-    composition.composition_plan = a_args->composition;
++    if (composition.preprocessed_layers.empty()) {
++      composition.composition_plan = a_args->composition;
++    }
+     return true;
+   }
+   return false;
+@@ -1073,15 +1090,15 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
+     const auto &client_z_order = composition.composition_plan->client_z_order;
+     // Client target buffer may be updated since the composition was validated,
+     // so get the latest LayerData.
+-    if (client_z_order.has_value()) {
+-      composition.composition_plan->plan[client_z_order.value()]
++    if (client_z_order.has_value() && *client_z_order >= 0 &&
++        static_cast<size_t>(*client_z_order) <
++            composition.composition_plan->plan.size()) {
++      composition.composition_plan->plan[*client_z_order]
+           .layer = client_layer_.GetLayerData();
+     }
+     a_args.composition = composition.composition_plan;
+   } else {
+-    // Construct a new composition plan.
+-    a_args.composition = CreateLayerToPlaneJoiningPlan(
+-        composition.composition_types);
++    a_args.composition = CreateLayerToPlaneJoiningPlan(composition);
+   }
+ 
+   if (!a_args.composition) {
+@@ -1116,7 +1133,9 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
+ 
+ std::unique_ptr<LayerToPlaneJoiningPlan>
+ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+-    const CompositionPlanner::CompositionTypeMap &composition_types) const {
++    const CompositionPlanner::ValidatedComposition &composition) const {
++  const auto &composition_types = composition.composition_types;
++  const auto &preprocessed_layers = composition.preprocessed_layers;
+   std::optional<uint32_t> client_z_order;
+   std::map<uint32_t, const HwcLayer *> z_map;
+   std::optional<LayerData> cursor_layer = std::nullopt;
+@@ -1138,17 +1157,12 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+         }
+         break;
+       case CompositionType::kClient:
+-        // Place it at the z_order of the lowest client layer
+         client_z_order = std::min(client_z_order.value_or(UINT32_MAX),
+                                   layer.GetZOrder());
+         break;
+       case CompositionType::kDeviceOccluded:
+-        // Occluded layers are neither client nor device composited. Since they
+-        // are not visible, their absence should not have an impact on the
+-        // correctness of the displayed frame.
+         break;
+       case CompositionType::kSolidColor:
+-        // Skip solid color layers
+         continue;
+       case CompositionType::kInvalid:
+         ALOGE("Invalid layer type: %d", static_cast<int>(type));
+@@ -1159,13 +1173,6 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+   if (client_z_order.has_value()) {
+     z_map.emplace(client_z_order.value(), &client_layer_);
+     if (!client_layer_.IsLayerUsableAsDevice()) {
+-      /* This may be normally triggered on validation of the first frame
+-       * containing CLIENT layer. At this moment client buffer is not yet
+-       * provided by the CLIENT.
+-       * This may be triggered once in HwcLayer lifecycle in case FB can't be
+-       * imported. For example when non-contiguous buffer is imported into
+-       * contiguous-only DRM/KMS driver.
+-       */
+       return nullptr;
+     }
+   }
+@@ -1173,21 +1180,46 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+   ALOGW_IF(z_map.empty() && !cursor_layer.has_value(), "Empty composition");
+ 
+   std::vector<LayerData> composition_layers;
++  std::vector<std::optional<LayerData>> preprocessed_sources;
++  std::optional<int> client_plan_index;
++  const auto [disp_w, disp_h] = GetSize();
+ 
+-  // now that they're ordered by z, add them to the composition
+   for (const auto &[_, layer] : z_map) {
++    if (layer != &client_layer_ && preprocessed_layers.count(layer) != 0) {
++      if (!pipeline_->layer_preprocessor || !layer->HasBufferInfo()) {
++        return nullptr;
++      }
++      const LayerData src_data = layer->GetLayerData();
++      auto preview = pipeline_->layer_preprocessor->PrepareForTest(
++          src_data, disp_w, disp_h);
++      if (!preview) {
++        return nullptr;
++      }
++      composition_layers.emplace_back(std::move(*preview));
++      preprocessed_sources.emplace_back(src_data);
++      continue;
++    }
+     if (!layer->IsLayerUsableAsDevice()) {
+       return nullptr;
+     }
++    if (layer == &client_layer_) {
++      client_plan_index = static_cast<int>(composition_layers.size());
++    }
+     composition_layers.emplace_back(layer->GetLayerData());
++    preprocessed_sources.emplace_back(std::nullopt);
++  }
++  auto plan = LayerToPlaneJoiningPlan::CreateLayerToPlaneJoiningPlan(
++      GetPipe(), std::move(composition_layers), cursor_layer);
++  if (plan) {
++    plan->client_z_order = client_plan_index;
++    for (size_t i = 0; i < preprocessed_sources.size() && i < plan->plan.size();
++         ++i) {
++      if (preprocessed_sources[i].has_value()) {
++        plan->plan[i].preprocessed_source = std::move(preprocessed_sources[i]);
++      }
++    }
+   }
+-  auto composition = LayerToPlaneJoiningPlan::
+-      CreateLayerToPlaneJoiningPlan(GetPipe(), std::move(composition_layers),
+-                                    cursor_layer);
+-  if (composition) {
+-    composition->client_z_order = client_z_order;
+-  }
+-  return composition;
++  return plan;
+ }
+ 
+ bool HwcDisplay::CommitStagedComposition(SharedFd &out_present_fence) {
+@@ -1231,7 +1263,7 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args,
+     // Get the vsync period before updating active_config_id.
+     uint32_t prev_vperiod_ns = GetCurrentVsyncPeriodNs();
+     vsync_worker_->SetVsyncTimestampTracking(false);
+-    uint32_t last_vsync_ts = vsync_worker_->GetLastVsyncTimestamp();
++    int64_t last_vsync_ts = vsync_worker_->GetLastVsyncTimestamp();
+     if (last_vsync_ts != 0) {
+       hwc_->SendVsyncPeriodTimingChangedEventToClient(handle_,
+                                                       last_vsync_ts +
+@@ -1482,6 +1514,68 @@ std::pair<uint32_t, uint32_t> HwcDisplay::GetSize() const {
+                         config->mode.GetRawMode().vdisplay);
+ }
+ 
++bool HwcDisplay::NeedsRevalidation() const {
++  if (IsInHeadlessMode() || validated_composition_.has_value()) {
++    return false;
++  }
++  const auto [disp_w, disp_h] = GetSize();
++  const LayerPreprocessor *preprocessor = GetLayerPreprocessor();
++  size_t preprocessed_count = 0;
++  uint64_t total_work_px = 0;
++  for (const auto &[_, layer] : layers_) {
++    if (!layer.NeedsPreprocessing() ||
++        layer.GetValidatedType() != CompositionType::kDevice) {
++      continue;
++    }
++    if (preprocessor == nullptr || !preprocessor->IsAvailable() ||
++        !layer.HasBufferInfo() || CtmByGpu()) {
++      return true;
++    }
++    const auto &ld = layer.GetLayerData();
++    if (!preprocessor->CanPreprocess(ld, disp_w, disp_h)) {
++      return true;
++    }
++    const auto &bi = *ld.bi;
++    const FRect src = ld.pi.source_crop.f_rect.value_or(
++        FRect{0.0F, 0.0F, static_cast<float>(bi.width),
++              static_cast<float>(bi.height)});
++    const IRect dst = ld.pi.display_frame.i_rect.value_or(
++        IRect{0, 0, static_cast<int32_t>(disp_w),
++              static_cast<int32_t>(disp_h)});
++    if (ForcedScalingWithGpu()) {
++      const int32_t pre_w = ld.pi.transform.rotate90 ? dst.Height()
++                                                     : dst.Width();
++      const int32_t pre_h = ld.pi.transform.rotate90 ? dst.Width()
++                                                     : dst.Height();
++      const int32_t sx = static_cast<int32_t>(src.left * 65536.0F);
++      const int32_t sy = static_cast<int32_t>(src.top * 65536.0F);
++      const int32_t sw = static_cast<int32_t>(src.Width() * 65536.0F);
++      const int32_t sh = static_cast<int32_t>(src.Height() * 65536.0F);
++      if (((sx | sy | sw | sh) & 0xffff) != 0 || (sw >> 16) != pre_w ||
++          (sh >> 16) != pre_h) {
++        return true;
++      }
++    }
++    ++preprocessed_count;
++    const uint64_t src_px =
++        static_cast<uint64_t>(std::max(0.0F, src.Width())) *
++        static_cast<uint64_t>(std::max(0.0F, src.Height()));
++    const uint64_t dst_px =
++        static_cast<uint64_t>(std::max(0, dst.Width())) *
++        static_cast<uint64_t>(std::max(0, dst.Height()));
++    total_work_px += std::max(src_px, dst_px);
++    if (preprocessed_count > 2 ||
++        (preprocessed_count > 1 && total_work_px > 2500000ULL)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++const LayerPreprocessor *HwcDisplay::GetLayerPreprocessor() const {
++  return pipeline_ ? pipeline_->layer_preprocessor.get() : nullptr;
++}
++
+ auto HwcDisplay::SetBrightness(float brightness) -> bool {
+   if (!HasBacklight()) {
+     return false;
+diff --git a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+index efbeb49..33ebaef 100644
+--- a/hwc/HwcDisplay.h
++++ b/hwc/HwcDisplay.h
+@@ -284,6 +284,10 @@ class HwcDisplay : public ICompositorDisplay {
+ 
+   std::pair<uint32_t, uint32_t> GetSize() const override;
+ 
++  bool NeedsRevalidation() const;
++
++  const LayerPreprocessor *GetLayerPreprocessor() const override;
++
+   // Enable or disable the display.
+   HwcDisplay::Error SetPowerMode(PowerMode mode);
+ 
+@@ -302,7 +306,7 @@ class HwcDisplay : public ICompositorDisplay {
+ 
+   // Creates a LayerToPlaneJoiningPlan for the given composition type map.
+   std::unique_ptr<LayerToPlaneJoiningPlan> CreateLayerToPlaneJoiningPlan(
+-      const CompositionPlanner::CompositionTypeMap &composition_types) const;
++      const CompositionPlanner::ValidatedComposition &composition) const;
+ 
+   bool CommitStagedComposition(SharedFd &out_present_fence);
+ 
+diff --git a/hwc/HwcLayer.h b/hwc/HwcLayer.h
+index 4f17b1c..d49cd6d 100644
+--- a/hwc/HwcLayer.h
++++ b/hwc/HwcLayer.h
+@@ -142,10 +142,20 @@ class HwcLayer {
+   std::shared_ptr<FrontendLayerBase> frontend_private_data_;
+ 
+   bool has_buffer_set_ = false;
++  bool needs_preprocessing_ = false;
+ 
+  public:
+   void InvalidateBuffer();
+   bool IsLayerUsableAsDevice() const;
++  bool HasBufferInfo() const {
++    return has_buffer_set_ && layer_data_.bi.has_value();
++  }
++  void SetNeedsPreprocessing(bool needs) {
++    needs_preprocessing_ = needs;
++  }
++  bool NeedsPreprocessing() const {
++    return needs_preprocessing_;
++  }
+ };
+ 
+ }  // namespace android::drm_hwcomposer
+diff --git a/hwc3/ComposerClient.cpp b/hwc3/ComposerClient.cpp
+index 0e5d7d9..210a3a5 100644
+--- a/hwc3/ComposerClient.cpp
++++ b/hwc3/ComposerClient.cpp
+@@ -716,13 +716,8 @@ void ComposerClient::ExecuteDisplayCommand(const DisplayCommand& command) {
+                                      ::android::drm_hwcomposer::
+                                          ResourceManager::GetTimeMonotonicNs(),
+                                      &unusedTiming);
+-    if (error == HwcDisplay::kSeamlessNotAllowed) {
+-      ALOGE_IF(command.activeConfig->seamlessRequired,
+-               "Seamless modeset not possible with requested config=%d. "
+-               "Falling "
+-               "back to a blocking full modeset.",
+-               command.activeConfig->configId);
+-
++    if (error == HwcDisplay::kSeamlessNotAllowed &&
++        !command.activeConfig->seamlessRequired) {
+       error = display->SetConfig(command.activeConfig->configId);
+     }
+     if (error != HwcDisplay::ConfigError::kNone) {
+@@ -821,7 +816,8 @@ void ComposerClient::ExecuteDisplayCommand(const DisplayCommand& command) {
+ 
+   if (command.presentDisplay || shall_present_now) {
+     auto hwc3_display = DrmHwcThree::GetHwc3Display(*display);
+-    if (hwc_->GetMustValidateDisplay(display_handle)) {
++    if (hwc_->GetMustValidateDisplay(display_handle) ||
++        display->NeedsRevalidation()) {
+       cmd_result_writer_->AddError(hwc3::Error::kNotValidated);
+       return;
+     }
+@@ -1290,27 +1286,12 @@ ndk::ScopedAStatus ComposerClient::setActiveConfigWithConstraints(
+     return ToBinderStatus(hwc3::Error::kBadDisplay);
+   }
+ 
+-  if (constraints.seamlessRequired) {
+-    return ToBinderStatus(hwc3::Error::kSeamlessNotAllowed);
+-  }
+-
+   const HwcDisplayConfig* current_config = display->GetCurrentConfig();
+   const HwcDisplayConfig* next_config = display->GetConfig(config);
+   const bool same_resolution = current_config != nullptr &&
+                                next_config != nullptr &&
+                                current_config->mode.SameSize(next_config->mode);
+ 
+-  /* Client framebuffer management:
+-   * https://source.android.com/docs/core/graphics/framebuffer-mgmt
+-   */
+-  if (!same_resolution) {
+-    auto& client_layer = display->GetClientLayer();
+-    auto buffer_cache = GetBufferCache(display, client_layer);
+-    buffer_cache->ClearSlots();
+-  }
+-
+-  // Always try to queue a seamless commit to reduce jank and flicker artifacts.
+-  // Fall-back to a full blocking commit otherwise.
+   ::android::drm_hwcomposer::QueuedConfigTiming timing{};
+   auto error = display->QueueConfig(config, constraints.desiredTimeNanos,
+                                     &timing);
+@@ -1318,12 +1299,8 @@ ndk::ScopedAStatus ComposerClient::setActiveConfigWithConstraints(
+     timeline->newVsyncAppliedTimeNanos = timing.new_vsync_time_ns;
+     timeline->refreshTimeNanos = timing.refresh_time_ns;
+     timeline->refreshRequired = true;
+-  } else if (error == HwcDisplay::kSeamlessNotAllowed) {
+-    ALOGE_IF(constraints.seamlessRequired,
+-             "Seamless modeset not possible with requested config=%d. Falling "
+-             "back to a blocking full modeset.",
+-             config);
+-
++  } else if (error == HwcDisplay::kSeamlessNotAllowed &&
++             !constraints.seamlessRequired) {
+     error = display->SetConfig(config);
+     timeline->newVsyncAppliedTimeNanos = ::android::drm_hwcomposer::
+         ResourceManager::GetTimeMonotonicNs();
+@@ -1345,6 +1322,11 @@ ndk::ScopedAStatus ComposerClient::setActiveConfigWithConstraints(
+       return ToBinderStatus(hwc3::Error::kBadConfig);
+ #endif
+     case HwcDisplay::ConfigError::kNone:
++      if (!same_resolution) {
++        auto& client_layer = display->GetClientLayer();
++        auto buffer_cache = GetBufferCache(display, client_layer);
++        buffer_cache->ClearSlots();
++      }
+       hwc_->LogRefreshRateChanges();
+       return ndk::ScopedAStatus::ok();
+   }
+diff --git a/hwc3/hwc3-drm.rc b/hwc3/hwc3-drm.rc
+index 425dd24..b9df9bb 100644
+--- a/hwc3/hwc3-drm.rc
++++ b/hwc3/hwc3-drm.rc
+@@ -5,4 +5,4 @@ service vendor.hwcomposer-3 /vendor/bin/hw/android.hardware.composer.hwc3-servic
+     group graphics drmrpc
+     capabilities SYS_NICE
+     onrestart restart surfaceflinger
+-    task_profiles ServiceCapacityLow
++    task_profiles ProcessCapacityHigh HighPerformance
+diff --git a/utils/properties.cpp b/utils/properties.cpp
+index f8063a9..2cdc443 100644
+--- a/utils/properties.cpp
++++ b/utils/properties.cpp
+@@ -168,4 +168,8 @@ auto Properties::DropDrmMasterAfterInit() -> bool {
+   return (property_get_bool("ro.vendor.hwc.drop_drm_master", 0) != 0);
+ }
+ 
++auto Properties::UseMdpOffload() -> bool {
++  return (property_get_bool("vendor.hwc.drm.mdp_offload", 1) != 0);
++}
++
+ }  // namespace android::drm_hwcomposer
+diff --git a/utils/properties.h b/utils/properties.h
+index 1c9b182..e105cc2 100644
+--- a/utils/properties.h
++++ b/utils/properties.h
+@@ -40,6 +40,7 @@ class Properties {
+   static auto DropDrmMasterAfterInit() -> bool;
+   static auto ForcedHolePunchingEnabled() -> bool;
+   static auto ForceP3Support() -> bool;
++  static auto UseMdpOffload() -> bool;
+ };
+ 
+ }  // namespace android::drm_hwcomposer
+-- 
+2.54.0 (Apple Git-157)
+

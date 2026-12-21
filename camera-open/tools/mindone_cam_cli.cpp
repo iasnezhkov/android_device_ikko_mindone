@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "mindone/cam/AiPhotoEngine.h"
 #include "mindone/cam/BurstAlignMerge.h"
+#include "mindone/cam/Imx766Eeprom.h"
 #include "mindone/cam/Imx766Profile.h"
 #include "mindone/cam/IspPipeline.h"
 #include "mindone/cam/LookPreset.h"
@@ -16,7 +18,10 @@
 #include "mindone/cam/WronskiMfsr.h"
 #include "mindone/cam/YuvEncoder.h"
 #include "mindone/cam/gpu/VulkanIspPipeline.h"
+#include "mindone/cam/hal/CameraProviderAidl.h"
+#include "mindone/cam/hal/CameraSessionCore.h"
 #include "mindone/cam/hal/MtkIsp6sLegacyBackend.h"
+#include "mindone/cam/hal/OisController.h"
 #include "mindone/cam/hal/V4l2CaptureBackend.h"
 
 #include <algorithm>
@@ -29,6 +34,7 @@
 #include <iostream>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__ANDROID__) && (!defined(__ANDROID_API__) || __ANDROID_API__ >= 26)
@@ -48,11 +54,22 @@ void printUsage() {
         << "usage: mindone-cam-cli <command> [options]\n"
         << "commands:\n"
         << "  probe [--json] [--shader-dir <dir>]\n"
-        << "  grab-burst --frames <N> --out <file.mraw|dir> [--mode 12mp|video|60fps|50mp] [--synthetic]\n"
-        << "  af-sweep [--vcm-min <A>] [--vcm-max <B>] [--step <S>] [--out <csv>] [--synthetic]\n"
+        << "  sensor-diag [--mode 12mp|video|60fps|50mp] [--synthetic]\n"
+        << "  eeprom-dump --out <file.bin> [--offset <N>] [--len <N>] [--parse] [--synthetic]\n"
+        << "  ois-bench [--ms <N>] [--hz <N>] [--mode ois|center|off] [--power-sensor]\n"
+        << "  grab-burst --frames <N> --out <file.mraw|dir> [--mode 12mp|video|60fps|50mp]\n"
+        << "             [--test-pattern] [--exposure-ms <F>] [--gain <F>] [--vcm <N>]\n"
+        << "             [--auto-ae] [--ae-iters <N>] [--antiflicker 50|60] [--auto-af] [--eeprom <file.bin>] [--synthetic]\n"
+        << "  af-sweep [--vcm-min <A>] [--vcm-max <B>] [--step <S>] [--out <csv>] [--vcm-only] [--synthetic]\n"
         << "  develop --in <file.dng|file.mraw> --out <out.png|out.ppm|out.dng> [--mode single|hdrplus|mfsr]\n"
         << "          [--look natural|iphone_like|vivid|monochrome] [--crop x,y,w,h] [--sat 1.10]\n"
-        << "          [--cct 5200] [--gain 1.0] [--rl-iter 3] [--ultrahdr <gainmap.pgm>] [--shader-dir <dir>] [--cpu]\n"
+        << "          [--cct 5200] [--awb auto|daylight|r,g,b] [--eeprom <file.bin>] [--eeprom-lsc]\n"
+        << "          [--cas 0.65] [--cas-coring 0.005] [--detail 0.22] [--sci 0.65]\n"
+        << "          [--ai-models <dir>] [--ai-denoise] [--pmrid-iso <F>] [--pmrid-strength <F>]\n"
+        << "          [--ai-lut] [--ai-lut-blend <F>] [--ai-awb] [--ai-no-opencl]\n"
+        << "          [--gain 1.0] [--rl-iter 3] [--ultrahdr <gainmap.pgm>] [--shader-dir <dir>] [--cpu]\n"
+        << "  provider-smoke [--camera 0|1] [--frames <N>] [--hdrplus] [--out-jpg <file.jpg>]\n"
+        << "                 [--shader-dir <dir>] [--eeprom <file.bin>] [--synthetic]\n"
         << "  gpu-bench --in <file.dng> --shader-dir <dir> [--out-gpu <ppm|png>] [--out-cpu <ppm|png>]\n"
         << "            [--look natural|iphone_like|vivid|monochrome] [--crop x,y,w,h] [--sat 1.10]\n"
         << "            [--cct 5200] [--gain 1.0] [--rl-iter 3] [--json]\n"
@@ -213,6 +230,55 @@ bool endsWith(const std::string& s, const std::string& suffix) {
            s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+bool parseWbGains3(const std::string& arg, std::array<float, 3>* out) {
+    float vals[3] = {1.0f, 1.0f, 1.0f};
+    size_t start = 0;
+    for (int i = 0; i < 3; ++i) {
+        size_t comma = arg.find(',', start);
+        if (i < 2 && comma == std::string::npos) return false;
+        std::string part = (i < 2) ? arg.substr(start, comma - start) : arg.substr(start);
+        vals[i] = std::stof(part);
+        if (!std::isfinite(vals[i]) || vals[i] <= 0.05f || vals[i] > 16.0f) return false;
+        start = comma + 1;
+    }
+    *out = {vals[0], vals[1], vals[2]};
+    return true;
+}
+
+bool loadEepromFile(const std::string& path, Imx766EepromData* out) {
+    std::ifstream fin(path, std::ios::binary);
+    if (!fin.is_open()) {
+        return false;
+    }
+    std::vector<uint8_t> blob((std::istreambuf_iterator<char>(fin)),
+                              std::istreambuf_iterator<char>());
+    return parseImx766Eeprom(blob, out).ok();
+}
+
+void normalizeLegacyBinnedGeometry(RawImage* raw, const SensorProfile& profile) {
+    if (!raw || raw->is_quad_bayer) {
+        return;
+    }
+    if (raw->sensor_full_width == profile.full_width &&
+        raw->sensor_full_height == profile.full_height && raw->width > 0U && raw->height > 0U &&
+        raw->width < profile.full_width && raw->height < profile.full_height) {
+        const SensorMode* m = profile.findModeBySize(raw->width, raw->height);
+        if (m) {
+            const uint32_t bin_x = std::max(1U, m->crop.width / m->width);
+            const uint32_t bin_y = std::max(1U, m->crop.height / m->height);
+            raw->sensor_full_width = std::max(raw->width, profile.full_width / bin_x);
+            raw->sensor_full_height = std::max(raw->height, profile.full_height / bin_y);
+            raw->sensor_crop_x = m->crop.x / bin_x;
+            raw->sensor_crop_y = m->crop.y / bin_y;
+        } else {
+            raw->sensor_full_width = raw->width;
+            raw->sensor_full_height = raw->height;
+            raw->sensor_crop_x = 0U;
+            raw->sensor_crop_y = 0U;
+        }
+    }
+}
+
 uint32_t modeIdFromName(const std::string& name) {
     if (name == "video" || name == "1440p") return 1U;
     if (name == "60fps" || name == "1080p60") return 2U;
@@ -284,7 +350,18 @@ int cmdGrabBurst(int argc, char** argv) {
     uint32_t frames = 4;
     std::string out_path;
     std::string mode_name = "12mp";
+    std::string eeprom_path;
     bool synthetic = false;
+    bool test_pattern = false;
+    bool set_exposure = false;
+    bool auto_ae = false;
+    bool auto_af = false;
+    bool set_vcm = false;
+    uint16_t manual_vcm = 361U;
+    uint32_t ae_iters = 6U;
+    uint32_t antiflicker_hz = 50U;
+    double exposure_ms = 10.0;
+    float analog_gain = 1.0f;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) {
@@ -293,6 +370,27 @@ int cmdGrabBurst(int argc, char** argv) {
             out_path = argv[++i];
         } else if (a == "--mode" && i + 1 < argc) {
             mode_name = argv[++i];
+        } else if (a == "--eeprom" && i + 1 < argc) {
+            eeprom_path = argv[++i];
+        } else if (a == "--test-pattern") {
+            test_pattern = true;
+        } else if (a == "--exposure-ms" && i + 1 < argc) {
+            exposure_ms = std::stod(argv[++i]);
+            set_exposure = true;
+        } else if (a == "--gain" && i + 1 < argc) {
+            analog_gain = std::stof(argv[++i]);
+            set_exposure = true;
+        } else if (a == "--vcm" && i + 1 < argc) {
+            manual_vcm = static_cast<uint16_t>(std::clamp(std::stoul(argv[++i]), 0UL, 1023UL));
+            set_vcm = true;
+        } else if (a == "--auto-ae") {
+            auto_ae = true;
+        } else if (a == "--auto-af") {
+            auto_af = true;
+        } else if (a == "--ae-iters" && i + 1 < argc) {
+            ae_iters = std::clamp(static_cast<uint32_t>(std::stoul(argv[++i])), 1U, 12U);
+        } else if (a == "--antiflicker" && i + 1 < argc) {
+            antiflicker_hz = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (a == "--synthetic") {
             synthetic = true;
         }
@@ -303,6 +401,12 @@ int cmdGrabBurst(int argc, char** argv) {
     }
 
     auto profile = createImx766MindOneProfile();
+    if (!eeprom_path.empty()) {
+        Imx766EepromData ee;
+        if (loadEepromFile(eeprom_path, &ee)) {
+            applyImx766EepromToProfile(ee, &profile, false);
+        }
+    }
     uint32_t mode_id = modeIdFromName(mode_name);
     const SensorMode* mode = profile.findMode(mode_id);
     if (!mode) {
@@ -319,15 +423,223 @@ int cmdGrabBurst(int argc, char** argv) {
         std::cerr << "backend open failed: " << st.message << "\n";
         return EXIT_FAILURE;
     }
+    if (test_pattern) {
+        st = backend.setTestPattern(true);
+        if (!st.ok()) {
+            std::cerr << "setTestPattern failed: " << st.message << "\n";
+            backend.close();
+            return EXIT_FAILURE;
+        }
+    }
     st = backend.configureMode(*mode);
     if (!st.ok()) {
         std::cerr << "configureMode failed: " << st.message << "\n";
+        backend.close();
         return EXIT_FAILURE;
+    }
+    if (set_exposure) {
+        uint64_t exp_ns = static_cast<uint64_t>(std::max(exposure_ms, 0.1) * 1e6);
+        st = backend.applyExposure(exp_ns, std::clamp(analog_gain, 1.0f, 64.0f));
+        if (!st.ok()) {
+            std::cerr << "applyExposure failed: " << st.message << "\n";
+            backend.close();
+            return EXIT_FAILURE;
+        }
     }
     st = backend.startStreaming();
     if (!st.ok()) {
         std::cerr << "startStreaming failed: " << st.message << "\n";
+        backend.close();
         return EXIT_FAILURE;
+    }
+
+    uint64_t final_exp_ns =
+        set_exposure ? static_cast<uint64_t>(std::max(exposure_ms, 0.1) * 1e6) : 10000000ULL;
+    float final_gain = set_exposure ? std::clamp(analog_gain, 1.0f, mode->max_analog_gain) : 1.0f;
+    if (auto_ae && !test_pattern) {
+        OpenThreeAEngine ae_engine(profile);
+        uint64_t cur_exp_ns = final_exp_ns;
+        float cur_gain = final_gain;
+        if (!set_exposure) {
+            cur_exp_ns = 10000000ULL;
+            cur_gain = 2.0f;
+            (void)backend.applyExposure(cur_exp_ns, cur_gain);
+        }
+        for (uint32_t it = 0; it < ae_iters; ++it) {
+            CapturedFrame probe_f;
+            for (uint32_t skip = 0; skip < 2U; ++skip) {
+                if (!backend.dequeueFrame(&probe_f).ok()) {
+                    break;
+                }
+            }
+            if (!probe_f.raw.valid()) {
+                break;
+            }
+            ThreeAInput in_3a;
+            in_3a.frame_number = it;
+            in_3a.af_mode = AfMode::Off;
+            in_3a.antiflicker_hz = antiflicker_hz;
+            in_3a.current_exposure_ns = cur_exp_ns;
+            in_3a.current_analog_gain = cur_gain;
+            in_3a.stats = extractStatsGridFromRaw(probe_f.raw, 32U, 24U);
+            ThreeAOutput out_3a = ae_engine.process(in_3a);
+            cur_exp_ns = out_3a.target_exposure_ns;
+            cur_gain = std::clamp(out_3a.target_analog_gain, profile.min_analog_gain,
+                                  mode->max_analog_gain);
+            (void)backend.applyExposure(cur_exp_ns, cur_gain);
+            if (out_3a.ae_state == AeState::Converged && it >= 1U) {
+                break;
+            }
+        }
+        for (uint32_t skip = 0; skip < 2U; ++skip) {
+            CapturedFrame settle_f;
+            if (!backend.dequeueFrame(&settle_f).ok()) {
+                break;
+            }
+        }
+        final_exp_ns = cur_exp_ns;
+        final_gain = cur_gain;
+    }
+
+    uint16_t final_vcm = set_vcm ? manual_vcm : profile.vcm_gravity.infinity_code_horiz;
+    double af_peak_sharp = 0.0;
+    if (set_vcm) {
+        (void)backend.moveTo(final_vcm);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        CapturedFrame settle_f;
+        (void)backend.dequeueFrame(&settle_f);
+    } else if (auto_af && !test_pattern) {
+        auto centerSharpness = [](const RawImage& r) -> double {
+            if (!r.valid() || r.width < 64U || r.height < 64U) {
+                return 0.0;
+            }
+            const uint32_t x0 = ((r.width * 2U) / 10U) & ~1U;
+            const uint32_t x1 = ((r.width * 8U) / 10U) & ~1U;
+            const uint32_t y0 = ((r.height * 2U) / 10U) & ~1U;
+            const uint32_t y1 = ((r.height * 8U) / 10U) & ~1U;
+            constexpr uint32_t kGrid = 12U;
+            const uint32_t bw = std::max<uint32_t>(16U, ((x1 - x0) / kGrid) & ~1U);
+            const uint32_t bh = std::max<uint32_t>(16U, ((y1 - y0) / kGrid) & ~1U);
+            const uint32_t step = (r.width >= 6000U) ? 8U : 4U;
+            auto box2 = [&](uint32_t x, uint32_t y) -> double {
+                const size_t r0 = static_cast<size_t>(y) * r.width;
+                const size_t r2 = static_cast<size_t>(y + 2U) * r.width;
+                return 0.25 * (static_cast<double>(r.pixels[r0 + x]) +
+                               static_cast<double>(r.pixels[r0 + x + 2U]) +
+                               static_cast<double>(r.pixels[r2 + x]) +
+                               static_cast<double>(r.pixels[r2 + x + 2U]));
+            };
+            std::vector<double> blocks;
+            blocks.reserve(kGrid * kGrid);
+            for (uint32_t by = 0; by < kGrid; ++by) {
+                const uint32_t sy0 = y0 + by * bh;
+                const uint32_t sy1 = std::min(y1, sy0 + bh);
+                for (uint32_t bx = 0; bx < kGrid; ++bx) {
+                    const uint32_t sx0 = x0 + bx * bw;
+                    const uint32_t sx1 = std::min(x1, sx0 + bw);
+                    double grad = 0.0;
+                    uint64_t cnt = 0;
+                    for (uint32_t y = sy0; y + 8U < sy1; y += step) {
+                        for (uint32_t x = sx0; x + 8U < sx1; x += step) {
+                            const double c = box2(x, y);
+                            const double gx = box2(x + 4U, y) - c;
+                            const double gy = box2(x, y + 4U) - c;
+                            grad += gx * gx + gy * gy;
+                            cnt++;
+                        }
+                    }
+                    if (cnt > 0) {
+                        blocks.push_back(std::sqrt(grad / static_cast<double>(cnt)));
+                    }
+                }
+            }
+            if (blocks.empty()) {
+                return 0.0;
+            }
+            std::sort(blocks.begin(), blocks.end(), std::greater<double>());
+            const size_t top_n = std::max<size_t>(1U, blocks.size() / 5U);
+            double sum = 0.0;
+            for (size_t i = 0; i < top_n; ++i) {
+                sum += blocks[i];
+            }
+            return sum / static_cast<double>(top_n);
+        };
+        auto measureAtVcm = [&](uint16_t code, uint32_t avg_frames, double* out_s) -> bool {
+            (void)backend.moveTo(code);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            CapturedFrame af_f;
+            for (uint32_t fl = 0; fl < 3U; ++fl) {
+                if (!backend.dequeueFrame(&af_f).ok()) {
+                    return false;
+                }
+            }
+            double sum = 0.0;
+            for (uint32_t k = 0; k < avg_frames; ++k) {
+                if (!backend.dequeueFrame(&af_f).ok()) {
+                    return false;
+                }
+                sum += centerSharpness(af_f.raw);
+            }
+            *out_s = sum / static_cast<double>(avg_frames);
+            return true;
+        };
+        const uint16_t inf_c = profile.vcm_gravity.infinity_code_horiz;
+        const uint16_t mac_c = profile.vcm_gravity.macro_code_horiz;
+        const uint16_t v_lo = static_cast<uint16_t>(std::max<int32_t>(180, static_cast<int32_t>(inf_c) - 60));
+        const uint16_t v_hi = static_cast<uint16_t>(std::min<int32_t>(700, static_cast<int32_t>(mac_c)));
+        constexpr uint16_t c_step = 36U;
+        uint16_t best_c = inf_c;
+        double best_s = -1.0;
+        for (uint32_t code = v_lo; code <= v_hi; code += c_step) {
+            double s = 0.0;
+            if (!measureAtVcm(static_cast<uint16_t>(code), 1U, &s)) {
+                break;
+            }
+            if (s > best_s) {
+                best_s = s;
+                best_c = static_cast<uint16_t>(code);
+            }
+        }
+        const uint16_t f_lo = static_cast<uint16_t>(std::max<int32_t>(v_lo, static_cast<int32_t>(best_c) - c_step));
+        const uint16_t f_hi = static_cast<uint16_t>(std::min<int32_t>(v_hi, static_cast<int32_t>(best_c) + c_step));
+        std::vector<std::pair<uint16_t, double>> fine_pts;
+        for (uint32_t code = f_lo; code <= f_hi; code += 8U) {
+            double s = 0.0;
+            if (!measureAtVcm(static_cast<uint16_t>(code), 2U, &s)) {
+                break;
+            }
+            fine_pts.push_back({static_cast<uint16_t>(code), s});
+        }
+        if (!fine_pts.empty()) {
+            size_t bi = 0;
+            for (size_t i = 1; i < fine_pts.size(); ++i) {
+                if (fine_pts[i].second > fine_pts[bi].second) {
+                    bi = i;
+                }
+            }
+            best_c = fine_pts[bi].first;
+            best_s = fine_pts[bi].second;
+            if (bi > 0 && bi + 1 < fine_pts.size()) {
+                const double y0 = fine_pts[bi - 1].second;
+                const double y1 = fine_pts[bi].second;
+                const double y2 = fine_pts[bi + 1].second;
+                const double denom = (y0 - 2.0 * y1 + y2);
+                if (denom < -1e-9) {
+                    const double delta = std::clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5);
+                    best_c = static_cast<uint16_t>(std::clamp(
+                        std::lround(static_cast<double>(best_c) + delta * 8.0),
+                        static_cast<long>(v_lo), static_cast<long>(v_hi)));
+                }
+            }
+        }
+        final_vcm = best_c;
+        af_peak_sharp = best_s;
+        (void)backend.moveTo(final_vcm);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        for (uint32_t skip = 0; skip < 3U; ++skip) {
+            CapturedFrame settle_f;
+            (void)backend.dequeueFrame(&settle_f);
+        }
     }
 
     MrawBurstContainer burst;
@@ -339,6 +651,7 @@ int cmdGrabBurst(int argc, char** argv) {
         st = backend.dequeueFrame(&cf);
         if (!st.ok()) {
             std::cerr << "dequeueFrame failed at " << i << ": " << st.message << "\n";
+            backend.close();
             return EXIT_FAILURE;
         }
         MrawFrameRecord rec;
@@ -354,7 +667,20 @@ int cmdGrabBurst(int argc, char** argv) {
         rec.pdaf = std::move(cf.pdaf);
         burst.frames.push_back(std::move(rec));
     }
+    LegacySensorDiag diag;
+    (void)backend.queryDiagnostics(&diag);
     backend.close();
+
+    uint16_t raw_min = 65535U;
+    uint16_t raw_max = 0U;
+    double raw_sum = 0.0;
+    const auto& pix = burst.frames[0].raw.pixels;
+    for (uint16_t v : pix) {
+        raw_min = std::min(raw_min, v);
+        raw_max = std::max(raw_max, v);
+        raw_sum += static_cast<double>(v);
+    }
+    double raw_mean = pix.empty() ? 0.0 : (raw_sum / static_cast<double>(pix.size()));
 
     fs::path target(out_path);
     if (!endsWith(out_path, ".mraw")) {
@@ -367,10 +693,25 @@ int cmdGrabBurst(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
-    std::cout << "{\"out\":\"" << target.string() << "\",\"frames\":" << burst.frames.size()
-              << ",\"width\":" << burst.frames[0].raw.width
-              << ",\"height\":" << burst.frames[0].raw.height
-              << ",\"mode\":\"" << mode->name << "\"}\n";
+    std::cout << "{\"out\":\"" << jsonEscape(target.string()) << "\",\"frames\":"
+              << burst.frames.size() << ",\"width\":" << burst.frames[0].raw.width
+              << ",\"height\":" << burst.frames[0].raw.height << ",\"mode\":\"" << mode->name
+              << "\",\"test_pattern\":" << (test_pattern ? "true" : "false")
+              << ",\"sensor_id\":" << diag.sensor_id << ",\"crc_ecc_err\":" << diag.seninf_crc_ecc_err
+              << ",\"pkt_cnt\":" << diag.seninf_pkt_cnt << ",\"mux_size\":" << diag.seninf_mux_size
+              << ",\"cam_mux_chk\":" << diag.cam_mux_chk_res
+              << ",\"pdaf_streaming\":" << (diag.pdaf_streaming ? "true" : "false")
+              << ",\"mux1_size\":" << diag.seninf_mux1_size
+              << ",\"cam_mux6_chk\":" << diag.cam_mux6_chk_res
+              << ",\"mapped_iova\":" << diag.mapped_iova
+              << ",\"exposure_ms\":" << std::fixed << std::setprecision(2)
+              << (static_cast<double>(final_exp_ns) * 1e-6)
+              << ",\"analog_gain\":" << final_gain
+              << ",\"vcm_code\":" << final_vcm
+              << ",\"af_sharpness\":" << af_peak_sharp
+              << ",\"raw_min\":" << raw_min
+              << ",\"raw_mean\":" << raw_mean
+              << ",\"raw_max\":" << raw_max << "}\n";
     return EXIT_SUCCESS;
 }
 
@@ -380,6 +721,7 @@ int cmdAfSweep(int argc, char** argv) {
     uint16_t step = 20;
     std::string out_csv;
     bool synthetic = false;
+    bool vcm_only = false;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--vcm-min" && i + 1 < argc) {
@@ -390,6 +732,8 @@ int cmdAfSweep(int argc, char** argv) {
             step = std::max<uint16_t>(1U, static_cast<uint16_t>(std::stoul(argv[++i])));
         } else if (a == "--out" && i + 1 < argc) {
             out_csv = argv[++i];
+        } else if (a == "--vcm-only") {
+            vcm_only = true;
         } else if (a == "--synthetic") {
             synthetic = true;
         }
@@ -406,9 +750,29 @@ int cmdAfSweep(int argc, char** argv) {
         std::cerr << "af-sweep open failed: " << st.message << "\n";
         return EXIT_FAILURE;
     }
+
+    if (vcm_only) {
+        uint32_t steps_ok = 0U;
+        for (uint32_t code = vcm_min; code <= vcm_max; code += step) {
+            st = backend.moveTo(static_cast<uint16_t>(code));
+            if (!st.ok()) {
+                std::cerr << "moveTo failed at " << code << ": " << st.message << "\n";
+                backend.close();
+                return EXIT_FAILURE;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            steps_ok++;
+        }
+        backend.close();
+        std::cout << "{\"vcm_only\":true,\"vcm_min\":" << vcm_min << ",\"vcm_max\":" << vcm_max
+                  << ",\"step\":" << step << ",\"steps_ok\":" << steps_ok << "}\n";
+        return EXIT_SUCCESS;
+    }
+
     st = backend.configureMode(profile.modes[0]);
     if (!st.ok() || !backend.startStreaming().ok()) {
         std::cerr << "af-sweep streaming start failed\n";
+        backend.close();
         return EXIT_FAILURE;
     }
 
@@ -478,11 +842,25 @@ int cmdDevelop(int argc, char** argv) {
     std::string look_name;
     std::string ultrahdr_path;
     std::string shader_dir;
+    std::string eeprom_path;
+    std::string awb_mode;
+    std::string ai_models_dir;
+    std::string ai_cache_dir = "/data/vendor/camera/mindone";
     bool use_crop = false;
     bool sat_override = false;
     bool gain_override = false;
+    bool cct_override = false;
+    bool eeprom_lsc = false;
     bool mode_explicit = false;
     bool force_cpu = false;
+    bool ai_denoise = false;
+    bool ai_lut = false;
+    bool ai_awb = false;
+    bool ai_opencl = true;
+    float pmrid_iso_override = 0.0f;
+    float pmrid_strength = 0.85f;
+    float ai_lut_blend = 0.65f;
+    float sci_strength = 0.0f;
     Rect crop{};
     LinearIspConfig cfg;
 
@@ -505,11 +883,44 @@ int cmdDevelop(int argc, char** argv) {
             sat_override = true;
         } else if (a == "--cct" && i + 1 < argc) {
             cfg.cct_kelvin = std::stof(argv[++i]);
+            cct_override = true;
+        } else if (a == "--awb" && i + 1 < argc) {
+            awb_mode = argv[++i];
+        } else if (a == "--eeprom" && i + 1 < argc) {
+            eeprom_path = argv[++i];
+        } else if (a == "--eeprom-lsc") {
+            eeprom_lsc = true;
         } else if (a == "--gain" && i + 1 < argc) {
             cfg.analog_gain = std::stof(argv[++i]);
             gain_override = true;
         } else if (a == "--rl-iter" && i + 1 < argc) {
             cfg.rl_iterations = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (a == "--cas" && i + 1 < argc) {
+            cfg.cas_strength = std::stof(argv[++i]);
+        } else if (a == "--cas-coring" && i + 1 < argc) {
+            cfg.cas_coring = std::stof(argv[++i]);
+        } else if (a == "--detail" && i + 1 < argc) {
+            cfg.detail_boost = std::stof(argv[++i]);
+        } else if (a == "--sci" && i + 1 < argc) {
+            sci_strength = std::stof(argv[++i]);
+        } else if (a == "--ai-models" && i + 1 < argc) {
+            ai_models_dir = argv[++i];
+        } else if (a == "--ai-cache" && i + 1 < argc) {
+            ai_cache_dir = argv[++i];
+        } else if (a == "--ai-denoise") {
+            ai_denoise = true;
+        } else if (a == "--pmrid-iso" && i + 1 < argc) {
+            pmrid_iso_override = std::stof(argv[++i]);
+        } else if (a == "--pmrid-strength" && i + 1 < argc) {
+            pmrid_strength = std::stof(argv[++i]);
+        } else if (a == "--ai-lut") {
+            ai_lut = true;
+        } else if (a == "--ai-lut-blend" && i + 1 < argc) {
+            ai_lut_blend = std::stof(argv[++i]);
+        } else if (a == "--ai-awb") {
+            ai_awb = true;
+        } else if (a == "--ai-no-opencl") {
+            ai_opencl = false;
         } else if (a == "--ultrahdr" && i + 1 < argc) {
             ultrahdr_path = argv[++i];
         } else if (a == "--shader-dir" && i + 1 < argc) {
@@ -540,6 +951,14 @@ int cmdDevelop(int argc, char** argv) {
 
     auto t0 = std::chrono::steady_clock::now();
     auto profile = createImx766MindOneProfile();
+    if (!eeprom_path.empty()) {
+        Imx766EepromData ee;
+        if (!loadEepromFile(eeprom_path, &ee)) {
+            std::cerr << "failed parsing EEPROM file: " << eeprom_path << "\n";
+            return EXIT_FAILURE;
+        }
+        applyImx766EepromToProfile(ee, &profile, eeprom_lsc);
+    }
     VulkanIspConfig vk_cfg;
     vk_cfg.force_cpu_fallback = force_cpu;
     if (!shader_dir.empty()) {
@@ -547,6 +966,26 @@ int cmdDevelop(int argc, char** argv) {
     }
     VulkanIspPipeline pipe(vk_cfg);
     pipe.initialize();
+
+    AiPhotoEngine ai;
+    const bool want_any_ai = ai_denoise || ai_lut || ai_awb || (sci_strength > 0.0f);
+    if (want_any_ai) {
+        AiPhotoConfig aicfg;
+        if (!ai_models_dir.empty()) {
+            aicfg.model_dir = ai_models_dir;
+        }
+        aicfg.cache_dir = ai_cache_dir;
+        aicfg.enable_pmrid = ai_denoise;
+        aicfg.enable_ia3dlut = ai_lut;
+        aicfg.enable_c5_awb = ai_awb;
+        aicfg.enable_sci_night = (sci_strength > 0.0f);
+        aicfg.enable_selfie_mask = false;
+        aicfg.pmrid_use_opencl = ai_opencl;
+        aicfg.pmrid_strength = pmrid_strength;
+        aicfg.ia3dlut_blend = ai_lut_blend;
+        aicfg.sci_max_strength = sci_strength;
+        (void)ai.initialize(aicfg);
+    }
 
     RgbImageF32 hdr_lin;
     RgbImageF32* hdr_lin_ptr = ultrahdr_path.empty() ? nullptr : &hdr_lin;
@@ -565,13 +1004,61 @@ int cmdDevelop(int argc, char** argv) {
         std::vector<RawImage> raws;
         raws.reserve(burst.frames.size());
         for (const auto& f : burst.frames) {
-            raws.push_back(f.raw);
+            RawImage r = f.raw;
+            normalizeLegacyBinnedGeometry(&r, profile);
+            raws.push_back(std::move(r));
         }
         if (!gain_override) {
             cfg.analog_gain = burst.frames[0].analog_gain;
         }
 
+        std::string eff_awb = awb_mode;
+        if (eff_awb.empty()) {
+            eff_awb = cct_override ? "cct" : "auto";
+        }
+        if (eff_awb == "auto") {
+            OpenThreeAEngine awb_eng(profile);
+            ThreeAInput in_3a;
+            in_3a.af_mode = AfMode::Off;
+            in_3a.ae_lock = true;
+            in_3a.stats = extractStatsGridFromRaw(raws[0], 32U, 24U);
+            ThreeAOutput out_3a = awb_eng.process(in_3a);
+            cfg.wb_gains = out_3a.wb_gains;
+            if (!cct_override) {
+                cfg.cct_kelvin = out_3a.estimated_cct;
+            }
+        } else if (eff_awb == "daylight") {
+            cfg.cct_kelvin = cct_override ? cfg.cct_kelvin : 5200.0f;
+            cfg.wb_gains = profile.interpolateWbGains(cfg.cct_kelvin);
+        } else if (eff_awb == "cct") {
+            cfg.wb_gains = profile.interpolateWbGains(cfg.cct_kelvin);
+        } else {
+            std::array<float, 3> manual_wb{};
+            if (!parseWbGains3(eff_awb, &manual_wb)) {
+                std::cerr << "invalid --awb (expected auto|daylight|r,g,b)\n";
+                return EXIT_FAILURE;
+            }
+            cfg.wb_gains = manual_wb;
+        }
+
+        auto applyAiLutToCfg = [&](const RawImage& src_raw, LinearIspConfig* target_cfg) {
+            if (ai_lut && ai.stats().ia3dlut_loaded) {
+                RgbImageU8 thumb_256;
+                AiPhotoEngine::buildFastThumbnail256FromRaw(src_raw, profile, *target_cfg,
+                                                            &thumb_256);
+                Lut3D adaptive_lut;
+                const Lut3D* base_lut_ptr =
+                    (target_cfg->enable_lut && target_cfg->lut.valid()) ? &target_cfg->lut : nullptr;
+                if (ai.predictAdaptiveLut(thumb_256, base_lut_ptr, ai_lut_blend, &adaptive_lut)
+                        .ok() &&
+                    adaptive_lut.valid()) {
+                    target_cfg->lut = std::move(adaptive_lut);
+                    target_cfg->enable_lut = true;
+                }
+            }
+        };
         if (mode == "mfsr") {
+            applyAiLutToCfg(raws[0], &cfg);
             WronskiMfsrConfig mcfg;
             st = pipe.processMfsrBurst(raws, profile, mcfg, cfg, hdr_lin_ptr, &srgb);
             if (!st.ok()) {
@@ -580,10 +1067,29 @@ int cmdDevelop(int argc, char** argv) {
             }
             out_raw = raws[0];
         } else if (mode == "hdrplus" || (!mode_explicit && raws.size() > 1U)) {
+            applyAiLutToCfg(raws[0], &cfg);
             BurstAlignConfig bcfg;
             bcfg.analog_gain = cfg.analog_gain;
+            bcfg.enable_spatial_wiener = !(ai_denoise && ai.stats().pmrid_loaded);
             BurstMergeResult mres;
-            st = pipe.processHdrPlusBurst(raws, profile, bcfg, cfg, hdr_lin_ptr, &srgb, &mres);
+            if (ai_denoise && ai.stats().pmrid_loaded) {
+                st = mergeHdrPlusBurst(raws, profile, bcfg, &mres);
+                if (!st.ok()) {
+                    std::cerr << "HDR+ merge failed: " << st.message << "\n";
+                    return EXIT_FAILURE;
+                }
+                const float eff_iso = (pmrid_iso_override > 0.0f)
+                                          ? pmrid_iso_override
+                                          : std::max(50.0f, (cfg.analog_gain * 100.0f) /
+                                                                std::sqrt(static_cast<float>(raws.size())));
+                (void)ai.denoiseBayerPmrid(&mres.merged_raw, profile, eff_iso, pmrid_strength);
+                LinearIspConfig post_cfg = cfg;
+                post_cfg.analog_gain =
+                    std::max(1.0f, cfg.analog_gain / (std::sqrt(static_cast<float>(raws.size())) * 2.0f));
+                st = pipe.process(mres.merged_raw, profile, post_cfg, hdr_lin_ptr, &srgb);
+            } else {
+                st = pipe.processHdrPlusBurst(raws, profile, bcfg, cfg, hdr_lin_ptr, &srgb, &mres);
+            }
             if (!st.ok()) {
                 std::cerr << "HDR+ failed: " << st.message << "\n";
                 return EXIT_FAILURE;
@@ -591,12 +1097,21 @@ int cmdDevelop(int argc, char** argv) {
             snr_gain_db = mres.estimated_snr_gain_db;
             out_raw = std::move(mres.merged_raw);
         } else {
-            st = pipe.process(raws[0], profile, cfg, hdr_lin_ptr, &srgb);
+            RawImage single_raw = raws[0];
+            LinearIspConfig single_cfg = cfg;
+            applyAiLutToCfg(single_raw, &single_cfg);
+            if (ai_denoise && ai.stats().pmrid_loaded) {
+                const float eff_iso =
+                    (pmrid_iso_override > 0.0f) ? pmrid_iso_override : (cfg.analog_gain * 100.0f);
+                (void)ai.denoiseBayerPmrid(&single_raw, profile, eff_iso, pmrid_strength);
+                single_cfg.analog_gain = std::max(1.0f, cfg.analog_gain * 0.45f);
+            }
+            st = pipe.process(single_raw, profile, single_cfg, hdr_lin_ptr, &srgb);
             if (!st.ok()) {
                 std::cerr << "ISP failed: " << st.message << "\n";
                 return EXIT_FAILURE;
             }
-            out_raw = raws[0];
+            out_raw = std::move(single_raw);
         }
     } else {
         Status st = use_crop ? readDngCrop(in_path, crop, &out_raw, &dng_meta)
@@ -621,11 +1136,43 @@ int cmdDevelop(int argc, char** argv) {
             bg *= (1.0f - 0.075f * cool_t);
             cfg.wb_gains = {rg, 1.0f, bg};
         }
-        st = pipe.process(out_raw, profile, cfg, hdr_lin_ptr, &srgb);
+        if (ai_awb && ai.stats().c5_awb_loaded) {
+            std::array<float, 3> ai_wb{};
+            float ai_cct = cfg.cct_kelvin;
+            if (ai.estimateNeuralAwb(out_raw, profile, &ai_wb, &ai_cct).ok()) {
+                cfg.wb_gains = ai_wb;
+                cfg.cct_kelvin = ai_cct;
+            }
+        }
+        LinearIspConfig dng_cfg = cfg;
+        if (ai_lut && ai.stats().ia3dlut_loaded) {
+            RgbImageU8 thumb_256;
+            AiPhotoEngine::buildFastThumbnail256FromRaw(out_raw, profile, dng_cfg, &thumb_256);
+            Lut3D adaptive_lut;
+            const Lut3D* base_lut_ptr =
+                (dng_cfg.enable_lut && dng_cfg.lut.valid()) ? &dng_cfg.lut : nullptr;
+            if (ai.predictAdaptiveLut(thumb_256, base_lut_ptr, ai_lut_blend, &adaptive_lut).ok() &&
+                adaptive_lut.valid()) {
+                dng_cfg.lut = std::move(adaptive_lut);
+                dng_cfg.enable_lut = true;
+            }
+        }
+        if (ai_denoise && ai.stats().pmrid_loaded) {
+            const float eff_iso = (pmrid_iso_override > 0.0f)
+                                      ? pmrid_iso_override
+                                      : std::max(400.0f, cfg.analog_gain * 100.0f);
+            (void)ai.denoiseBayerPmrid(&out_raw, profile, eff_iso, pmrid_strength);
+            dng_cfg.analog_gain = std::max(1.0f, cfg.analog_gain * 0.45f);
+        }
+        st = pipe.process(out_raw, profile, dng_cfg, hdr_lin_ptr, &srgb);
         if (!st.ok()) {
             std::cerr << "ISP failed: " << st.message << "\n";
             return EXIT_FAILURE;
         }
+    }
+
+    if (sci_strength > 0.0f && srgb.valid()) {
+        (void)ai.enhanceLowLightSci(&srgb, sci_strength);
     }
 
     if (!out_path.empty()) {
@@ -665,6 +1212,7 @@ int cmdDevelop(int argc, char** argv) {
     const auto& vkt = pipe.lastTimings();
     std::string gpu_label = vki.device_ready ? vki.device_name : "cpu_neon_fallback";
 
+    const auto aist = ai.stats();
     std::cout << std::fixed << std::setprecision(3)
               << "{\"in\":\"" << jsonEscape(in_path) << "\""
               << ",\"mode\":\"" << mode << "\""
@@ -674,6 +1222,10 @@ int cmdDevelop(int argc, char** argv) {
               << ",\"used_gpu_device\":" << (vkt.used_gpu_device ? "true" : "false")
               << ",\"gpu_name\":\"" << jsonEscape(gpu_label) << "\""
               << ",\"hdr_merge_ms\":" << vkt.hdr_merge_ms
+              << ",\"ai_pmrid_ms\":" << aist.last_pmrid_ms
+              << ",\"ai_lut_ms\":" << aist.last_ia3dlut_ms
+              << ",\"ai_c5_ms\":" << aist.last_c5_ms
+              << ",\"ai_sci_ms\":" << aist.last_sci_ms
               << ",\"black_lsc_ms\":" << vkt.black_lsc_ms
               << ",\"demosaic_ms\":" << vkt.demosaic_ms
               << ",\"ltm_prep_ms\":" << vkt.ltm_prep_ms
@@ -684,6 +1236,9 @@ int cmdDevelop(int argc, char** argv) {
               << ",\"strips\":" << vkt.strips_dispatched
               << ",\"verified_shaders\":" << vkt.verified_shaders
               << ",\"snr_gain_db\":" << snr_gain_db
+              << ",\"wb_gains\":[" << cfg.wb_gains[0] << "," << cfg.wb_gains[1] << ","
+              << cfg.wb_gains[2] << "]"
+              << ",\"cct_kelvin\":" << cfg.cct_kelvin
               << ",\"hdr_headroom_stops\":" << hdr_headroom
               << ",\"l_p5\":" << metrics.l_p5
               << ",\"l_p50\":" << metrics.l_p50
@@ -1267,17 +1822,37 @@ int cmdVideoBench(int argc, char** argv) {
         cfg.enable_auto_exposure = false;
     }
 
+    auto profile = createImx766MindOneProfile();
     RawImage raw;
     DngMetadata meta;
-    Status st = use_crop ? readDngCrop(in_path, crop, &raw, &meta)
-                         : readDngFile(in_path, &raw, &meta);
-    if (!st.ok()) {
-        std::cerr << "readDng failed: " << st.message << "\n";
-        return EXIT_FAILURE;
+    Status st;
+    if (endsWith(in_path, ".mraw")) {
+        MrawBurstContainer burst;
+        st = readMrawFile(in_path, &burst);
+        if (!st.ok() || burst.frames.empty()) {
+            std::cerr << "readMrawFile failed: " << st.message << "\n";
+            return EXIT_FAILURE;
+        }
+        raw = std::move(burst.frames[0].raw);
+        normalizeLegacyBinnedGeometry(&raw, profile);
+        OpenThreeAEngine awb_eng(profile);
+        ThreeAInput in_3a;
+        in_3a.af_mode = AfMode::Off;
+        in_3a.ae_lock = true;
+        in_3a.stats = extractStatsGridFromRaw(raw, 32U, 24U);
+        ThreeAOutput out_3a = awb_eng.process(in_3a);
+        cfg.wb_gains = out_3a.wb_gains;
+        cfg.cct_kelvin = out_3a.estimated_cct;
+        cfg.analog_gain = burst.frames[0].analog_gain;
+    } else {
+        st = use_crop ? readDngCrop(in_path, crop, &raw, &meta)
+                      : readDngFile(in_path, &raw, &meta);
+        if (!st.ok()) {
+            std::cerr << "readDng failed: " << st.message << "\n";
+            return EXIT_FAILURE;
+        }
+        applyDngMetaToConfig(meta, &cfg);
     }
-    applyDngMetaToConfig(meta, &cfg);
-
-    auto profile = createImx766MindOneProfile();
     VideoEisConfig eis_cfg;
     eis_cfg.frame_width = out_w;
     eis_cfg.frame_height = out_h;
@@ -1504,22 +2079,56 @@ int cmdHdrBench(int argc, char** argv) {
     bool used_synthetic_frames = false;
 
     if (!in_path.empty()) {
-        RawImage base;
-        Status st = use_crop ? readDngCrop(in_path, crop, &base, &first_meta)
-                             : readDngFile(in_path, &base, &first_meta);
-        if (!st.ok() || base.is_quad_bayer) {
-            std::cerr << "hdr-bench --in failed or quad-bayer not supported for HDR+\n";
-            return EXIT_FAILURE;
-        }
-        applyDngMetaToConfig(first_meta, &cfg);
-        burst.push_back(base);
-        used_synthetic_frames = true;
-        const std::array<std::pair<int32_t, int32_t>, 7> shifts = {{
-            {2, 0}, {0, 2}, {-2, 2}, {2, -2}, {-2, 0}, {0, -2}, {4, 2},
-        }};
-        for (uint32_t f = 1U; f < frames; ++f) {
-            auto sh = shifts[(f - 1U) % shifts.size()];
-            burst.push_back(makeSyntheticShiftedFrame(base, sh.first, sh.second, f + 11U));
+        if (endsWith(in_path, ".mraw")) {
+            MrawBurstContainer mraw_burst;
+            Status st = readMrawFile(in_path, &mraw_burst);
+            if (!st.ok() || mraw_burst.frames.empty() || mraw_burst.frames[0].raw.is_quad_bayer) {
+                std::cerr << "hdr-bench --in .mraw failed or quad-bayer not supported\n";
+                return EXIT_FAILURE;
+            }
+            for (size_t i = 0; i < mraw_burst.frames.size() && burst.size() < frames; ++i) {
+                RawImage r = mraw_burst.frames[i].raw;
+                normalizeLegacyBinnedGeometry(&r, profile);
+                burst.push_back(std::move(r));
+            }
+            cfg.analog_gain = mraw_burst.frames[0].analog_gain;
+            OpenThreeAEngine awb_eng(profile);
+            ThreeAInput in_3a;
+            in_3a.af_mode = AfMode::Off;
+            in_3a.ae_lock = true;
+            in_3a.stats = extractStatsGridFromRaw(burst[0], 32U, 24U);
+            ThreeAOutput out_3a = awb_eng.process(in_3a);
+            cfg.wb_gains = out_3a.wb_gains;
+            cfg.cct_kelvin = out_3a.estimated_cct;
+            if (burst.size() == 1U) {
+                used_synthetic_frames = true;
+                const RawImage base = burst[0];
+                const std::array<std::pair<int32_t, int32_t>, 7> shifts = {{
+                    {2, 0}, {0, 2}, {-2, 2}, {2, -2}, {-2, 0}, {0, -2}, {4, 2},
+                }};
+                for (uint32_t f = 1U; f < frames; ++f) {
+                    auto sh = shifts[(f - 1U) % shifts.size()];
+                    burst.push_back(makeSyntheticShiftedFrame(base, sh.first, sh.second, f + 11U));
+                }
+            }
+        } else {
+            RawImage base;
+            Status st = use_crop ? readDngCrop(in_path, crop, &base, &first_meta)
+                                 : readDngFile(in_path, &base, &first_meta);
+            if (!st.ok() || base.is_quad_bayer) {
+                std::cerr << "hdr-bench --in failed or quad-bayer not supported for HDR+\n";
+                return EXIT_FAILURE;
+            }
+            applyDngMetaToConfig(first_meta, &cfg);
+            burst.push_back(base);
+            used_synthetic_frames = true;
+            const std::array<std::pair<int32_t, int32_t>, 7> shifts = {{
+                {2, 0}, {0, 2}, {-2, 2}, {2, -2}, {-2, 0}, {0, -2}, {4, 2},
+            }};
+            for (uint32_t f = 1U; f < frames; ++f) {
+                auto sh = shifts[(f - 1U) % shifts.size()];
+                burst.push_back(makeSyntheticShiftedFrame(base, sh.first, sh.second, f + 11U));
+            }
         }
     } else if (!force_synthetic && !dir_path.empty()) {
         std::error_code dir_ec;
@@ -1937,6 +2546,394 @@ int cmdBench(int argc, char** argv) {
     return EXIT_SUCCESS;
 }
 
+int cmdSensorDiag(int argc, char** argv) {
+    std::string mode_name = "12mp";
+    bool synthetic = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--mode" && i + 1 < argc) {
+            mode_name = argv[++i];
+        } else if (a == "--synthetic") {
+            synthetic = true;
+        }
+    }
+
+    auto profile = createImx766MindOneProfile();
+    const SensorMode* mode = profile.findMode(modeIdFromName(mode_name));
+    if (!mode) {
+        mode = &profile.modes[0];
+    }
+
+    std::shared_ptr<ILegacyMtkTransport> transport;
+    if (synthetic) {
+        transport = MtkIsp6sLegacyBackend::createSyntheticTransport(128, 96, 380);
+    }
+    MtkIsp6sLegacyBackend backend(LegacyMtkDevicePaths{}, transport);
+    Status st = backend.open(profile);
+    if (!st.ok()) {
+        std::cerr << "sensor-diag open failed: " << st.message << "\n";
+        return EXIT_FAILURE;
+    }
+
+    Status cfg_st = backend.configureMode(*mode);
+    LegacySensorDiag diag;
+    (void)backend.queryDiagnostics(&diag);
+
+    std::vector<uint8_t> eeprom_head;
+    Status ee_st = backend.readEeprom(0U, 16U, &eeprom_head);
+
+    bool vcm_ok = backend.moveTo(240U).ok() && backend.moveTo(420U).ok() && backend.moveTo(240U).ok();
+
+    OisController ois;
+    OisStatusSnapshot ois_st{};
+    bool ois_ok = ois.readStatus(&ois_st).ok();
+
+    backend.close();
+
+    std::cout << "{\"sensor_id\":" << diag.sensor_id
+              << ",\"driver\":\"" << jsonEscape(diag.driver_name) << "\""
+              << ",\"temperature_c\":" << std::fixed << std::setprecision(1) << diag.temperature_c
+              << ",\"configure_ok\":" << (cfg_st.ok() ? "true" : "false")
+              << ",\"mapped_iova\":" << diag.mapped_iova
+              << ",\"mapped_size\":" << diag.mapped_size
+              << ",\"eeprom_ok\":" << (ee_st.ok() ? "true" : "false")
+              << ",\"eeprom_b0\":" << (eeprom_head.empty() ? 0 : static_cast<int>(eeprom_head[0]))
+              << ",\"vcm_ok\":" << (vcm_ok ? "true" : "false")
+              << ",\"ois_ok\":" << (ois_ok ? "true" : "false")
+              << ",\"ois_powered\":" << (ois_st.powered ? "true" : "false")
+              << ",\"ois_ready\":" << (ois_st.ready ? "true" : "false")
+              << ",\"ois_chip_id\":" << ois_st.chip_id << "}\n";
+    return cfg_st.ok() ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+int cmdEepromDump(int argc, char** argv) {
+    std::string out_path;
+    uint16_t offset = 0U;
+    size_t len = 8192U;
+    bool synthetic = false;
+    bool parse_blocks = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--out" && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (a == "--offset" && i + 1 < argc) {
+            offset = static_cast<uint16_t>(std::stoul(argv[++i], nullptr, 0));
+        } else if (a == "--len" && i + 1 < argc) {
+            len = std::clamp<size_t>(std::stoul(argv[++i], nullptr, 0), 1U, 16384U);
+        } else if (a == "--parse") {
+            parse_blocks = true;
+        } else if (a == "--synthetic") {
+            synthetic = true;
+        }
+    }
+    if (out_path.empty()) {
+        std::cerr << "eeprom-dump requires --out <file.bin>\n";
+        return EXIT_FAILURE;
+    }
+
+    auto profile = createImx766MindOneProfile();
+    std::shared_ptr<ILegacyMtkTransport> transport;
+    if (synthetic) {
+        transport = MtkIsp6sLegacyBackend::createSyntheticTransport(64, 64, 300);
+    }
+    MtkIsp6sLegacyBackend backend(LegacyMtkDevicePaths{}, transport);
+    Status st = backend.open(profile);
+    if (!st.ok()) {
+        std::cerr << "eeprom-dump open failed: " << st.message << "\n";
+        return EXIT_FAILURE;
+    }
+    std::vector<uint8_t> data;
+    st = backend.readEeprom(offset, len, &data);
+    backend.close();
+    if (!st.ok()) {
+        std::cerr << "eeprom-dump read failed: " << st.message << "\n";
+        return EXIT_FAILURE;
+    }
+
+    std::ofstream fout(out_path, std::ios::binary | std::ios::trunc);
+    if (!fout.is_open()) {
+        std::cerr << "failed opening output: " << out_path << "\n";
+        return EXIT_FAILURE;
+    }
+    fout.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    fout.flush();
+
+    size_t non_zero = 0U;
+    size_t non_ff = 0U;
+    for (uint8_t b : data) {
+        if (b != 0U) non_zero++;
+        if (b != 0xFFU) non_ff++;
+    }
+    std::cout << "{\"out\":\"" << jsonEscape(out_path) << "\",\"offset\":" << offset
+              << ",\"bytes\":" << data.size() << ",\"non_zero\":" << non_zero
+              << ",\"non_ff\":" << non_ff;
+    if (parse_blocks && offset == 0U) {
+        Imx766EepromData ee;
+        Status pst = parseImx766Eeprom(data, &ee);
+        std::cout << ",\"parsed\":" << (pst.ok() ? "true" : "false")
+                  << ",\"module_info_valid\":" << (ee.module_info_valid ? "true" : "false")
+                  << ",\"date\":\"" << ee.year << "-" << static_cast<int>(ee.month) << "-"
+                  << static_cast<int>(ee.day) << "\""
+                  << ",\"module_id\":" << ee.module_id
+                  << ",\"af_valid\":" << (ee.af_valid ? "true" : "false")
+                  << ",\"af_infinity\":" << ee.af_infinity
+                  << ",\"af_macro\":" << ee.af_macro
+                  << ",\"awb_valid\":" << (ee.awb_valid ? "true" : "false")
+                  << ",\"awb_unit_rg\":" << std::fixed << std::setprecision(4) << ee.awb_unit_rg
+                  << ",\"awb_unit_bg\":" << ee.awb_unit_bg
+                  << ",\"awb_r_ratio\":" << ee.awb_r_ratio
+                  << ",\"awb_b_ratio\":" << ee.awb_b_ratio
+                  << ",\"lsc_valid\":" << (ee.lsc_valid ? "true" : "false")
+                  << ",\"lsc_grid\":[" << ee.lsc.grid_w << "," << ee.lsc.grid_h << "]"
+                  << ",\"qsc_valid\":" << (ee.qsc_valid ? "true" : "false")
+                  << ",\"qsc_bytes\":" << ee.qsc_bytes.size();
+    }
+    std::cout << "}\n";
+    return EXIT_SUCCESS;
+}
+
+int cmdProviderSmoke(int argc, char** argv) {
+    std::string camera_id = "0";
+    std::string out_jpg;
+    std::string shader_dir;
+    std::string eeprom_path;
+    uint32_t frames = 5U;
+    bool hdrplus = false;
+    bool synthetic = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--camera" && i + 1 < argc) {
+            camera_id = argv[++i];
+        } else if (a == "--frames" && i + 1 < argc) {
+            frames = std::clamp(static_cast<uint32_t>(std::stoul(argv[++i])), 1U, 16U);
+        } else if (a == "--hdrplus") {
+            hdrplus = true;
+        } else if (a == "--out-jpg" && i + 1 < argc) {
+            out_jpg = argv[++i];
+        } else if (a == "--shader-dir" && i + 1 < argc) {
+            shader_dir = argv[++i];
+        } else if (a == "--eeprom" && i + 1 < argc) {
+            eeprom_path = argv[++i];
+        } else if (a == "--synthetic") {
+            synthetic = true;
+        }
+    }
+
+    auto reg = SensorRegistry::createDefault();
+    if (!eeprom_path.empty()) {
+        if (const SensorProfile* existing = reg.find("sony_imx766_mindone")) {
+            SensorProfile updated = *existing;
+            Imx766EepromData ee;
+            if (!loadEepromFile(eeprom_path, &ee)) {
+                std::cerr << "provider-smoke failed parsing EEPROM: " << eeprom_path << "\n";
+                return EXIT_FAILURE;
+            }
+            applyImx766EepromToProfile(ee, &updated, false);
+            reg.registerProfile(std::move(updated));
+        }
+    }
+
+    std::shared_ptr<ICaptureBackend> backend;
+    if (synthetic) {
+        auto tr = MtkIsp6sLegacyBackend::createSyntheticTransport(160, 120, 380);
+        backend = std::make_shared<MtkIsp6sLegacyBackend>(LegacyMtkDevicePaths{}, tr);
+    }
+
+    auto core = std::make_shared<CameraProviderCore>(reg, backend);
+    VulkanIspConfig vk_cfg;
+    if (!shader_dir.empty()) {
+        vk_cfg.shader_search_dirs.insert(vk_cfg.shader_search_dirs.begin(), shader_dir);
+    }
+    auto vk_isp = std::make_shared<VulkanIspPipeline>(vk_cfg);
+    (void)vk_isp->initialize();
+    core->setIspPipeline(vk_isp);
+
+    auto ois = std::make_shared<OisController>();
+    if (!synthetic && ois->isAvailable()) {
+        core->setOisDriver(ois);
+    }
+
+    OpenCameraProviderService service(core);
+    auto ids = service.getCameraIdList();
+    std::shared_ptr<CameraSessionCore> session;
+    Status st = core->openSession(camera_id, &session);
+    if (!st.ok()) {
+        std::cerr << "provider-smoke openSession failed: " << st.message << "\n";
+        return EXIT_FAILURE;
+    }
+
+    std::vector<StreamConfig> streams = {
+        {1, 1440, 1080, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+        {2, 4096, 3072, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
+    };
+    if (synthetic) {
+        streams[0].width = 160;
+        streams[0].height = 120;
+        streams[1].width = 160;
+        streams[1].height = 120;
+    }
+    st = session->configureStreams(streams);
+    if (!st.ok()) {
+        std::cerr << "provider-smoke configureStreams failed: " << st.message << "\n";
+        core->closeSession(camera_id);
+        return EXIT_FAILURE;
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    CaptureResult last_res;
+    for (uint32_t f = 1U; f <= frames; ++f) {
+        CaptureRequest req;
+        req.frame_number = f;
+        req.af_mode = AfMode::ContinuousPicture;
+        req.is_still_capture = (f == frames);
+        req.enable_hdr_plus = hdrplus && (f == frames);
+        req.hdr_burst_frames = 4U;
+        if (f == frames) {
+            req.output_stream_ids = {1, 2};
+        } else {
+            req.output_stream_ids = {1};
+        }
+        st = session->processCaptureRequest(req, &last_res);
+        if (!st.ok()) {
+            std::cerr << "provider-smoke frame " << f << " failed: " << st.message << "\n";
+            core->closeSession(camera_id);
+            return EXIT_FAILURE;
+        }
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    size_t jpeg_bytes = 0U;
+    uint32_t jpeg_w = 0U;
+    uint32_t jpeg_h = 0U;
+    for (const auto& out_f : last_res.outputs) {
+        if (out_f.format == StreamFormat::Blob && !out_f.jpeg_bytes.empty()) {
+            jpeg_bytes = out_f.jpeg_bytes.size();
+            jpeg_w = out_f.width;
+            jpeg_h = out_f.height;
+            if (!out_jpg.empty()) {
+                std::ofstream fout(out_jpg, std::ios::binary | std::ios::trunc);
+                fout.write(reinterpret_cast<const char*>(out_f.jpeg_bytes.data()),
+                           static_cast<std::streamsize>(out_f.jpeg_bytes.size()));
+            }
+        }
+    }
+
+    core->closeSession(camera_id);
+    std::cout << std::fixed << std::setprecision(2)
+              << "{\"cameras\":" << ids.size()
+              << ",\"camera_id\":\"" << jsonEscape(camera_id) << "\""
+              << ",\"frames\":" << frames
+              << ",\"elapsed_ms\":" << elapsed_ms
+              << ",\"used_vulkan_gpu\":" << (last_res.used_vulkan_gpu ? "true" : "false")
+              << ",\"used_hdr_plus\":" << (last_res.used_hdr_plus_burst ? "true" : "false")
+              << ",\"hdr_frames_merged\":" << last_res.hdr_frames_merged
+              << ",\"applied_exposure_ms\":" << (static_cast<double>(last_res.applied_exposure_ns) * 1e-6)
+              << ",\"applied_gain\":" << last_res.applied_analog_gain
+              << ",\"applied_vcm\":" << last_res.applied_vcm_code
+              << ",\"wb_gains\":[" << last_res.three_a.wb_gains[0] << ","
+              << last_res.three_a.wb_gains[1] << "," << last_res.three_a.wb_gains[2] << "]"
+              << ",\"cct_kelvin\":" << last_res.three_a.estimated_cct
+              << ",\"jpeg_width\":" << jpeg_w
+              << ",\"jpeg_height\":" << jpeg_h
+              << ",\"jpeg_bytes\":" << jpeg_bytes
+              << "}\n";
+    return jpeg_bytes > 0U ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+int cmdOisBench(int argc, char** argv) {
+    uint32_t duration_ms = 500U;
+    uint32_t target_hz = 200U;
+    std::string mode_str = "ois";
+    bool power_sensor = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--ms" && i + 1 < argc) {
+            duration_ms = std::clamp<uint32_t>(static_cast<uint32_t>(std::stoul(argv[++i])), 50U, 10000U);
+        } else if (a == "--hz" && i + 1 < argc) {
+            target_hz = std::clamp<uint32_t>(static_cast<uint32_t>(std::stoul(argv[++i])), 10U, 500U);
+        } else if (a == "--mode" && i + 1 < argc) {
+            mode_str = argv[++i];
+        } else if (a == "--power-sensor") {
+            power_sensor = true;
+        }
+    }
+
+    auto profile = createImx766MindOneProfile();
+    MtkIsp6sLegacyBackend backend;
+    bool sensor_opened = false;
+    if (power_sensor) {
+        if (backend.open(profile).ok()) {
+            sensor_opened = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+    }
+
+    OisController ois;
+    (void)ois.setModeString(mode_str);
+    OisStatusSnapshot snap{};
+    bool status_ok = ois.readStatus(&snap).ok();
+    if (sensor_opened) {
+        for (int wait_i = 0; wait_i < 30 && (!status_ok || !snap.ready); ++wait_i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            status_ok = ois.readStatus(&snap).ok();
+        }
+    }
+
+    (void)ois.startPolling(target_hz);
+    std::this_thread::sleep_for(std::chrono::milliseconds(duration_ms));
+    ois.stopPolling();
+
+    OisStatusSnapshot final_snap{};
+    if (ois.readStatus(&final_snap).ok()) {
+        snap = final_snap;
+        status_ok = true;
+    }
+
+    std::vector<OisRawTelemetry> samples;
+    (void)ois.drainTelemetry(&samples);
+    OisPollStats stats = ois.pollStats();
+
+    if (sensor_opened) {
+        backend.close();
+    }
+
+    int16_t min_px = 0;
+    int16_t max_px = 0;
+    int16_t min_py = 0;
+    int16_t max_py = 0;
+    uint32_t tick_delta = 0U;
+    if (!samples.empty()) {
+        min_px = max_px = samples.front().px;
+        min_py = max_py = samples.front().py;
+        for (size_t i = 0; i < samples.size(); ++i) {
+            const auto& s = samples[i];
+            min_px = std::min(min_px, s.px);
+            max_px = std::max(max_px, s.px);
+            min_py = std::min(min_py, s.py);
+            max_py = std::max(max_py, s.py);
+            if (i > 0U) {
+                tick_delta += (s.tick - samples[i - 1U].tick) & 0xFFFFU;
+            }
+        }
+    }
+
+    std::cout << "{\"status_ok\":" << (status_ok ? "true" : "false")
+              << ",\"powered\":" << (snap.powered ? "true" : "false")
+              << ",\"ready\":" << (snap.ready ? "true" : "false")
+              << ",\"chip_id\":" << snap.chip_id
+              << ",\"active_mode\":\"" << jsonEscape(snap.active_mode) << "\""
+              << ",\"total_reads\":" << stats.total_reads
+              << ",\"online_samples\":" << stats.online_samples
+              << ",\"error_reads\":" << stats.error_reads
+              << ",\"dropped\":" << stats.dropped_samples
+              << ",\"effective_hz\":" << std::fixed << std::setprecision(1) << stats.effective_hz
+              << ",\"tick_delta\":" << tick_delta
+              << ",\"px_range\":[" << min_px << "," << max_px << "]"
+              << ",\"py_range\":[" << min_py << "," << max_py << "]}\n";
+    return EXIT_SUCCESS;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1946,9 +2943,13 @@ int main(int argc, char** argv) {
     }
     std::string cmd = argv[1];
     if (cmd == "probe") return cmdProbe(argc, argv);
+    if (cmd == "sensor-diag") return cmdSensorDiag(argc, argv);
+    if (cmd == "eeprom-dump") return cmdEepromDump(argc, argv);
+    if (cmd == "ois-bench") return cmdOisBench(argc, argv);
     if (cmd == "grab-burst") return cmdGrabBurst(argc, argv);
     if (cmd == "af-sweep") return cmdAfSweep(argc, argv);
     if (cmd == "develop") return cmdDevelop(argc, argv);
+    if (cmd == "provider-smoke") return cmdProviderSmoke(argc, argv);
     if (cmd == "gpu-bench") return cmdGpuBench(argc, argv);
     if (cmd == "video-bench") return cmdVideoBench(argc, argv);
     if (cmd == "hdr-bench") return cmdHdrBench(argc, argv);

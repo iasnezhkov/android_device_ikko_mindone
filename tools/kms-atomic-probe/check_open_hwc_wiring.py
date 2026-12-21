@@ -21,7 +21,8 @@ VENDOR_PROP = DEVICE_DIR / 'vendor.prop'
 MTK_HWC_PROP = DEVICE_DIR / 'vendor-mtk-hwc.prop'
 OPEN_HWC_PROP = DEVICE_DIR / 'vendor-open-hwc.prop'
 DONOR_AUX_MANIFEST = DEVICE_DIR / 'configs/vintf/manifest_donor_graphics_aux.xml'
-DPU_LINEAR = DEVICE_DIR / 'configs/gralloc/dpu_linear.xml'
+DPU_OPEN_HWC = DEVICE_DIR / 'configs/gralloc/dpu_open_hwc.xml'
+DPU_LINEAR_RETIRED = DEVICE_DIR / 'configs/gralloc/dpu_linear.xml'
 OPEN_HWC_SEPOLICY = DEVICE_DIR / 'sepolicy/open-hwc'
 OPEN_HWC_SEPOLICY_FILES = ['open_hwc.te', 'property.te', 'property_contexts', 'file_contexts']
 OPEN_HWC_COMPOSER = 'android.hardware.composer.hwc3-service.drm'
@@ -29,11 +30,8 @@ OPEN_HWC_COMPOSER_EXEC = re.compile(
     '^' + re.escape('/vendor/bin/hw/' + OPEN_HWC_COMPOSER.replace('.', r'\.')) +
     r'\s+u:object_r:hal_graphics_composer_default_exec:s0\s*$', re.M)
 OPEN_HWC_INTERNAL_PROP = 'vendor_mindone_open_hwc_prop'
-OPEN_HWC_GRALLOC_PROP = 'vendor_mindone_open_hwc_gralloc_prop'
-OPEN_HWC_GRALLOC_PROP_READERS = {'appdomain', 'hal_graphics_allocator_default', 'surfaceflinger'}
-OPEN_HWC_GRALLOC_PROP_CONTEXT = re.compile(
-    r'^ro\.vendor\.debug\.gpud\.gralloc\.fbc\.disable\s+'
-    'u:object_r:' + OPEN_HWC_GRALLOC_PROP + r':s0\s+exact\s+string\s*$', re.M)
+OPEN_HWC_RETIRED_GRALLOC_PROP = 'vendor_mindone_open_hwc_gralloc_prop'
+OPEN_HWC_ALLOWED_AFBC = {'AFBC_16X16', 'AFBC_32X8', 'AFBC_BLOCK_SPLIT'}
 DONOR_DPU = (
     Path(os.environ['MINDONE_DONOR_A075F_ROOT']) / 'vendor/etc/gralloc/dpu.xml'
     if os.environ.get('MINDONE_DONOR_A075F_ROOT')
@@ -50,6 +48,7 @@ FLAG_DEFAULTS = [
 SHIPPING_PROPS = {
     'ro.hardware.hwcomposer': 'mtk_common',
     'debug.mediatek.disp_decompress': '1',
+    'ro.surface_flinger.enable_layer_caching': 'false',
 }
 
 OPEN_HWC_GUARDED_BOARD = [
@@ -59,7 +58,7 @@ OPEN_HWC_GUARDED_BOARD = [
 
 OPEN_HWC_GUARDED_DEVICE = [
     OPEN_HWC_COMPOSER,
-    'configs/gralloc/dpu_linear.xml',
+    'configs/gralloc/dpu_open_hwc.xml',
 ]
 
 SHIPPING_ONLY_BOARD = [
@@ -69,13 +68,19 @@ SHIPPING_ONLY_BOARD = [
 
 REQUIRED_OPEN_PROPS = {
     'vendor.hwc.drm.device': '/dev/dri/card0',
-    'debug.mediatek.disp_decompress': '0',
-    'ro.vendor.debug.gpud.gralloc.fbc.disable': '1',
+    'ro.vendor.hwc.use_overlay_planes': '1',
+    'vendor.hwc.drm.scale_with_gpu': '0',
+    'ro.vendor.hwc.drm.present_fence_not_reliable': '0',
+    'debug.mediatek.disp_decompress': '1',
+    'ro.surface_flinger.enable_layer_caching': 'true',
 }
 
 RETIRED_FAKE_PROPS = [
     'ro.vendor.arm.gralloc.disable_afbc',
     'vendor.gralloc.disable_afbc',
+    'ro.vendor.debug.gpud.gralloc.fbc.disable',
+    'vendor.hwc.drm.use_overlay_planes',
+    'vendor.hwc.drm.present_fence_not_reliable',
 ]
 
 OPEN_HWC_KEPT_DONOR_PATHS = [
@@ -154,7 +159,7 @@ def read_props(path):
     return props, duplicates
 
 
-def run_make_guard(gralloc, gpu, camera):
+def run_make_guard(gralloc, gpu, camera, hwc='true'):
     with tempfile.TemporaryDirectory() as tmp:
         makefile = Path(tmp) / 'Makefile'
         guard = re.search(
@@ -165,7 +170,8 @@ def run_make_guard(gralloc, gpu, camera):
         makefile.write_text(
             f'MINDONE_OPEN_GRALLOC := {gralloc}\n'
             f'MINDONE_OPEN_GPU := {gpu}\n'
-            f'MINDONE_OPEN_CAMERA := {camera}\n' + guard.group(0) + 'all:\n\t@echo ACCEPTED\n',
+            f'MINDONE_OPEN_CAMERA := {camera}\n'
+            f'MINDONE_OPEN_HWC := {hwc}\n' + guard.group(0) + 'all:\n\t@echo ACCEPTED\n',
             encoding='utf-8')
         proc = subprocess.run(['make', '-f', str(makefile), '--no-print-directory', 'all'],
                               capture_output=True, text=True, cwd=tmp)
@@ -199,9 +205,11 @@ def donor_install_paths(path):
 
 def check_files(errors):
     for path in [BOARD_CONFIG, DEVICE_MK, EXTRACT_FILES, DONOR_GRAPHICS, VENDOR_PROP,
-                 MTK_HWC_PROP, OPEN_HWC_PROP, DONOR_AUX_MANIFEST, DPU_LINEAR]:
+                 MTK_HWC_PROP, OPEN_HWC_PROP, DONOR_AUX_MANIFEST, DPU_OPEN_HWC]:
         if not path.is_file():
             errors.append(f'missing {path.relative_to(DEVICE_DIR)}')
+    if DPU_LINEAR_RETIRED.exists():
+        errors.append('retired configs/gralloc/dpu_linear.xml still exists')
     if not OPEN_HWC_SEPOLICY.is_dir():
         errors.append('missing sepolicy/open-hwc')
     else:
@@ -211,6 +219,26 @@ def check_files(errors):
     if (DEVICE_DIR / 'configs/vintf/manifest_open_hwc.xml').is_file():
         errors.append('configs/vintf/manifest_open_hwc.xml duplicates the composer3 '
                       f'vintf_fragments shipped by {OPEN_HWC_COMPOSER}')
+    patches = sorted((DEVICE_DIR / 'patches').glob('external_drm_hwcomposer-0001-*.patch'))
+    if not patches:
+        errors.append('missing patches/external_drm_hwcomposer-0001-*.patch for MT6789 backend')
+    else:
+        patch_text = patches[0].read_text(encoding='utf-8')
+        for marker in (
+            'MediatekBackend',
+            'max_usable_planes',
+            'IN_FORMATS',
+            '!constraints.seamlessRequired',
+            '!command.activeConfig->seamlessRequired',
+            'int64_t GetLastVsyncTimestamp()',
+            'int64_t VSyncWorker::GetLastVsyncTimestamp()',
+            'int64_t last_vsync_ts = vsync_worker_->GetLastVsyncTimestamp();',
+            'if (!enabled && vsync_worker_)',
+            'vsync_worker_->SetVsyncTimestampTracking(false);',
+            'ProcessCapacityHigh HighPerformance',
+        ):
+            if marker not in patch_text:
+                errors.append(f'{patches[0].name} missing required fix: {marker}')
 
 
 def check_guards(errors, board_text, device_text):
@@ -316,26 +344,32 @@ def check_manifests(errors):
             errors.append(f'manifest_donor_graphics_aux.xml no longer declares {name}')
 
 
-def check_dpu_linear(errors):
-    linear = ET.parse(DPU_LINEAR).getroot()
-    linear_features = [(f.get('name'), f.get('permission')) for f in linear.iter('feature')]
-    compressed = [name for name, perm in linear_features
-                  if (name.startswith('AFBC') or name.startswith('AFRC')) and perm != 'NO']
-    if compressed:
-        errors.append(f'configs/gralloc/dpu_linear.xml still advertises {compressed} to the '
-                      'Mali gralloc, so it would hand the MT6789 OVL compressed scanout')
+def check_dpu_open_hwc(errors):
+    dpu = ET.parse(DPU_OPEN_HWC).getroot()
+    features = [(f.get('name'), f.get('permission')) for f in dpu.iter('feature')]
+    perm_map = dict(features)
+    for req in sorted(OPEN_HWC_ALLOWED_AFBC):
+        if perm_map.get(req) != 'RW':
+            errors.append(f'configs/gralloc/dpu_open_hwc.xml must set {req}="RW" for MT6789 OVL AFBC 32x8')
+    unsafe = [name for name, perm in features
+              if (name.startswith('AFBC') or name.startswith('AFRC') or name.startswith('YUV_BL')
+                  or name == 'FORMAT_R16G16B16A16_FLOAT')
+              and name not in OPEN_HWC_ALLOWED_AFBC and perm != 'NO']
+    if unsafe:
+        errors.append(f'configs/gralloc/dpu_open_hwc.xml advertises unsupported DPU modes {unsafe}')
     if DONOR_DPU is None or not DONOR_DPU.is_file():
-        return f'{len(linear_features)} features, donor dpu.xml unavailable for schema diff'
+        return f'{len(features)} features ({len(OPEN_HWC_ALLOWED_AFBC)} AFBC 32x8 RW), donor dpu.xml unavailable for schema diff'
     donor = ET.parse(DONOR_DPU).getroot()
     donor_features = [(f.get('name'), f.get('permission')) for f in donor.iter('feature')]
-    if linear.tag != donor.tag or linear.attrib != donor.attrib:
-        errors.append('configs/gralloc/dpu_linear.xml root element does not match donor dpu.xml')
-    if [name for name, _ in linear_features] != [name for name, _ in donor_features]:
-        errors.append('configs/gralloc/dpu_linear.xml feature list does not match donor dpu.xml')
-    changed = [name for (name, mine), (_, theirs) in zip(linear_features, donor_features)
+    if dpu.tag != donor.tag or dpu.attrib != donor.attrib:
+        errors.append('configs/gralloc/dpu_open_hwc.xml root element does not match donor dpu.xml')
+    if [name for name, _ in features] != [name for name, _ in donor_features]:
+        errors.append('configs/gralloc/dpu_open_hwc.xml feature list does not match donor dpu.xml')
+    changed = [name for (name, mine), (_, theirs) in zip(features, donor_features)
                if mine != theirs]
-    return (f'{len(linear_features)} features match donor dpu.xml, '
-            f'{len(changed)} compression permissions forced to NO')
+    return (f'{len(features)} features match donor dpu.xml, '
+            f'{len(OPEN_HWC_ALLOWED_AFBC)} AFBC 32x8 RW, '
+            f'{len(changed)} unsupported modes forced to NO')
 
 
 def prop_grants(text, prop):
@@ -351,6 +385,10 @@ def check_sepolicy(errors):
         errors.append('sepolicy/open-hwc misses dri_device:chr_file rw_file_perms')
     if 'gpu_device:chr_file rw_file_perms' not in te:
         errors.append('sepolicy/open-hwc misses gpu_device:chr_file rw_file_perms')
+    if 'allow hal_graphics_composer_default mtk_mdp_device:chr_file rw_file_perms;' not in te:
+        errors.append('sepolicy/open-hwc misses mtk_mdp_device:chr_file rw_file_perms')
+    if 'allow hal_graphics_composer_default dmabuf_system_heap_device:chr_file r_file_perms;' not in te:
+        errors.append('sepolicy/open-hwc misses dmabuf_system_heap_device:chr_file r_file_perms')
 
     internal = prop_grants(te, OPEN_HWC_INTERNAL_PROP)
     if 'hal_graphics_composer_default' not in internal.get('get', set()):
@@ -360,31 +398,20 @@ def check_sepolicy(errors):
             errors.append(f'sepolicy/open-hwc grants {domain} access to a vendor_internal_prop; '
                           'a coredomain such as surfaceflinger trips the AOSP neverallow')
 
-    gralloc = prop_grants(te, OPEN_HWC_GRALLOC_PROP)
-    missing = OPEN_HWC_GRALLOC_PROP_READERS - gralloc.get('get', set())
-    if missing:
-        errors.append(f'sepolicy/open-hwc does not let {sorted(missing)} read '
-                      f'{OPEN_HWC_GRALLOC_PROP}, so the Mali gralloc clients fall back to the '
-                      'compressed default')
-    extra = gralloc.get('get', set()) - OPEN_HWC_GRALLOC_PROP_READERS
-    if extra:
-        errors.append(f'sepolicy/open-hwc grants {sorted(extra)} a read on '
-                      f'{OPEN_HWC_GRALLOC_PROP} that no gralloc client needs')
-    if gralloc.get('set', set()) != {'vendor_init'}:
-        errors.append(f'only vendor_init may set {OPEN_HWC_GRALLOC_PROP}, found '
-                      f'{sorted(gralloc.get("set", set()))}')
+    if OPEN_HWC_RETIRED_GRALLOC_PROP in te:
+        errors.append(f'sepolicy/open-hwc/open_hwc.te still references retired {OPEN_HWC_RETIRED_GRALLOC_PROP}')
 
     prop_te = (OPEN_HWC_SEPOLICY / 'property.te').read_text(encoding='utf-8')
     if f'vendor_internal_prop({OPEN_HWC_INTERNAL_PROP})' not in prop_te:
         errors.append(f'sepolicy/open-hwc/property.te does not declare {OPEN_HWC_INTERNAL_PROP} '
                       'as a vendor_internal_prop')
-    if f'vendor_restricted_prop({OPEN_HWC_GRALLOC_PROP})' not in prop_te:
-        errors.append(f'sepolicy/open-hwc/property.te must declare {OPEN_HWC_GRALLOC_PROP} as a '
-                      'vendor_restricted_prop; coredomain cannot read a vendor_internal_prop')
+    if OPEN_HWC_RETIRED_GRALLOC_PROP in prop_te:
+        errors.append(f'sepolicy/open-hwc/property.te still declares retired {OPEN_HWC_RETIRED_GRALLOC_PROP}')
 
     prop_ctx = (OPEN_HWC_SEPOLICY / 'property_contexts').read_text(encoding='utf-8')
-    if 'vendor.hwc.drm.' not in prop_ctx:
-        errors.append('sepolicy/open-hwc property_contexts misses the vendor.hwc.drm. prefix')
+    for required_prefix in ('vendor.hwc.drm.', 'vendor.hwc.backend_override', 'ro.vendor.hwc.'):
+        if required_prefix not in prop_ctx:
+            errors.append(f'sepolicy/open-hwc property_contexts misses {required_prefix}')
     for key in RETIRED_FAKE_PROPS:
         if key in prop_ctx:
             errors.append(f'sepolicy/open-hwc property_contexts still labels {key}')
@@ -392,11 +419,8 @@ def check_sepolicy(errors):
         errors.append('sepolicy/open-hwc property_contexts relabels '
                       'debug.mediatek.disp_decompress, which is read by coredomain GPU clients '
                       'through the platform label')
-    if OPEN_HWC_GRALLOC_PROP_CONTEXT.search(prop_ctx) is None:
-        errors.append('sepolicy/open-hwc property_contexts does not label '
-                      'ro.vendor.debug.gpud.gralloc.fbc.disable as '
-                      f'{OPEN_HWC_GRALLOC_PROP}, so it stays vendor_default_prop and '
-                      'surfaceflinger and appdomain are denied the read')
+    if OPEN_HWC_RETIRED_GRALLOC_PROP in prop_ctx:
+        errors.append(f'sepolicy/open-hwc property_contexts still labels {OPEN_HWC_RETIRED_GRALLOC_PROP}')
 
     file_ctx = (OPEN_HWC_SEPOLICY / 'file_contexts').read_text(encoding='utf-8')
     if OPEN_HWC_COMPOSER_EXEC.search(file_ctx) is None:
@@ -438,15 +462,16 @@ def check_donor_split(errors):
 
 def check_coupling(errors):
     cases = [
-        ('vendor', 'mali_ddk', 'vendor', True, None),
-        ('minigbm', 'panfrost', 'open', True, None),
-        ('minigbm', 'mali_ddk', 'open', False, 'requires MINDONE_OPEN_GPU=panfrost'),
-        ('minigbm', 'panfrost', 'vendor', False, 'requires MINDONE_OPEN_CAMERA=open'),
-        ('minigbm', 'mali_ddk', 'vendor', False, 'requires MINDONE_OPEN_GPU=panfrost'),
+        ('vendor', 'mali_ddk', 'vendor', 'false', True, None),
+        ('minigbm', 'panfrost', 'open', 'true', True, None),
+        ('minigbm', 'panfrost', 'open', 'false', False, 'requires MINDONE_OPEN_HWC=true'),
+        ('minigbm', 'mali_ddk', 'open', 'true', False, 'requires MINDONE_OPEN_GPU=panfrost'),
+        ('minigbm', 'panfrost', 'vendor', 'true', False, 'requires MINDONE_OPEN_CAMERA=open'),
+        ('minigbm', 'mali_ddk', 'vendor', 'false', False, 'requires MINDONE_OPEN_GPU=panfrost'),
     ]
-    for gralloc, gpu, camera, accept, needle in cases:
-        rc, out = run_make_guard(gralloc, gpu, camera)
-        label = f'{gralloc}/{gpu}/{camera}'
+    for gralloc, gpu, camera, hwc, accept, needle in cases:
+        rc, out = run_make_guard(gralloc, gpu, camera, hwc)
+        label = f'{gralloc}/{gpu}/{camera}/{hwc}'
         if rc is None:
             errors.append(out)
             continue
@@ -473,7 +498,7 @@ def main():
     check_prop_order(errors, board_text)
     shipping_keys, mtk, opn = check_props(errors)
     check_manifests(errors)
-    dpu_summary = check_dpu_linear(errors)
+    dpu_summary = check_dpu_open_hwc(errors)
     check_sepolicy(errors)
     dropped = check_donor_split(errors)
     cases = check_coupling(errors)
@@ -489,9 +514,8 @@ def main():
           f'vendor-mtk-hwc.prop and adds no manifest, prop, sepolicy or package '
           f'({len(OPEN_HWC_GUARDED_BOARD) + len(OPEN_HWC_GUARDED_DEVICE)} opt-in references all '
           f'guarded); opt-in appends {len(opn)} non-colliding properties after vendor.prop, ships '
-          f'{len(OPEN_HWC_SEPOLICY_FILES)} sepolicy/open-hwc files labelling {OPEN_HWC_COMPOSER} '
-          f'and keeping every coredomain reader on the restricted {OPEN_HWC_GRALLOC_PROP}, '
-          f'kms-atomic-probe and dpu_linear.xml ({dpu_summary}); no device manifest duplicates '
+          f'{len(OPEN_HWC_SEPOLICY_FILES)} sepolicy/open-hwc files labelling {OPEN_HWC_COMPOSER}, '
+          f'kms-atomic-probe and dpu_open_hwc.xml ({dpu_summary}); no device manifest duplicates '
           f'IComposer/default; extract-files.py drops {dropped} donor composer paths and keeps '
           f'{len(OPEN_HWC_KEPT_DONOR_PATHS)} libmml paths its PQ consumers still need; coupling '
           f'guard settles {cases} gralloc/GPU/camera combinations')

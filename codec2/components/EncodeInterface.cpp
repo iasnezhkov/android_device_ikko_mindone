@@ -10,7 +10,6 @@
 
 #include <C2PlatformSupport.h>
 #include <SimpleC2Interface.h>
-#include <android/hardware/graphics/common/1.0/types.h>
 #include <media/stagefright/MediaDefs.h>
 #include <utils/Log.h>
 
@@ -18,8 +17,6 @@
 #include <v4l2_codec2/common/H264.h>
 #include <v4l2_codec2/common/KeyFrameConfig.h>
 #include <v4l2_codec2/common/VideoTypes.h>
-
-using android::hardware::graphics::common::V1_0::BufferUsage;
 
 namespace android {
 
@@ -338,7 +335,7 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
 
     addParameter(DefineParam(mInputMemoryUsage, C2_PARAMKEY_INPUT_STREAM_USAGE)
                          .withConstValue(new C2StreamUsageTuning::input(
-                                 0u, static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER)))
+                                 0u, static_cast<uint64_t>(HalBufferUsage::VIDEO_ENCODER)))
                          .build());
 
     addParameter(

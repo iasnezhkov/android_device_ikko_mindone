@@ -4,6 +4,8 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint kPassMode = 0u;
+
 layout(std430, set = 0, binding = 0) readonly buffer RgbInBuf {
     uint rgb_in[];
 };
@@ -40,8 +42,7 @@ layout(push_constant) uniform PushParams {
     float overshoot_limit;
 } pc;
 
-shared vec4 s_h[12][8];
-shared float s_sharp[10][34];
+shared vec4 s_h[96];
 
 float loadEstClamped(int x, int y) {
     int cx = clamp(x, 0, int(pc.width) - 1);
@@ -67,13 +68,48 @@ void writeSharpened(uint idx, float cur_y, float orig_y, float amount, float lim
     }
 }
 
+void applyCasPixel(uint idx, float ytl, float yt, float ytr, float yl, float center, float yr,
+                   float ybl, float yb, float ybr, float lim, float cas_s, float coring,
+                   float detail_amt, float cas_peak) {
+    float acc = ytl + yt + ytr + yl + center + yr + ybl + yb + ybr;
+    float blur = acc * (1.0 / 9.0);
+    float diff = center - blur;
+    float mn5 = min(center, min(min(yt, yb), min(yl, yr)));
+    float mx5 = max(center, max(max(yt, yb), max(yl, yr)));
+    float mn9 = min(mn5, min(min(ytl, ytr), min(ybl, ybr)));
+    float mx9 = max(mx5, max(max(ytl, ytr), max(ybl, ybr)));
+    float span = mx9 - mn9;
+    float u_delta = diff * pc.strength;
+    if (detail_amt > 0.0) {
+        float d_gate = (coring > 0.0) ? smoothstep(coring, coring * 2.5, abs(diff)) : 1.0;
+        u_delta += diff * detail_amt * d_gate;
+    }
+    float cas_delta = 0.0;
+    if (cas_s > 0.0) {
+        float mn = 0.5 * (mn5 + mn9);
+        float mx = 0.5 * (mx5 + mx9);
+        float c_gate = (coring > 0.0) ? smoothstep(coring, coring * 2.5, span) : 1.0;
+        float amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
+        float wt = amp * cas_peak * c_gate;
+        float cas_y = (center + wt * (yt + yb + yl + yr)) / (1.0 + 4.0 * wt);
+        cas_delta = cas_y - center;
+    }
+    float raw_delta = clamp(u_delta + cas_delta, -lim, lim);
+    float edge_taper = 0.22 + 0.78 * (1.0 - smoothstep(0.10, 0.30, span));
+    float max_over = min(lim, 0.010 + span * 0.28 * edge_taper);
+    float out_y = clamp(center + raw_delta, mn9 - max_over, mx9 + max_over);
+    float delta = out_y - center;
+    vec3 c = unpackUnorm4x8(rgb_in[idx]).rgb;
+    rgb_out[idx] = packUnorm4x8(vec4(clamp(c + vec3(delta), 0.0, 1.0), 1.0));
+}
+
 void main() {
     uint lx = gl_LocalInvocationID.x;
     uint ly = gl_LocalInvocationID.y;
     uint x0 = gl_WorkGroupID.x * 32u + lx * 4u;
     uint y = gl_WorkGroupID.y * 8u + ly;
 
-    if (pc.pass_mode == 2u) {
+    if (kPassMode == 2u) {
         if (y >= pc.height) {
             return;
         }
@@ -90,23 +126,23 @@ void main() {
         return;
     }
 
-    if (pc.pass_mode == 5u) {
+    if (kPassMode == 5u) {
         int base_x = int(gl_WorkGroupID.x * 32u) - 1;
         int base_y = int(gl_WorkGroupID.y * 8u) - 1;
-        bool interior = (base_x >= 0) && (base_x + 34 <= int(pc.width)) &&
+        bool interior = (base_x >= 0) && (base_x + 36 <= int(pc.width)) &&
                         (base_y >= 0) && (base_y + 10 <= int(pc.height));
-        if (interior) {
-            for (uint sy = ly; sy < 10u; sy += 8u) {
-                uint row_base = uint(base_y + int(sy)) * pc.width + uint(base_x);
-                for (uint sx = lx; sx < 34u; sx += 8u) {
-                    s_sharp[sy][sx] = obs_y_in[row_base + sx];
-                }
-            }
-        } else {
-            for (uint sy = ly; sy < 10u; sy += 8u) {
-                for (uint sx = lx; sx < 34u; sx += 8u) {
-                    s_sharp[sy][sx] = loadObsClamped(base_x + int(sx), base_y + int(sy));
-                }
+        uint tid = ly * 8u + lx;
+        for (uint i = tid; i < 90u; i += 64u) {
+            uint sy = i / 9u;
+            uint vx = (i - sy * 9u) * 4u;
+            if (interior) {
+                uint rb = uint(base_y + int(sy)) * pc.width + uint(base_x) + vx;
+                s_h[i] = vec4(obs_y_in[rb], obs_y_in[rb + 1u], obs_y_in[rb + 2u], obs_y_in[rb + 3u]);
+            } else {
+                int gy = base_y + int(sy);
+                int gx = base_x + int(vx);
+                s_h[i] = vec4(loadObsClamped(gx, gy), loadObsClamped(gx + 1, gy),
+                              loadObsClamped(gx + 2, gy), loadObsClamped(gx + 3, gy));
             }
         }
         barrier();
@@ -114,22 +150,32 @@ void main() {
             return;
         }
         float lim = clamp(pc.overshoot_limit, 0.01, 0.08);
+        float cas_s = clamp(pc.w0, 0.0, 1.0);
+        float coring = max(pc.w1, 0.0);
+        float detail_amt = max(pc.w2, 0.0);
+        float cas_peak = -1.0 / (9.5 - 3.5 * cas_s);
+        vec4 t0 = s_h[ly * 9u + lx];
+        vec4 t1 = s_h[ly * 9u + lx + 1u];
+        vec4 m0 = s_h[(ly + 1u) * 9u + lx];
+        vec4 m1 = s_h[(ly + 1u) * 9u + lx + 1u];
+        vec4 b0 = s_h[(ly + 2u) * 9u + lx];
+        vec4 b1 = s_h[(ly + 2u) * 9u + lx + 1u];
         uint row_base = y * pc.width;
-        for (uint k = 0u; k < 4u; ++k) {
-            uint x = x0 + k;
-            if (x >= pc.width) {
-                break;
-            }
-            uint sx = lx * 4u + k + 1u;
-            float acc = s_sharp[ly][sx - 1u] + s_sharp[ly][sx] + s_sharp[ly][sx + 1u] +
-                        s_sharp[ly + 1u][sx - 1u] + s_sharp[ly + 1u][sx] + s_sharp[ly + 1u][sx + 1u] +
-                        s_sharp[ly + 2u][sx - 1u] + s_sharp[ly + 2u][sx] + s_sharp[ly + 2u][sx + 1u];
-            float blur = acc * (1.0 / 9.0);
-            float center = s_sharp[ly + 1u][sx];
-            uint idx = row_base + x;
-            vec3 c = unpackUnorm4x8(rgb_in[idx]).rgb;
-            float delta = clamp((center - blur) * pc.strength, -lim, lim);
-            rgb_out[idx] = packUnorm4x8(vec4(clamp(c + vec3(delta), 0.0, 1.0), 1.0));
+        if (x0 < pc.width) {
+            applyCasPixel(row_base + x0, t0.x, t0.y, t0.z, m0.x, m0.y, m0.z, b0.x, b0.y, b0.z, lim,
+                          cas_s, coring, detail_amt, cas_peak);
+        }
+        if (x0 + 1u < pc.width) {
+            applyCasPixel(row_base + x0 + 1u, t0.y, t0.z, t0.w, m0.y, m0.z, m0.w, b0.y, b0.z, b0.w,
+                          lim, cas_s, coring, detail_amt, cas_peak);
+        }
+        if (x0 + 2u < pc.width) {
+            applyCasPixel(row_base + x0 + 2u, t0.z, t0.w, t1.x, m0.z, m0.w, m1.x, b0.z, b0.w, b1.x,
+                          lim, cas_s, coring, detail_amt, cas_peak);
+        }
+        if (x0 + 3u < pc.width) {
+            applyCasPixel(row_base + x0 + 3u, t0.w, t1.x, t1.y, m0.w, m1.x, m1.y, b0.w, b1.x, b1.y,
+                          lim, cas_s, coring, detail_amt, cas_peak);
         }
         return;
     }
@@ -169,7 +215,7 @@ void main() {
             v6 = est_in[row_off + uint(clamp(gx + 6, 0, int(pc.width) - 1))];
             v7 = est_in[row_off + uint(clamp(gx + 7, 0, int(pc.width) - 1))];
         }
-        s_h[row][lx] = vec4(
+        s_h[row * 8u + lx] = vec4(
             pc.w0 * v2 + pc.w1 * (v1 + v3) + pc.w2 * (v0 + v4),
             pc.w0 * v3 + pc.w1 * (v2 + v4) + pc.w2 * (v1 + v5),
             pc.w0 * v4 + pc.w1 * (v3 + v5) + pc.w2 * (v2 + v6),
@@ -181,9 +227,9 @@ void main() {
         return;
     }
 
-    vec4 conv = pc.w0 * s_h[ly + 2u][lx] +
-                pc.w1 * (s_h[ly + 1u][lx] + s_h[ly + 3u][lx]) +
-                pc.w2 * (s_h[ly][lx] + s_h[ly + 4u][lx]);
+    vec4 conv = pc.w0 * s_h[(ly + 2u) * 8u + lx] +
+                pc.w1 * (s_h[(ly + 1u) * 8u + lx] + s_h[(ly + 3u) * 8u + lx]) +
+                pc.w2 * (s_h[ly * 8u + lx] + s_h[(ly + 4u) * 8u + lx]);
 
     float lim = clamp(pc.overshoot_limit, 0.01, 0.08);
     uint row_base = y * pc.width;
@@ -194,7 +240,7 @@ void main() {
         }
         uint idx = row_base + x;
         float cv = conv[k];
-        if (pc.pass_mode == 0u) {
+        if (kPassMode == 0u) {
             float obs = obs_y_in[idx];
             float est_blur = max(cv, 1e-4);
             float diff = obs - est_blur;
@@ -202,11 +248,11 @@ void main() {
             float gate = (diff * diff) / (diff * diff + damp * damp);
             float ratio = 1.0 + gate * ((obs + 1e-4) / (est_blur + 1e-4) - 1.0);
             est_out[idx] = clamp(ratio, 0.72, 1.38);
-        } else if (pc.pass_mode == 1u) {
+        } else if (kPassMode == 1u) {
             est_out[idx] = clamp(prev_est[idx] * cv, 0.0, 1.0);
         } else {
             float rl_y = clamp(prev_est[idx] * cv, 0.0, 1.0);
-            writeSharpened(idx, rl_y, obs_y_in[idx], pc.strength, lim, pc.pass_mode == 4u);
+            writeSharpened(idx, rl_y, obs_y_in[idx], pc.strength, lim, kPassMode == 4u);
         }
     }
 }

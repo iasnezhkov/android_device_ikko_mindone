@@ -11,6 +11,7 @@ service vendor.mindone_gauge_calib /vendor/bin/hw/mindone_gauged calibrate
     class core
     user system
     group system
+    stdio_to_kmsg
     oneshot
     disabled
 
@@ -18,6 +19,7 @@ service vendor.mindone_gauged /vendor/bin/hw/mindone_gauged companion
     class late_start
     user system
     group system
+    stdio_to_kmsg
 
 on property:persist.vendor.mindone.gauge.shadow=true
     restart vendor.mindone_gauged

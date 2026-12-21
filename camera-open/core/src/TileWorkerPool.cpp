@@ -9,6 +9,20 @@
 
 namespace mindone::cam {
 
+namespace {
+
+thread_local const TileWorkerPool* g_active_pool = nullptr;
+
+struct ActivePoolGuard {
+    const TileWorkerPool* prev = nullptr;
+    explicit ActivePoolGuard(const TileWorkerPool* cur) : prev(g_active_pool) {
+        g_active_pool = cur;
+    }
+    ~ActivePoolGuard() { g_active_pool = prev; }
+};
+
+}
+
 uint32_t TileWorkerPool::resolveThreadCount(uint32_t requested_threads) {
     if (requested_threads > 0U) {
         return std::min(requested_threads, 64U);
@@ -44,6 +58,7 @@ TileWorkerPool::~TileWorkerPool() {
 }
 
 void TileWorkerPool::drainTask(uint32_t worker_id) {
+    ActivePoolGuard guard(this);
     const auto* fn = current_fn_;
     if (!fn) {
         return;
@@ -91,10 +106,11 @@ void TileWorkerPool::parallelFor(uint32_t begin, uint32_t end, uint32_t tile_siz
     }
     uint32_t tile = std::max(tile_size, 1U);
     uint32_t span = end - begin;
-    if (thread_count_ <= 1U || workers_.empty() || span <= tile) {
+    if (thread_count_ <= 1U || workers_.empty() || span <= tile || g_active_pool == this) {
         fn(begin, end, 0U);
         return;
     }
+    std::lock_guard<std::mutex> call_lock(call_mu_);
     {
         std::lock_guard<std::mutex> lock(mu_);
         task_begin_ = begin;

@@ -101,7 +101,8 @@ def main():
             symbols = run([args.nm, str(binary)], capture_output=True, text=True).stdout
             exported = set(re.findall(r"\b[Tt] _?(mindone_hf_\w+)$", symbols, re.MULTILINE))
             expected = {"mindone_hf_decode_event", "mindone_hf_decode_info", "mindone_hf_enable_command",
-                        "mindone_hf_flush_command", "mindone_hf_calibration_command"}
+                        "mindone_hf_flush_command", "mindone_hf_calibration_command",
+                        "mindone_hf_raw_data_command"}
             if (name == "default" and "mindone_hf_" in symbols) or (name == "rust" and not expected <= exported):
                 raise ValueError(f"Unexpected Rust wire symbol ownership: {name}: {exported}")
             variants[name] = {"assertions": checked.stdout.strip(), "Rust_archive_linked": name == "rust",
@@ -117,7 +118,7 @@ def main():
         if args.fault_controls:
             mutants = (
                 ("ignore-command-error", "    if (encoded != 0) return false;",
-                 "    if (encoded == INT32_MAX) return false;", "invalid Rust command is rejected before write", 3),
+                 "    if (encoded == INT32_MAX) return false;", "invalid Rust command is rejected before write", 4),
                 ("ignore-event-error", "            if (status != 0) {",
                  "            if (status == INT32_MAX) {", "failed Rust decode clears the entire earlier prefix", 1),
                 ("retain-prefix-on-decode-error",

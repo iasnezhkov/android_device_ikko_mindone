@@ -52,8 +52,8 @@ struct VulkanDeviceInfo {
 
 struct VulkanIspConfig {
     std::vector<std::string> shader_search_dirs = {
-        "/data/vendor/camera/mindone/shaders",
         "/vendor/etc/camera/mindone/shaders",
+        "/data/vendor/camera/mindone/shaders",
     };
     bool force_cpu_fallback = false;
     bool require_all_shaders = false;
@@ -114,6 +114,10 @@ class VulkanIspPipeline : public IIspPipeline {
     void invalidateImportedBuffer(AHardwareBuffer* raw_ahb);
     void clearImportedBuffers();
     size_t importedBufferCount() const;
+
+    Status mergeHdrPlusBurstRaw(const std::vector<RawImage>& burst, const SensorProfile& profile,
+                                const BurstAlignConfig& burst_cfg, BurstMergeResult* out_merge,
+                                bool* out_used_gpu = nullptr);
 
     Status processHdrPlusBurst(const std::vector<RawImage>& burst, const SensorProfile& profile,
                                const BurstAlignConfig& burst_cfg, const LinearIspConfig& isp_cfg,

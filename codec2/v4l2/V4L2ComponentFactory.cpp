@@ -5,7 +5,6 @@
 
 #include <v4l2_codec2/v4l2/V4L2ComponentFactory.h>
 
-#include <codec2/hidl/1.0/InputBufferManager.h>
 #include <log/log.h>
 
 #include <v4l2_codec2/common/Common.h>
@@ -37,16 +36,7 @@ std::unique_ptr<V4L2ComponentFactory> V4L2ComponentFactory::create(
 
 V4L2ComponentFactory::V4L2ComponentFactory(const std::string& componentName, bool isEncoder,
                                            std::shared_ptr<C2ReflectorHelper> reflector)
-      : mComponentName(componentName), mIsEncoder(isEncoder), mReflector(std::move(reflector)) {
-    using namespace ::android::hardware::media::c2::V1_0;
-
-    constexpr nsecs_t kMinFrameIntervalNs = 1000000000ull / 60;
-    uint32_t delayCount = 0;
-    for (auto c : kAllCodecs) {
-        delayCount = std::max(delayCount, DecodeInterface::getOutputDelay(c));
-    }
-    utils::InputBufferManager::setNotificationInterval(delayCount * kMinFrameIntervalNs / 2);
-}
+      : mComponentName(componentName), mIsEncoder(isEncoder), mReflector(std::move(reflector)) {}
 
 c2_status_t V4L2ComponentFactory::createComponent(c2_node_id_t id,
                                                   std::shared_ptr<C2Component>* const component,

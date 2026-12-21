@@ -29,8 +29,11 @@ Matrix3x3 matMul3x3(const Matrix3x3& a, const Matrix3x3& b) {
 }
 
 Quaternion Quaternion::normalized() const {
+    if (!std::isfinite(w) || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        return {1.0f, 0.0f, 0.0f, 0.0f};
+    }
     float n = std::sqrt(w * w + x * x + y * y + z * z);
-    if (n < 1e-8f) {
+    if (!std::isfinite(n) || n < 1e-8f) {
         return {1.0f, 0.0f, 0.0f, 0.0f};
     }
     float inv = 1.0f / n;
@@ -67,9 +70,13 @@ Matrix3x3 Quaternion::toRotationMatrix() const {
 }
 
 Quaternion Quaternion::fromAngularDelta(const Vec3f& rot_vec_rad) {
+    if (!std::isfinite(rot_vec_rad.x) || !std::isfinite(rot_vec_rad.y) ||
+        !std::isfinite(rot_vec_rad.z)) {
+        return {1.0f, 0.0f, 0.0f, 0.0f};
+    }
     float angle = std::sqrt(rot_vec_rad.x * rot_vec_rad.x + rot_vec_rad.y * rot_vec_rad.y +
                             rot_vec_rad.z * rot_vec_rad.z);
-    if (angle < 1e-7f) {
+    if (!std::isfinite(angle) || angle < 1e-7f) {
         return Quaternion{1.0f, 0.5f * rot_vec_rad.x, 0.5f * rot_vec_rad.y, 0.5f * rot_vec_rad.z}
             .normalized();
     }
@@ -135,6 +142,9 @@ void VideoEisPipeline::reset(VideoEisConfig cfg) {
 
 void VideoEisPipeline::pushGyroSample(const ImuGyroSample& sample) {
     Vec3f cam_omega = sample.angular_vel_rps;
+    if (!std::isfinite(cam_omega.x) || !std::isfinite(cam_omega.y) || !std::isfinite(cam_omega.z)) {
+        return;
+    }
     if (cfg_.flipped_front) {
         cam_omega.x = -cam_omega.x;
         cam_omega.z = -cam_omega.z;
@@ -164,6 +174,9 @@ void VideoEisPipeline::pushGyroSample(const ImuGyroSample& sample) {
 }
 
 void VideoEisPipeline::pushOisSample(const OisTelemetrySample& sample) {
+    if (!std::isfinite(sample.pos_x_rad) || !std::isfinite(sample.pos_y_rad)) {
+        return;
+    }
     if (!ois_history_.empty() && sample.timestamp_ns <= ois_history_.back().timestamp_ns) {
         return;
     }
@@ -325,18 +338,27 @@ Status VideoEisPipeline::warpFrameRgb(const RgbImageU8& src, const RollingShutte
     dst->rgb.resize(static_cast<size_t>(w) * h * 3U);
 
     uint32_t nslices = static_cast<uint32_t>(mesh.homographies.size());
+    const bool rescale =
+        (mesh.width > 0U && mesh.height > 0U && (mesh.width != w || mesh.height != h));
+    const float sx_in = rescale ? (static_cast<float>(mesh.width) / static_cast<float>(w)) : 1.0f;
+    const float sy_in = rescale ? (static_cast<float>(mesh.height) / static_cast<float>(h)) : 1.0f;
+    const float sx_out = rescale ? (static_cast<float>(w) / static_cast<float>(mesh.width)) : 1.0f;
+    const float sy_out = rescale ? (static_cast<float>(h) / static_cast<float>(mesh.height)) : 1.0f;
+
     for (uint32_t y = 0; y < h; ++y) {
         uint32_t slice = std::min((y * nslices) / h, nslices - 1U);
         const Matrix3x3& hm = mesh.homographies[slice];
-        float fy = static_cast<float>(y);
+        float fy = static_cast<float>(y) * sy_in;
         for (uint32_t x = 0; x < w; ++x) {
-            float fx = static_cast<float>(x);
+            float fx = static_cast<float>(x) * sx_in;
             float den = hm.m[6] * fx + hm.m[7] * fy + hm.m[8];
-            float inv_den = std::abs(den) > 1e-6f ? (1.0f / den) : 1.0f;
-            float sx = std::clamp((hm.m[0] * fx + hm.m[1] * fy + hm.m[2]) * inv_den, 0.0f,
-                                  static_cast<float>(w - 1U));
-            float sy = std::clamp((hm.m[3] * fx + hm.m[4] * fy + hm.m[5]) * inv_den, 0.0f,
-                                  static_cast<float>(h - 1U));
+            float inv_den = (std::isfinite(den) && std::abs(den) > 1e-6f) ? (1.0f / den) : 1.0f;
+            float rx = (hm.m[0] * fx + hm.m[1] * fy + hm.m[2]) * inv_den * sx_out;
+            float ry = (hm.m[3] * fx + hm.m[4] * fy + hm.m[5]) * inv_den * sy_out;
+            float sx = std::isfinite(rx) ? std::clamp(rx, 0.0f, static_cast<float>(w - 1U))
+                                         : static_cast<float>(x);
+            float sy = std::isfinite(ry) ? std::clamp(ry, 0.0f, static_cast<float>(h - 1U))
+                                         : static_cast<float>(y);
             uint32_t x0 = static_cast<uint32_t>(sx);
             uint32_t y0 = static_cast<uint32_t>(sy);
             uint32_t x1 = std::min(x0 + 1U, w - 1U);

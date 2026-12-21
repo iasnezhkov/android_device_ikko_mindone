@@ -35,7 +35,7 @@ service vendor.charon_vici /vendor/bin/charon
     user system
     group system log inet radio net_admin
     setenv STRONGSWAN_CONF /vendor/etc/ipsec/strongswan.open.conf
-    capabilities NET_ADMIN NET_RAW NET_BIND_SERVICE
+    capabilities NET_ADMIN NET_BIND_SERVICE
     disabled
 
 service vendor.epdg_wod /vendor/bin/epdg_wod

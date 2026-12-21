@@ -95,7 +95,7 @@ bool extractJsonNumber(const std::string& text, const std::string& key, float* o
     }
     char* end = nullptr;
     float v = std::strtof(text.c_str() + pos, &end);
-    if (end == text.c_str() + pos) return false;
+    if (end == text.c_str() + pos || !std::isfinite(v)) return false;
     *out = v;
     return true;
 }
@@ -206,13 +206,20 @@ Status loadLookPresetJsonFile(const std::string& json_path, LookPreset* out_pres
     if (!out_preset) {
         return Status::Error(ErrorCode::InvalidArgument, "out_preset is null");
     }
-    std::ifstream f(json_path);
+    std::error_code sz_ec;
+    auto fsz = fs::file_size(json_path, sz_ec);
+    if (sz_ec || fsz > 65536ULL) {
+        return Status::Error(ErrorCode::InvalidArgument, "look preset file unreadable or too large");
+    }
+    std::ifstream f(json_path, std::ios::binary);
     if (!f.is_open()) {
         return Status::Error(ErrorCode::NotFound, "failed opening look preset: " + json_path);
     }
-    std::ostringstream oss;
-    oss << f.rdbuf();
-    std::string text = oss.str();
+    std::string text(static_cast<size_t>(fsz), '\0');
+    if (fsz > 0ULL) {
+        f.read(text.data(), static_cast<std::streamsize>(fsz));
+        text.resize(static_cast<size_t>(f.gcount()));
+    }
 
     std::string name = "natural";
     extractJsonString(text, "name", &name);
@@ -231,13 +238,35 @@ Status loadLookPresetJsonFile(const std::string& json_path, LookPreset* out_pres
     extractJsonNumber(text, "warmth_shift_k", &p.warmth_shift_k);
     extractJsonBool(text, "monochrome", &p.monochrome);
 
+    p.saturation = std::clamp(p.saturation, 0.0f, 2.0f);
+    p.shadow_lift = std::clamp(p.shadow_lift, 0.0f, 1.0f);
+    p.highlight_rolloff = std::clamp(p.highlight_rolloff, 0.1f, 2.0f);
+    p.local_contrast_fine = std::clamp(p.local_contrast_fine, 0.0f, 1.0f);
+    p.local_contrast_mid = std::clamp(p.local_contrast_mid, 0.0f, 1.0f);
+    p.rl_strength = std::clamp(p.rl_strength, 0.0f, 1.0f);
+    p.warmth_shift_k = std::clamp(p.warmth_shift_k, -2000.0f, 2000.0f);
+
     if (!p.lut_file.empty()) {
-        fs::path cube_path = fs::path(json_path).parent_path() / p.lut_file;
+        fs::path lp(p.lut_file);
+        if (lp.is_absolute() || lp.filename() != lp || p.lut_file == "." || p.lut_file == ".." ||
+            p.lut_file.find('/') != std::string::npos || p.lut_file.find('\\') != std::string::npos) {
+            return Status::Error(ErrorCode::InvalidArgument, "invalid lut_file path in look preset");
+        }
+        fs::path base_dir = fs::path(json_path).parent_path();
+        fs::path cube_path = base_dir / lp;
         std::error_code ec;
+        if (fs::is_symlink(cube_path, ec) && !ec) {
+            return Status::Error(ErrorCode::InvalidArgument, "symlink lut_file rejected");
+        }
+        ec.clear();
         if (fs::exists(cube_path, ec) && !ec) {
-            Lut3D loaded;
-            if (Lut3D::loadCubeFile(cube_path.string(), &loaded).ok()) {
-                p.lut = std::move(loaded);
+            fs::path canon_base = fs::weakly_canonical(base_dir, ec);
+            fs::path canon_cube = fs::weakly_canonical(cube_path, ec);
+            if (!ec && canon_cube.parent_path() == canon_base) {
+                Lut3D loaded;
+                if (Lut3D::loadCubeFile(canon_cube.string(), &loaded).ok()) {
+                    p.lut = std::move(loaded);
+                }
             }
         }
     }

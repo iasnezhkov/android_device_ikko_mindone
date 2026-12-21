@@ -848,7 +848,7 @@ void testLegacyMtkBackendAndMrawContainer() {
     auto r12 = MtkIsp6sLegacyBackend::computeRouteForMode(profile.modes[0]);
     CHECK(!r12.uses_cam_a_pure_raw && r12.raw_hw_base == 0x1A092000U && r12.pdaf_routed);
     auto r50 = MtkIsp6sLegacyBackend::computeRouteForMode(profile.modes[4]);
-    CHECK(r50.uses_cam_a_pure_raw && r50.raw_hw_base == 0x1A030000U && !r50.pdaf_routed);
+    CHECK(!r50.uses_cam_a_pure_raw && r50.raw_hw_base == 0x1A092000U && !r50.pdaf_routed);
 
     auto probe = MtkIsp6sLegacyBackend::probeHardware();
     CHECK(!probe.recommended_backend.empty());

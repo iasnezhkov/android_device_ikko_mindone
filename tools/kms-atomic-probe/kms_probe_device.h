@@ -22,4 +22,27 @@ bool runAtomicTests(const std::string& path, uint32_t max_planes, ProbeReport* o
 bool runPresentTest(const std::string& path, uint32_t frames, ProbeReport* out_report,
                     std::vector<AtomicTestCase>* out_tests, std::string* out_error);
 
+bool runPresentPlanesTest(const std::string& path, uint32_t max_planes, uint32_t frames,
+                          ProbeReport* out_report, std::vector<AtomicTestCase>* out_tests,
+                          std::string* out_error);
+
+bool runModeSwitchPresentTest(const std::string& path, uint32_t frames_per_mode,
+                              ProbeReport* out_report, std::vector<AtomicTestCase>* out_tests,
+                              std::string* out_error);
+
+bool runActiveCycleTest(const std::string& path, ProbeReport* out_report,
+                        std::vector<AtomicTestCase>* out_tests, std::string* out_error);
+
+bool runDmabufPresentTest(const std::string& path, uint32_t frames, ProbeReport* out_report,
+                          std::vector<AtomicTestCase>* out_tests, std::string* out_error);
+
+bool runAfbcCheck(const std::string& path, ProbeReport* out_report,
+                  std::vector<AtomicTestCase>* out_tests, std::string* out_error);
+
+bool runScaleCheck(const std::string& path, ProbeReport* out_report,
+                   std::vector<AtomicTestCase>* out_tests, std::string* out_error);
+
+bool runCtmCheck(const std::string& path, ProbeReport* out_report,
+                 std::vector<AtomicTestCase>* out_tests, std::string* out_error);
+
 }

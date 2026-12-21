@@ -75,12 +75,10 @@ cc_library_shared {
     export_include_dirs: ["plugin_store/include"],
     header_libs: ["libcodec2_internal"],
     shared_libs: [
-        "android.hardware.graphics.bufferqueue@2.0",
         "libcutils",
         "libhardware",
         "libnativewindow",
         "liblog",
-        "libstagefright_bufferpool@1.0",
         "libstagefright_bufferqueue_helper",
         "libstagefright_foundation",
         "libui",
@@ -106,7 +104,6 @@ cc_library {
     export_include_dirs: ["components/include"],
     header_libs: ["libcodec2_internal"],
     shared_libs: [
-        "android.hardware.graphics.common@1.0",
         "libmindone_codec2_plugin_store",
         "libcodec2_soft_common",
         "libcutils",
@@ -123,7 +120,7 @@ cc_library {
 cc_defaults {
     name: "mindone_codec2_v4l2_defaults",
     vendor: true,
-    defaults: ["libcodec2-hidl-defaults", "mindone_codec2_library_defaults"],
+    defaults: ["libcodec2-aidl-defaults", "mindone_codec2_library_defaults"],
     srcs: [
         "v4l2/V4L2ComponentCommon.cpp",
         "v4l2/V4L2ComponentFactory.cpp",
@@ -141,7 +138,6 @@ cc_defaults {
     export_include_dirs: ["v4l2/include"],
     header_libs: ["libcodec2_internal"],
     shared_libs: [
-        "android.hardware.graphics.common@1.0",
         "libmindone_codec2_plugin_store",
         "libcodec2_soft_common",
         "libcutils",

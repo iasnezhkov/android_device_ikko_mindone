@@ -2,4 +2,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
 vendor.hwc.drm. u:object_r:vendor_mindone_open_hwc_prop:s0 prefix
-ro.vendor.debug.gpud.gralloc.fbc.disable u:object_r:vendor_mindone_open_hwc_gralloc_prop:s0 exact string
+vendor.hwc.backend_override u:object_r:vendor_mindone_open_hwc_prop:s0 exact string
+ro.vendor.hwc. u:object_r:vendor_mindone_open_hwc_prop:s0 prefix

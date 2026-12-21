@@ -9,15 +9,12 @@
 #include <stdint.h>
 #include <memory>
 
-#include <android/hardware/graphics/common/1.0/types.h>
 #include <base/bind.h>
 #include <base/memory/ptr_util.h>
 #include <base/time/time.h>
 #include <log/log.h>
 
 #include <v4l2_codec2/common/VideoTypes.h>
-
-using android::hardware::graphics::common::V1_0::BufferUsage;
 
 namespace android {
 
@@ -28,7 +25,7 @@ std::unique_ptr<VideoFramePool> VideoFramePool::Create(
     (void)numBuffers;
     ALOG_ASSERT(blockPool != nullptr);
 
-    uint64_t usage = static_cast<uint64_t>(BufferUsage::VIDEO_DECODER);
+    uint64_t usage = static_cast<uint64_t>(HalBufferUsage::VIDEO_DECODER);
     if (isSecure) {
         usage |= C2MemoryUsage::READ_PROTECTED;
     } else {

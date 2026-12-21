@@ -1185,13 +1185,10 @@ void runGroupHHallFlipAndNeonParity() {
         constexpr size_t kFlips = 40;
         for (size_t i = 0; i < kFlips; ++i) {
             bool to_front = (i % 2U == 0U);
-            writeTextFile(hall_path, to_front ? "0\n" : "1\n");
-            EvdevEvent64 ev{};
-            ev.type = HallFlipMonitor::kEvKey;
-            ev.code = to_front ? HallFlipMonitor::kKeyF3 : HallFlipMonitor::kKeyF2;
-            ev.value = 1;
-            ssize_t wr = ::write(fds[1], &ev, sizeof(ev));
-            CTS_REQUIRE("CTS_H02_HALL_RAPID_FLIP_STRESS", wr == static_cast<ssize_t>(sizeof(ev)));
+            const char* val = to_front ? "0\n" : "1\n";
+            writeTextFile(hall_path, val);
+            ssize_t wr = ::write(fds[1], val, 2);
+            CTS_REQUIRE("CTS_H02_HALL_RAPID_FLIP_STRESS", wr == 2);
 
             std::unique_lock<std::mutex> lock(cb_mu);
             bool ok = cb_cv.wait_for(lock, std::chrono::seconds(2),

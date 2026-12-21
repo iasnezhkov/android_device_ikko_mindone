@@ -36,7 +36,20 @@ layout(push_constant) uniform PushParams {
     vec4 black_level;
     vec4 wb_ev;
     vec4 white_sat;
+    vec4 row_fpn_lo;
+    vec4 row_fpn_hi;
 } pc;
+
+float quadRowFpnAt(uint py) {
+    if (pc.is_quad_bayer == 0u) {
+        return 0.0;
+    }
+    uint ph = (pc.crop_y + py) & 7u;
+    if (ph < 4u) {
+        return pc.row_fpn_lo[ph];
+    }
+    return pc.row_fpn_hi[ph - 4u];
+}
 
 float readRawPixel(uint x, uint y) {
     uint idx = y * pc.width + x;
@@ -98,7 +111,7 @@ float normalizeRawVal(float raw_val, float bl, float inv_denom, float wb, float 
 }
 
 float normalizedWith(uint px, uint py, float bl, float inv_denom, float wb, float gain) {
-    return normalizeRawVal(readRawPixel(px, py), bl, inv_denom, wb, gain);
+    return normalizeRawVal(readRawPixel(px, py) - quadRowFpnAt(py), bl, inv_denom, wb, gain);
 }
 
 void main() {
@@ -147,7 +160,7 @@ void main() {
 
     ivec2 lsc_cell = ivec2(-1, -1);
     vec4 lsc_corners = vec4(1.0);
-    float v = normalizeRawVal(center_raw, bl, inv_denom, wb,
+    float v = normalizeRawVal(center_raw - quadRowFpnAt(y), bl, inv_denom, wb,
                               lscGainAt(x, y, ch, lsc_cell, lsc_corners));
     if (pc.enable_dpc != 0u) {
         uint step_px = (pc.is_quad_bayer != 0u) ? 4u : 2u;

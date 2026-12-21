@@ -265,6 +265,8 @@ jobs:
 
           OPEN_HAL_PAIR_LIST=()
           OPEN_HAL_SEEN_KEYS=" "
+          OPEN_GPU_MODE="mali_ddk"
+          OPEN_GPU_VULKAN_MODE="none"
           if [ -n "$OPEN_HAL_FLAGS" ]; then
             OPEN_HAL_RAW_TOKS=()
             IFS=$' \t' read -r -a OPEN_HAL_RAW_TOKS <<< "$OPEN_HAL_FLAGS" || true
@@ -278,7 +280,7 @@ jobs:
                 k="${tok%%=*}"
                 v="${tok#*=}"
                 case "$k" in
-                  MINDONE_OPEN_HWC|MINDONE_OPEN_MDP_DIRECT|MINDONE_OPEN_FINGERPRINT|MINDONE_OPEN_TEE_REE|MINDONE_OPEN_GNSS_DIRECT|MINDONE_OPEN_CONNSYS_WMT|MINDONE_OPEN_MODEM_PLUMBING|MINDONE_OPEN_MODEM_BOOT|MINDONE_OPEN_RADIO|MINDONE_OPEN_VOWIFI)
+                  MINDONE_OPEN_HWC|MINDONE_OPEN_MDP_DIRECT|MINDONE_OPEN_FINGERPRINT|MINDONE_OPEN_TEE_REE|MINDONE_OPEN_GNSS_DIRECT|MINDONE_OPEN_CONNSYS_WMT|MINDONE_OPEN_MODEM_PLUMBING|MINDONE_OPEN_MODEM_BOOT|MINDONE_OPEN_RADIO|MINDONE_OPEN_VOWIFI|MINDONE_OPEN_SENSORS_RUST)
                     case "$v" in
                       true|false) ;;
                       *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
@@ -292,7 +294,13 @@ jobs:
                     ;;
                   MINDONE_OPEN_GPU)
                     case "$v" in
-                      mali_ddk|panfrost) ;;
+                      mali_ddk|panfrost) OPEN_GPU_MODE="$v" ;;
+                      *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
+                    esac
+                    ;;
+                  MINDONE_OPEN_GPU_VULKAN)
+                    case "$v" in
+                      none|panvk) OPEN_GPU_VULKAN_MODE="$v" ;;
                       *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
                     esac
                     ;;
@@ -317,6 +325,10 @@ jobs:
             fi
           fi
           NORM_OPEN_HAL_FLAGS="${OPEN_HAL_PAIR_LIST[*]:-}"
+          if [ "$OPEN_GPU_VULKAN_MODE" = "panvk" ] && [ "$OPEN_GPU_MODE" != "panfrost" ]; then
+            echo "FATAL: MINDONE_OPEN_GPU_VULKAN=panvk requires MINDONE_OPEN_GPU=panfrost" >&2
+            exit 1
+          fi
 
           KERNEL_OPTIN_LIST=()
           KERNEL_OPTIN_SEEN=" "

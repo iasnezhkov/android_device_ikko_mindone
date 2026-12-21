@@ -228,6 +228,10 @@ void lifecycle() {
     checkStatus(second.get(), 0, 0, "concurrent batch succeeds");
     require(!sensors.snapshot(1).active && sensors.snapshot(1).samplingPeriodNs == 71,
             "concurrent batch uses current committed state");
+    for (int64_t invalid : {INT64_MIN, int64_t(-1)}) {
+        checkStatus(sensors.batch(1, invalid, 0), EX_ILLEGAL_ARGUMENT, 0, "negative period rejected");
+        checkStatus(sensors.batch(1, 0, invalid), EX_ILLEGAL_ARGUMENT, 0, "negative latency rejected");
+    }
 }
 
 #if defined(MINDONE_HF_RUST_WIRE)

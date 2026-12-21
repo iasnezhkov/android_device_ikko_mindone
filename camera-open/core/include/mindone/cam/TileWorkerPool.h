@@ -36,6 +36,7 @@ class TileWorkerPool {
 
     uint32_t thread_count_ = 1;
     std::vector<std::thread> workers_;
+    std::mutex call_mu_;
     std::mutex mu_;
     std::condition_variable cv_work_;
     std::condition_variable cv_done_;

@@ -249,15 +249,20 @@ resolve_project() {
 mkdir -p "$WORK/plist"
 mapfile -t PATCHENTRIES < <(
   for patch in "$PATCHDIR"/*.patch "$PATCHDIR/$FLAVOR"/*.patch; do
-    [ -f "$patch" ] && printf '%s\t%s\n' "${patch##*/}" "$patch"
-  done | LC_ALL=C sort -t $'\t' -k1,1
+    [ -f "$patch" ] && printf '%s\t%s\t%s\n' "${patch##*/}" "$patch" "required"
+  done
+  for patch in "$PATCHDIR/open-gpu"/*.patch; do
+    [ -f "$patch" ] && printf '%s\t%s\t%s\n' "${patch##*/}" "$patch" "optional"
+  done
 )
+if [ "${#PATCHENTRIES[@]}" -gt 0 ]; then
+  mapfile -t PATCHENTRIES < <(printf '%s\n' "${PATCHENTRIES[@]}" | LC_ALL=C sort -t $'\t' -k1,1)
+fi
 UNRESOLVED=0
 declare -A SEEN_PREFIX
 declare -A SEEN_SEQ
 for entry in "${PATCHENTRIES[@]}"; do
-  f=${entry%%$'\t'*}
-  patch_path=${entry#*$'\t'}
+  IFS=$'\t' read -r f patch_path patch_mode <<< "$entry"
   if [[ "$f" =~ ^(.+)-([0-9][0-9][0-9][0-9])-.+\.patch$ ]]; then
     prefix=${BASH_REMATCH[1]}
     seqnum=${BASH_REMATCH[2]}
@@ -273,13 +278,21 @@ for entry in "${PATCHENTRIES[@]}"; do
   fi
   SEEN_SEQ["$prefix:$seqnum"]=1
   if [ -z "${SEEN_PREFIX[$prefix]:-}" ]; then
-    SEEN_PREFIX[$prefix]=1
     if proj=$(resolve_project "$prefix"); then
+      SEEN_PREFIX[$prefix]=resolved
       echo "$proj" > "$WORK/plist/${prefix}.proj"
+    elif [ "$patch_mode" = optional ]; then
+      SEEN_PREFIX[$prefix]=missing_optional
+      continue
     else
+      SEEN_PREFIX[$prefix]=unresolved
       echo "UNRESOLVED patch group '$prefix': no guest project matches it (checked ${#ALLPROJ[@]} projects)"
       UNRESOLVED=1
     fi
+  elif [ "${SEEN_PREFIX[$prefix]}" = missing_optional ] && [ "$patch_mode" != optional ]; then
+    SEEN_PREFIX[$prefix]=unresolved
+    echo "UNRESOLVED patch group '$prefix': no guest project matches it (checked ${#ALLPROJ[@]} projects)"
+    UNRESOLVED=1
   fi
   if [ -f "$WORK/plist/${prefix}.proj" ]; then
     echo "$patch_path" >> "$WORK/plist/${prefix}.files"

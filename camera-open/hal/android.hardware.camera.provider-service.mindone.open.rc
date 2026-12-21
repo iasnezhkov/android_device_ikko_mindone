@@ -4,24 +4,24 @@
 service vendor.camera-provider-mindone-open /vendor/bin/hw/android.hardware.camera.provider-service.mindone.open
     class hal
     user cameraserver
-    group audio camera input drmrpc system media graphics
+    group camera input graphics
     ioprio rt 4
     capabilities SYS_NICE
     task_profiles CameraServiceCapacity MaxPerformance
 
 on post-fs-data
     mkdir /data/vendor/camera 0755 root root
-    mkdir /data/vendor/camera/mindone 0770 cameraserver camera
-    mkdir /data/vendor/camera/mindone/shaders 0770 cameraserver camera
-    mkdir /data/vendor/camera/mindone/luts 0770 cameraserver camera
+    mkdir /data/vendor/camera/mindone 0700 cameraserver camera
+    mkdir /data/vendor/camera/mindone/shaders 0700 cameraserver camera
+    mkdir /data/vendor/camera/mindone/luts 0700 cameraserver camera
 
 on early-boot
     chown cameraserver camera /sys/devices/platform/soc/11eb1000.i2c/i2c-4/4-0069/mode
-    chmod 0664 /sys/devices/platform/soc/11eb1000.i2c/i2c-4/4-0069/mode
+    chmod 0640 /sys/devices/platform/soc/11eb1000.i2c/i2c-4/4-0069/mode
 
 on property:vendor.all.modules.ready=1
     chown cameraserver camera /sys/devices/platform/soc/11eb1000.i2c/i2c-4/4-0069/mode
-    chmod 0664 /sys/devices/platform/soc/11eb1000.i2c/i2c-4/4-0069/mode
+    chmod 0640 /sys/devices/platform/soc/11eb1000.i2c/i2c-4/4-0069/mode
 
 on property:persist.vendor.camera.stack=open
     stop vendor.camera-provider-mindone

@@ -249,10 +249,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let period = configured_period();
+    eprintln!("mindone_gauged started shadow={telemetry} period_s={period}");
     let mut shadow = Shadow::new(period);
     let mut connection = Connection(None);
     let mut saved_ns = clock.now_ns()?;
-    let mut learned_ns = saved_ns;
+    let mut learned_ns = 0u64;
     loop {
         let delay = if telemetry {
             let gm = Gm30::read(Path::new(learned::SYSFS_ROOT));
@@ -271,9 +272,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             persist(root, &shadow);
             saved_ns = now;
         }
-        if now.saturating_sub(learned_ns) >= LEARNED_SAVE_INTERVAL_NS {
+        if learned_ns == 0 || now.saturating_sub(learned_ns) >= LEARNED_SAVE_INTERVAL_NS {
             save_learned(&mut learned_state);
-            learned_ns = now;
+            learned_ns = now.max(1);
         }
         if !waiter.wait(delay)? {
             break;

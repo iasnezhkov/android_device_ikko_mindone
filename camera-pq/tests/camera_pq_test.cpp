@@ -5,14 +5,27 @@
 
 #include "CameraPqLayout.h"
 
+#ifdef MINDONE_PQ_V2_0_HOST_ABI
+#include "pq_v2_0_shim.cpp"
+#endif
+
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <vector>
 
+#ifdef MINDONE_PQ_V2_0_HOST_ABI
+namespace android::hardware::details {
+int gUncheckedErrorStatusAborts = 0;
+}
+#endif
+
 using namespace mindone::camera_pq;
 
-int main() {
+namespace {
+
+void checkAshmemLayout() {
     std::vector<uint8_t> small(kAshmemSize - 1, 0xff);
     PqPropertySnapshot props;
     assert(props.hfg == 0);
@@ -23,7 +36,8 @@ int main() {
 
     std::vector<uint8_t> buf(kAshmemSize, 0xaa);
     std::vector<uint8_t> oversizeTdshp(kTdshpIndexSizeBytes + 4, 0x33);
-    assert(!populatePqAshmem(buf.data(), buf.size(), oversizeTdshp.data(), oversizeTdshp.size(), props));
+    assert(!populatePqAshmem(buf.data(), buf.size(), oversizeTdshp.data(), oversizeTdshp.size(),
+                             props));
 
     std::vector<uint8_t> tdshp(kTdshpIndexSizeBytes);
     for (size_t i = 0; i < tdshp.size(); ++i) {
@@ -81,8 +95,112 @@ int main() {
     assert(words[kPropSlotDShpEnable] == 0);
     assert(words[kPropSlotIsoShpEnable] == 0);
     assert(words[kPropSlotDsSupport] == 0);
+}
 
+#ifdef MINDONE_PQ_V2_0_HOST_ABI
+using ::vendor::mediatek::hardware::pq::V2_0::IPictureQuality;
+using ::vendor::mediatek::hardware::pq::V2_0::Result;
+using ::vendor::mediatek::hardware::pq::V2_0::kVtableByteOffsetGetAshmem;
+using ::vendor::mediatek::hardware::pq::V2_0::kVtableByteOffsetGetGlobalPQStableStatus;
+using ::vendor::mediatek::hardware::pq::V2_0::kVtableByteOffsetGetGlobalPQStrength;
+using ::vendor::mediatek::hardware::pq::V2_0::kVtableByteOffsetGetGlobalPQStrengthRange;
+using ::vendor::mediatek::hardware::pq::V2_0::kVtableByteOffsetGetGlobalPQSwitch;
+using ::vendor::mediatek::hardware::pq::V2_0::kVtableByteOffsetVirtualBase;
+using ::vendor::mediatek::hardware::pq::V2_0::kVtableSlotCount;
+
+void* const* vptrOf(const void* object) {
+    void* const* const* asVptr = reinterpret_cast<void* const* const*>(object);
+    return *asVptr;
+}
+
+template <typename Fn>
+Fn slotAt(const void* object, std::ptrdiff_t byteOffset) {
+    const unsigned char* base = reinterpret_cast<const unsigned char*>(vptrOf(object));
+    void* entry = nullptr;
+    std::memcpy(&entry, base + byteOffset, sizeof(entry));
+    return reinterpret_cast<Fn>(entry);
+}
+
+std::ptrdiff_t virtualBaseOffsetOf(const void* object) {
+    const unsigned char* base = reinterpret_cast<const unsigned char*>(vptrOf(object));
+    std::ptrdiff_t offset = 0;
+    std::memcpy(&offset, base + kVtableByteOffsetVirtualBase, sizeof(offset));
+    return offset;
+}
+
+void checkShimAbi() {
+    assert(kVtableSlotCount == 54);
+    assert(kVtableByteOffsetGetAshmem == 0x120);
+    assert(kVtableByteOffsetGetGlobalPQSwitch == 0x178);
+    assert(kVtableByteOffsetGetGlobalPQStrength == 0x188);
+    assert(kVtableByteOffsetGetGlobalPQStrengthRange == 0x190);
+    assert(kVtableByteOffsetGetGlobalPQStableStatus == 0x1a8);
+    assert(kVtableByteOffsetVirtualBase == -0x18);
+
+    ::android::sp<IPictureQuality> svc = IPictureQuality::getService("default", false);
+    ::android::sp<IPictureQuality> trySvc = IPictureQuality::tryGetService("default", false);
+    assert(svc.get() != nullptr);
+    assert(svc.get() == trySvc.get());
+    assert(!svc->isRemote());
+
+    const unsigned char* obj = reinterpret_cast<const unsigned char*>(svc.get());
+    const unsigned char* refBase =
+            reinterpret_cast<const unsigned char*>(static_cast<const ::android::RefBase*>(svc.get()));
+    assert(virtualBaseOffsetOf(svc.get()) == refBase - obj);
+
+    using GetAshmemFn = ::android::hardware::Return<void> (*)(void*, IPictureQuality::getAshmem_cb);
+    using GetIntFn = ::android::hardware::Return<void> (*)(void*, std::function<void(Result, int32_t)>);
+
+    Result ashmemResult = Result::NOT_SUPPORTED;
+    size_t ashmemSize = 0;
+    const int32_t* words = nullptr;
+    auto ashmemRet = slotAt<GetAshmemFn>(svc.get(), kVtableByteOffsetGetAshmem)(
+            svc.get(), [&](Result res, const ::android::hardware::hidl_memory& mem) {
+                ashmemResult = res;
+                ashmemSize = mem.size();
+                words = static_cast<const int32_t*>(mem.backing());
+            });
+    assert(ashmemRet.isOk());
+    assert(ashmemResult == Result::OK);
+    assert(ashmemSize == kAshmemSize);
+    assert(words != nullptr);
+    assert(words[kPropSlotMdpDreEnable] == 1);
+    assert(words[kPropSlotDreDemoWinX] == kDefaultDreDemoWinX);
+
+    auto checkIntSlot = [&](std::ptrdiff_t offset, int32_t expected) {
+        Result r = Result::NOT_SUPPORTED;
+        int32_t v = -1;
+        auto ret = slotAt<GetIntFn>(svc.get(), offset)(svc.get(), [&](Result res, int32_t val) {
+            r = res;
+            v = val;
+        });
+        assert(ret.isOk());
+        assert(r == Result::OK);
+        assert(v == expected);
+    };
+    checkIntSlot(kVtableByteOffsetGetGlobalPQSwitch, 0);
+    checkIntSlot(kVtableByteOffsetGetGlobalPQStrength, 0);
+    checkIntSlot(kVtableByteOffsetGetGlobalPQStrengthRange, 255);
+    checkIntSlot(kVtableByteOffsetGetGlobalPQStableStatus, 0);
+
+    auto unsup = svc->setPQMode(0, 0);
+    assert(unsup.withDefault(Result::OK) == Result::NOT_SUPPORTED);
+    assert(::android::hardware::details::gUncheckedErrorStatusAborts == 0);
+}
+#endif
+
+}
+
+int main() {
+    checkAshmemLayout();
+#ifdef MINDONE_PQ_V2_0_HOST_ABI
+    checkShimAbi();
+#endif
     std::cout << "PASS camera_pq_test: ashmem layout (" << kAshmemSize << " B), tdshp offset "
-              << kTdshpIndexWordOffset << ", property slots, bounds checks\n";
+              << kTdshpIndexWordOffset << ", property slots, bounds checks"
+#ifdef MINDONE_PQ_V2_0_HOST_ABI
+              << ", pq@2.0 in-process ABI (vptr+0x120 getAshmem, +0x178/+0x188/+0x190/+0x1a8 GlobalPQ)"
+#endif
+              << "\n";
     return 0;
 }

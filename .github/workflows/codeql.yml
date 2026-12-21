@@ -55,6 +55,7 @@ jobs:
           clang++ -std=c++20 -O2 -Ivibrator vibrator/Aw862xxController.cpp vibrator/tests/vibrator_test.cpp -o "$out/vibrator_test"
           clang++ -std=c++20 -Icamera-aidl camera-aidl/SensorOwner.cpp camera-aidl/tests/camera_aidl_test.cpp -o "$out/camera_aidl_test" -pthread
           clang++ -std=c++20 -Icamera-pq camera-pq/tests/camera_pq_test.cpp -o "$out/camera_pq_test"
+          clang++ -std=c++20 -DMINDONE_PQ_V2_0_HOST_ABI -Icamera-pq/tests -Icamera-pq camera-pq/tests/camera_pq_test.cpp -o "$out/camera_pq_shim_test"
           clang++ -std=c++20 -Icodec2/tests/host_inc -Icodec2/compat/include -Icodec2/common/include -Icodec2/components/include -Icodec2/v4l2/include codec2/common/VideoPixelFormat.cpp codec2/components/VideoFramePool.cpp codec2/v4l2/MdpReplay.cpp codec2/v4l2/MdpDirectBlit.cpp codec2/tests/codec2_test.cpp -o "$out/codec2_test" -pthread
           clang++ -std=c++20 -Ignss-aidl/tests/host_inc -Ignss-aidl gnss-aidl/tests/gnss_aidl_test.cpp -o "$out/gnss_aidl_test" -pthread
           clang++ -std=c++20 -Ignss-aidl/tests/host_inc -Ignss-aidl gnss-aidl/MnlCodec.cpp gnss-aidl/MnlTransport.cpp gnss-aidl/DirectMnlBackend.cpp gnss-aidl/tests/mnl_direct_test.cpp -o "$out/mnl_direct_test" -pthread
@@ -65,8 +66,9 @@ jobs:
           clang++ -std=c++20 -Isecure-element secure-element/tests/secure_element_test.cpp -o "$out/secure_element_test"
           clang++ -std=c++20 -O2 -DNDEBUG -Irild-mindone rild-mindone/tests/modem_power_shim_test.cpp -o "$out/modem_power_shim_test" -pthread
           clang++ -std=c++20 -O2 -DNDEBUG -Irild-mindone rild-mindone/tests/main_protocol_fix_test.cpp -o "$out/main_protocol_fix_test" -pthread
-          clang++ -std=c++20 -Ibridges/fingerprint/tests/stub -Ibridges/fingerprint bridges/fingerprint/TkTeecClient.cpp bridges/fingerprint/SileadDevice.cpp bridges/fingerprint/SileadTaProtocol.cpp bridges/fingerprint/SileadBackend.cpp bridges/fingerprint/tests/silead_direct_test.cpp -o "$out/silead_direct_test" -pthread
+          clang++ -std=c++20 -Ibridges/fingerprint/tests/stub -Ibridges/fingerprint bridges/fingerprint/TkTeecClient.cpp bridges/fingerprint/TkKeyMintHatVerifier.cpp bridges/fingerprint/SileadDevice.cpp bridges/fingerprint/SileadTaProtocol.cpp bridges/fingerprint/SileadBackend.cpp bridges/fingerprint/tests/silead_direct_test.cpp -o "$out/silead_direct_test" -pthread
           clang++ -std=c++20 -DOPENSSL_SUPPRESS_DEPRECATED -Itrustkernel-ree/include -Itrustkernel-ree/keymint/src trustkernel-ree/keymint/src/KeyMintPkcs8.cpp trustkernel-ree/keymint/src/KeyMintWire.cpp trustkernel-ree/keymint/src/KeyMintTaClient.cpp trustkernel-ree/keymint/src/keymint_test.cpp -lcrypto -o "$out/keymint_test"
+          clang -std=gnu11 -Ivowifi-open/strongswan vowifi-open/strongswan/plugins/wod_attr/wod_attr_store.c vowifi-open/strongswan/plugins/eap_simaka_wod/eap_simaka_wod_proto.c vowifi-open/strongswan/tests/strongswan_plugins_test.c -o "$out/strongswan_plugins_test" -pthread
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c

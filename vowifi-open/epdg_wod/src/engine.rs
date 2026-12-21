@@ -33,6 +33,7 @@ pub const XFRM_RULE_PRIORITY_BASE: u32 = 11_000;
 pub const VICI_INITIATE_ASYNC_TIMEOUT_MS: i32 = -1;
 pub const DEFAULT_ATTACH_TIMEOUT_SECS: u64 = 30;
 pub const SUSTAINED_HEALTHY_SECS: u64 = 60;
+const MAX_PENDING_EAUTH: usize = 32;
 
 pub trait ViciBackend {
     fn register_events(&mut self) -> Result<(), ViciError>;
@@ -106,6 +107,7 @@ impl<S: Read + Write> ViciBackend for ViciClient<S> {
 pub struct OutboundFrame {
     pub target: ChannelTarget,
     pub frame: WoaFrame,
+    pub sim_peer_id: Option<u64>,
 }
 
 impl OutboundFrame {
@@ -113,11 +115,24 @@ impl OutboundFrame {
         Self {
             target: ChannelTarget::CcciWoa,
             frame,
+            sim_peer_id: None,
         }
     }
 
     pub fn to(target: ChannelTarget, frame: WoaFrame) -> Self {
-        Self { target, frame }
+        Self {
+            target,
+            frame,
+            sim_peer_id: None,
+        }
+    }
+
+    pub fn to_peer(target: ChannelTarget, sim_peer_id: Option<u64>, frame: WoaFrame) -> Self {
+        Self {
+            target,
+            frame,
+            sim_peer_id,
+        }
     }
 }
 
@@ -181,6 +196,7 @@ pub struct PdnSession {
 struct PendingEauth {
     sim_id: u32,
     reply_target: ChannelTarget,
+    sim_peer_id: Option<u64>,
 }
 
 pub struct EpdgWodEngine<V: ViciBackend, X: XfrmNetdevOps> {
@@ -268,10 +284,33 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
         frame: WoaFrame,
         now_secs: u64,
     ) -> Vec<OutboundFrame> {
+        self.handle_frame_from_peer(source, None, frame, now_secs)
+    }
+
+    pub fn handle_frame_from_peer(
+        &mut self,
+        source: ChannelTarget,
+        sim_peer_id: Option<u64>,
+        frame: WoaFrame,
+        now_secs: u64,
+    ) -> Vec<OutboundFrame> {
         match frame {
-            WoaFrame::Command(cmd) => self.handle_command(source, cmd, now_secs),
+            WoaFrame::Command(cmd) => self.handle_command(source, sim_peer_id, cmd, now_secs),
             WoaFrame::Response(rsp) => self.handle_response(rsp),
             WoaFrame::Indication(_) => Vec::new(),
+        }
+    }
+
+    pub fn cancel_pending_eauth(&mut self, sim_id: u32, sim_peer_id: Option<u64>) -> bool {
+        if let Some(pos) = self
+            .pending_eauth
+            .iter()
+            .rposition(|p| p.sim_id == sim_id && p.sim_peer_id == sim_peer_id)
+        {
+            self.pending_eauth.remove(pos);
+            true
+        } else {
+            false
         }
     }
 
@@ -404,6 +443,7 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
     fn handle_command(
         &mut self,
         source: ChannelTarget,
+        sim_peer_id: Option<u64>,
         cmd: WoaCommand,
         now_secs: u64,
     ) -> Vec<OutboundFrame> {
@@ -765,17 +805,23 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
             WoaCommand::WoReset => self.handle_reset(),
             WoaCommand::IpsecEauth { imsi, rand, autn } => {
                 let sim_id = self.resolve_sim_by_imsi(&imsi);
-                let reply_target = match source {
-                    ChannelTarget::SimSocket => ChannelTarget::SimSocket,
-                    _ => ChannelTarget::IpsecSocket,
+                let (reply_target, peer_id) = match source {
+                    ChannelTarget::SimSocket => (ChannelTarget::SimSocket, sim_peer_id),
+                    _ => (ChannelTarget::IpsecSocket, None),
                 };
+                if self.pending_eauth.len() >= MAX_PENDING_EAUTH {
+                    self.pending_eauth.pop_front();
+                }
                 self.pending_eauth.push_back(PendingEauth {
                     sim_id,
                     reply_target,
+                    sim_peer_id: peer_id,
                 });
-                vec![OutboundFrame::ccci(WoaFrame::Command(
-                    WoaCommand::WoSimEauth { sim_id, rand, autn },
-                ))]
+                vec![OutboundFrame::to_peer(
+                    ChannelTarget::CcciWoa,
+                    peer_id,
+                    WoaFrame::Command(WoaCommand::WoSimEauth { sim_id, rand, autn }),
+                )]
             }
             WoaCommand::IpsecFastReauth {
                 imsi,
@@ -783,12 +829,13 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
             } => {
                 let sim_id = self.resolve_sim_by_imsi(&imsi);
                 self.sims.entry(sim_id).or_default().fast_reauth_id = fast_reauth_id;
-                let reply_target = match source {
-                    ChannelTarget::SimSocket => ChannelTarget::SimSocket,
-                    _ => ChannelTarget::IpsecSocket,
+                let (reply_target, peer_id) = match source {
+                    ChannelTarget::SimSocket => (ChannelTarget::SimSocket, sim_peer_id),
+                    _ => (ChannelTarget::IpsecSocket, None),
                 };
-                vec![OutboundFrame::to(
+                vec![OutboundFrame::to_peer(
                     reply_target,
+                    peer_id,
                     WoaFrame::Response(WoaResponse::IpsecStatus {
                         verb: "ipsecfastreauth".to_string(),
                         status: 0,
@@ -815,19 +862,15 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
                 len,
                 resp_hex,
             } => {
-                let reply_target = if let Some(pos) =
-                    self.pending_eauth.iter().position(|p| p.sim_id == sim_id)
-                {
-                    self.pending_eauth
-                        .remove(pos)
-                        .map_or(ChannelTarget::IpsecSocket, |p| p.reply_target)
-                } else {
-                    self.pending_eauth
-                        .pop_front()
-                        .map_or(ChannelTarget::IpsecSocket, |p| p.reply_target)
+                let Some(pos) = self.pending_eauth.iter().position(|p| p.sim_id == sim_id) else {
+                    return Vec::new();
                 };
-                vec![OutboundFrame::to(
-                    reply_target,
+                let Some(pending) = self.pending_eauth.remove(pos) else {
+                    return Vec::new();
+                };
+                vec![OutboundFrame::to_peer(
+                    pending.reply_target,
+                    pending.sim_peer_id,
                     WoaFrame::Response(WoaResponse::IpsecEauth {
                         status,
                         len,

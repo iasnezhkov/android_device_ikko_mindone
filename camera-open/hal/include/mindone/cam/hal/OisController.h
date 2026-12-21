@@ -8,9 +8,13 @@
 #include "Interfaces.h"
 #include "mindone/cam/VideoEisPipeline.h"
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace mindone::cam::hal {
 
@@ -40,13 +44,26 @@ struct OisRawTelemetry {
     uint64_t timestamp_ns = 0;
 };
 
+struct OisPollStats {
+    uint64_t total_reads = 0;
+    uint64_t online_samples = 0;
+    uint64_t error_reads = 0;
+    uint64_t dropped_samples = 0;
+    double effective_hz = 0.0;
+};
+
 class OisController : public IOisDriver {
   public:
     static constexpr const char* kDefaultSysfsRoot =
         "/sys/devices/platform/soc/11eb1000.i2c/i2c-4/4-0069";
+    static constexpr size_t kRingCapacity = 256U;
 
     explicit OisController(std::string sysfs_root = kDefaultSysfsRoot,
                            float rad_per_lsb = 1.5e-6f);
+    ~OisController() override;
+
+    OisController(const OisController&) = delete;
+    OisController& operator=(const OisController&) = delete;
 
     bool isAvailable() const;
     const std::string& sysfsRoot() const { return sysfs_root_; }
@@ -63,6 +80,13 @@ class OisController : public IOisDriver {
     Status pollAndFeedEis(VideoEisPipeline* eis, uint64_t timestamp_ns = 0,
                           OisRawTelemetry* out_telemetry = nullptr) const;
 
+    Status startPolling(uint32_t target_hz = 200U);
+    void stopPolling();
+    bool isPolling() const;
+    size_t drainTelemetry(std::vector<OisRawTelemetry>* out_samples);
+    size_t feedEisFromRing(VideoEisPipeline* eis);
+    OisPollStats pollStats() const;
+
     static const char* modeToSysfsString(OisRequestMode mode);
     static uint8_t toAndroidOisMode(OisRequestMode mode);
     static Status parseStatusText(const std::string& text, OisStatusSnapshot* out_status);
@@ -72,10 +96,24 @@ class OisController : public IOisDriver {
                                           float rad_per_lsb = 1.5e-6f);
 
   private:
+    void pollLoop(uint32_t target_hz);
+    void pushRingSample(const OisRawTelemetry& sample);
+
     std::string sysfs_root_;
     float rad_per_lsb_ = 1.5e-6f;
     mutable std::mutex mu_;
+    mutable std::mutex drain_mu_;
     OisRequestMode current_mode_ = OisRequestMode::Off;
+    std::array<OisRawTelemetry, kRingCapacity> ring_{};
+    std::atomic<size_t> ring_head_{0U};
+    std::atomic<size_t> ring_tail_{0U};
+    std::atomic<bool> poll_running_{false};
+    std::atomic<uint64_t> total_reads_{0ULL};
+    std::atomic<uint64_t> online_samples_{0ULL};
+    std::atomic<uint64_t> error_reads_{0ULL};
+    std::atomic<uint64_t> dropped_samples_{0ULL};
+    std::atomic<uint64_t> poll_start_ns_{0ULL};
+    std::thread poll_thread_;
 };
 
 }

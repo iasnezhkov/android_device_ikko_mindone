@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 vendor.hwc.drm.device=/dev/dri/card0
-vendor.hwc.drm.use_overlay_planes=1
-vendor.hwc.drm.scale_with_gpu=1
-vendor.hwc.drm.present_fence_not_reliable=0
-debug.mediatek.disp_decompress=0
-ro.vendor.debug.gpud.gralloc.fbc.disable=1
+ro.vendor.hwc.use_overlay_planes=1
+vendor.hwc.drm.scale_with_gpu=0
+ro.vendor.hwc.drm.present_fence_not_reliable=0
+debug.mediatek.disp_decompress=1
+ro.surface_flinger.enable_layer_caching=true

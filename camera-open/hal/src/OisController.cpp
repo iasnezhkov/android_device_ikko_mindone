@@ -89,6 +89,10 @@ bool parseUnsignedInt(const std::string& v, uint64_t* out) {
 OisController::OisController(std::string sysfs_root, float rad_per_lsb)
     : sysfs_root_(std::move(sysfs_root)), rad_per_lsb_(rad_per_lsb) {}
 
+OisController::~OisController() {
+    stopPolling();
+}
+
 bool OisController::isAvailable() const {
     std::string mode_path = sysfs_root_ + "/mode";
     std::error_code ec;
@@ -340,6 +344,125 @@ Status OisController::pollAndFeedEis(VideoEisPipeline* eis, uint64_t timestamp_n
         eis->pushOisSample(toEisSample(raw, rad_per_lsb_));
     }
     return Status::Ok();
+}
+
+void OisController::pushRingSample(const OisRawTelemetry& sample) {
+    const size_t head = ring_head_.load(std::memory_order_relaxed);
+    const size_t next = (head + 1U) & (kRingCapacity - 1U);
+    if (next == ring_tail_.load(std::memory_order_acquire)) {
+        dropped_samples_.fetch_add(1ULL, std::memory_order_relaxed);
+        return;
+    }
+    ring_[head] = sample;
+    ring_head_.store(next, std::memory_order_release);
+}
+
+void OisController::pollLoop(uint32_t target_hz) {
+    const uint32_t clamped_hz = std::clamp(target_hz, 10U, 500U);
+    const auto period = std::chrono::microseconds(1000000U / clamped_hz);
+    auto next_tick = std::chrono::steady_clock::now();
+    while (poll_running_.load(std::memory_order_acquire)) {
+        OisRawTelemetry raw;
+        Status st = readTelemetry(&raw, 0ULL);
+        total_reads_.fetch_add(1ULL, std::memory_order_relaxed);
+        if (st.ok()) {
+            if (raw.online) {
+                online_samples_.fetch_add(1ULL, std::memory_order_relaxed);
+                pushRingSample(raw);
+            }
+        } else {
+            error_reads_.fetch_add(1ULL, std::memory_order_relaxed);
+        }
+        next_tick += period;
+        auto now = std::chrono::steady_clock::now();
+        if (next_tick > now) {
+            std::this_thread::sleep_until(next_tick);
+        } else {
+            next_tick = now;
+        }
+    }
+}
+
+Status OisController::startPolling(uint32_t target_hz) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (poll_running_.load(std::memory_order_acquire) || poll_thread_.joinable()) {
+        return Status::Ok();
+    }
+    ring_head_.store(0U, std::memory_order_relaxed);
+    ring_tail_.store(0U, std::memory_order_relaxed);
+    total_reads_.store(0ULL, std::memory_order_relaxed);
+    online_samples_.store(0ULL, std::memory_order_relaxed);
+    error_reads_.store(0ULL, std::memory_order_relaxed);
+    dropped_samples_.store(0ULL, std::memory_order_relaxed);
+    poll_start_ns_.store(nowBoottimeNs(), std::memory_order_release);
+    poll_running_.store(true, std::memory_order_release);
+    poll_thread_ = std::thread(&OisController::pollLoop, this, target_hz);
+    return Status::Ok();
+}
+
+void OisController::stopPolling() {
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        poll_running_.store(false, std::memory_order_release);
+        if (poll_thread_.joinable()) {
+            to_join = std::move(poll_thread_);
+        }
+    }
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+}
+
+bool OisController::isPolling() const {
+    return poll_running_.load(std::memory_order_acquire);
+}
+
+size_t OisController::drainTelemetry(std::vector<OisRawTelemetry>* out_samples) {
+    std::lock_guard<std::mutex> lock(drain_mu_);
+    size_t count = 0U;
+    size_t tail = ring_tail_.load(std::memory_order_relaxed);
+    const size_t head = ring_head_.load(std::memory_order_acquire);
+    while (tail != head) {
+        if (out_samples) {
+            out_samples->push_back(ring_[tail]);
+        }
+        tail = (tail + 1U) & (kRingCapacity - 1U);
+        ++count;
+    }
+    ring_tail_.store(tail, std::memory_order_release);
+    return count;
+}
+
+size_t OisController::feedEisFromRing(VideoEisPipeline* eis) {
+    std::vector<OisRawTelemetry> batch;
+    batch.reserve(64U);
+    size_t n = drainTelemetry(&batch);
+    if (eis) {
+        for (const auto& s : batch) {
+            if (s.online) {
+                eis->pushOisSample(toEisSample(s, rad_per_lsb_));
+            }
+        }
+    }
+    return n;
+}
+
+OisPollStats OisController::pollStats() const {
+    OisPollStats stats;
+    stats.total_reads = total_reads_.load(std::memory_order_relaxed);
+    stats.online_samples = online_samples_.load(std::memory_order_relaxed);
+    stats.error_reads = error_reads_.load(std::memory_order_relaxed);
+    stats.dropped_samples = dropped_samples_.load(std::memory_order_relaxed);
+    const uint64_t now = nowBoottimeNs();
+    const uint64_t start_ns = poll_start_ns_.load(std::memory_order_acquire);
+    if (start_ns > 0ULL && now > start_ns) {
+        double sec = static_cast<double>(now - start_ns) * 1e-9;
+        if (sec > 0.0) {
+            stats.effective_hz = static_cast<double>(stats.total_reads) / sec;
+        }
+    }
+    return stats;
 }
 
 }

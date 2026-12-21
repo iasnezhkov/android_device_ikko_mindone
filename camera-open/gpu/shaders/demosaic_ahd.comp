@@ -4,6 +4,8 @@
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint kIsQuadBayer = 0u;
+
 layout(std430, set = 0, binding = 0) readonly buffer PlaneInBuffer {
     float plane_in[];
 };
@@ -22,15 +24,25 @@ layout(push_constant) uniform PushParams {
     float shot_noise_slope;
     float quad_snr_low;
     float quad_snr_high;
+    float quad_gain_damp_low;
+    float quad_gain_damp_high;
 } pc;
 
-shared float s_tile[22][22];
+shared float s_tile[484];
 shared float s_green[18][18];
 
 float loadClamped(int x, int y) {
     int cx = clamp(x, 0, int(pc.width) - 1);
     int cy = clamp(y, 0, int(pc.height) - 1);
     return plane_in[uint(cy) * pc.width + uint(cx)];
+}
+
+int mirrorIndex(int idx, int lim) {
+    if (lim <= 1) return 0;
+    int v = idx;
+    if (v < 0) v = -v;
+    if (v >= lim) v = 2 * (lim - 1) - v;
+    return clamp(v, 0, lim - 1);
 }
 
 uint cfaColorAt(uint x, uint y, uint quad) {
@@ -47,37 +59,44 @@ uint cfaColorAt(uint x, uint y, uint quad) {
 }
 
 float quadCellAvg(int qx, int qy) {
-    int bx = clamp(qx, 0, int(pc.width >> 1u) - 1) * 2;
-    int by = clamp(qy, 0, int(pc.height >> 1u) - 1) * 2;
+    int qw = max(int(pc.width >> 1u), 1);
+    int qh = max(int(pc.height >> 1u), 1);
+    int bx = mirrorIndex(qx, qw) * 2;
+    int by = mirrorIndex(qy, qh) * 2;
     return 0.25 * (loadClamped(bx, by) + loadClamped(bx + 1, by) +
                    loadClamped(bx, by + 1) + loadClamped(bx + 1, by + 1));
 }
 
-vec3 demosaicQuadBinned(uint x, uint y) {
-    int qx = int(x >> 1u);
-    int qy = int(y >> 1u);
-    uint c = cfaColorAt(x, y, 1u);
-    float center = quadCellAvg(qx, qy);
+vec3 demosaicQuadBinnedShared(int qx, int qy, int qlx, int qly) {
+    int qw = max(int(pc.width >> 1u), 1);
+    int qh = max(int(pc.height >> 1u), 1);
+    int mqx = mirrorIndex(qx, qw);
+    int mqy = mirrorIndex(qy, qh);
+    uint gx = uint(mqx) * 2u;
+    uint gy = uint(mqy) * 2u;
+    uint c = cfaColorAt(gx, gy, 1u);
+    float center = s_green[qly][qlx];
     float g = center;
     float r = center;
     float b = center;
     if (c == 0u) {
         r = center;
-        g = 0.25 * (quadCellAvg(qx - 1, qy) + quadCellAvg(qx + 1, qy) +
-                    quadCellAvg(qx, qy - 1) + quadCellAvg(qx, qy + 1));
-        b = 0.25 * (quadCellAvg(qx - 1, qy - 1) + quadCellAvg(qx + 1, qy - 1) +
-                    quadCellAvg(qx - 1, qy + 1) + quadCellAvg(qx + 1, qy + 1));
+        g = 0.25 * (s_green[qly][qlx - 1] + s_green[qly][qlx + 1] +
+                    s_green[qly - 1][qlx] + s_green[qly + 1][qlx]);
+        b = 0.25 * (s_green[qly - 1][qlx - 1] + s_green[qly - 1][qlx + 1] +
+                    s_green[qly + 1][qlx - 1] + s_green[qly + 1][qlx + 1]);
     } else if (c == 2u) {
         b = center;
-        g = 0.25 * (quadCellAvg(qx - 1, qy) + quadCellAvg(qx + 1, qy) +
-                    quadCellAvg(qx, qy - 1) + quadCellAvg(qx, qy + 1));
-        r = 0.25 * (quadCellAvg(qx - 1, qy - 1) + quadCellAvg(qx + 1, qy - 1) +
-                    quadCellAvg(qx - 1, qy + 1) + quadCellAvg(qx + 1, qy + 1));
+        g = 0.25 * (s_green[qly][qlx - 1] + s_green[qly][qlx + 1] +
+                    s_green[qly - 1][qlx] + s_green[qly + 1][qlx]);
+        r = 0.25 * (s_green[qly - 1][qlx - 1] + s_green[qly - 1][qlx + 1] +
+                    s_green[qly + 1][qlx - 1] + s_green[qly + 1][qlx + 1]);
     } else {
         g = center;
-        uint left_c = cfaColorAt(uint(max(qx - 1, 0) * 2), y, 1u);
-        float h_avg = 0.5 * (quadCellAvg(qx - 1, qy) + quadCellAvg(qx + 1, qy));
-        float v_avg = 0.5 * (quadCellAvg(qx, qy - 1) + quadCellAvg(qx, qy + 1));
+        uint neighbor_x = mqx > 0 ? uint((mqx - 1) * 2) : uint((mqx + 1) * 2);
+        uint left_c = cfaColorAt(neighbor_x, gy, 1u);
+        float h_avg = 0.5 * (s_green[qly][qlx - 1] + s_green[qly][qlx + 1]);
+        float v_avg = 0.5 * (s_green[qly - 1][qlx] + s_green[qly + 1][qlx]);
         if (left_c == 0u) {
             r = h_avg;
             b = v_avg;
@@ -91,60 +110,121 @@ vec3 demosaicQuadBinned(uint x, uint y) {
 
 float interpGreenShared(int lx, int ly, uint x, uint y) {
     if (cfaColorAt(x, y, 0u) == 1u) {
-        return s_tile[ly][lx];
+        return s_tile[ly * 22 + lx];
     }
-    float c = s_tile[ly][lx];
-    float gl = s_tile[ly][lx - 1];
-    float gr = s_tile[ly][lx + 1];
-    float gu = s_tile[ly - 1][lx];
-    float gd = s_tile[ly + 1][lx];
-    float cl2 = s_tile[ly][lx - 2];
-    float cr2 = s_tile[ly][lx + 2];
-    float cu2 = s_tile[ly - 2][lx];
-    float cd2 = s_tile[ly + 2][lx];
+    float c = s_tile[ly * 22 + lx];
+    float gl = s_tile[ly * 22 + lx - 1];
+    float gr = s_tile[ly * 22 + lx + 1];
+    float gu = s_tile[(ly - 1) * 22 + lx];
+    float gd = s_tile[(ly + 1) * 22 + lx];
+    float cl2 = s_tile[ly * 22 + lx - 2];
+    float cr2 = s_tile[ly * 22 + lx + 2];
+    float cu2 = s_tile[(ly - 2) * 22 + lx];
+    float cd2 = s_tile[(ly + 2) * 22 + lx];
     float dh = abs(gl - gr) + abs(2.0 * c - cl2 - cr2);
     float dv = abs(gu - gd) + abs(2.0 * c - cu2 - cd2);
     float gh = 0.5 * (gl + gr) + 0.125 * (2.0 * c - cl2 - cr2);
     float gv = 0.5 * (gu + gd) + 0.125 * (2.0 * c - cu2 - cd2);
-    float wh = 1.0 / (dh + 1e-4);
-    float wv = 1.0 / (dv + 1e-4);
-    return max(0.0, (wh * gh + wv * gv) / (wh + wv));
+    return max(0.0, ((dv + 1e-4) * gh + (dh + 1e-4) * gv) / (dh + dv + 2e-4));
 }
 
 void main() {
-    int base_x = int(gl_WorkGroupID.x * 16u) - 3;
-    int base_y = int(gl_WorkGroupID.y * 16u) - 3;
     uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
-    for (uint i = tid; i < 484u; i += 256u) {
-        uint ty = i / 22u;
-        uint tx = i % 22u;
-        s_tile[ty][tx] = loadClamped(base_x + int(tx), base_y + int(ty));
-    }
-    barrier();
-
     uint x = gl_GlobalInvocationID.x;
     uint y = gl_GlobalInvocationID.y;
-    int lx = int(gl_LocalInvocationID.x) + 3;
-    int ly = int(gl_LocalInvocationID.y) + 3;
 
-    if (pc.is_quad_bayer != 0u) {
+    if (kIsQuadBayer != 0u) {
+        int qbase_x = int(gl_WorkGroupID.x * 8u) - 2;
+        int qbase_y = int(gl_WorkGroupID.y * 8u) - 2;
+        if (tid < 144u) {
+            uint qly_i = tid / 12u;
+            uint qlx_i = tid % 12u;
+            s_green[qly_i][qlx_i] = quadCellAvg(qbase_x + int(qlx_i), qbase_y + int(qly_i));
+        }
+        barrier();
+        if (tid < 100u) {
+            uint qy_i = tid / 10u;
+            uint qx_i = tid % 10u;
+            vec3 cval = demosaicQuadBinnedShared(qbase_x + int(qx_i) + 1, qbase_y + int(qy_i) + 1,
+                                                 int(qx_i) + 1, int(qy_i) + 1);
+            uint qoff = (qy_i * 10u + qx_i) * 3u;
+            s_tile[qoff] = cval.r;
+            s_tile[qoff + 1u] = cval.g;
+            s_tile[qoff + 2u] = cval.b;
+        }
+        barrier();
         if (x >= pc.width || y >= pc.height) {
             return;
         }
-        vec3 binned = demosaicQuadBinned(x, y);
-        float q_avg = quadCellAvg(int(x >> 1u), int(y >> 1u));
-        float detail = s_tile[ly][lx] - q_avg;
-        vec3 high_res = max(binned + vec3(detail), vec3(0.0));
+        int qw = max(int(pc.width >> 1u), 1);
+        int qh = max(int(pc.height >> 1u), 1);
+        float fx = (float(x) + 0.5) * 0.5 - 0.5;
+        float fy = (float(y) + 0.5) * 0.5 - 0.5;
+        int qx0 = clamp(int(floor(fx)), 0, qw - 1);
+        int qy0 = clamp(int(floor(fy)), 0, qh - 1);
+        int qx1 = min(qx0 + 1, qw - 1);
+        int qy1 = min(qy0 + 1, qh - 1);
+        float tx = clamp(fx - float(qx0), 0.0, 1.0);
+        float ty = clamp(fy - float(qy0), 0.0, 1.0);
+
+        int lx0 = clamp(qx0 - qbase_x - 1, 0, 9);
+        int ly0 = clamp(qy0 - qbase_y - 1, 0, 9);
+        int lx1 = clamp(qx1 - qbase_x - 1, 0, 9);
+        int ly1 = clamp(qy1 - qbase_y - 1, 0, 9);
+
+        uint i00 = uint((ly0 * 10 + lx0) * 3);
+        uint i10 = uint((ly0 * 10 + lx1) * 3);
+        uint i01 = uint((ly1 * 10 + lx0) * 3);
+        uint i11 = uint((ly1 * 10 + lx1) * 3);
+        vec3 c00 = vec3(s_tile[i00], s_tile[i00 + 1u], s_tile[i00 + 2u]);
+        vec3 c10 = vec3(s_tile[i10], s_tile[i10 + 1u], s_tile[i10 + 2u]);
+        vec3 c01 = vec3(s_tile[i01], s_tile[i01 + 1u], s_tile[i01 + 2u]);
+        vec3 c11 = vec3(s_tile[i11], s_tile[i11 + 1u], s_tile[i11 + 2u]);
+        vec3 binned = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+
+        uint c_here = cfaColorAt(x, y, 1u);
+        float ref_c = (c_here == 0u) ? binned.r : ((c_here == 2u) ? binned.b : binned.g);
+        float cur_p = plane_in[y * pc.width + x];
         float g_val = max(pc.analog_gain, 1.0);
-        float var_n = pc.read_noise_var * g_val * g_val + pc.shot_noise_slope * g_val * max(q_avg, 0.0);
-        float snr = q_avg / max(sqrt(max(var_n, 1e-9)), 1e-6);
+        float bin_luma = dot(binned, vec3(0.2126, 0.7152, 0.0722));
+        float var_n = 4.0 * pc.read_noise_var * g_val * g_val +
+                      4.0 * pc.shot_noise_slope * g_val * max(bin_luma, 0.0);
+        float sigma_luma = sqrt(max(var_n, 1e-9));
+        float var_px = 4.0 * pc.read_noise_var * g_val * g_val +
+                       4.0 * pc.shot_noise_slope * g_val * max(ref_c, 0.0);
+        float sigma_px = sqrt(max(var_px, 1e-9));
+        float hf = cur_p - ref_c;
+        float shrink = smoothstep(0.75 * sigma_px, 2.25 * sigma_px, abs(hf));
+        float cur_clean = max(ref_c + hf * shrink, 0.0);
+        vec3 high_res;
+        if (ref_c > 0.01) {
+            float ratio = clamp(cur_clean / ref_c, 0.5, 2.0);
+            high_res = max(binned * ratio, vec3(0.0));
+        } else {
+            high_res = max(binned + vec3(cur_clean - ref_c), vec3(0.0));
+        }
+        float snr = bin_luma / max(sigma_luma, 1e-6);
         float hi_edge = max(pc.quad_snr_high, pc.quad_snr_low + 1e-4);
-        float alpha = smoothstep(pc.quad_snr_low, hi_edge, snr);
+        float damp_hi = max(pc.quad_gain_damp_high, pc.quad_gain_damp_low + 1e-4);
+        float gain_damp = 1.0 - smoothstep(pc.quad_gain_damp_low, damp_hi, g_val);
+        float alpha = smoothstep(pc.quad_snr_low, hi_edge, snr) * gain_damp;
         vec3 qrgb = mix(binned, high_res, alpha);
         rgb_out[y * pc.width + x] =
             uvec2(packHalf2x16(qrgb.rg), packHalf2x16(vec2(qrgb.b, 1.0)));
         return;
     }
+
+    int base_x = int(gl_WorkGroupID.x * 16u) - 3;
+    int base_y = int(gl_WorkGroupID.y * 16u) - 3;
+    for (uint i = tid; i < 484u; i += 256u) {
+        uint ty = i / 22u;
+        uint tx = i % 22u;
+        s_tile[i] = loadClamped(base_x + int(tx), base_y + int(ty));
+    }
+    barrier();
+
+    int lx = int(gl_LocalInvocationID.x) + 3;
+    int ly = int(gl_LocalInvocationID.y) + 3;
 
     int gbase_x = int(gl_WorkGroupID.x * 16u) - 1;
     int gbase_y = int(gl_WorkGroupID.y * 16u) - 1;
@@ -169,25 +249,25 @@ void main() {
     float b = g;
 
     if (color == 0u) {
-        r = s_tile[ly][lx];
-        float b00 = s_tile[ly - 1][lx - 1] - s_green[sy - 1][sx - 1];
-        float b10 = s_tile[ly - 1][lx + 1] - s_green[sy - 1][sx + 1];
-        float b01 = s_tile[ly + 1][lx - 1] - s_green[sy + 1][sx - 1];
-        float b11 = s_tile[ly + 1][lx + 1] - s_green[sy + 1][sx + 1];
+        r = s_tile[ly * 22 + lx];
+        float b00 = s_tile[(ly - 1) * 22 + lx - 1] - s_green[sy - 1][sx - 1];
+        float b10 = s_tile[(ly - 1) * 22 + lx + 1] - s_green[sy - 1][sx + 1];
+        float b01 = s_tile[(ly + 1) * 22 + lx - 1] - s_green[sy + 1][sx - 1];
+        float b11 = s_tile[(ly + 1) * 22 + lx + 1] - s_green[sy + 1][sx + 1];
         b = max(0.0, g + 0.25 * (b00 + b10 + b01 + b11));
     } else if (color == 2u) {
-        b = s_tile[ly][lx];
-        float r00 = s_tile[ly - 1][lx - 1] - s_green[sy - 1][sx - 1];
-        float r10 = s_tile[ly - 1][lx + 1] - s_green[sy - 1][sx + 1];
-        float r01 = s_tile[ly + 1][lx - 1] - s_green[sy + 1][sx - 1];
-        float r11 = s_tile[ly + 1][lx + 1] - s_green[sy + 1][sx + 1];
+        b = s_tile[ly * 22 + lx];
+        float r00 = s_tile[(ly - 1) * 22 + lx - 1] - s_green[sy - 1][sx - 1];
+        float r10 = s_tile[(ly - 1) * 22 + lx + 1] - s_green[sy - 1][sx + 1];
+        float r01 = s_tile[(ly + 1) * 22 + lx - 1] - s_green[sy + 1][sx - 1];
+        float r11 = s_tile[(ly + 1) * 22 + lx + 1] - s_green[sy + 1][sx + 1];
         r = max(0.0, g + 0.25 * (r00 + r10 + r01 + r11));
     } else {
         uint left_c = cfaColorAt(x > 0u ? x - 1u : x + 1u, y, 0u);
-        float hd = 0.5 * ((s_tile[ly][lx - 1] - s_green[sy][sx - 1]) +
-                          (s_tile[ly][lx + 1] - s_green[sy][sx + 1]));
-        float vd = 0.5 * ((s_tile[ly - 1][lx] - s_green[sy - 1][sx]) +
-                          (s_tile[ly + 1][lx] - s_green[sy + 1][sx]));
+        float hd = 0.5 * ((s_tile[ly * 22 + lx - 1] - s_green[sy][sx - 1]) +
+                          (s_tile[ly * 22 + lx + 1] - s_green[sy][sx + 1]));
+        float vd = 0.5 * ((s_tile[(ly - 1) * 22 + lx] - s_green[sy - 1][sx]) +
+                          (s_tile[(ly + 1) * 22 + lx] - s_green[sy + 1][sx]));
         if (left_c == 0u) {
             r = max(0.0, g + hd);
             b = max(0.0, g + vd);

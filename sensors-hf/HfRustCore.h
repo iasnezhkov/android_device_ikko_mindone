@@ -95,6 +95,8 @@ int32_t mindone_hf_enable_command(uint8_t sensor_type, uint8_t enabled,
 int32_t mindone_hf_flush_command(uint8_t sensor_type, uint8_t* output, size_t capacity);
 int32_t mindone_hf_calibration_command(uint8_t sensor_type, const uint8_t* input,
                                      size_t length, uint8_t* output, size_t capacity);
+int32_t mindone_hf_raw_data_command(uint8_t sensor_type, uint8_t enabled,
+                                    uint8_t* output, size_t capacity);
 
 #ifdef __cplusplus
 }

@@ -243,14 +243,29 @@ impl Core {
         self.boot_deadline = None;
         self.main_protocol_active = None;
         self.ready = true;
-        self.modem.on_boot_ready(now);
+        self.modem.on_boot_ready(now, &mut self.channels);
         self.apply(Source::Transport, Update::Radio(Radio::Off), now);
-        self.network.restore(&mut self.channels, now.checked_add(COMMAND_TIMEOUT_MS).ok_or(Error::ClockOverflow)?);
+        let powering_off = self.modem.power().state() == ModemPowerState::PoweringOff;
+        if !powering_off {
+            self.network.restore(&mut self.channels, now.checked_add(COMMAND_TIMEOUT_MS).ok_or(Error::ClockOverflow)?);
+        }
         self.collect(now);
         let ids: Vec<_> = self.invocations.keys().copied().collect();
         for id in ids {
             if let Some(request) = self.invocations.get_mut(&id).and_then(|invocation| invocation.waiting.take()) {
-                self.execute(id, request, now);
+                if powering_off
+                    && !matches!(
+                        request,
+                        Request::Modem(
+                            modem::Request::SetRadioPower { .. }
+                                | modem::Request::SetModemPower(_)
+                        )
+                    )
+                {
+                    self.finish(id, RadioError::RadioNotAvailable, None);
+                } else {
+                    self.execute(id, request, now);
+                }
             }
         }
         Ok(())
@@ -302,6 +317,12 @@ impl Core {
     fn execute(&mut self, id: i32, request: Request, now: u64) {
         let timeout = if matches!(request, Request::Modem(modem::Request::SetModemPower(false))) {
             POWER_OFF_TIMEOUT_MS
+        } else if matches!(
+            request,
+            Request::Modem(modem::Request::SetRadioPower { on: true, .. })
+        ) && self.modem.power().state() == ModemPowerState::PoweringOff
+        {
+            POWER_OFF_TIMEOUT_MS.saturating_add(COMMAND_TIMEOUT_MS)
         } else {
             COMMAND_TIMEOUT_MS
         };
@@ -480,7 +501,7 @@ impl Core {
     }
 
     fn expire(&mut self, now: u64) -> Result<(), Error> {
-        if self.modem.on_power_timeout(now) {
+        if self.modem.on_power_timeout(now, &mut self.channels) {
             self.collect(now);
         }
         if self.fatal_deadline().is_some_and(|deadline| now >= deadline) { self.on_reset(now)?; }

@@ -7,13 +7,17 @@
 
 #include "Interfaces.h"
 #include "StaticMetadataBuilder.h"
+#include "mindone/cam/AiPhotoEngine.h"
 #include "mindone/cam/IspPipeline.h"
 #include "mindone/cam/SensorProfile.h"
 #include "mindone/cam/ThreeAEngine.h"
+#include "mindone/cam/TileWorkerPool.h"
 #include "mindone/cam/VideoEisPipeline.h"
 #include "mindone/cam/gpu/VulkanIspPipeline.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -22,6 +26,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -83,9 +88,31 @@ class CameraSessionCore {
     Status flush();
     void requestFlushAbort();
     void close();
+    void closeWarm();
 
     void setOisDriver(std::shared_ptr<IOisDriver> ois);
     void pushGyroSample(const ImuGyroSample& sample);
+    void setAiEngine(std::shared_ptr<AiPhotoEngine> ai);
+    void setEepromLoaded(bool loaded) {
+        std::lock_guard<std::mutex> lock(mu_);
+        eeprom_loaded_ = loaded;
+    }
+    bool eepromLoaded() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return eeprom_loaded_;
+    }
+    SensorProfile profileSnapshot() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return profile_;
+    }
+    void setPreferNv12Preview(bool enable) {
+        std::lock_guard<std::mutex> lock(mu_);
+        prefer_nv12_preview_ = enable;
+    }
+    std::shared_ptr<AiPhotoEngine> aiEngine() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return ai_engine_;
+    }
 
     SessionState state() const {
         std::lock_guard<std::mutex> lock(mu_);
@@ -114,6 +141,7 @@ class CameraSessionCore {
     std::shared_ptr<gpu::VulkanIspPipeline> vk_isp_;
     std::shared_ptr<IVideoEncoderBridge> video_bridge_;
     std::shared_ptr<IOisDriver> ois_;
+    std::shared_ptr<AiPhotoEngine> ai_engine_;
     OpenThreeAEngine three_a_;
     VideoEisPipeline eis_;
     ZslRingBuffer zsl_;
@@ -123,7 +151,15 @@ class CameraSessionCore {
     bool has_video_stream_ = false;
     bool flipped_front_ = false;
     bool torch_active_ = false;
+    bool prefer_nv12_preview_ = false;
+    bool eeprom_loaded_ = false;
+    uint64_t c5_last_seq_ = 0;
+    bool c5_has_cached_ = false;
+    std::array<float, 3> c5_cached_wb_ = {1.96f, 1.0f, 1.56f};
+    float c5_cached_cct_ = 5200.0f;
     std::atomic<bool> flush_requested_{false};
+    TileWorkerPool pool_{0};
+    mutable std::mutex eis_mu_;
     mutable std::mutex mu_;
 };
 
@@ -155,10 +191,12 @@ class CameraProviderCore {
     std::shared_ptr<IIspPipeline> ispPipeline() const;
     void setPresenceCallback(PresenceCallback cb);
     void setTorchCallback(TorchCallback cb);
-    bool attachHallFlipMonitor(const std::string& hall_sysfs_path,
-                               const std::string& input_dir);
-    bool attachHallFlipMonitorWithFd(int input_fd, const std::string& hall_sysfs_path);
+    bool attachHallFlipMonitor(const std::string& hall_sysfs_path);
+    bool attachHallFlipMonitorWithFd(int notify_fd, const std::string& hall_sysfs_path);
     void detachHallFlipMonitor();
+    void setWarmStandbyMs(uint32_t ms);
+    void flushWarmStandby();
+    bool isWarmStandby() const;
     bool isCameraPresent(const std::string& camera_id) const;
     std::string activeHallCameraId() const;
     Status setTorchMode(const std::string& camera_id, bool enable);
@@ -175,20 +213,34 @@ class CameraProviderCore {
     void handleCameraLeaving(const std::string& leaving_id);
     void handlePresenceChanged(const std::string& camera_id, bool present);
     void notifyTorchStatus(const std::string& camera_id, TorchModeState state);
+    void armWarmStandbyLocked();
+    void cancelWarmStandby();
+    void flushWarmStandbyLocked();
+    void standbyLoop();
 
     SensorRegistry registry_;
     std::shared_ptr<ICaptureBackend> backend_;
     std::shared_ptr<IOisDriver> ois_;
     std::shared_ptr<IIspPipeline> isp_;
+    std::shared_ptr<AiPhotoEngine> ai_engine_;
+    std::unordered_map<std::string, SensorProfile> cached_eeprom_profiles_;
     std::unordered_map<std::string, LogicalCameraInfo> cameras_;
     FlipSensorArbiter arbiter_;
+    mutable std::mutex lifecycle_mu_;
     mutable std::mutex sessions_mu_;
     std::unordered_map<std::string, std::weak_ptr<CameraSessionCore>> active_sessions_;
     PresenceCallback presence_cb_;
     TorchCallback torch_cb_;
     bool torch_enabled_ = false;
     std::string torch_camera_id_;
-    std::unique_ptr<HallFlipMonitor> hall_monitor_;
+    std::shared_ptr<HallFlipMonitor> hall_monitor_;
+    mutable std::mutex standby_mu_;
+    std::condition_variable standby_cv_;
+    uint32_t warm_standby_ms_ = 1500U;
+    bool standby_active_ = false;
+    bool standby_stop_ = false;
+    std::chrono::steady_clock::time_point standby_deadline_{};
+    std::thread standby_worker_;
 };
 
 }

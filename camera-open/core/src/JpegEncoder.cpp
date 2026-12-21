@@ -4,6 +4,7 @@
  */
 
 #include "mindone/cam/JpegEncoder.h"
+#include "mindone/cam/TileWorkerPool.h"
 
 #include <algorithm>
 #include <array>
@@ -97,42 +98,107 @@ HuffTable buildHuffTable(const uint8_t bits[16], const uint8_t* vals) {
     return tbl;
 }
 
-const std::array<std::array<float, 8>, 8>& dctMatrix() {
-    static const std::array<std::array<float, 8>, 8> kMat = [] {
-        std::array<std::array<float, 8>, 8> m{};
-        constexpr double kPi = 3.14159265358979323846;
-        for (size_t u = 0; u < 8; ++u) {
-            double alpha = (u == 0) ? std::sqrt(1.0 / 8.0) : 0.5;
-            for (size_t x = 0; x < 8; ++x) {
-                m[u][x] = static_cast<float>(alpha * std::cos((2.0 * x + 1.0) * u * kPi / 16.0));
-            }
-        }
-        return m;
-    }();
-    return kMat;
+constexpr float kAanScale[8] = {
+    1.0f,
+    1.387039845f,
+    1.306562965f,
+    1.175875602f,
+    1.0f,
+    0.785694958f,
+    0.541196100f,
+    0.275899379f,
+};
+
+void buildAanInvQuantTable(const uint8_t qtable_zz[64], float inv_q_zz[64]) {
+    for (size_t i = 0; i < 64; ++i) {
+        const size_t idx = kZigZag[i];
+        const size_t v = idx >> 3U;
+        const size_t u = idx & 7U;
+        inv_q_zz[i] = 1.0f / (8.0f * kAanScale[u] * kAanScale[v] * static_cast<float>(qtable_zz[i]));
+    }
 }
 
-void fdct8x8(const float in[64], float out[64]) {
-    const auto& c = dctMatrix();
+void fdct8x8Aan(const float in[64], float out[64]) {
+    constexpr float kC1 = 0.707106781f;
+    constexpr float kC2 = 0.382683433f;
+    constexpr float kC3 = 0.541196100f;
+    constexpr float kC4 = 1.306562965f;
+
     float tmp[64];
-    for (size_t y = 0; y < 8; ++y) {
-        const float* row = in + y * 8;
-        for (size_t u = 0; u < 8; ++u) {
-            float s = 0.0f;
-            for (size_t x = 0; x < 8; ++x) {
-                s += row[x] * c[u][x];
-            }
-            tmp[y * 8 + u] = s;
-        }
+    for (size_t r = 0; r < 8; ++r) {
+        const float* s = in + r * 8;
+        const float t0 = s[0] + s[7];
+        const float t7 = s[0] - s[7];
+        const float t1 = s[1] + s[6];
+        const float t6 = s[1] - s[6];
+        const float t2 = s[2] + s[5];
+        const float t5 = s[2] - s[5];
+        const float t3 = s[3] + s[4];
+        const float t4 = s[3] - s[4];
+
+        const float t10 = t0 + t3;
+        const float t13 = t0 - t3;
+        const float t11 = t1 + t2;
+        const float t12 = t1 - t2;
+
+        float* d = tmp + r * 8;
+        d[0] = t10 + t11;
+        d[4] = t10 - t11;
+        const float z1 = (t12 + t13) * kC1;
+        d[2] = t13 + z1;
+        d[6] = t13 - z1;
+
+        const float u10 = t4 + t5;
+        const float u11 = t5 + t6;
+        const float u12 = t6 + t7;
+        const float z5 = (u10 - u12) * kC2;
+        const float z2 = kC3 * u10 + z5;
+        const float z4 = kC4 * u12 + z5;
+        const float z3 = u11 * kC1;
+        const float z11 = t7 + z3;
+        const float z13 = t7 - z3;
+
+        d[5] = z13 + z2;
+        d[3] = z13 - z2;
+        d[1] = z11 + z4;
+        d[7] = z11 - z4;
     }
-    for (size_t v = 0; v < 8; ++v) {
-        for (size_t u = 0; u < 8; ++u) {
-            float s = 0.0f;
-            for (size_t y = 0; y < 8; ++y) {
-                s += c[v][y] * tmp[y * 8 + u];
-            }
-            out[v * 8 + u] = s;
-        }
+
+    for (size_t c = 0; c < 8; ++c) {
+        const float t0 = tmp[0 * 8 + c] + tmp[7 * 8 + c];
+        const float t7 = tmp[0 * 8 + c] - tmp[7 * 8 + c];
+        const float t1 = tmp[1 * 8 + c] + tmp[6 * 8 + c];
+        const float t6 = tmp[1 * 8 + c] - tmp[6 * 8 + c];
+        const float t2 = tmp[2 * 8 + c] + tmp[5 * 8 + c];
+        const float t5 = tmp[2 * 8 + c] - tmp[5 * 8 + c];
+        const float t3 = tmp[3 * 8 + c] + tmp[4 * 8 + c];
+        const float t4 = tmp[3 * 8 + c] - tmp[4 * 8 + c];
+
+        const float t10 = t0 + t3;
+        const float t13 = t0 - t3;
+        const float t11 = t1 + t2;
+        const float t12 = t1 - t2;
+
+        out[0 * 8 + c] = t10 + t11;
+        out[4 * 8 + c] = t10 - t11;
+        const float z1 = (t12 + t13) * kC1;
+        out[2 * 8 + c] = t13 + z1;
+        out[6 * 8 + c] = t13 - z1;
+
+        const float u10 = t4 + t5;
+        const float u11 = t5 + t6;
+        const float u12 = t6 + t7;
+        const float z5 = (u10 - u12) * kC2;
+        const float z2 = kC3 * u10 + z5;
+        const float z4 = kC4 * u12 + z5;
+        const float z3 = u11 * kC1;
+        const float z11 = t7 + z3;
+        const float z13 = t7 - z3;
+
+        out[5 * 8 + c] = z13 + z2;
+        out[3 * 8 + c] = z13 - z2;
+        out[1 * 8 + c] = z11 + z4;
+        out[7 * 8 + c] = z11 - z4;
     }
 }
 
@@ -140,8 +206,8 @@ class BitWriter {
   public:
     explicit BitWriter(std::vector<uint8_t>* dst) : dst_(dst) {}
 
-    void putBits(uint32_t value, uint8_t nbits) {
-        bit_buf_ = (bit_buf_ << nbits) | (value & ((1U << nbits) - 1U));
+    inline void putBits(uint32_t value, uint8_t nbits) {
+        bit_buf_ = (bit_buf_ << nbits) | static_cast<uint64_t>(value & ((1U << nbits) - 1U));
         bit_cnt_ += nbits;
         while (bit_cnt_ >= 8) {
             bit_cnt_ -= 8;
@@ -162,28 +228,38 @@ class BitWriter {
 
   private:
     std::vector<uint8_t>* dst_;
-    uint32_t bit_buf_ = 0;
+    uint64_t bit_buf_ = 0;
     int bit_cnt_ = 0;
 };
 
-uint8_t bitCategory(int32_t v) {
+inline uint8_t bitCategory(int32_t v) {
     uint32_t mag = static_cast<uint32_t>(v < 0 ? -v : v);
+    if (mag == 0U) {
+        return 0U;
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    return static_cast<uint8_t>(32 - __builtin_clz(mag));
+#else
     uint8_t cat = 0;
     while (mag > 0U) {
         ++cat;
         mag >>= 1U;
     }
     return cat;
+#endif
 }
 
-void encodeBlock(const float pixels[64], const uint8_t qtable_zz[64], const HuffTable& dc_tbl,
+inline int32_t fastRoundI32(float v) {
+    return static_cast<int32_t>(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+}
+
+void encodeBlock(const float pixels[64], const float inv_q_zz[64], const HuffTable& dc_tbl,
                  const HuffTable& ac_tbl, int32_t* prev_dc, BitWriter& bw) {
     float dct[64];
-    fdct8x8(pixels, dct);
+    fdct8x8Aan(pixels, dct);
     int32_t zz[64];
     for (size_t i = 0; i < 64; ++i) {
-        float val = dct[kZigZag[i]] / static_cast<float>(qtable_zz[i]);
-        zz[i] = static_cast<int32_t>(std::lround(val));
+        zz[i] = fastRoundI32(dct[kZigZag[i]] * inv_q_zz[i]);
     }
 
     int32_t diff = zz[0] - *prev_dc;
@@ -279,11 +355,15 @@ uint32_t readU32Endian(const uint8_t* p, bool le) {
     return readU32BE(p);
 }
 
-void appendSegment(std::vector<uint8_t>& out, uint8_t marker, const std::vector<uint8_t>& payload) {
+bool appendSegment(std::vector<uint8_t>& out, uint8_t marker, const std::vector<uint8_t>& payload) {
+    if (payload.size() > 65533U) {
+        return false;
+    }
     out.push_back(0xFFU);
     out.push_back(marker);
     pushU16BE(out, static_cast<uint16_t>(payload.size() + 2U));
     out.insert(out.end(), payload.begin(), payload.end());
+    return true;
 }
 
 void buildScaledQuantTable(const uint8_t base[64], uint32_t quality, uint8_t out_zz[64]) {
@@ -577,6 +657,10 @@ Status encodeRgbJpegBody(const RgbImageU8& img, const JpegEncodeOptions& opts,
     uint8_t q_chr[64];
     buildScaledQuantTable(kBaseQuantLum, opts.quality, q_lum);
     buildScaledQuantTable(kBaseQuantChroma, opts.quality, q_chr);
+    float inv_q_lum[64];
+    float inv_q_chr[64];
+    buildAanInvQuantTable(q_lum, inv_q_lum);
+    buildAanInvQuantTable(q_chr, inv_q_chr);
 
     static const HuffTable kDcLumTbl = buildHuffTable(kDcLumBits, kDcLumVals);
     static const HuffTable kDcChrTbl = buildHuffTable(kDcChromaBits, kDcChromaVals);
@@ -623,87 +707,159 @@ Status encodeRgbJpegBody(const RgbImageU8& img, const JpegEncodeOptions& opts,
     appendDht(*out_jpeg, 0x01U, kDcChromaBits, kDcChromaVals, sizeof(kDcChromaVals));
     appendDht(*out_jpeg, 0x11U, kAcChromaBits, kAcChromaVals, sizeof(kAcChromaVals));
 
-    std::vector<uint8_t> sos = {3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0};
-    appendSegment(*out_jpeg, 0xDAU, sos);
-
-    BitWriter bw(out_jpeg);
-    int32_t dc_y = 0;
-    int32_t dc_cb = 0;
-    int32_t dc_cr = 0;
     const uint32_t w = img.width;
     const uint32_t h = img.height;
     const uint8_t* src = img.rgb.data();
+    const uint32_t mcu_step = opts.subsample_420 ? 16U : 8U;
+    const uint32_t mcu_cols = (w + mcu_step - 1U) / mcu_step;
+    const uint32_t mcu_rows = (h + mcu_step - 1U) / mcu_step;
+    const bool use_parallel_dri =
+        (static_cast<uint64_t>(w) * h >= 262144ULL) && (mcu_rows >= 8U) && (mcu_cols <= 65535U);
 
-    auto sampleYCbCr = [&](uint32_t px, uint32_t py, float* y_out, float* cb_out, float* cr_out) {
-        uint32_t cx = std::min(px, w - 1U);
-        uint32_t cy = std::min(py, h - 1U);
-        const uint8_t* p = src + (static_cast<size_t>(cy) * w + cx) * 3U;
-        float r = static_cast<float>(p[0]);
-        float g = static_cast<float>(p[1]);
-        float b = static_cast<float>(p[2]);
-        *y_out = 0.299000f * r + 0.587000f * g + 0.114000f * b - 128.0f;
-        *cb_out = -0.168736f * r - 0.331264f * g + 0.500000f * b;
-        *cr_out = 0.500000f * r - 0.418688f * g - 0.081312f * b;
-    };
+    if (use_parallel_dri) {
+        std::vector<uint8_t> dri;
+        pushU16BE(dri, static_cast<uint16_t>(mcu_cols));
+        appendSegment(*out_jpeg, 0xDDU, dri);
+    }
 
-    if (opts.subsample_420) {
-        float y_blk[4][64];
-        float cb_blk[64];
-        float cr_blk[64];
-        for (uint32_t my = 0; my < h; my += 16U) {
+    std::vector<uint8_t> sos = {3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0};
+    appendSegment(*out_jpeg, 0xDAU, sos);
+
+    auto encodeMcuRow = [&](uint32_t row_idx, int32_t* dc_y, int32_t* dc_cb, int32_t* dc_cr,
+                            BitWriter& bw) {
+        const uint32_t my = row_idx * mcu_step;
+        if (opts.subsample_420) {
+            float y_blk[4][64];
+            float cb_blk[64];
+            float cr_blk[64];
+            const uint8_t* row_ptrs[16];
+            for (uint32_t ly = 0; ly < 16U; ++ly) {
+                const uint32_t cy = std::min(my + ly, h - 1U);
+                row_ptrs[ly] = src + static_cast<size_t>(cy) * w * 3U;
+            }
             for (uint32_t mx = 0; mx < w; mx += 16U) {
+                const bool full_x = (mx + 16U <= w);
                 for (uint32_t by = 0; by < 8U; ++by) {
+                    const uint8_t* r0 = row_ptrs[by * 2U];
+                    const uint8_t* r1 = row_ptrs[by * 2U + 1U];
+                    const uint32_t qy = (by >= 4U) ? 2U : 0U;
+                    const uint32_t ly0 = (by & 3U) * 2U;
+                    const uint32_t ly1 = ly0 + 1U;
                     for (uint32_t bx = 0; bx < 8U; ++bx) {
-                        float y00, cb00, cr00;
-                        float y01, cb01, cr01;
-                        float y10, cb10, cr10;
-                        float y11, cb11, cr11;
-                        uint32_t px = mx + bx * 2U;
-                        uint32_t py = my + by * 2U;
-                        sampleYCbCr(px, py, &y00, &cb00, &cr00);
-                        sampleYCbCr(px + 1U, py, &y01, &cb01, &cr01);
-                        sampleYCbCr(px, py + 1U, &y10, &cb10, &cr10);
-                        sampleYCbCr(px + 1U, py + 1U, &y11, &cb11, &cr11);
+                        const uint32_t px0 = full_x ? (mx + bx * 2U) : std::min(mx + bx * 2U, w - 1U);
+                        const uint32_t px1 = full_x ? (px0 + 1U) : std::min(mx + bx * 2U + 1U, w - 1U);
+                        const uint8_t* p00 = r0 + px0 * 3U;
+                        const uint8_t* p01 = r0 + px1 * 3U;
+                        const uint8_t* p10 = r1 + px0 * 3U;
+                        const uint8_t* p11 = r1 + px1 * 3U;
 
-                        auto setY = [&](uint32_t lx, uint32_t ly, float yv) {
-                            uint32_t q = ((ly >= 8U) ? 2U : 0U) + ((lx >= 8U) ? 1U : 0U);
-                            y_blk[q][(ly & 7U) * 8U + (lx & 7U)] = yv;
-                        };
-                        setY(bx * 2U, by * 2U, y00);
-                        setY(bx * 2U + 1U, by * 2U, y01);
-                        setY(bx * 2U, by * 2U + 1U, y10);
-                        setY(bx * 2U + 1U, by * 2U + 1U, y11);
-                        cb_blk[by * 8U + bx] = 0.25f * (cb00 + cb01 + cb10 + cb11);
-                        cr_blk[by * 8U + bx] = 0.25f * (cr00 + cr01 + cr10 + cr11);
+                        const float r00 = static_cast<float>(p00[0]);
+                        const float g00 = static_cast<float>(p00[1]);
+                        const float b00 = static_cast<float>(p00[2]);
+                        const float r01 = static_cast<float>(p01[0]);
+                        const float g01 = static_cast<float>(p01[1]);
+                        const float b01 = static_cast<float>(p01[2]);
+                        const float r10 = static_cast<float>(p10[0]);
+                        const float g10 = static_cast<float>(p10[1]);
+                        const float b10 = static_cast<float>(p10[2]);
+                        const float r11 = static_cast<float>(p11[0]);
+                        const float g11 = static_cast<float>(p11[1]);
+                        const float b11 = static_cast<float>(p11[2]);
+
+                        const uint32_t q = qy + ((bx >= 4U) ? 1U : 0U);
+                        const uint32_t lx0 = (bx & 3U) * 2U;
+                        y_blk[q][ly0 * 8U + lx0] =
+                            0.299000f * r00 + 0.587000f * g00 + 0.114000f * b00 - 128.0f;
+                        y_blk[q][ly0 * 8U + lx0 + 1U] =
+                            0.299000f * r01 + 0.587000f * g01 + 0.114000f * b01 - 128.0f;
+                        y_blk[q][ly1 * 8U + lx0] =
+                            0.299000f * r10 + 0.587000f * g10 + 0.114000f * b10 - 128.0f;
+                        y_blk[q][ly1 * 8U + lx0 + 1U] =
+                            0.299000f * r11 + 0.587000f * g11 + 0.114000f * b11 - 128.0f;
+
+                        const float rs = 0.25f * (r00 + r01 + r10 + r11);
+                        const float gs = 0.25f * (g00 + g01 + g10 + g11);
+                        const float bs = 0.25f * (b00 + b01 + b10 + b11);
+                        cb_blk[by * 8U + bx] = -0.168736f * rs - 0.331264f * gs + 0.500000f * bs;
+                        cr_blk[by * 8U + bx] = 0.500000f * rs - 0.418688f * gs - 0.081312f * bs;
                     }
                 }
                 for (uint32_t q = 0; q < 4U; ++q) {
-                    encodeBlock(y_blk[q], q_lum, kDcLumTbl, kAcLumTbl, &dc_y, bw);
+                    encodeBlock(y_blk[q], inv_q_lum, kDcLumTbl, kAcLumTbl, dc_y, bw);
                 }
-                encodeBlock(cb_blk, q_chr, kDcChrTbl, kAcChrTbl, &dc_cb, bw);
-                encodeBlock(cr_blk, q_chr, kDcChrTbl, kAcChrTbl, &dc_cr, bw);
+                encodeBlock(cb_blk, inv_q_chr, kDcChrTbl, kAcChrTbl, dc_cb, bw);
+                encodeBlock(cr_blk, inv_q_chr, kDcChrTbl, kAcChrTbl, dc_cr, bw);
+            }
+        } else {
+            float y_blk[64];
+            float cb_blk[64];
+            float cr_blk[64];
+            const uint8_t* row_ptrs[8];
+            for (uint32_t ly = 0; ly < 8U; ++ly) {
+                const uint32_t cy = std::min(my + ly, h - 1U);
+                row_ptrs[ly] = src + static_cast<size_t>(cy) * w * 3U;
+            }
+            for (uint32_t mx = 0; mx < w; mx += 8U) {
+                for (uint32_t by = 0; by < 8U; ++by) {
+                    const uint8_t* rp = row_ptrs[by];
+                    for (uint32_t bx = 0; bx < 8U; ++bx) {
+                        const uint32_t cx = std::min(mx + bx, w - 1U);
+                        const uint8_t* p = rp + cx * 3U;
+                        const float r = static_cast<float>(p[0]);
+                        const float g = static_cast<float>(p[1]);
+                        const float b = static_cast<float>(p[2]);
+                        const size_t bi = by * 8U + bx;
+                        y_blk[bi] = 0.299000f * r + 0.587000f * g + 0.114000f * b - 128.0f;
+                        cb_blk[bi] = -0.168736f * r - 0.331264f * g + 0.500000f * b;
+                        cr_blk[bi] = 0.500000f * r - 0.418688f * g - 0.081312f * b;
+                    }
+                }
+                encodeBlock(y_blk, inv_q_lum, kDcLumTbl, kAcLumTbl, dc_y, bw);
+                encodeBlock(cb_blk, inv_q_chr, kDcChrTbl, kAcChrTbl, dc_cb, bw);
+                encodeBlock(cr_blk, inv_q_chr, kDcChrTbl, kAcChrTbl, dc_cr, bw);
+            }
+        }
+    };
+
+    if (use_parallel_dri) {
+        std::vector<std::vector<uint8_t>> row_chunks(mcu_rows);
+        const size_t est_row_bytes = std::max<size_t>(256U, static_cast<size_t>(w) * mcu_step / 3U);
+        TileWorkerPool pool(0);
+        pool.parallelFor(0U, mcu_rows, 4U, [&](uint32_t r0, uint32_t r1, uint32_t) {
+            for (uint32_t r = r0; r < r1; ++r) {
+                auto& buf = row_chunks[r];
+                buf.reserve(est_row_bytes);
+                BitWriter rbw(&buf);
+                int32_t dc_y = 0;
+                int32_t dc_cb = 0;
+                int32_t dc_cr = 0;
+                encodeMcuRow(r, &dc_y, &dc_cb, &dc_cr, rbw);
+                rbw.flush();
+            }
+        });
+        size_t total_scan = 0;
+        for (const auto& c : row_chunks) {
+            total_scan += c.size() + 2U;
+        }
+        out_jpeg->reserve(out_jpeg->size() + total_scan + 16U);
+        for (uint32_t r = 0; r < mcu_rows; ++r) {
+            const auto& c = row_chunks[r];
+            out_jpeg->insert(out_jpeg->end(), c.begin(), c.end());
+            if (r + 1U < mcu_rows) {
+                out_jpeg->push_back(0xFFU);
+                out_jpeg->push_back(static_cast<uint8_t>(0xD0U + (r & 7U)));
             }
         }
     } else {
-        float y_blk[64];
-        float cb_blk[64];
-        float cr_blk[64];
-        for (uint32_t my = 0; my < h; my += 8U) {
-            for (uint32_t mx = 0; mx < w; mx += 8U) {
-                for (uint32_t by = 0; by < 8U; ++by) {
-                    for (uint32_t bx = 0; bx < 8U; ++bx) {
-                        sampleYCbCr(mx + bx, my + by, &y_blk[by * 8U + bx], &cb_blk[by * 8U + bx],
-                                    &cr_blk[by * 8U + bx]);
-                    }
-                }
-                encodeBlock(y_blk, q_lum, kDcLumTbl, kAcLumTbl, &dc_y, bw);
-                encodeBlock(cb_blk, q_chr, kDcChrTbl, kAcChrTbl, &dc_cb, bw);
-                encodeBlock(cr_blk, q_chr, kDcChrTbl, kAcChrTbl, &dc_cr, bw);
-            }
+        BitWriter bw(out_jpeg);
+        int32_t dc_y = 0;
+        int32_t dc_cb = 0;
+        int32_t dc_cr = 0;
+        for (uint32_t r = 0; r < mcu_rows; ++r) {
+            encodeMcuRow(r, &dc_y, &dc_cb, &dc_cr, bw);
         }
+        bw.flush();
     }
-
-    bw.flush();
     out_jpeg->push_back(0xFFU);
     out_jpeg->push_back(0xD9U);
     return Status::Ok();
@@ -788,18 +944,20 @@ bool inspectSingleJpegSlice(const uint8_t* data, size_t len, ParsedJpegInfo* inf
                         *out_mpf_tiff_abs = static_cast<size_t>(tiff - data);
                     }
                     uint32_t ifd_off = readU32Endian(tiff + 4U, le);
-                    if (ifd_off + 2U <= tiff_len) {
+                    if (tiff_len >= 2U && static_cast<size_t>(ifd_off) <= tiff_len - 2U) {
                         uint16_t cnt = readU16Endian(tiff + ifd_off, le);
                         for (uint16_t k = 0; k < cnt; ++k) {
-                            size_t eoff = ifd_off + 2U + static_cast<size_t>(k) * 12U;
-                            if (eoff + 12U > tiff_len) break;
+                            size_t eoff =
+                                static_cast<size_t>(ifd_off) + 2U + static_cast<size_t>(k) * 12U;
+                            if (tiff_len < 12U || eoff > tiff_len - 12U) break;
                             uint16_t tag = readU16Endian(tiff + eoff, le);
                             uint32_t count = readU32Endian(tiff + eoff + 4U, le);
                             uint32_t val = readU32Endian(tiff + eoff + 8U, le);
                             if (tag == 0xB001) {
                                 info->mpf_image_count = val;
-                            } else if (tag == 0xB002 && count >= 32U && val + 32U <= tiff_len) {
-                                const uint8_t* entry1 = tiff + val + 16U;
+                            } else if (tag == 0xB002 && count >= 32U && tiff_len >= 32U &&
+                                       static_cast<size_t>(val) <= tiff_len - 32U) {
+                                const uint8_t* entry1 = tiff + static_cast<size_t>(val) + 16U;
                                 info->gainmap_jpeg_size = readU32Endian(entry1 + 4U, le);
                                 info->gainmap_jpeg_offset = readU32Endian(entry1 + 8U, le);
                             }
@@ -849,6 +1007,8 @@ Status encodeGrayscaleJpeg(const uint8_t* gray, uint32_t width, uint32_t height,
     }
     uint8_t q_lum[64];
     buildScaledQuantTable(kBaseQuantLum, quality, q_lum);
+    float inv_q_lum[64];
+    buildAanInvQuantTable(q_lum, inv_q_lum);
     static const HuffTable kDcLumTbl = buildHuffTable(kDcLumBits, kDcLumVals);
     static const HuffTable kAcLumTbl = buildHuffTable(kAcLumBits, kAcLumVals);
 
@@ -891,7 +1051,7 @@ Status encodeGrayscaleJpeg(const uint8_t* gray, uint32_t width, uint32_t height,
                         static_cast<float>(gray[static_cast<size_t>(cy) * width + cx]) - 128.0f;
                 }
             }
-            encodeBlock(blk, q_lum, kDcLumTbl, kAcLumTbl, &dc_y, bw);
+            encodeBlock(blk, inv_q_lum, kDcLumTbl, kAcLumTbl, &dc_y, bw);
         }
     }
     bw.flush();

@@ -7,6 +7,7 @@
 #include "mindone/cam/hal/CameraProviderAidl.h"
 #include "mindone/cam/hal/CameraSessionCore.h"
 #include "mindone/cam/hal/HallFlipMonitor.h"
+#include "mindone/cam/hal/MtkIsp6sLegacyBackend.h"
 #include "mindone/cam/hal/OisController.h"
 #include "mindone/cam/hal/V4l2CaptureBackend.h"
 
@@ -25,7 +26,13 @@
 int main() {
     std::signal(SIGPIPE, SIG_IGN);
 
-    auto backend = std::make_shared<mindone::cam::hal::V4l2CaptureBackend>();
+    auto probe = mindone::cam::hal::MtkIsp6sLegacyBackend::probeHardware();
+    std::shared_ptr<mindone::cam::hal::ICaptureBackend> backend;
+    if (probe.recommended_backend == "legacy_mtk_isp6s") {
+        backend = std::make_shared<mindone::cam::hal::MtkIsp6sLegacyBackend>();
+    } else {
+        backend = std::make_shared<mindone::cam::hal::V4l2CaptureBackend>();
+    }
     auto core = std::make_shared<mindone::cam::hal::CameraProviderCore>(
         mindone::cam::SensorRegistry::createDefault(), backend);
 
@@ -40,8 +47,7 @@ int main() {
 
 #if defined(MINDONE_ANDROID_SOONG_BUILD)
     bool hall_attached = core->attachHallFlipMonitor(
-        mindone::cam::hal::HallFlipMonitor::kDefaultHallSysfsPath,
-        mindone::cam::hal::HallFlipMonitor::kDefaultInputDir);
+        mindone::cam::hal::HallFlipMonitor::kDefaultHallSysfsPath);
     ALOGI("MindOne Open Camera Provider: hall_flip=%s ois=%s vulkan=%s",
           hall_attached ? "active" : "absent", ois->isAvailable() ? "ready" : "absent",
           vk_isp->deviceInfo().using_cpu_fallback ? "cpu_fallback" : "gpu");

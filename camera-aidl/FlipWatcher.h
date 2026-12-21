@@ -7,11 +7,13 @@
 
 #include <android-base/unique_fd.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 
 namespace mindone::camera {
 
@@ -23,22 +25,32 @@ class FlipWatcher {
         std::function<bool(const std::string& name, bool present)> report;
     };
 
-    static std::shared_ptr<FlipWatcher> create(const std::string& hallPath,
-                                               const std::string& inputDir, Hooks hooks);
-    static std::shared_ptr<FlipWatcher> create(android::base::unique_fd input,
-                                               const std::string& hallPath, Hooks hooks);
+    static std::shared_ptr<FlipWatcher> create(const std::string& hallPath, Hooks hooks);
+    static std::shared_ptr<FlipWatcher> createForTest(android::base::unique_fd fd, short pollEvents,
+                                                      bool usePread, Hooks hooks);
+
+    ~FlipWatcher();
 
     void attach();
+    void stop();
 
   private:
-    FlipWatcher(android::base::unique_fd input, std::string hallPath, Hooks hooks);
+    FlipWatcher(android::base::unique_fd hallFd, android::base::unique_fd stopReadFd,
+                android::base::unique_fd stopWriteFd, short pollEvents, bool usePread, Hooks hooks);
+    int readHallFd();
     void apply(int active);
     void run();
 
-    const android::base::unique_fd mInput;
-    const std::string mHallPath;
+    const android::base::unique_fd mHallFd;
+    const android::base::unique_fd mStopReadFd;
+    const android::base::unique_fd mStopWriteFd;
+    const short mPollEvents;
+    const bool mUsePread;
     const Hooks mHooks;
     std::mutex mMutex;
+    std::mutex mStopMutex;
+    std::atomic<bool> mStopRequested{false};
+    std::thread mWorker;
     int mActive = -1;
 };
 

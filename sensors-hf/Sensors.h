@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <android/binder_auto_utils.h>
 #include <aidl/android/hardware/common/fmq/MQDescriptor.h>
 #include <aidl/android/hardware/common/fmq/SynchronizedReadWrite.h>
 #include <aidl/android/hardware/sensors/BnSensors.h>
@@ -77,6 +78,11 @@ class Sensors : public BnSensors {
 
     void startReaderLocked();
     void stopReaderLocked();
+    void deactivateAllSensorsLocked();
+    void unlinkCallbackLocked();
+    void onClientDied(uint64_t generation);
+    static void onCallbackBinderDied(void* cookie);
+    static void onCallbackBinderUnlinked(void* cookie);
     void readerLoop();
     void proxLoop();
     void signalProxWake();
@@ -119,10 +125,26 @@ class Sensors : public BnSensors {
     std::unordered_map<int32_t, SensorState> state_;
     ISensors::OperationMode mode_ = ISensors::OperationMode::NORMAL;
 
+    struct DeathGuard {
+        std::mutex mu;
+        Sensors* self = nullptr;
+        std::atomic<uint64_t> generation{0};
+    };
+
+    struct LinkCookie {
+        std::shared_ptr<DeathGuard> guard;
+        uint64_t generation = 0;
+    };
+
+    std::shared_ptr<DeathGuard> deathGuard_;
+    ::ndk::ScopedAIBinder_DeathRecipient deathRecipient_;
+    void* linkedDeathCookie_ = nullptr;
+
     std::shared_ptr<ISensorsCallback> callback_;
     std::unique_ptr<AidlMessageQueue<Event, SynchronizedReadWrite>> eventQueue_;
     std::unique_ptr<AidlMessageQueue<int32_t, SynchronizedReadWrite>> wakeLockQueue_;
     EventFlag* eventQueueFlag_ = nullptr;
+    EventFlag* wakeLockQueueFlag_ = nullptr;
     std::mutex writeLock_;
 
     std::thread readerThread_;

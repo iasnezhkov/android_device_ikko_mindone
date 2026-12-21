@@ -4,6 +4,7 @@
  */
 
 #include "mindone/cam/RawUnpacker.h"
+#include "mindone/cam/TileWorkerPool.h"
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -137,14 +138,15 @@ bool readTagBytes(std::ifstream& f, uint64_t file_size, const TiffTag& tag,
     if (total > 64ULL * 1024ULL * 1024ULL) {
         return false;
     }
-    out->resize(static_cast<size_t>(total));
     if (total <= 4) {
+        out->resize(static_cast<size_t>(total));
         std::memcpy(out->data(), tag.inline_bytes.data(), static_cast<size_t>(total));
         return true;
     }
-    if (static_cast<uint64_t>(tag.value_or_offset) + total > file_size) {
+    if (total > file_size || static_cast<uint64_t>(tag.value_or_offset) > file_size - total) {
         return false;
     }
+    out->resize(static_cast<size_t>(total));
     return readFileSlice(f, tag.value_or_offset, out->data(), static_cast<size_t>(total));
 }
 
@@ -388,8 +390,12 @@ Status readDngImpl(const std::string& path, bool use_crop, Rect crop, RawImage* 
         return Status::Error(ErrorCode::UnsupportedFormat,
                              "only uncompressed 16-bit DNG strips are supported");
     }
-    if (full_w < 4 || full_h < 4 || rows_per_strip == 0) {
+    if (full_w < 4 || full_h < 4 || full_w > 16384U || full_h > 16384U || rows_per_strip == 0) {
         return Status::Error(ErrorCode::UnsupportedFormat, "invalid DNG dimensions");
+    }
+    uint64_t min_dng_bytes = static_cast<uint64_t>(full_w) * static_cast<uint64_t>(full_h) * 2ULL;
+    if (min_dng_bytes > file_size) {
+        return Status::Error(ErrorCode::IoError, "DNG file smaller than declared image dimensions");
     }
 
     std::vector<uint32_t> strip_offsets;
@@ -530,12 +536,18 @@ Status readDngImpl(const std::string& path, bool use_crop, Rect crop, RawImage* 
             uint32_t chunk_rows = std::min(rows_avail_in_strip, region.height - y);
             uint64_t chunk_bytes = static_cast<uint64_t>(chunk_rows) * full_row_bytes;
             uint64_t row_rel = static_cast<uint64_t>(row_in_strip) * full_row_bytes;
-            if (strip_idx < strip_counts.size() &&
-                row_rel + chunk_bytes > static_cast<uint64_t>(strip_counts[strip_idx])) {
-                return Status::Error(ErrorCode::IoError, "DNG pixel strip exceeds byte count");
+            if (strip_idx < strip_counts.size()) {
+                uint64_t scnt = static_cast<uint64_t>(strip_counts[strip_idx]);
+                if (chunk_bytes > scnt || row_rel > scnt - chunk_bytes) {
+                    return Status::Error(ErrorCode::IoError, "DNG pixel strip exceeds byte count");
+                }
             }
-            uint64_t off = static_cast<uint64_t>(strip_offsets[strip_idx]) + row_rel;
-            if (off + chunk_bytes > file_size) {
+            uint64_t soff = static_cast<uint64_t>(strip_offsets[strip_idx]);
+            if (row_rel > file_size || soff > file_size - row_rel) {
+                return Status::Error(ErrorCode::IoError, "DNG pixel strip offset out of bounds");
+            }
+            uint64_t off = soff + row_rel;
+            if (chunk_bytes > file_size || off > file_size - chunk_bytes) {
                 return Status::Error(ErrorCode::IoError, "DNG pixel strip truncated");
             }
             uint8_t* dst_bytes = reinterpret_cast<uint8_t*>(
@@ -555,12 +567,19 @@ Status readDngImpl(const std::string& path, bool use_crop, Rect crop, RawImage* 
             }
             uint64_t row_rel = static_cast<uint64_t>(row_in_strip) * full_row_bytes +
                                static_cast<uint64_t>(region.x) * 2;
-            if (strip_idx < strip_counts.size() &&
-                row_rel + row_buf.size() > static_cast<uint64_t>(strip_counts[strip_idx])) {
-                return Status::Error(ErrorCode::IoError, "DNG pixel row exceeds strip byte count");
+            uint64_t rb_sz = static_cast<uint64_t>(row_buf.size());
+            if (strip_idx < strip_counts.size()) {
+                uint64_t scnt = static_cast<uint64_t>(strip_counts[strip_idx]);
+                if (rb_sz > scnt || row_rel > scnt - rb_sz) {
+                    return Status::Error(ErrorCode::IoError, "DNG pixel row exceeds strip byte count");
+                }
             }
-            uint64_t row_off = static_cast<uint64_t>(strip_offsets[strip_idx]) + row_rel;
-            if (row_off + row_buf.size() > file_size) {
+            uint64_t soff = static_cast<uint64_t>(strip_offsets[strip_idx]);
+            if (row_rel > file_size || soff > file_size - row_rel) {
+                return Status::Error(ErrorCode::IoError, "DNG pixel row offset out of bounds");
+            }
+            uint64_t row_off = soff + row_rel;
+            if (rb_sz > file_size || row_off > file_size - rb_sz) {
                 return Status::Error(ErrorCode::IoError, "DNG pixel strip truncated");
             }
             if (!readFileSlice(f, row_off, row_buf.data(), row_buf.size())) {
@@ -644,30 +663,40 @@ Status unpackMipiRaw10(const uint8_t* src, size_t src_bytes, uint32_t width, uin
     const int8x16_t lsb_shift = vld1q_s8(kLsbShift);
     const uint8x16_t mask3 = vdupq_n_u8(0x03U);
 
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t* row = src + static_cast<size_t>(y) * stride;
-        uint16_t* dst = out_pixels->data() + static_cast<size_t>(y) * width;
-        uint32_t x = 0;
-        uint32_t bx = 0;
-        for (; x + 16U <= width; x += 16U, bx += 20U) {
-            uint8x16x2_t tbl;
-            tbl.val[0] = vld1q_u8(row + bx);
-            tbl.val[1] = vld1q_u8(row + bx + 4U);
-            uint8x16_t msbs = vqtbl2q_u8(tbl, msb_idx);
-            uint8x16_t lsbs_raw = vqtbl2q_u8(tbl, lsb_idx);
-            uint8x16_t lsbs = vandq_u8(vshlq_u8(lsbs_raw, lsb_shift), mask3);
-            uint16x8_t lo = vorrq_u16(vshll_n_u8(vget_low_u8(msbs), 2), vmovl_u8(vget_low_u8(lsbs)));
-            uint16x8_t hi = vorrq_u16(vshll_high_n_u8(msbs, 2), vmovl_high_u8(lsbs));
-            vst1q_u16(dst + x, lo);
-            vst1q_u16(dst + x + 8U, hi);
+    auto unpackRows = [&](uint32_t y0, uint32_t y1) {
+        for (uint32_t y = y0; y < y1; ++y) {
+            const uint8_t* row = src + static_cast<size_t>(y) * stride;
+            uint16_t* dst = out_pixels->data() + static_cast<size_t>(y) * width;
+            uint32_t x = 0;
+            uint32_t bx = 0;
+            for (; x + 16U <= width; x += 16U, bx += 20U) {
+                uint8x16x2_t tbl;
+                tbl.val[0] = vld1q_u8(row + bx);
+                tbl.val[1] = vld1q_u8(row + bx + 4U);
+                uint8x16_t msbs = vqtbl2q_u8(tbl, msb_idx);
+                uint8x16_t lsbs_raw = vqtbl2q_u8(tbl, lsb_idx);
+                uint8x16_t lsbs = vandq_u8(vshlq_u8(lsbs_raw, lsb_shift), mask3);
+                uint16x8_t lo = vorrq_u16(vshll_n_u8(vget_low_u8(msbs), 2), vmovl_u8(vget_low_u8(lsbs)));
+                uint16x8_t hi = vorrq_u16(vshll_high_n_u8(msbs, 2), vmovl_high_u8(lsbs));
+                vst1q_u16(dst + x, lo);
+                vst1q_u16(dst + x + 8U, hi);
+            }
+            for (; x < width; x += 4U, bx += 5U) {
+                uint8_t lsbs = row[bx + 4U];
+                dst[x + 0U] = (static_cast<uint16_t>(row[bx + 0U]) << 2U) | (lsbs & 0x03U);
+                dst[x + 1U] = (static_cast<uint16_t>(row[bx + 1U]) << 2U) | ((lsbs >> 2U) & 0x03U);
+                dst[x + 2U] = (static_cast<uint16_t>(row[bx + 2U]) << 2U) | ((lsbs >> 4U) & 0x03U);
+                dst[x + 3U] = (static_cast<uint16_t>(row[bx + 3U]) << 2U) | ((lsbs >> 6U) & 0x03U);
+            }
         }
-        for (; x < width; x += 4U, bx += 5U) {
-            uint8_t lsbs = row[bx + 4U];
-            dst[x + 0U] = (static_cast<uint16_t>(row[bx + 0U]) << 2U) | (lsbs & 0x03U);
-            dst[x + 1U] = (static_cast<uint16_t>(row[bx + 1U]) << 2U) | ((lsbs >> 2U) & 0x03U);
-            dst[x + 2U] = (static_cast<uint16_t>(row[bx + 2U]) << 2U) | ((lsbs >> 4U) & 0x03U);
-            dst[x + 3U] = (static_cast<uint16_t>(row[bx + 3U]) << 2U) | ((lsbs >> 6U) & 0x03U);
-        }
+    };
+    if (height >= 512U && static_cast<uint64_t>(width) * height >= 1048576ULL) {
+        TileWorkerPool pool(0);
+        pool.parallelFor(0U, height, 64U, [&](uint32_t y0, uint32_t y1, uint32_t) {
+            unpackRows(y0, y1);
+        });
+    } else {
+        unpackRows(0U, height);
     }
     return Status::Ok();
 #else
@@ -696,6 +725,102 @@ Status packMipiRaw10(const uint16_t* src, uint32_t width, uint32_t height,
             dst[bx + 3] = static_cast<uint8_t>(p3 >> 2U);
             dst[bx + 4] = static_cast<uint8_t>((p0 & 3U) | ((p1 & 3U) << 2U) |
                                                ((p2 & 3U) << 4U) | ((p3 & 3U) << 6U));
+        }
+    }
+    return Status::Ok();
+}
+
+Status unpackMtkRaw10(const uint8_t* src, size_t src_bytes, uint32_t width, uint32_t height,
+                      uint32_t stride_bytes, std::vector<uint16_t>* out_pixels) {
+    if (!src || !out_pixels || width == 0 || height == 0 || (width % 4U) != 0) {
+        return Status::Error(ErrorCode::InvalidArgument, "invalid MTK RAW10 unpack arguments");
+    }
+    size_t min_stride = static_cast<size_t>(width / 4U) * 5U;
+    size_t stride = stride_bytes == 0 ? min_stride : static_cast<size_t>(stride_bytes);
+    if (stride < min_stride) {
+        return Status::Error(ErrorCode::InvalidArgument, "MTK RAW10 stride smaller than row bytes");
+    }
+    if (static_cast<size_t>(height) > 0 && stride > src_bytes / static_cast<size_t>(height)) {
+        return Status::Error(ErrorCode::InvalidArgument, "MTK RAW10 buffer too small");
+    }
+
+    out_pixels->resize(static_cast<size_t>(width) * height);
+    auto unpackMtkRows = [&](uint32_t y0, uint32_t y1) {
+#if defined(__aarch64__)
+        static constexpr uint8_t kLoIdx[16] = {
+            0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 6, 7, 7, 8, 8, 9,
+        };
+        static constexpr uint8_t kHiIdx[16] = {
+            10, 11, 11, 12, 12, 13, 13, 14, 15, 28, 28, 29, 29, 30, 30, 31,
+        };
+        static constexpr int16_t kShift16[8] = {0, -2, -4, -6, 0, -2, -4, -6};
+        const uint8x16_t lo_idx = vld1q_u8(kLoIdx);
+        const uint8x16_t hi_idx = vld1q_u8(kHiIdx);
+        const int16x8_t sh16 = vld1q_s16(kShift16);
+        const uint16x8_t mask10 = vdupq_n_u16(0x03FFU);
+#endif
+        for (uint32_t y = y0; y < y1; ++y) {
+            const uint8_t* row = src + static_cast<size_t>(y) * stride;
+            uint16_t* dst = out_pixels->data() + static_cast<size_t>(y) * width;
+            uint32_t x = 0;
+            uint32_t bx = 0;
+#if defined(__aarch64__)
+            for (; x + 16U <= width; x += 16U, bx += 20U) {
+                uint8x16x2_t tbl;
+                tbl.val[0] = vld1q_u8(row + bx);
+                tbl.val[1] = vld1q_u8(row + bx + 4U);
+                uint16x8_t lo = vreinterpretq_u16_u8(vqtbl2q_u8(tbl, lo_idx));
+                uint16x8_t hi = vreinterpretq_u16_u8(vqtbl2q_u8(tbl, hi_idx));
+                vst1q_u16(dst + x, vandq_u16(vshlq_u16(lo, sh16), mask10));
+                vst1q_u16(dst + x + 8U, vandq_u16(vshlq_u16(hi, sh16), mask10));
+            }
+#endif
+            for (; x < width; x += 4U, bx += 5U) {
+                uint64_t b0 = row[bx + 0U];
+                uint64_t b1 = row[bx + 1U];
+                uint64_t b2 = row[bx + 2U];
+                uint64_t b3 = row[bx + 3U];
+                uint64_t b4 = row[bx + 4U];
+                uint64_t w = b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U) | (b4 << 32U);
+                dst[x + 0U] = static_cast<uint16_t>(w & 0x03FFU);
+                dst[x + 1U] = static_cast<uint16_t>((w >> 10U) & 0x03FFU);
+                dst[x + 2U] = static_cast<uint16_t>((w >> 20U) & 0x03FFU);
+                dst[x + 3U] = static_cast<uint16_t>((w >> 30U) & 0x03FFU);
+            }
+        }
+    };
+    if (height >= 512U && static_cast<uint64_t>(width) * height >= 1048576ULL) {
+        TileWorkerPool pool(0);
+        pool.parallelFor(0U, height, 64U, [&](uint32_t y0, uint32_t y1, uint32_t) {
+            unpackMtkRows(y0, y1);
+        });
+    } else {
+        unpackMtkRows(0U, height);
+    }
+    return Status::Ok();
+}
+
+Status packMtkRaw10(const uint16_t* src, uint32_t width, uint32_t height,
+                    std::vector<uint8_t>* out_packed) {
+    if (!src || !out_packed || width == 0 || height == 0 || (width % 4U) != 0) {
+        return Status::Error(ErrorCode::InvalidArgument, "invalid MTK RAW10 pack arguments");
+    }
+    size_t row_bytes = static_cast<size_t>(width / 4U) * 5U;
+    out_packed->resize(row_bytes * height);
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint16_t* row = src + static_cast<size_t>(y) * width;
+        uint8_t* dst = out_packed->data() + static_cast<size_t>(y) * row_bytes;
+        for (uint32_t x = 0, bx = 0; x < width; x += 4U, bx += 5U) {
+            uint64_t p0 = row[x + 0U] & 0x03FFU;
+            uint64_t p1 = row[x + 1U] & 0x03FFU;
+            uint64_t p2 = row[x + 2U] & 0x03FFU;
+            uint64_t p3 = row[x + 3U] & 0x03FFU;
+            uint64_t w = p0 | (p1 << 10U) | (p2 << 20U) | (p3 << 30U);
+            dst[bx + 0U] = static_cast<uint8_t>(w & 0xFFU);
+            dst[bx + 1U] = static_cast<uint8_t>((w >> 8U) & 0xFFU);
+            dst[bx + 2U] = static_cast<uint8_t>((w >> 16U) & 0xFFU);
+            dst[bx + 3U] = static_cast<uint8_t>((w >> 24U) & 0xFFU);
+            dst[bx + 4U] = static_cast<uint8_t>((w >> 32U) & 0xFFU);
         }
     }
     return Status::Ok();

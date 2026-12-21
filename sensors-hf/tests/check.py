@@ -52,7 +52,8 @@ def main():
     fixture_source = (source / "tests/ffi.cpp").read_text()
     signatures = (
         "bool HfManagerClient::setEnable(", "bool HfManagerClient::requestFlush(",
-        "bool HfManagerClient::configCalibration(", "bool HfManagerClient::waitAndReadEvents(",
+        "bool HfManagerClient::configCalibration(", "bool HfManagerClient::setRawData(",
+        "bool HfManagerClient::waitAndReadEvents(",
     )
 
     def fixture(implementation):

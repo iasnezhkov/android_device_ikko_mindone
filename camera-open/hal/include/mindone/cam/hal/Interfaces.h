@@ -64,6 +64,9 @@ struct CaptureRequest {
     bool is_still_capture = false;
     bool request_max_resolution = false;
     bool af_trigger = false;
+    bool af_trigger_cancel = false;
+    bool has_af_roi = false;
+    std::array<float, 4> af_roi_norm = {0.30f, 0.30f, 0.70f, 0.70f};
     bool ae_lock = false;
     bool awb_lock = false;
     AfMode af_mode = AfMode::ContinuousPicture;
@@ -75,6 +78,9 @@ struct CaptureRequest {
     int8_t android_control_mode = -1;
     int8_t android_ae_mode = -1;
     int8_t android_awb_mode = -1;
+    int8_t android_noise_reduction_mode = -1;
+    int8_t android_edge_mode = -1;
+    uint8_t android_scene_mode = 0;
     bool ae_off = false;
     uint64_t manual_exposure_ns = 0;
     float manual_analog_gain = 0.0f;
@@ -115,6 +121,11 @@ struct CaptureResult {
     uint8_t applied_ae_mode = 1;
     AfMode applied_af_mode = AfMode::ContinuousPicture;
     uint8_t applied_awb_mode = 1;
+    uint8_t applied_noise_reduction_mode = 2;
+    uint8_t applied_edge_mode = 2;
+    bool used_ai_pmrid = false;
+    bool used_ai_lut = false;
+    bool used_ai_sci = false;
     bool used_max_resolution = false;
     Matrix3x3 color_correction_transform;
     std::array<float, 4> color_correction_gains = {1.96f, 1.0f, 1.0f, 1.56f};

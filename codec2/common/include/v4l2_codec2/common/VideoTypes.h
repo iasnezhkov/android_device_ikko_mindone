@@ -4,11 +4,12 @@
 #ifndef ANDROID_V4L2_CODEC2_COMPONENTS_VIDEO_TYPES_H
 #define ANDROID_V4L2_CODEC2_COMPONENTS_VIDEO_TYPES_H
 
+#include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <string>
 
 #include <C2Config.h>
-#include <android/hardware/graphics/common/1.1/types.h>
 
 namespace android {
 
@@ -29,16 +30,20 @@ constexpr std::initializer_list<VideoCodec> kAllCodecs = {
 const char* VideoCodecToString(VideoCodec codec);
 const char* profileToString(C2Config::profile_t profile);
 
-using HPixelFormat = ::android::hardware::graphics::common::V1_1::PixelFormat;
 enum class HalPixelFormat : int32_t {
     UNKNOWN = 0x0,
-    YCBCR_420_888 = static_cast<int32_t>(HPixelFormat::YCBCR_420_888),
-    YV12 = static_cast<int32_t>(HPixelFormat::YV12),
-    YCBCR_P010 = static_cast<int32_t>(HPixelFormat::YCBCR_P010),
-    IMPLEMENTATION_DEFINED = static_cast<int32_t>(HPixelFormat::IMPLEMENTATION_DEFINED),
-
+    IMPLEMENTATION_DEFINED = 0x22,
+    YCBCR_420_888 = 0x23,
+    YCBCR_P010 = 0x36,
+    YV12 = 0x32315659,
     NV12 = 0x3231564e,
 };
+
+enum class HalBufferUsage : uint64_t {
+    VIDEO_ENCODER = 1ULL << 16,
+    VIDEO_DECODER = 1ULL << 22,
+};
+
 const char* HalPixelFormatToString(HalPixelFormat format);
 
 }

@@ -31,7 +31,18 @@ void usage() {
                  "                    standard properties and a MODE_ID switch, without\n"
                  "                    mutating display state\n"
                  "  --present-test    needs DRM master, runs real DRM_MODE_ATOMIC_NONBLOCK with\n"
-                 "                    OUT_FENCE_PTR and reports fence signalling latency\n");
+                 "                    OUT_FENCE_PTR and reports fence signalling latency\n"
+                 "  --present-planes  needs DRM master, commits 1..N real OVL planes with mapped\n"
+                 "                    XR24/AR24/AB24 FBs, alpha, blend modes, sub-rects and disable\n"
+                 "  --present-mode-switch needs DRM master, live 96<->60Hz MODE_ID switch + Hz timing\n"
+                 "  --present-active-cycle needs DRM master, ACTIVE 1->0->1->0 power cycle test\n"
+                 "  --present-dmabuf  needs DRM master, DMA-BUF heap PRIME_FD_TO_HANDLE -> ADDFB2\n"
+                 "  --afbc-check      needs DRM master, verifies IN_FORMATS AFBC 32x8 allowlist,\n"
+                 "                    ADDFB2 modifier sizing and ATOMIC_TEST_ONLY AFBC matrix\n"
+                 "  --scale-check     needs DRM master, verifies DISP_RSZ0 ONE_SCALING positive and\n"
+                 "                    negative ATOMIC_TEST_ONLY matrix on plane 0 and 5-window cap\n"
+                 "  --ctm-check       needs DRM master, verifies CRTC CTM, no GAMMA_LUT, YUV color\n"
+                 "                    properties and plane rotation ATOMIC_TEST_ONLY matrix\n");
 }
 
 }
@@ -39,8 +50,19 @@ void usage() {
 int main(int argc, char** argv) {
     std::string device = "/dev/dri/card0";
     bool json = false;
-    bool test_atomic = false;
-    bool present_test = false;
+    enum class RunMode {
+        Info,
+        TestAtomic,
+        Present,
+        PresentPlanes,
+        PresentModeSwitch,
+        PresentActiveCycle,
+        PresentDmabuf,
+        AfbcCheck,
+        ScaleCheck,
+        CtmCheck,
+    };
+    RunMode run_mode = RunMode::Info;
     uint32_t planes = 6U;
     uint32_t frames = 16U;
 
@@ -55,12 +77,25 @@ int main(int argc, char** argv) {
         } else if (arg == "--frames" && i + 1 < argc) {
             frames = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (arg == "--info") {
-            test_atomic = false;
-            present_test = false;
+            run_mode = RunMode::Info;
         } else if (arg == "--test-atomic") {
-            test_atomic = true;
+            run_mode = RunMode::TestAtomic;
         } else if (arg == "--present-test") {
-            present_test = true;
+            run_mode = RunMode::Present;
+        } else if (arg == "--present-planes") {
+            run_mode = RunMode::PresentPlanes;
+        } else if (arg == "--present-mode-switch") {
+            run_mode = RunMode::PresentModeSwitch;
+        } else if (arg == "--present-active-cycle") {
+            run_mode = RunMode::PresentActiveCycle;
+        } else if (arg == "--present-dmabuf") {
+            run_mode = RunMode::PresentDmabuf;
+        } else if (arg == "--afbc-check") {
+            run_mode = RunMode::AfbcCheck;
+        } else if (arg == "--scale-check") {
+            run_mode = RunMode::ScaleCheck;
+        } else if (arg == "--ctm-check") {
+            run_mode = RunMode::CtmCheck;
         } else if (arg == "-h" || arg == "--help") {
             usage();
             return 2;
@@ -80,12 +115,38 @@ int main(int argc, char** argv) {
     std::vector<mindone::kms::AtomicTestCase> tests;
     std::string error;
     bool ok = false;
-    if (present_test) {
-        ok = mindone::kms::runPresentTest(device, frames, &report, &tests, &error);
-    } else if (test_atomic) {
-        ok = mindone::kms::runAtomicTests(device, planes, &report, &tests, &error);
-    } else {
-        ok = mindone::kms::probeDevice(device, &report, &error);
+    switch (run_mode) {
+        case RunMode::Present:
+            ok = mindone::kms::runPresentTest(device, frames, &report, &tests, &error);
+            break;
+        case RunMode::PresentPlanes:
+            ok = mindone::kms::runPresentPlanesTest(device, planes, frames, &report, &tests,
+                                                    &error);
+            break;
+        case RunMode::PresentModeSwitch:
+            ok = mindone::kms::runModeSwitchPresentTest(device, frames, &report, &tests, &error);
+            break;
+        case RunMode::PresentActiveCycle:
+            ok = mindone::kms::runActiveCycleTest(device, &report, &tests, &error);
+            break;
+        case RunMode::PresentDmabuf:
+            ok = mindone::kms::runDmabufPresentTest(device, frames, &report, &tests, &error);
+            break;
+        case RunMode::AfbcCheck:
+            ok = mindone::kms::runAfbcCheck(device, &report, &tests, &error);
+            break;
+        case RunMode::ScaleCheck:
+            ok = mindone::kms::runScaleCheck(device, &report, &tests, &error);
+            break;
+        case RunMode::CtmCheck:
+            ok = mindone::kms::runCtmCheck(device, &report, &tests, &error);
+            break;
+        case RunMode::TestAtomic:
+            ok = mindone::kms::runAtomicTests(device, planes, &report, &tests, &error);
+            break;
+        case RunMode::Info:
+            ok = mindone::kms::probeDevice(device, &report, &error);
+            break;
     }
     if (!ok) {
         std::fprintf(stderr, "kms-atomic-probe: %s\n", error.c_str());

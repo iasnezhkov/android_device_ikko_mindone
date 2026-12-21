@@ -116,6 +116,13 @@ prebuilt_etc {
 }
 
 prebuilt_etc {
+    name: "init.mindone-open-gpu.rc",
+    src: "etc/init.mindone-open-gpu.rc",
+    sub_dir: "init",
+    vendor: true,
+}
+
+prebuilt_etc {
     name: "init.mindone-system_ext.rc",
     src: "etc/init.mindone-system_ext.rc",
     sub_dir: "init",

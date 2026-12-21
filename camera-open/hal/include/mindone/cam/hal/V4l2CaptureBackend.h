@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -460,6 +461,9 @@ class IV4l2Transport {
     virtual Status pullFrame(const SensorProfile& profile, const SensorMode& mode, uint64_t seq,
                              CapturedFrame* out_frame) = 0;
     virtual void closeDevices() = 0;
+    virtual Status enterWarmStandby() { return setStreaming(false); }
+    virtual Status resumeFromWarmStandby(const V4l2DevicePaths&) { return Status::Ok(); }
+    virtual bool isWarmStandby() const { return false; }
 
     virtual Status applyExposure(const SensorMode&, uint64_t, float, uint64_t) {
         return Status::Ok();
@@ -491,7 +495,20 @@ class V4l2CaptureBackend : public ICaptureBackend,
     Status stopStreaming() override;
     Status dequeueFrame(CapturedFrame* out_frame) override;
     void close() override;
-    bool isStreaming() const override { return streaming_; }
+    Status enterWarmStandby();
+    void closeNow();
+    bool isWarmStandby() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return warm_standby_;
+    }
+    uint64_t warmReopenCount() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return warm_reopen_count_;
+    }
+    bool isStreaming() const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return streaming_;
+    }
 
     const SensorProfile& profile() const override { return profile_; }
     Status setMode(uint32_t mode_id, bool fast_switch) override;
@@ -500,8 +517,14 @@ class V4l2CaptureBackend : public ICaptureBackend,
     Status readTemperatureC(float* out_temp_c) override;
 
     Status moveTo(uint16_t code) override;
-    uint16_t currentCode() const override { return current_vcm_code_; }
-    uint64_t lastMoveBoottimeNs() const override { return last_vcm_move_ns_; }
+    uint16_t currentCode() const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return current_vcm_code_;
+    }
+    uint64_t lastMoveBoottimeNs() const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return last_vcm_move_ns_;
+    }
 
     Status setTorch(bool enable) override;
     Status armStrobe(uint32_t duration_ms) override;
@@ -521,6 +544,10 @@ class V4l2CaptureBackend : public ICaptureBackend,
         std::shared_ptr<V4l2FdOps> fd_ops = nullptr);
 
   private:
+    Status configureModeLocked(const SensorMode& mode);
+    Status stopStreamingLocked();
+
+    mutable std::mutex mu_;
     V4l2DevicePaths paths_;
     std::shared_ptr<IV4l2Transport> transport_;
     SensorProfile profile_;
@@ -529,6 +556,8 @@ class V4l2CaptureBackend : public ICaptureBackend,
     bool opened_ = false;
     bool configured_ = false;
     bool streaming_ = false;
+    bool warm_standby_ = false;
+    uint64_t warm_reopen_count_ = 0;
     uint64_t seq_ = 0;
     uint16_t current_vcm_code_ = 240;
     uint64_t last_vcm_move_ns_ = 0;

@@ -916,6 +916,40 @@ void testEimsessSerializationAndPowerFailureRecovery() {
     h_stall.shim.onRequestComplete(&stok_flt, 0, nullptr, 0);
 }
 
+void testPredicateToggleDuringPoweringOffAndOnReconciles() {
+    Harness h;
+    h.airplane_mode = true;
+    int off_args[3] = {0, 0, 0};
+    int32_t tok_off = 2401;
+    h.shim.onRequest(mindone::kRequestRadioPower, off_args, sizeof(off_args), &tok_off, 0);
+    h.shim.onRequestComplete(&tok_off, 0, nullptr, 0);
+    CHECK(h.sent.size() == 2);
+    CHECK(h.sent[1].request == mindone::kRequestModemPowerOff);
+    CHECK(h.shim.state() == mindone::ModemPowerShim::State::kPoweringOff);
+
+    h.wfc_enabled = true;
+    h.shim.onPredicateChanged();
+    CHECK(h.sent.size() == 2);
+
+    h.shim.onRequestComplete(h.sent[1].token, 0, nullptr, 0);
+    CHECK(h.sent.size() == 3);
+    CHECK(h.sent[2].request == mindone::kRequestModemPowerOn);
+    CHECK(h.shim.state() == mindone::ModemPowerShim::State::kPoweringOn);
+
+    h.wfc_enabled = false;
+    h.shim.onPredicateChanged();
+    CHECK(h.sent.size() == 3);
+
+    h.shim.onRequestComplete(h.sent[2].token, 0, nullptr, 0);
+    CHECK(h.sent.size() == 4);
+    CHECK(h.sent[3].request == mindone::kRequestModemPowerOff);
+    CHECK(h.shim.state() == mindone::ModemPowerShim::State::kPoweringOff);
+
+    h.shim.onRequestComplete(h.sent[3].token, 2, nullptr, 0);
+    CHECK(h.sent.size() == 4);
+    CHECK(h.shim.state() == mindone::ModemPowerShim::State::kUnknown);
+}
+
 }
 
 int main() {
@@ -943,6 +977,7 @@ int main() {
     testEimsessScreenOffMuteAndScreenOnRestore();
     testEimsessErrorRollbackAndModemOffReset();
     testEimsessSerializationAndPowerFailureRecovery();
+    testPredicateToggleDuringPoweringOffAndOnReconciles();
     printf("MODEM_POWER_SHIM_TESTS_PASS\n");
     return 0;
 }

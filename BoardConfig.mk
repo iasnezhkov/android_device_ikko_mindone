@@ -69,7 +69,6 @@ BOARD_MKBOOTIMG_ARGS += --header_version $(BOARD_BOOT_HEADER_VERSION)
 BOARD_MKBOOTIMG_ARGS += --board ""
 
 TARGET_SCREEN_DENSITY := 380
-TARGET_USES_VULKAN := true
 
 BOARD_KERNEL_SEPARATED_DTBO := true
 
@@ -78,8 +77,22 @@ DEVICE_MANIFEST_FILE += $(DEVICE_PATH)/manifest.xml
 MINDONE_OPEN_HWC ?= false
 MINDONE_OPEN_GRALLOC ?= vendor
 MINDONE_OPEN_GPU ?= mali_ddk
+MINDONE_OPEN_GPU_VULKAN ?= none
 MINDONE_OPEN_CAMERA ?= vendor
 MINDONE_OPEN_RADIO ?= false
+
+ifneq ($(MINDONE_OPEN_CAMERA)-$(MINDONE_OPEN_HWC),open-true)
+DEVICE_MANIFEST_FILE += $(DEVICE_PATH)/configs/vintf/manifest_mtkpower_hidl.xml
+endif
+
+ifeq ($(filter $(MINDONE_OPEN_GPU_VULKAN),none panvk),)
+$(error MINDONE_OPEN_GPU_VULKAN must be none or panvk, got $(MINDONE_OPEN_GPU_VULKAN))
+endif
+ifeq ($(MINDONE_OPEN_GPU_VULKAN),panvk)
+ifneq ($(MINDONE_OPEN_GPU),panfrost)
+$(error MINDONE_OPEN_GPU_VULKAN=panvk requires MINDONE_OPEN_GPU=panfrost)
+endif
+endif
 
 ifeq ($(MINDONE_OPEN_GRALLOC),minigbm)
 ifneq ($(MINDONE_OPEN_GPU),panfrost)
@@ -96,10 +109,31 @@ libgralloc_extra and ged_ge_get, so the stock camera stack cannot read a plain g
 handle. Switch the camera to the open stack in the same build, or keep \
 MINDONE_OPEN_GRALLOC=vendor)
 endif
+ifneq ($(MINDONE_OPEN_HWC),true)
+$(error MINDONE_OPEN_GRALLOC=minigbm requires MINDONE_OPEN_HWC=true. Stock hwcomposer.mtk_common.so \
+reads MediaTek private_handle_t via libgralloc_extra, which is retired under minigbm. Switch HWC \
+to MINDONE_OPEN_HWC=true in the same build, or keep MINDONE_OPEN_GRALLOC=vendor)
+endif
 endif
 
 ifneq ($(MINDONE_OPEN_HWC),true)
 DEVICE_MANIFEST_FILE += $(DEVICE_PATH)/configs/vintf/manifest_donor_graphics_aux.xml
+endif
+
+ifeq ($(MINDONE_OPEN_GPU),panfrost)
+ifeq ($(MINDONE_OPEN_GPU_VULKAN),panvk)
+TARGET_USES_VULKAN := true
+BOARD_MESA3D_VULKAN_DRIVERS := panfrost
+else
+TARGET_USES_VULKAN := false
+BOARD_MESA3D_VULKAN_DRIVERS :=
+endif
+BOARD_MESA3D_USES_MESON_BUILD := true
+BOARD_MESA3D_GALLIUM_DRIVERS := panfrost
+BOARD_MESA3D_MESON_ARGS := -Dmesa-clc=system -Dprecomp-compiler=system -Dglx=disabled -Dshader-cache=enabled
+BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/open-gpu
+else
+TARGET_USES_VULKAN := true
 endif
 
 ifeq ($(MINDONE_OPEN_HWC),true)
@@ -202,6 +236,14 @@ ifeq ($(MINDONE_OPEN_HWC),true)
 TARGET_VENDOR_PROP += $(DEVICE_PATH)/vendor-open-hwc.prop
 else
 TARGET_VENDOR_PROP += $(DEVICE_PATH)/vendor-mtk-hwc.prop
+endif
+ifeq ($(MINDONE_OPEN_GPU),panfrost)
+TARGET_VENDOR_PROP += $(DEVICE_PATH)/vendor-open-gpu.prop
+ifeq ($(MINDONE_OPEN_GPU_VULKAN),panvk)
+TARGET_VENDOR_PROP += $(DEVICE_PATH)/vendor-open-gpu-vulkan.prop
+endif
+else
+TARGET_VENDOR_PROP += $(DEVICE_PATH)/vendor-mali-ddk.prop
 endif
 
 BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT := true

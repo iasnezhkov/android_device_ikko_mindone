@@ -231,7 +231,6 @@ vendor/lib64/mt6789/libneuron_runtime.5.so:vendor/lib64/libneuron_runtime.5.so
 vendor/lib64/mt6789/libpq_cust_base.so:vendor/lib64/libpq_cust_base.so
 vendor/lib64/mt6789/libpq_prot.so:vendor/lib64/libpq_prot.so
 vendor/lib64/libmmagent.so
-vendor/lib64/vendor.mediatek.hardware.pq@2.0.so
 vendor/firmware/BT_FW.cfg
 vendor/firmware/WIFI_RAM_CODE_soc2_2_1d_1.bin
 vendor/firmware/WIFI_RAM_CODE_soc2_2_1e_1.bin

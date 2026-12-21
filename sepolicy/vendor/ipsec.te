@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: 2026 The LineageOS Project
 # SPDX-License-Identifier: Apache-2.0
 
+allow ipsec vendor_configs_file:dir r_dir_perms;
+allow ipsec vendor_configs_file:file r_file_perms;
 allow ipsec vendor_configs_file:lnk_file { read getattr };
+allow ipsec wod_sim_socket:sock_file write;
+allow ipsec epdg_wod:unix_stream_socket connectto;
 domain_auto_trans(init, charon_exec, ipsec)
 
 allow ipsec self:netlink_xfrm_socket nlmsg;

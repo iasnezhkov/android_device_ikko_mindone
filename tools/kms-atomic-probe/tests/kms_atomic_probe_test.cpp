@@ -7,6 +7,8 @@
 
 #include <cassert>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <string>
 
 namespace {
@@ -97,6 +99,12 @@ void checkPropertyTable() {
     assert(classifyProperty("FB_ID") == PropRole::FbId);
     assert(classifyProperty("type") == PropRole::PlaneType);
     assert(classifyProperty("IN_FORMATS") == PropRole::InFormats);
+    assert(classifyProperty("CTM") == PropRole::Ctm);
+    assert(classifyProperty("GAMMA_LUT") == PropRole::GammaLut);
+    assert(classifyProperty("DEGAMMA_LUT") == PropRole::DegammaLut);
+    assert(classifyProperty("COLOR_ENCODING") == PropRole::ColorEncoding);
+    assert(classifyProperty("COLOR_RANGE") == PropRole::ColorRange);
+    assert(classifyProperty("rotation") == PropRole::Rotation);
     assert(classifyProperty("ZPOS") == PropRole::Other);
     assert(classifyProperty("") == PropRole::Other);
     assert(classifyProperty("SRC_W") == PropRole::Other);
@@ -350,6 +358,83 @@ void checkJsonFormatting() {
     assert(human.back() == '\n');
 }
 
+void checkInFormatsParser() {
+    std::vector<uint8_t> blob;
+    const uint32_t fmts[] = {kFormatAbgr8888, kFormatXbgr8888, kFormatBgr888, kFormatAbgr2101010,
+                             kFormatArgb8888, kFormatYuyv};
+    FormatModifierBlobRaw hdr {};
+    hdr.version = 1U;
+    hdr.count_formats = 6U;
+    hdr.formats_offset = sizeof(FormatModifierBlobRaw);
+    hdr.count_modifiers = 2U;
+    hdr.modifiers_offset = hdr.formats_offset + sizeof(fmts);
+    FormatModifierRaw mods[2] = {};
+    mods[0].formats = 0x0FULL;
+    mods[0].offset = 0U;
+    mods[0].modifier = kModAfbc32x8YtrSplitSparse;
+    mods[1].formats = 0x3FULL;
+    mods[1].offset = 0U;
+    mods[1].modifier = kModLinear;
+
+    blob.resize(hdr.modifiers_offset + sizeof(mods));
+    std::memcpy(blob.data(), &hdr, sizeof(hdr));
+    std::memcpy(blob.data() + hdr.formats_offset, fmts, sizeof(fmts));
+    std::memcpy(blob.data() + hdr.modifiers_offset, mods, sizeof(mods));
+
+    std::vector<FormatModifierPair> pairs;
+    assert(parseInFormatsBlob(blob.data(), blob.size(), &pairs));
+    assert(pairs.size() == 10U);
+    assert(hasFormatModifier(pairs, kFormatAbgr8888, kModAfbc32x8YtrSplitSparse));
+    assert(hasFormatModifier(pairs, kFormatXbgr8888, kModAfbc32x8YtrSplitSparse));
+    assert(hasFormatModifier(pairs, kFormatBgr888, kModAfbc32x8YtrSplitSparse));
+    assert(hasFormatModifier(pairs, kFormatAbgr2101010, kModAfbc32x8YtrSplitSparse));
+    assert(!hasFormatModifier(pairs, kFormatArgb8888, kModAfbc32x8YtrSplitSparse));
+    assert(!hasFormatModifier(pairs, kFormatYuyv, kModAfbc32x8YtrSplitSparse));
+    assert(hasFormatModifier(pairs, kFormatArgb8888, kModLinear));
+    assert(hasFormatModifier(pairs, kFormatYuyv, kModLinear));
+
+    assert(!parseInFormatsBlob(blob.data(), sizeof(FormatModifierBlobRaw) - 1U, &pairs));
+    assert(!parseInFormatsBlob(blob.data(), blob.size() - 1U, &pairs));
+    blob[0] = 2U;
+    assert(!parseInFormatsBlob(blob.data(), blob.size(), &pairs));
+}
+
+void checkAfbcAndCtmHelpers() {
+    uint64_t sz = 0ULL;
+    assert(afbc32x8MinSize(1080U, 1240U, 1088U * 4U, 4U, &sz));
+    const uint64_t tiles_full = (1088ULL / 32ULL) * (1248ULL / 8ULL);
+    const uint64_t expected_full = ((tiles_full * 16ULL + 1023ULL) & ~1023ULL) +
+                                   tiles_full * 32ULL * 8ULL * 4ULL;
+    assert(sz == expected_full);
+
+    assert(afbc32x8MinSize(320U, 104U, 320U * 4U, 4U, &sz));
+    const uint64_t tiles_odd = 10ULL * 14ULL;
+    const uint64_t expected_odd = 3072ULL + tiles_odd * 1024ULL;
+    assert(sz == expected_odd);
+    assert(sz > 320ULL * 104ULL * 4ULL);
+
+    assert(!afbc32x8MinSize(320U, 104U, 320U * 4U - 4U, 4U, &sz));
+    assert(!afbc32x8MinSize(320U, 104U, 288U * 4U, 4U, &sz));
+    assert(!afbc32x8MinSize(320U, 104U, 0x10000U, 4U, &sz));
+    assert(!afbc32x8MinSize(0U, 104U, 128U, 4U, &sz));
+    assert(!afbc32x8MinSize(320U, 104U, 1280U, 0U, &sz));
+
+    const double mat[9] = {1.0, -0.5, 0.0, 0.25, 0.0, -1.0, 5.0,
+                           std::numeric_limits<double>::quiet_NaN(), -0.0};
+    const ColorCtmRaw ctm = encodeCtmS31_32(mat);
+    assert(ctm.matrix[0] == (1ULL << 32U));
+    assert(ctm.matrix[1] == ((1ULL << 63U) | (1ULL << 31U)));
+    assert(ctm.matrix[2] == 0ULL);
+    assert(ctm.matrix[3] == (1ULL << 30U));
+    assert(ctm.matrix[5] == ((1ULL << 63U) | (1ULL << 32U)));
+    assert(ctm.matrix[6] == (4ULL << 32U));
+    assert(ctm.matrix[7] == 0ULL);
+    assert(ctm.matrix[8] == 0ULL);
+    assert(sizeof(FormatModifierBlobRaw) == 24U);
+    assert(sizeof(FormatModifierRaw) == 24U);
+    assert(sizeof(ColorCtmRaw) == 72U);
+}
+
 }
 
 int main() {
@@ -357,10 +442,12 @@ int main() {
     checkPropertyTable();
     checkAtomicSerialization();
     checkJsonFormatting();
+    checkInFormatsParser();
+    checkAfbcAndCtmHelpers();
     std::printf(
         "PASS kms-atomic-probe: 1080x1240 96/60 Hz vrefresh math incl. interlace, dblscan, vscan "
-        "and rounding; 13 property roles plus 7 kinds; atomic request grouping, ordering and "
-        "count_props invariants; drm_mode_atomic and drm_mode_modeinfo sizes; JSON escaping, "
-        "balance and every field; human report lines\n");
+        "and rounding; 19 property roles plus 7 kinds; atomic request grouping, ordering and "
+        "count_props invariants; IN_FORMATS modifier parser, AFBC 32x8 size math and S31.32 CTM "
+        "encoder; JSON escaping, balance and every field; human report lines\n");
     return 0;
 }

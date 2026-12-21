@@ -166,7 +166,8 @@ void SileadBackend::shutdown() {
         device_->setWakeHold(false);
     }
     if (ta_.isOpen()) {
-        ta_.modeDownload(kSileadModeDeepSleep, 0u);
+        const uint8_t zero = 0u;
+        ta_.sendCmdWithBuf(kSileadSubCmdPwdnNotify, &zero, 1u);
         ta_.closeSession();
     }
     if (device_ && device_->isOpen()) {

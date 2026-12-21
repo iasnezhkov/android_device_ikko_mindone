@@ -10,7 +10,9 @@
 #include "HfRustCore.h"
 #endif
 
+#include <android/binder_ibinder.h>
 #include <android/binder_status.h>
+#include <cinttypes>
 #include <log/log.h>
 #include <utils/Errors.h>
 
@@ -22,6 +24,7 @@
 #include <chrono>
 #include <cerrno>
 #include <cstring>
+#include <limits>
 
 namespace mindone {
 namespace sensors {
@@ -41,7 +44,14 @@ constexpr uint32_t kEventQueueFlagBitsEventsRead =
 
 }
 
-Sensors::Sensors() {
+Sensors::Sensors()
+    : deathGuard_(std::make_shared<DeathGuard>()),
+      deathRecipient_(AIBinder_DeathRecipient_new(&Sensors::onCallbackBinderDied)) {
+    deathGuard_->self = this;
+    if (deathRecipient_.get() != nullptr) {
+        AIBinder_DeathRecipient_setOnUnlinked(deathRecipient_.get(),
+                                              &Sensors::onCallbackBinderUnlinked);
+    }
     if (::pipe2(proxWakePipe_, O_CLOEXEC | O_NONBLOCK) != 0) {
         proxWakePipe_[0] = -1;
         proxWakePipe_[1] = -1;
@@ -53,16 +63,76 @@ Sensors::Sensors() {
 }
 
 Sensors::~Sensors() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    stopReaderLocked();
-    if (hasTouchProximity_) {
-        auto it = state_.find(::mindone::hf::SENSOR_TYPE_PROXIMITY);
-        if (it != state_.end() && it->second.active) {
-            touchProx_.setEnabled(false);
-        }
+    {
+        std::lock_guard<std::mutex> guard(deathGuard_->mu);
+        deathGuard_->self = nullptr;
     }
+    std::lock_guard<std::mutex> lock(mutex_);
+    unlinkCallbackLocked();
+    stopReaderLocked();
+    deactivateAllSensorsLocked();
     if (proxWakePipe_[0] >= 0) ::close(proxWakePipe_[0]);
     if (proxWakePipe_[1] >= 0) ::close(proxWakePipe_[1]);
+}
+
+void Sensors::onCallbackBinderDied(void* cookie) {
+    auto* link = static_cast<LinkCookie*>(cookie);
+    if (link == nullptr || !link->guard) return;
+    std::lock_guard<std::mutex> guard(link->guard->mu);
+    if (link->guard->self != nullptr &&
+        link->guard->generation.load(std::memory_order_acquire) == link->generation) {
+        link->guard->self->onClientDied(link->generation);
+    }
+}
+
+void Sensors::onCallbackBinderUnlinked(void* cookie) {
+    delete static_cast<LinkCookie*>(cookie);
+}
+
+void Sensors::unlinkCallbackLocked() {
+    if (callback_ && linkedDeathCookie_ != nullptr && deathRecipient_.get() != nullptr) {
+        AIBinder* binder = callback_->asBinder().get();
+        if (binder != nullptr) {
+            AIBinder_unlinkToDeath(binder, deathRecipient_.get(), linkedDeathCookie_);
+        }
+        linkedDeathCookie_ = nullptr;
+    }
+}
+
+void Sensors::onClientDied(uint64_t generation) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (deathGuard_->generation.load(std::memory_order_acquire) != generation) return;
+    ALOGW("ISensorsCallback binder died (gen=%" PRIu64 ") - deactivating active sensors",
+          generation);
+    linkedDeathCookie_ = nullptr;
+    stopReaderLocked();
+    deactivateAllSensorsLocked();
+    callback_.reset();
+    {
+        std::lock_guard<std::mutex> writeGuard(writeLock_);
+        eventQueue_.reset();
+    }
+    wakeLockQueue_.reset();
+}
+
+void Sensors::deactivateAllSensorsLocked() {
+    for (auto& entry : state_) {
+        const int32_t handle = entry.first;
+        SensorState& st = entry.second;
+        if (!st.active) continue;
+        if (isTouchProximityHandle(handle)) {
+            touchProx_.setEnabled(false);
+            st.active = false;
+            continue;
+        }
+        if (hf_.isOpen()) {
+            enableSensorLocked(handle, false, st.samplingPeriodNs, st.maxReportLatencyNs);
+        }
+        st.active = false;
+    }
+    state_.clear();
+    magActive_.store(false, std::memory_order_release);
+    uncalMagActive_.store(false, std::memory_order_release);
 }
 
 void Sensors::ensureEnumerated() {
@@ -688,7 +758,14 @@ void Sensors::startWakeLockThreadLocked() {
 
 void Sensors::stopWakeLockThreadLocked() {
     readWakeLockQueueRun_.store(false);
+    if (wakeLockQueueFlag_) {
+        wakeLockQueueFlag_->wake(
+                static_cast<uint32_t>(ISensors::WAKE_LOCK_QUEUE_FLAG_BITS_DATA_WRITTEN));
+    }
     if (wakeLockThread_.joinable()) wakeLockThread_.join();
+    if (wakeLockQueueFlag_) {
+        EventFlag::deleteEventFlag(&wakeLockQueueFlag_);
+    }
     std::lock_guard<std::mutex> lock(wakeLockLock_);
     if (hasWakeLock_ && release_wake_lock(kWakeLockName) == 0) hasWakeLock_ = false;
     outstandingWakeUpEvents_ = 0;
@@ -704,16 +781,26 @@ void Sensors::readWakeLockFMQ() {
             std::lock_guard<std::mutex> lock(wakeLockLock_);
             timeoutNs = hasWakeLock_ ? kHeldTimeoutNs : kIdleTimeoutNs;
         }
-        int32_t eventsHandled = 0;
-        if (wakeLockQueue_) {
-            wakeLockQueue_->readBlocking(
-                    &eventsHandled, 1 , 0 ,
+        int64_t eventsHandled = 0;
+        if (wakeLockQueue_ && wakeLockQueueFlag_) {
+            uint32_t efState = 0;
+            wakeLockQueueFlag_->wait(
                     static_cast<uint32_t>(ISensors::WAKE_LOCK_QUEUE_FLAG_BITS_DATA_WRITTEN),
-                    timeoutNs);
+                    &efState, timeoutNs, true);
+            if (!readWakeLockQueueRun_.load()) break;
+            int32_t count = 0;
+            while (wakeLockQueue_->availableToRead() > 0 && wakeLockQueue_->read(&count, 1)) {
+                if (count > 0) {
+                    eventsHandled = std::min<int64_t>(
+                            eventsHandled + static_cast<int64_t>(count),
+                            std::numeric_limits<int32_t>::max());
+                }
+            }
         } else {
             usleep(static_cast<useconds_t>(timeoutNs / 1000));
+            if (!readWakeLockQueueRun_.load()) break;
         }
-        updateWakeLock(0 , eventsHandled);
+        updateWakeLock(0, static_cast<int32_t>(eventsHandled));
     }
 }
 
@@ -723,8 +810,11 @@ void Sensors::updateWakeLock(int32_t eventsWritten, int32_t eventsHandled) {
 }
 
 void Sensors::updateWakeLockLocked(int32_t eventsWritten, int32_t eventsHandled) {
-    int32_t newVal = outstandingWakeUpEvents_ + eventsWritten - eventsHandled;
-    outstandingWakeUpEvents_ = newVal < 0 ? 0 : newVal;
+    const int64_t written = eventsWritten > 0 ? static_cast<int64_t>(eventsWritten) : 0;
+    const int64_t handled = eventsHandled > 0 ? static_cast<int64_t>(eventsHandled) : 0;
+    const int64_t newVal = static_cast<int64_t>(outstandingWakeUpEvents_) + written - handled;
+    outstandingWakeUpEvents_ = static_cast<int32_t>(
+            std::clamp<int64_t>(newVal, 0, std::numeric_limits<int32_t>::max()));
     if (eventsWritten > 0) {
         autoReleaseWakeLockTime_ =
                 ::android::uptimeMillis() +
@@ -758,22 +848,59 @@ void Sensors::updateWakeLockLocked(int32_t eventsWritten, int32_t eventsHandled)
         const MQDescriptor<int32_t, SynchronizedReadWrite>& in_wakeLockDescriptor,
         const std::shared_ptr<ISensorsCallback>& in_sensorsCallback) {
     std::lock_guard<std::mutex> lock(mutex_);
+    const uint64_t nextGen = deathGuard_->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    unlinkCallbackLocked();
     stopReaderLocked();
+    deactivateAllSensorsLocked();
+    callback_.reset();
+    {
+        std::lock_guard<std::mutex> writeGuard(writeLock_);
+        eventQueue_.reset();
+    }
+    wakeLockQueue_.reset();
 
-    eventQueue_ = std::make_unique<AidlMessageQueue<Event, SynchronizedReadWrite>>(
+    auto nextEventQueue = std::make_unique<AidlMessageQueue<Event, SynchronizedReadWrite>>(
             in_eventQueueDescriptor);
-    wakeLockQueue_ = std::make_unique<AidlMessageQueue<int32_t, SynchronizedReadWrite>>(
+    auto nextWakeLockQueue = std::make_unique<AidlMessageQueue<int32_t, SynchronizedReadWrite>>(
             in_wakeLockDescriptor);
-    if (!eventQueue_->isValid() || !wakeLockQueue_->isValid()) {
+    if (!nextEventQueue->isValid() || !nextWakeLockQueue->isValid()) {
         ALOGE("initialize(): invalid FMQ descriptor");
         return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
-    eventQueueFlag_ = nullptr;
-    if (EventFlag::createEventFlag(eventQueue_->getEventFlagWord(), &eventQueueFlag_) != ::android::OK) {
-        ALOGE("initialize(): EventFlag::createEventFlag failed");
+    EventFlag* nextEventFlag = nullptr;
+    if (EventFlag::createEventFlag(nextEventQueue->getEventFlagWord(), &nextEventFlag) !=
+        ::android::OK) {
+        ALOGE("initialize(): EventFlag::createEventFlag(eventQueue) failed");
         return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
+    EventFlag* nextWakeFlag = nullptr;
+    if (EventFlag::createEventFlag(nextWakeLockQueue->getEventFlagWord(), &nextWakeFlag) !=
+        ::android::OK) {
+        EventFlag::deleteEventFlag(&nextEventFlag);
+        ALOGE("initialize(): EventFlag::createEventFlag(wakeLockQueue) failed");
+        return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
+    {
+        std::lock_guard<std::mutex> writeGuard(writeLock_);
+        eventQueue_ = std::move(nextEventQueue);
+        eventQueueFlag_ = nextEventFlag;
+    }
+    wakeLockQueue_ = std::move(nextWakeLockQueue);
+    wakeLockQueueFlag_ = nextWakeFlag;
     callback_ = in_sensorsCallback;
+    if (callback_ && deathRecipient_.get() != nullptr) {
+        AIBinder* binder = callback_->asBinder().get();
+        if (binder != nullptr) {
+            auto* cookie = new LinkCookie{deathGuard_, nextGen};
+            const binder_status_t st =
+                    AIBinder_linkToDeath(binder, deathRecipient_.get(), cookie);
+            if (st == STATUS_OK) {
+                linkedDeathCookie_ = cookie;
+            } else {
+                ALOGW("initialize(): AIBinder_linkToDeath failed: %d", st);
+            }
+        }
+    }
 
     ensureEnumeratedLocked();
 
@@ -850,6 +977,9 @@ void Sensors::updateWakeLockLocked(int32_t eventsWritten, int32_t eventsHandled)
     state_[in_sensorHandle] = {transition.next.active != 0, transition.next.period_ns,
                                transition.next.latency_ns};
 #else
+    if (in_samplingPeriodNs < 0 || in_maxReportLatencyNs < 0) {
+        return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
     SensorState& st = state_[in_sensorHandle];
     if (st.active) {
         if (!enableSensorLocked(in_sensorHandle, true, in_samplingPeriodNs,
@@ -864,14 +994,11 @@ void Sensors::updateWakeLockLocked(int32_t eventsWritten, int32_t eventsHandled)
 }
 
 ::ndk::ScopedAStatus Sensors::flush(int32_t in_sensorHandle) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (isTouchProximityHandle(in_sensorHandle)) {
-            return flushTouchProximityLocked();
-        }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (isTouchProximityHandle(in_sensorHandle)) {
+        return flushTouchProximityLocked();
     }
 #if defined(MINDONE_HF_RUST_WIRE)
-    std::lock_guard<std::mutex> lock(mutex_);
     auto it = state_.find(in_sensorHandle);
     if (gainByHandle_.find(in_sensorHandle) == gainByHandle_.end() || it == state_.end()) {
         return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
@@ -896,18 +1023,16 @@ void Sensors::updateWakeLockLocked(int32_t eventsWritten, int32_t eventsHandled)
     }
     return ::ndk::ScopedAStatus::ok();
 #else
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto& si : sensorList_) {
-            if (si.sensorHandle == in_sensorHandle &&
-                (si.flags & SensorInfo::SENSOR_FLAG_BITS_MASK_REPORTING_MODE) ==
-                        SensorInfo::SENSOR_FLAG_BITS_ONE_SHOT_MODE) {
-                return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
-            }
+    if (gainByHandle_.find(in_sensorHandle) == gainByHandle_.end()) {
+        return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
+    for (const auto& si : sensorList_) {
+        if (si.sensorHandle == in_sensorHandle &&
+            (si.flags & SensorInfo::SENSOR_FLAG_BITS_MASK_REPORTING_MODE) ==
+                    SensorInfo::SENSOR_FLAG_BITS_ONE_SHOT_MODE) {
+            return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
         }
     }
-
-    std::lock_guard<std::mutex> lock(mutex_);
     auto it = state_.find(in_sensorHandle);
     if (it == state_.end() || !it->second.active) {
         return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);

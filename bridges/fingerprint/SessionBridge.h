@@ -5,6 +5,7 @@
 #pragma once
 #include "LockoutTracker.h"
 #include "RemovalBatch.h"
+#include "TkKeyMintHatVerifier.h"
 #include <aidl/android/hardware/biometrics/common/BnCancellationSignal.h>
 #include <aidl/android/hardware/biometrics/fingerprint/BnSession.h>
 #include <aidl/android/hardware/biometrics/fingerprint/ISessionCallback.h>
@@ -100,6 +101,8 @@ class SessionBridge : public fp::BnSession {
     int32_t userId_;
     std::shared_ptr<fp::ISessionCallback> cb_;
     std::shared_ptr<LockoutTracker> lockout_;
+    std::unique_ptr<TkKeyMintHatVerifier> hatVerifier_;
+    std::mutex hatVerifierLock_;
     ::android::sp<HidlCallback> hidlCb_;
     std::atomic<bool> dead_{false};
     std::atomic<bool> hwUnavailableNotified_{false};

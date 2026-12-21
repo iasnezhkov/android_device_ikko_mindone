@@ -725,10 +725,19 @@ OPEN_RADIO_DROPPED_DONOR_PATHS = {
 }
 
 OPEN_VOWIFI_DROPPED_STOCK_PATHS = {
+    'vendor/bin/charon',
     'vendor/bin/epdg_wod',
+    'vendor/bin/starter',
+    'vendor/bin/stroke',
     'vendor/bin/xcap',
     'vendor/etc/init/init.wod.rc',
     'vendor/etc/init/init.xcap.rc',
+    'vendor/etc/ipsec/ipsec.conf',
+    'vendor/etc/ipsec/strongswan.conf',
+    'vendor/lib64/libcharon-ss.so',
+    'vendor/lib64/libhydra.so',
+    'vendor/lib64/libsimaka.so',
+    'vendor/lib64/libstrongswan.so',
     'vendor/lib64/libwo.so',
 }
 
@@ -1022,11 +1031,75 @@ OPEN_CAMERA_DROPPED_STOCK_PATHS = {
     'vendor/lib64/libstereoinfoaccessor_vsdof.so',
     'vendor/lib64/libudf.so',
     'vendor/lib64/mtkcam/libmtkcam_streaminfo_plugin-p1stt.so',
+    'vendor/lib64/vendor.mediatek.hardware.mmagent@1.0.so',
 }
 
 OPEN_CAMERA_DROPPED_DONOR_PATHS = {
     'vendor/lib64/mt6789/libmtkcam_grallocutils.so',
     'vendor/lib64/libmtkcam_grallocutils.so',
+}
+
+OPEN_GPU_DROPPED_STOCK_PATHS = {
+    'vendor/lib64/libOpenCL.so',
+}
+
+OPEN_GPU_DROPPED_DONOR_PATHS = {
+    'vendor/etc/mali_platform.config',
+    'vendor/lib64/egl/mt6789/libGLES_mali.so',
+    'vendor/lib64/egl/libGLES_mali.so',
+    'vendor/lib64/hw/mt6789/vulkan.mali.so',
+    'vendor/lib64/hw/vulkan.mali.so',
+}
+
+OPEN_GRALLOC_DROPPED_DONOR_PATHS = {
+    'vendor/bin/hw/mt6789/android.hardware.graphics.allocator-V2-service-mediatek.mt6789',
+    'vendor/bin/hw/android.hardware.graphics.allocator-V2-service-mediatek',
+    'vendor/bin/hw/android.hardware.graphics.allocator-V2-service-mediatek.mt6789',
+    'vendor/etc/gralloc/cam.xml',
+    'vendor/etc/gralloc/dpu_aeu.xml',
+    'vendor/etc/gralloc/gpu.xml',
+    'vendor/etc/gralloc/vpu.xml',
+    'vendor/etc/init/android.hardware.graphics.allocator-V2-service-mediatek.rc',
+    'vendor/etc/vintf/manifest/manifest_allocator.xml',
+    'vendor/etc/vintf/manifest/mapper.mediatek.xml',
+    'vendor/lib64/hw/mt6789/android.hardware.graphics.allocator-V2-mediatek.so',
+    'vendor/lib64/hw/android.hardware.graphics.allocator-V2-mediatek.so',
+    'vendor/lib64/hw/mt6789/mapper.mediatek.so',
+    'vendor/lib64/mt6789/arm.graphics-V5-ndk.so',
+    'vendor/lib64/arm.graphics-V5-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.graphics-V1-ndk.so',
+    'vendor/lib64/libgralloc_extra.so',
+    'vendor/lib64/libgralloc_metadata.so',
+    'vendor/lib64/libgralloctypes_mtk.so',
+    'vendor/lib64/libgpud.so',
+    'vendor/lib64/mt6789/libmtk_mali_user.so',
+    'vendor/lib64/libmtk_mali_user.so',
+}
+
+OPEN_GRAPHICS_SHARED_DROPPED_DONOR_PATHS = {
+    'vendor/lib64/libgpu_aux.so',
+    'vendor/etc/cust_pq.xml',
+    'vendor/etc/pq_flag.xml',
+    'vendor/lib64/libblulight_defender.so',
+    'vendor/lib64/libpqhdrmetaparser.so',
+    'vendor/lib64/libpqsharememory.so',
+    'vendor/lib64/libpqtuning.so',
+    'vendor/lib64/libsdrparser.so',
+    'vendor/lib64/mt6789/libaiselector.so',
+    'vendor/lib64/libaiselector.so',
+    'vendor/lib64/mt6789/libdpframework.so',
+    'vendor/lib64/libdpframework.so',
+    'vendor/lib64/mt6789/libmml.so',
+    'vendor/lib64/libmml.so',
+    'vendor/lib64/mt6789/libpq_cust_base.so',
+    'vendor/lib64/libpq_cust_base.so',
+    'vendor/lib64/mt6789/libpq_sec.so',
+    'vendor/lib64/libpq_sec.so',
+    'vendor/lib64/mt6789/libscltm.so',
+    'vendor/lib64/libscltm.so',
+    'vendor/lib64/vendor.mediatek.hardware.mmagent-V1-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.mms-V1-ndk.so',
+    'vendor/lib64/vendor.mediatek.hardware.pq_aidl-V7-ndk.so',
 }
 
 def _env_flag(name: str) -> bool:
@@ -1042,6 +1115,8 @@ open_modem_boot = _env_flag('MINDONE_OPEN_MODEM_BOOT')
 open_radio = _env_flag('MINDONE_OPEN_RADIO')
 open_vowifi = _env_flag('MINDONE_OPEN_VOWIFI')
 open_camera = os.environ.get('MINDONE_OPEN_CAMERA', '').strip().lower() == 'open'
+open_gpu = os.environ.get('MINDONE_OPEN_GPU', '').strip().lower() == 'panfrost'
+open_gralloc = os.environ.get('MINDONE_OPEN_GRALLOC', '').strip().lower() == 'minigbm'
 
 open_stock_drops = set()
 open_donor_drops = set()
@@ -1077,6 +1152,13 @@ if open_vowifi:
 if open_camera:
     open_stock_drops.update(OPEN_CAMERA_DROPPED_STOCK_PATHS)
     open_donor_drops.update(OPEN_CAMERA_DROPPED_DONOR_PATHS)
+if open_gpu:
+    open_stock_drops.update(OPEN_GPU_DROPPED_STOCK_PATHS)
+    open_donor_drops.update(OPEN_GPU_DROPPED_DONOR_PATHS)
+if open_gralloc:
+    open_donor_drops.update(OPEN_GRALLOC_DROPPED_DONOR_PATHS)
+if open_hwc and open_gralloc:
+    open_donor_drops.update(OPEN_GRAPHICS_SHARED_DROPPED_DONOR_PATHS)
 if open_modem_plumbing and open_modem_boot:
     open_stock_drops.add('vendor/lib64/libsysenv.so')
 if open_modem_plumbing and open_radio:

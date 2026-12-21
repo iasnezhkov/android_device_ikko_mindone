@@ -7,6 +7,7 @@
 #include "SileadBackend.h"
 #include "SileadDevice.h"
 #include "SileadTaProtocol.h"
+#include "TkKeyMintHatVerifier.h"
 #include "TkTeecClient.h"
 
 #include <atomic>
@@ -262,6 +263,7 @@ struct SyntheticTaState {
     uint32_t enrollEndCount = 0;
     uint32_t getConfigCount = 0;
     uint32_t pwdnNotifyCount = 0;
+    uint32_t deepSleepCount = 0;
     uint32_t authTplUpdCount = 0;
     uint32_t updateTemplateCount = 0;
     uint32_t modeDownloadIntInvalidCount = 0;
@@ -288,15 +290,21 @@ struct SyntheticTaState {
         eventLog.emplace_back(name);
     }
 
-    uint32_t currentPwdnNotifyCount() {
+    uint32_t currentIdleEnterCount() {
         std::lock_guard<std::mutex> g(lock);
-        return pwdnNotifyCount;
+        return pwdnNotifyCount + deepSleepCount;
     }
 
-    bool waitPwdnNotifyCount(uint32_t target, int timeoutMs = 2000) {
+    bool waitIdleEnterCount(uint32_t target, int timeoutMs = 2000) {
         std::unique_lock<std::mutex> ul(lock);
         return cv.wait_for(ul, std::chrono::milliseconds(timeoutMs),
-                           [&] { return pwdnNotifyCount >= target; });
+                           [&] { return (pwdnNotifyCount + deepSleepCount) >= target; });
+    }
+
+    uint32_t currentPwdnNotifyCount() { return currentIdleEnterCount(); }
+
+    bool waitPwdnNotifyCount(uint32_t target, int timeoutMs = 2000) {
+        return waitIdleEnterCount(target, timeoutMs);
     }
 
     bool waitModeDownloadIntInvalid(uint32_t target, int timeoutMs = 2000) {
@@ -389,8 +397,13 @@ struct SyntheticTaState {
                 lastModeDownloads.push_back(mode);
                 if (mode == kSileadModeWaitUp) {
                     eventLog.emplace_back("ta:modeWaitUp");
+                } else if (mode == kSileadModeDeepSleep) {
+                    ++deepSleepCount;
+                    eventLog.emplace_back("ta:deepSleep");
+                    cv.notify_all();
                 }
-                if (mode != kSileadModeNormal && !modeDownloadRcQueue.empty()) {
+                if (mode != kSileadModeNormal && mode != kSileadModeDeepSleep &&
+                    !modeDownloadRcQueue.empty()) {
                     const int32_t rc = modeDownloadRcQueue.front();
                     modeDownloadRcQueue.erase(modeDownloadRcQueue.begin());
                     if (rc == kSlErrIntInvalid) {
@@ -1233,7 +1246,7 @@ void testSileadBackendFullLifecycle(bool storeNormal) {
     }
     expect(!backend.isScreenOn(), "screen off observed");
     expect(!rawDevice->wakeHeld(), "WAKE_HOLD(0) during screen-off wait");
-    uint32_t pwdnBeforeAuth = taState.currentPwdnNotifyCount();
+    uint32_t idleBeforeAuth = taState.currentIdleEnterCount();
     devFix.pushEvent(kSilfpEventIrq);
     {
         std::unique_lock<std::mutex> ul(cbLock);
@@ -1245,7 +1258,7 @@ void testSileadBackendFullLifecycle(bool storeNormal) {
     ++irqSeq;
     expect(devFix.waitArmedIrqCount(irqSeq), "post-match finger-up irq armed");
     devFix.pushEvent(kSilfpEventIrq);
-    expect(taState.waitPwdnNotifyCount(pwdnBeforeAuth + 1u), "auth post-match idle pwdn notify");
+    expect(taState.waitIdleEnterCount(idleBeforeAuth + 1u), "auth post-match idle enter");
     expect(authEvents.back().first == enrolledFid, "matched fid");
     const auto& signedHat = authEvents.back().second;
     uint64_t gotChallenge = 0;
@@ -1287,7 +1300,7 @@ void testSileadBackendFullLifecycle(bool storeNormal) {
     expect(cancelElapsed < 300, "cancel mid-op fast");
     expect(!rawDevice->wakeHeld(), "WAKE_HOLD(0) after cancel");
     expect(taState.waitPwdnNotifyCount(pwdnBeforeCancel + 1u),
-           "enterIdleState sends PWDN_NOTIFY after cancel");
+           "enterIdleState transitions sensor to idle after cancel");
     {
         std::lock_guard<std::mutex> g(taState.lock);
         expect(taState.lastPwdnPayload.size() == 1u && taState.lastPwdnPayload[0] == 0u,
@@ -2029,7 +2042,7 @@ void testFix5EnterIdleStateSendsPwdnNotify() {
 
     PipeDeviceFixture devFix(battFile);
     SyntheticTaState taState;
-    taState.feature = 0u;
+    taState.feature = kSileadFeatPwdnFlag;
     auto transport = std::make_unique<MockTeecTransport>();
     auto* rawTransport = transport.get();
     transport->handler = [&](uint32_t cmdId, TeecOperation& op) {
@@ -2037,14 +2050,14 @@ void testFix5EnterIdleStateSendsPwdnNotify() {
     };
 
     SileadBackend backend(std::move(transport), devFix.makeDevice(), calDir);
-    expect(backend.initialize(), "fix5 init");
+    expect(backend.initialize(), "fix5 init pwdnFlag=1");
     {
         std::lock_guard<std::mutex> g(taState.lock);
         expect(taState.pwdnNotifyCount == 1u, "fix5 init enterIdleState sends PWDN_NOTIFY");
         expect(taState.lastPwdnPayload.size() == 1u && taState.lastPwdnPayload[0] == 0u,
                "fix5 PWDN_NOTIFY 1-byte zero payload");
         expect(taState.lastModeDownloads.empty(),
-               "fix5 init enterIdleState must not call modeDownload(kSileadModeNormal)");
+               "fix5 init enterIdleState must not call modeDownload when pwdnFlag=1");
     }
     {
         std::lock_guard<std::mutex> g(rawTransport->lock);
@@ -2056,6 +2069,36 @@ void testFix5EnterIdleStateSendsPwdnNotify() {
                "fix5 last TA call after init is 0x28(0x0000, {0})");
     }
     backend.shutdown();
+
+    PipeDeviceFixture devFix2(battFile);
+    SyntheticTaState taState2;
+    taState2.feature = 0x01e00000u;
+    auto transport2 = std::make_unique<MockTeecTransport>();
+    auto* rawTransport2 = transport2.get();
+    transport2->handler = [&](uint32_t cmdId, TeecOperation& op) {
+        return taState2.handle(cmdId, op);
+    };
+    SileadBackend backend2(std::move(transport2), devFix2.makeDevice(), calDir);
+    expect(backend2.initialize(), "fix5b init pwdnFlag=0");
+    {
+        std::lock_guard<std::mutex> g(taState2.lock);
+        expect(taState2.pwdnNotifyCount == 1u,
+               "fix5b pwdnFlag=0 enters idle via PWDN_NOTIFY");
+        expect(taState2.lastPwdnPayload.size() == 1u && taState2.lastPwdnPayload[0] == 0u,
+               "fix5b PWDN_NOTIFY 1-byte zero payload");
+        expect(taState2.deepSleepCount == 0u && taState2.lastModeDownloads.empty(),
+               "fix5b must never call unsupported modeDownload(kSileadModeDeepSleep)");
+    }
+    {
+        std::lock_guard<std::mutex> g(rawTransport2->lock);
+        expect(!rawTransport2->calls.empty(), "fix5b calls recorded");
+        const auto& last = rawTransport2->calls.back();
+        expect(last.cmd == static_cast<uint32_t>(SileadTaCmd::kSendCmdWithBuf) &&
+                       last.p0a == kSileadSubCmdPwdnNotify && last.bufIn.size() == 1u &&
+                       last.bufIn[0] == 0u,
+               "fix5b last TA call after init is 0x28(0x0000, {0})");
+    }
+    backend2.shutdown();
 }
 
 void testFix6IrqIntInvalidAndEsdRecovery() {
@@ -2414,6 +2457,89 @@ void testFix8AuthRetriesStickyMismatchAndPostMatchWaitUp() {
     }
 }
 
+void testStoreNormalZeroAuthIdAndKeyMintHatVerifier() {
+    TempDir tmp;
+    const std::string storeDir = tmp.path + "/fpdata_sn0";
+    const std::string calDir = tmp.path + "/cal_sn0";
+    const std::string battFile = tmp.path + "/batt_sn0";
+    std::filesystem::create_directories(storeDir);
+    std::filesystem::create_directories(calDir);
+    {
+        std::ofstream f(battFile);
+        f << "Discharging\n";
+    }
+    {
+        PipeDeviceFixture devFix(battFile);
+        SyntheticTaState taState;
+        taState.feature = 0x01e00000u;
+        auto transport = std::make_unique<MockTeecTransport>();
+        transport->handler = [&](uint32_t cmdId, TeecOperation& op) {
+            return taState.handle(cmdId, op);
+        };
+        SileadBackend backend(std::move(transport), devFix.makeDevice(), calDir);
+        expect(backend.initialize(), "sn0 init");
+        expect(!backend.isStoreNormal(), "sn0 store_normal=0");
+        expect(backend.setActiveGroup(0u, storeDir) == 0, "sn0 setActiveGroup");
+        const uint64_t beforeId = backend.getAuthenticatorId();
+        const uint64_t afterId = backend.invalidateAuthenticatorId();
+        expect(beforeId != 0u && afterId == beforeId,
+               "store_normal=0 silicon keeps TA-owned authenticatorId without faking REE rotation");
+        backend.shutdown();
+    }
+
+    {
+        std::array<uint8_t, kHwAuthTokenSize> hat{};
+        hat[0] = 0u;
+        hat[9] = 0x42u;
+        hat[28] = 0x01u;
+        hat[37] = 0xaau;
+        const auto wire = encodeKeyMintVerifyAuthRequest(0u, hat);
+        expect(wire.size() == 89u, "KeyMint 0x1D request size is 89 bytes");
+        expect(wire[8] == 4u && wire[9] == 0u && wire[12] == 0u && wire[16] == 69u,
+               "KeyMint 0x1D empty ParamSet and 69B HAT prefix");
+        expect(std::memcmp(wire.data() + 20u, hat.data(), hat.size()) == 0,
+               "KeyMint 0x1D payload matches HAT bytes");
+
+        int invocations = 0;
+        bool failFirstTransport = false;
+        int32_t mockKmErr = 0;
+        size_t mockRespLen = 52u;
+        auto mockTransport = std::make_unique<MockTeecTransport>();
+        mockTransport->handler = [&](uint32_t cmdId, TeecOperation& op) -> uint32_t {
+            ++invocations;
+            expect(cmdId == kKeyMintCmdVerifyAuthorization, "cmdId == 0x1D");
+            expect(op.paramTypes == kKeyMintVerifyParamTypes, "paramTypes == 0x0653");
+            expect(op.params[1].tmpref.size == 89u, "req size == 89");
+            if (failFirstTransport && invocations == 1) {
+                return kTeecErrorCommunication;
+            }
+            op.params[0].value.a = static_cast<uint32_t>(mockKmErr);
+            op.params[2].tmpref.size = mockRespLen;
+            return kTeecSuccess;
+        };
+        TkKeyMintHatVerifier verifier(std::move(mockTransport));
+
+        int32_t errOut = -1;
+        expect(verifier.verify(hat, &errOut) == HatValidationResult::kOk && errOut == 0,
+               "KeyMint 0x1D valid token accepted");
+
+        mockKmErr = -26;
+        expect(verifier.verify(hat, &errOut) == HatValidationResult::kTeeRejected && errOut == -26,
+               "KeyMint 0x1D invalid MAC rejected");
+
+        mockKmErr = 0;
+        mockRespLen = 16u;
+        expect(verifier.verify(hat, &errOut) == HatValidationResult::kTeeRejected,
+               "KeyMint 0x1D truncated verification token rejected");
+
+        invocations = 0;
+        failFirstTransport = true;
+        mockRespLen = 52u;
+        expect(verifier.verify(hat, &errOut) == HatValidationResult::kOk && invocations == 2,
+               "KeyMint 0x1D retries once after comms failure and succeeds");
+    }
+}
+
 }
 
 int main() {
@@ -2432,6 +2558,7 @@ int main() {
     testFix6IrqIntInvalidAndEsdRecovery();
     testFix7SyncTaTemplatesPassesStatusAndLen();
     testFix8AuthRetriesStickyMismatchAndPostMatchWaitUp();
-    std::printf("PASS silead_direct_test: TkTeecClient, SileadDevice, SileadTaProtocol, silead.tpl, SileadBackend (store_normal=0 & store_normal=1), R2 fixes, 8 TA binary-contract fixes, LockoutTracker\n");
+    testStoreNormalZeroAuthIdAndKeyMintHatVerifier();
+    std::printf("PASS silead_direct_test: TkTeecClient, SileadDevice, SileadTaProtocol, silead.tpl, SileadBackend (store_normal=0 & store_normal=1), R2 fixes, 8 TA binary-contract fixes, KeyMint 0x1D HAT verifier, LockoutTracker\n");
     return 0;
 }

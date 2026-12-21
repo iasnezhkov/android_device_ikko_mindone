@@ -74,7 +74,9 @@ case "$MODE" in
             SVAL="$(find_shader_tool spirv-val || true)"
             [ -n "$GLSLC" ] || { echo "glslc not found" >&2; exit 1; }
             BASE="$(basename "$ARG" .comp)"
-            SPV_FILE="/tmp/${BASE}.spv"
+            TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindone-shader.XXXXXX")"
+            trap 'rm -rf "${TMP_DIR}"' EXIT
+            SPV_FILE="${TMP_DIR}/${BASE}.spv"
             "$GLSLC" --target-env=vulkan1.1 -O "$ARG" -o "$SPV_FILE"
             if [ -n "$SVAL" ]; then
                 "$SVAL" --target-env vulkan1.1 "$SPV_FILE"

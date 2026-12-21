@@ -27,9 +27,10 @@
 #include <base/threading/thread.h>
 #include <base/threading/thread_checker.h>
 #include <base/time/time.h>
-#include <android/hardware/graphics/common/1.0/types.h>
+#include <v4l2_codec2/common/DmaBufHandleSelect.h>
 #include <v4l2_codec2/common/KeyFrameConfig.h>
 #include <v4l2_codec2/common/VideoPixelFormat.h>
+#include <v4l2_codec2/common/VideoTypes.h>
 #include <v4l2_codec2/components/VideoFramePool.h>
 #include <v4l2_codec2/v4l2/MdpDirectBlit.h>
 #include <v4l2_codec2/v4l2/MdpReplay.h>
@@ -561,7 +562,7 @@ void testVideoFramePoolSurfaceSwitch() {
     }
 
     const uint64_t expectedUsage =
-            static_cast<uint64_t>(android::hardware::graphics::common::V1_0::BufferUsage::VIDEO_DECODER) |
+            static_cast<uint64_t>(android::HalBufferUsage::VIDEO_DECODER) |
             C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE;
     assert(mockPool->lastUsage() == expectedUsage);
 
@@ -609,7 +610,7 @@ void testVideoFramePoolSurfaceSwitch() {
         done.Wait();
     }
     const uint64_t expectedSecureUsage =
-            static_cast<uint64_t>(android::hardware::graphics::common::V1_0::BufferUsage::VIDEO_DECODER) |
+            static_cast<uint64_t>(android::HalBufferUsage::VIDEO_DECODER) |
             C2MemoryUsage::READ_PROTECTED;
     assert(securePool->lastUsage() == expectedSecureUsage);
 
@@ -1189,6 +1190,166 @@ void testMdpDirectBlitIovaCacheTracker() {
     }
 }
 
+void testSingleBackingDmaBufSelection() {
+    auto makeStat = [](dev_t dev, ino_t ino, off_t sz) {
+        struct stat st = {};
+        st.st_dev = dev;
+        st.st_ino = ino;
+        st.st_size = sz;
+        return st;
+    };
+
+    {
+        const int fds[] = {10, 11};
+        android::DmaBufSelection sel;
+        bool ok = android::selectSingleBackingDmaBufFd(
+                fds, 2, &sel,
+                [](int fd) { return fd == 11; },
+                [&](int fd, struct stat* st) {
+                    if (fd != 11) return false;
+                    *st = makeStat(7, 1001, 3133440);
+                    return true;
+                });
+        assert(ok && sel.fd == 11 && sel.info.st_ino == 1001 && sel.info.st_size == 3133440);
+    }
+
+    {
+        const int fds[] = {20, 21, 22};
+        android::DmaBufSelection sel;
+        bool ok = android::selectSingleBackingDmaBufFd(
+                fds, 3, &sel,
+                [](int fd) { return fd == 20 || fd == 21; },
+                [&](int fd, struct stat* st) {
+                    if (fd == 20 || fd == 21) {
+                        *st = makeStat(9, 2002, 3133440);
+                        return true;
+                    }
+                    return false;
+                });
+        assert(ok && sel.fd == 20 && sel.info.st_ino == 2002);
+    }
+
+    {
+        const int fds[] = {30, 31};
+        android::DmaBufSelection sel;
+        bool ok = android::selectSingleBackingDmaBufFd(
+                fds, 2, &sel,
+                [](int fd) { return fd == 30; },
+                [&](int fd, struct stat* st) {
+                    if (fd == 30) {
+                        *st = makeStat(9, 3003, 1474560);
+                        return true;
+                    }
+                    return false;
+                });
+        assert(ok && sel.fd == 30 && sel.info.st_ino == 3003);
+    }
+
+    {
+        const int fds[] = {40};
+        android::DmaBufSelection sel;
+        bool ok = android::selectSingleBackingDmaBufFd(
+                fds, 1, &sel,
+                [](int fd) { return fd == 40; },
+                [&](int fd, struct stat* st) {
+                    if (fd == 40) {
+                        *st = makeStat(9, 4004, 1474560);
+                        return true;
+                    }
+                    return false;
+                });
+        assert(ok && sel.fd == 40 && sel.info.st_ino == 4004);
+    }
+
+    {
+        const int fds[] = {50, 51};
+        android::DmaBufSelection sel;
+        bool ok = android::selectSingleBackingDmaBufFd(
+                fds, 2, &sel,
+                [](int fd) { return fd == 50 || fd == 51; },
+                [&](int fd, struct stat* st) {
+                    *st = makeStat(9, fd == 50 ? 5001 : 5002, 1048576);
+                    return true;
+                });
+        assert(!ok);
+    }
+
+    {
+        const int fds[] = {60, 61};
+        android::DmaBufSelection sel;
+        bool ok = android::selectSingleBackingDmaBufFd(
+                fds, 2, &sel,
+                [](int) { return false; },
+                [&](int, struct stat* st) {
+                    *st = makeStat(9, 6001, 4096);
+                    return true;
+                });
+        assert(!ok);
+    }
+
+    {
+        const int fds[] = {70};
+        android::DmaBufSelection sel;
+        bool ok = android::selectSingleBackingDmaBufFd(
+                fds, 1, &sel,
+                [](int fd) { return fd == 70; },
+                [&](int, struct stat* st) {
+                    *st = makeStat(9, 7001, 0);
+                    return true;
+                });
+        assert(!ok);
+    }
+
+    {
+        android::DmaBufSelection sel;
+        assert(!android::selectSingleBackingDmaBufFd(nullptr, 1, &sel));
+        const int fds[] = {80};
+        assert(!android::selectSingleBackingDmaBufFd(fds, 0, &sel));
+        assert(!android::selectSingleBackingDmaBufFd(fds, 1, nullptr));
+    }
+}
+
+void testMdpDirectBlitMinigbmLayouts() {
+    struct MinigbmCase {
+        int32_t codedW;
+        int32_t codedH;
+        int32_t visW;
+        int32_t visH;
+    };
+    const MinigbmCase cases[] = {
+            {1920, 1088, 1920, 1080},
+            {1280, 736, 1280, 720},
+            {864, 480, 854, 480},
+            {640, 384, 640, 360},
+    };
+    for (const MinigbmCase& c : cases) {
+        const uint32_t alignedStride = (static_cast<uint32_t>(c.visW) + 63u) & ~63u;
+        const uint32_t alignedHeight = (static_cast<uint32_t>(c.visH) + 15u) & ~15u;
+        const size_t dstYBytes = static_cast<size_t>(alignedStride) * alignedHeight;
+        const size_t dstUvBytes = static_cast<size_t>(alignedStride) * (alignedHeight / 2u);
+        const size_t dstTotal = (dstYBytes + dstUvBytes + 4095u) & ~size_t{4095u};
+
+        mdpdirect::BlitParams p = makeValidBlitParams(
+                c.codedW, c.codedH, 0, 0, c.visW, c.visH, mdpdirect::OutputFormat::kNV12);
+        p.dstStrideY = alignedStride;
+        p.dstStrideUV = alignedStride;
+        p.dstOffsetY = 0;
+        p.dstOffsetC = dstYBytes;
+        p.dstOffsetV = 0;
+        p.dstDmaBufSize = dstTotal;
+
+        mdpdirect::BlitPlan plan;
+        assert(mdpdirect::ValidateParams(p));
+        assert(mdpdirect::BuildBlitPlan(p, &plan));
+        assertWriteFdOp(plan.ops[16], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotBaseAddrC,
+                        p.dstFd, static_cast<uint32_t>(dstYBytes));
+        assertWriteOp(plan.ops[23], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotStride,
+                      alignedStride, 0xffffffffu);
+        assertWriteOp(plan.ops[24], mdpdirect::kEngineMdpWrot0, mdpdirect::kWrotStrideC,
+                      alignedStride, 0xffffffffu);
+    }
+}
+
 }
 
 int main() {
@@ -1201,5 +1362,7 @@ int main() {
     testMdpDirectBlitResolutionsAndCropping();
     testMdpDirectBlitValidationRejectsBadInputs();
     testMdpDirectBlitIovaCacheTracker();
+    testSingleBackingDmaBufSelection();
+    testMdpDirectBlitMinigbmLayouts();
     return 0;
 }

@@ -4,8 +4,10 @@
  */
 
 #include "mindone/cam/UltraHdrGainmap.h"
+#include "mindone/cam/TileWorkerPool.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -17,12 +19,16 @@ namespace {
 
 constexpr uint32_t kFixedDenom = 1000000U;
 
-float srgbEotfU8(uint8_t v) {
-    float c = static_cast<float>(v) / 255.0f;
-    if (c <= 0.04045f) {
-        return c / 12.92f;
-    }
-    return std::pow((c + 0.055f) / 1.055f, 2.4f);
+inline float srgbEotfU8(uint8_t v) {
+    static const std::array<float, 256> kLut = []() {
+        std::array<float, 256> t{};
+        for (size_t i = 0; i < 256; ++i) {
+            float c = static_cast<float>(i) / 255.0f;
+            t[i] = (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        }
+        return t;
+    }();
+    return kLut[v];
 }
 
 void pushU16BE(std::vector<uint8_t>& out, uint16_t v) {
@@ -42,16 +48,18 @@ void pushS32BE(std::vector<uint8_t>& out, int32_t v) {
 }
 
 void pushUnsignedFrac(std::vector<uint8_t>& out, float v) {
+    float safe = std::isfinite(v) ? std::max(v, 0.0f) : 0.0f;
     uint32_t num = static_cast<uint32_t>(
-        std::clamp(std::llround(static_cast<double>(std::max(v, 0.0f)) * kFixedDenom), 0LL,
+        std::clamp(std::llround(static_cast<double>(safe) * kFixedDenom), 0LL,
                    static_cast<long long>(UINT32_MAX)));
     pushU32BE(out, num);
     pushU32BE(out, kFixedDenom);
 }
 
 void pushSignedFrac(std::vector<uint8_t>& out, float v) {
+    float safe = std::isfinite(v) ? std::clamp(v, -2000.0f, 2000.0f) : 0.0f;
     int32_t num = static_cast<int32_t>(
-        std::clamp(std::llround(static_cast<double>(v) * kFixedDenom),
+        std::clamp(std::llround(static_cast<double>(safe) * kFixedDenom),
                    static_cast<long long>(INT32_MIN), static_cast<long long>(INT32_MAX)));
     pushS32BE(out, num);
     pushU32BE(out, kFixedDenom);
@@ -111,46 +119,75 @@ Status generateUltraHdrGainmap(const RgbImageF32& hdr_linear, const RgbImageU8& 
 
     constexpr float kOffset = 0.015625f;
     std::vector<float> log_gains(static_cast<size_t>(gw) * gh, 0.0f);
+    TileWorkerPool pool(0);
+    const uint32_t n_workers = pool.threadCount();
+    std::vector<float> t_min(n_workers, 4.0f);
+    std::vector<float> t_max(n_workers, -2.0f);
+    std::vector<uint8_t> t_has(n_workers, 0U);
+
+    pool.parallelFor(0U, gh, 16U, [&](uint32_t gy0, uint32_t gy1, uint32_t wid) {
+        float lmin = t_min[wid];
+        float lmax = t_max[wid];
+        bool lhas = t_has[wid] != 0U;
+        for (uint32_t gy = gy0; gy < gy1; ++gy) {
+            uint32_t y0 = gy * ds;
+            uint32_t y1 = std::min(y0 + ds, h);
+            float* grow = log_gains.data() + static_cast<size_t>(gy) * gw;
+            for (uint32_t gx = 0; gx < gw; ++gx) {
+                uint32_t x0 = gx * ds;
+                uint32_t x1 = std::min(x0 + ds, w);
+                float sum_hdr = 0.0f;
+                float sum_sdr = 0.0f;
+                uint32_t cnt = 0;
+                for (uint32_t y = y0; y < y1; ++y) {
+                    const float* hrow = hdr_linear.rgb.data() + static_cast<size_t>(y) * w * 3U;
+                    const uint8_t* srow = sdr_srgb.rgb.data() + static_cast<size_t>(y) * w * 3U;
+                    for (uint32_t x = x0; x < x1; ++x) {
+                        const size_t xo = static_cast<size_t>(x) * 3U;
+                        float hr = hrow[xo + 0U];
+                        float hg = hrow[xo + 1U];
+                        float hb = hrow[xo + 2U];
+                        hr = std::isfinite(hr) ? std::max(hr, 0.0f) : 0.0f;
+                        hg = std::isfinite(hg) ? std::max(hg, 0.0f) : 0.0f;
+                        hb = std::isfinite(hb) ? std::max(hb, 0.0f) : 0.0f;
+                        sum_hdr += 0.2126f * hr + 0.7152f * hg + 0.0722f * hb;
+                        sum_sdr += 0.2126f * srgbEotfU8(srow[xo + 0U]) +
+                                   0.7152f * srgbEotfU8(srow[xo + 1U]) +
+                                   0.0722f * srgbEotfU8(srow[xo + 2U]);
+                        ++cnt;
+                    }
+                }
+                float inv_c = cnt > 0U ? (1.0f / static_cast<float>(cnt)) : 0.0f;
+                float g = std::log2((sum_hdr * inv_c + kOffset) / (sum_sdr * inv_c + kOffset));
+                g = std::isfinite(g) ? std::clamp(g, -2.0f, 4.0f) : 0.0f;
+                grow[gx] = g;
+                if (!lhas) {
+                    lmin = g;
+                    lmax = g;
+                    lhas = true;
+                } else {
+                    lmin = std::min(lmin, g);
+                    lmax = std::max(lmax, g);
+                }
+            }
+        }
+        t_min[wid] = lmin;
+        t_max[wid] = lmax;
+        t_has[wid] = lhas ? 1U : 0U;
+    });
+
     float min_log = 0.0f;
     float max_log = 0.0f;
     bool first = true;
-
-    for (uint32_t gy = 0; gy < gh; ++gy) {
-        uint32_t y0 = gy * ds;
-        uint32_t y1 = std::min(y0 + ds, h);
-        for (uint32_t gx = 0; gx < gw; ++gx) {
-            uint32_t x0 = gx * ds;
-            uint32_t x1 = std::min(x0 + ds, w);
-            double sum_hdr = 0.0;
-            double sum_sdr = 0.0;
-            uint32_t cnt = 0;
-            for (uint32_t y = y0; y < y1; ++y) {
-                for (uint32_t x = x0; x < x1; ++x) {
-                    size_t idx = (static_cast<size_t>(y) * w + x) * 3U;
-                    float yh = 0.2126f * std::max(hdr_linear.rgb[idx + 0], 0.0f) +
-                               0.7152f * std::max(hdr_linear.rgb[idx + 1], 0.0f) +
-                               0.0722f * std::max(hdr_linear.rgb[idx + 2], 0.0f);
-                    float ys = 0.2126f * srgbEotfU8(sdr_srgb.rgb[idx + 0]) +
-                               0.7152f * srgbEotfU8(sdr_srgb.rgb[idx + 1]) +
-                               0.0722f * srgbEotfU8(sdr_srgb.rgb[idx + 2]);
-                    sum_hdr += static_cast<double>(yh);
-                    sum_sdr += static_cast<double>(ys);
-                    cnt++;
-                }
-            }
-            float avg_hdr = cnt > 0 ? static_cast<float>(sum_hdr / static_cast<double>(cnt)) : 0.0f;
-            float avg_sdr = cnt > 0 ? static_cast<float>(sum_sdr / static_cast<double>(cnt)) : 0.0f;
-            float g = std::log2((avg_hdr + kOffset) / (avg_sdr + kOffset));
-            g = std::clamp(g, -2.0f, 4.0f);
-            log_gains[static_cast<size_t>(gy) * gw + gx] = g;
-            if (first) {
-                min_log = g;
-                max_log = g;
-                first = false;
-            } else {
-                min_log = std::min(min_log, g);
-                max_log = std::max(max_log, g);
-            }
+    for (uint32_t i = 0; i < n_workers; ++i) {
+        if (!t_has[i]) continue;
+        if (first) {
+            min_log = t_min[i];
+            max_log = t_max[i];
+            first = false;
+        } else {
+            min_log = std::min(min_log, t_min[i]);
+            max_log = std::max(max_log, t_max[i]);
         }
     }
 
@@ -192,8 +229,11 @@ Status reconstructHdrFromUltraHdr(const RgbImageU8& sdr_srgb, const UltraHdrGain
         return Status::Error(ErrorCode::InvalidArgument, "invalid UltraHDR reconstruction inputs");
     }
     const auto& m = gainmap.metadata;
-    float denom = std::max(m.alternate_hdr_headroom - m.base_hdr_headroom, 1e-4f);
-    float weight = std::clamp((display_boost_stops - m.base_hdr_headroom) / denom, 0.0f, 1.0f);
+    float base_hr = std::isfinite(m.base_hdr_headroom) ? m.base_hdr_headroom : 0.0f;
+    float alt_hr = std::isfinite(m.alternate_hdr_headroom) ? m.alternate_hdr_headroom : 1.0f;
+    float boost = std::isfinite(display_boost_stops) ? display_boost_stops : base_hr;
+    float denom = std::max(alt_hr - base_hr, 1e-4f);
+    float weight = std::clamp((boost - base_hr) / denom, 0.0f, 1.0f);
 
     uint32_t w = sdr_srgb.width;
     uint32_t h = sdr_srgb.height;
@@ -232,12 +272,15 @@ Status reconstructHdrFromUltraHdr(const RgbImageU8& sdr_srgb, const UltraHdrGain
             for (uint32_t c = 0; c < 3U; ++c) {
                 float sdr_lin = srgbEotfU8(sdr_srgb.rgb[idx + c]);
                 float gv = std::clamp(sampleGain(gx, gy, c), 0.0f, 1.0f);
-                float inv_gamma = 1.0f / std::max(m.gamma[c], 1e-4f);
-                float log_g = m.gain_map_min[c] +
-                              (m.gain_map_max[c] - m.gain_map_min[c]) * std::pow(gv, inv_gamma);
-                float hdr = (sdr_lin + m.base_offset[c]) * std::exp2(weight * log_g) -
-                            m.alternate_offset[c];
-                out_hdr_linear->rgb[idx + c] = std::max(0.0f, hdr);
+                float gam = std::isfinite(m.gamma[c]) ? std::max(m.gamma[c], 1e-4f) : 1.0f;
+                float gmn = std::isfinite(m.gain_map_min[c]) ? m.gain_map_min[c] : 0.0f;
+                float gmx = std::isfinite(m.gain_map_max[c]) ? m.gain_map_max[c] : 0.0f;
+                float boff = std::isfinite(m.base_offset[c]) ? m.base_offset[c] : 0.0f;
+                float aoff = std::isfinite(m.alternate_offset[c]) ? m.alternate_offset[c] : 0.0f;
+                float inv_gamma = 1.0f / gam;
+                float log_g = gmn + (gmx - gmn) * std::pow(gv, inv_gamma);
+                float hdr = (sdr_lin + boff) * std::exp2(weight * log_g) - aoff;
+                out_hdr_linear->rgb[idx + c] = std::isfinite(hdr) ? std::max(0.0f, hdr) : 0.0f;
             }
         }
     }

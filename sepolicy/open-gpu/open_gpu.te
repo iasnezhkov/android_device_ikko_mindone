@@ -1,0 +1,108 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+allow hal_graphics_allocator_default gpu_device:chr_file rw_file_perms;
+
+allow {
+    appdomain
+    -isolated_app_all
+    bootanim
+    cameraserver
+    gpuservice
+    hal_graphics_allocator_default
+    hal_graphics_composer_default
+    mediacodec
+    mediaserver
+    mediaswcodec
+    mtk_hal_c2
+    mtk_hal_camera
+    shell
+    surfaceflinger
+    system_server
+    zygote
+} gpu_device:dir r_dir_perms;
+
+allow {
+    appdomain
+    -isolated_app_all
+    bootanim
+    cameraserver
+    gpuservice
+    hal_graphics_allocator_default
+    hal_graphics_composer_default
+    mediacodec
+    mediaserver
+    mediaswcodec
+    mtk_hal_c2
+    mtk_hal_camera
+    shell
+    surfaceflinger
+    system_server
+    zygote
+} sysfs_mindone_gpu:dir r_dir_perms;
+
+allow {
+    appdomain
+    -isolated_app_all
+    bootanim
+    cameraserver
+    gpuservice
+    hal_graphics_allocator_default
+    hal_graphics_composer_default
+    mediacodec
+    mediaserver
+    mediaswcodec
+    mtk_hal_c2
+    mtk_hal_camera
+    shell
+    surfaceflinger
+    system_server
+    zygote
+} sysfs_mindone_gpu:file r_file_perms;
+
+allow {
+    appdomain
+    -isolated_app_all
+    bootanim
+    cameraserver
+    gpuservice
+    hal_graphics_allocator_default
+    hal_graphics_composer_default
+    mediacodec
+    mediaserver
+    mediaswcodec
+    mtk_hal_c2
+    mtk_hal_camera
+    shell
+    surfaceflinger
+    system_server
+    zygote
+} sysfs_mindone_gpu:lnk_file read;
+
+allow hal_power_default sysfs_mindone_gpu:dir search;
+allow hal_power_default sysfs_mindone_gpu:lnk_file read;
+allow hal_power_default sysfs_mindone_gpu_devfreq:file rw_file_perms;
+
+allow vendor_init sysfs_mindone_gpu:dir search;
+allow vendor_init sysfs_mindone_gpu:lnk_file read;
+allow vendor_init sysfs_mindone_gpu_devfreq:file setattr;
+
+get_prop({
+    appdomain
+    -isolated_app_all
+    bootanim
+    cameraserver
+    gpuservice
+    hal_graphics_allocator_default
+    hal_graphics_composer_default
+    mediacodec
+    mediaserver
+    mediaswcodec
+    mtk_hal_c2
+    mtk_hal_camera
+    shell
+    surfaceflinger
+    system_server
+}, vendor_mindone_minigbm_prop)
+
+set_prop(vendor_init, vendor_mindone_minigbm_prop)

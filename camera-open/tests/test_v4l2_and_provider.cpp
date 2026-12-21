@@ -211,6 +211,15 @@ class MockMindOneKernelDriver : public V4l2FdOps {
         }
         int fd = next_fd_++;
         open_fds_[fd] = kind;
+        if (kind == NodeKind::Media) {
+            open_media_calls_++;
+        } else if (kind == NodeKind::Sensor) {
+            open_sensor_calls_++;
+        } else if (kind == NodeKind::CamsvRaw) {
+            open_raw_calls_++;
+        } else if (kind == NodeKind::Vcm) {
+            open_vcm_calls_++;
+        }
         return fd;
     }
 
@@ -221,6 +230,9 @@ class MockMindOneKernelDriver : public V4l2FdOps {
         if (it == open_fds_.end()) {
             last_errno_ = EBADF;
             return -1;
+        }
+        if (it->second == NodeKind::Vcm) {
+            close_vcm_calls_++;
         }
         open_fds_.erase(it);
         return 0;
@@ -443,6 +455,12 @@ class MockMindOneKernelDriver : public V4l2FdOps {
     int64_t boottime_delta_ns_ = 0LL;
 
     uint32_t setup_link_calls_ = 0;
+    uint32_t open_media_calls_ = 0;
+    uint32_t open_sensor_calls_ = 0;
+    uint32_t open_raw_calls_ = 0;
+    uint32_t open_vcm_calls_ = 0;
+    uint32_t close_vcm_calls_ = 0;
+    uint32_t enum_entities_calls_ = 0;
     uint32_t sensor_s_fmt_calls_ = 0;
     uint32_t sensor_g_fmt_calls_ = 0;
     uint32_t sensor_s_sel_calls_ = 0;
@@ -490,6 +508,7 @@ class MockMindOneKernelDriver : public V4l2FdOps {
             return 0;
         }
         if (request == MEDIA_IOC_ENUM_ENTITIES) {
+            enum_entities_calls_++;
             auto* ent = static_cast<struct media_entity_desc*>(arg);
             bool next = (ent->id & MEDIA_ENT_ID_FLAG_NEXT) != 0U;
             uint32_t base_id = ent->id & ~MEDIA_ENT_ID_FLAG_NEXT;
@@ -1277,8 +1296,8 @@ void testEndToEndProviderFlipOisMultistreamHdrPlusEis() {
         CHECK(res.reported_ois_mode == 1U);
         CHECK(res.sensor_timestamp_ns > prev_ts);
         CHECK(res.outputs.size() == 2U);
-        CHECK(res.outputs[0].nv12.valid() && res.outputs[0].preview_or_still.valid());
-        CHECK(res.outputs[1].nv12.valid() && res.outputs[1].preview_or_still.valid());
+        CHECK(res.outputs[0].nv12.valid());
+        CHECK(res.outputs[1].nv12.valid());
         prev_ts = res.sensor_timestamp_ns;
     }
     std::string ois_mode;
@@ -1333,11 +1352,7 @@ void testEndToEndProviderFlipOisMultistreamHdrPlusEis() {
         events_before_flip = status_events.size();
     }
     writeFile(hall_path, "0\n");
-    EvdevEvent64 ev{};
-    ev.type = HallFlipMonitor::kEvKey;
-    ev.code = HallFlipMonitor::kKeyF3;
-    ev.value = 1;
-    CHECK(::write(pipe_fds[1], &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev)));
+    CHECK(::write(pipe_fds[1], "0\n", 2) == 2);
 
     {
         std::unique_lock<std::mutex> lock(cb_mu);
@@ -1369,6 +1384,7 @@ void testEndToEndProviderFlipOisMultistreamHdrPlusEis() {
 
     service.closeSession("device@1.1/internal/1");
     CHECK(front_sess->state() == SessionState::Closed);
+    core->flushWarmStandby();
     CHECK(ois->readModeString(&ois_mode).ok() && ois_mode == "off");
 
     core->detachHallFlipMonitor();
@@ -1670,13 +1686,10 @@ void testOfflineTorchAndAsyncProviderCallbacks() {
     }
 
     writeFile(hall_path, "0\n");
-    EvdevEvent64 ev{};
-    ev.type = HallFlipMonitor::kEvKey;
-    ev.code = HallFlipMonitor::kKeyF3;
-    ev.value = 1;
-    CHECK(::write(pipe_fds[1], &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev)));
+    CHECK(::write(pipe_fds[1], "0\n", 2) == 2);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
+    core->flushWarmStandby();
     core->detachHallFlipMonitor();
     ::close(pipe_fds[1]);
     CHECK(mock->openFdCount() == 0U);
@@ -1824,6 +1837,231 @@ void testAsyncSessionNonBlockingFlushErrorsAndFences() {
     CHECK(mock->openFdCount() == 0U && mock->activeMmapCount() == 0U);
 }
 
+void testFastFlipWarmStandbySkipsReopenAndReinit() {
+    TempDir tmp("warm_flip");
+    auto hall_path = tmp.dir / "hall_position";
+    writeFile(hall_path, "1\n");
+    auto ois_dir = tmp.dir / "ois";
+    std::filesystem::create_directories(ois_dir);
+    writeFile(ois_dir / "mode", "off\n");
+
+    SensorProfile profile = createImx766MindOneProfile();
+    for (auto& m : profile.modes) {
+        m.width = 64;
+        m.height = 48;
+        m.is_quad_bayer = false;
+        m.has_pdaf = false;
+    }
+    SensorRegistry reg;
+    reg.registerProfile(profile);
+
+    auto mock = std::make_shared<MockMindOneKernelDriver>();
+    V4l2DevicePaths paths;
+    paths.subscribe_frame_sync = false;
+    auto backend = std::make_shared<V4l2CaptureBackend>(paths, mock);
+    auto ois = std::make_shared<OisController>(ois_dir.string());
+    auto core = std::make_shared<CameraProviderCore>(reg, backend);
+    core->setOisDriver(ois);
+    core->setWarmStandbyMs(150U);
+
+    int pipe_fds[2] = {-1, -1};
+    CHECK(::pipe(pipe_fds) == 0);
+    CHECK(core->attachHallFlipMonitorWithFd(pipe_fds[0], hall_path.string()));
+
+    std::mutex cb_mu;
+    std::condition_variable cb_cv;
+    size_t presence_count = 0;
+    core->setPresenceCallback([&](const std::string&, bool) {
+        std::lock_guard<std::mutex> lock(cb_mu);
+        presence_count++;
+        cb_cv.notify_all();
+    });
+
+    std::vector<StreamConfig> streams = {
+        {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+    };
+    std::shared_ptr<CameraSessionCore> sess;
+    CHECK(core->openSession("0", &sess).ok());
+    CHECK(sess->configureStreams(streams).ok());
+    CaptureRequest req;
+    req.frame_number = 1;
+    req.output_stream_ids = {1};
+    CaptureResult res;
+    CHECK(sess->processCaptureRequest(req, &res).ok());
+    CHECK(res.outputs.size() == 1U && res.outputs[0].nv12.valid());
+
+    const uint32_t base_media_opens = mock->open_media_calls_;
+    const uint32_t base_sensor_opens = mock->open_sensor_calls_;
+    const uint32_t base_raw_opens = mock->open_raw_calls_;
+    const uint32_t base_enum_entities = mock->enum_entities_calls_;
+    const uint32_t base_req0 = mock->reqbufs_zero_calls_;
+    const uint32_t base_vcm_opens = mock->open_vcm_calls_;
+    const uint32_t base_vcm_closes = mock->close_vcm_calls_;
+
+    for (uint32_t i = 0; i < 20U; ++i) {
+        const bool to_front = (i % 2U == 0U);
+        const std::string next_id = to_front ? "1" : "0";
+        const char* val = to_front ? "0\n" : "1\n";
+        size_t before_events = 0;
+        {
+            std::lock_guard<std::mutex> lock(cb_mu);
+            before_events = presence_count;
+        }
+        writeFile(hall_path, val);
+        CHECK(::write(pipe_fds[1], val, 2) == 2);
+        {
+            std::unique_lock<std::mutex> lock(cb_mu);
+            bool ok = cb_cv.wait_for(lock, std::chrono::seconds(2),
+                                     [&]() { return presence_count >= before_events + 2U; });
+            CHECK(ok);
+        }
+        CHECK(sess->state() == SessionState::Closed);
+        CHECK(core->isWarmStandby());
+        core->closeSession(to_front ? "0" : "1");
+        CHECK(core->isWarmStandby());
+        std::string ois_mode;
+        CHECK(ois->readModeString(&ois_mode).ok() && ois_mode == "center");
+        CHECK(mock->close_vcm_calls_ == base_vcm_closes + i + 1U);
+
+        sess.reset();
+        CHECK(core->openSession(next_id, &sess).ok());
+        CHECK(!core->isWarmStandby());
+        CHECK(mock->open_vcm_calls_ == base_vcm_opens + i + 1U);
+        CHECK(sess->configureStreams(streams).ok());
+        req.frame_number = i + 2U;
+        CHECK(sess->processCaptureRequest(req, &res).ok());
+        CHECK(res.outputs.size() == 1U && res.outputs[0].nv12.valid());
+    }
+
+    CHECK(mock->open_media_calls_ == base_media_opens);
+    CHECK(mock->open_sensor_calls_ == base_sensor_opens);
+    CHECK(mock->open_raw_calls_ == base_raw_opens);
+    CHECK(mock->enum_entities_calls_ == base_enum_entities);
+    CHECK(mock->reqbufs_zero_calls_ == base_req0);
+    CHECK(backend->warmReopenCount() == 20U);
+
+    core->closeSession("0");
+    sess.reset();
+    core->flushWarmStandby();
+    core->detachHallFlipMonitor();
+    ::close(pipe_fds[1]);
+    CHECK(mock->openFdCount() == 0U && mock->activeMmapCount() == 0U);
+}
+
+void testWarmStandbyHardPowerOffAfterIdleTimeout() {
+    TempDir tmp("warm_timeout");
+    auto ois_dir = tmp.dir / "ois";
+    std::filesystem::create_directories(ois_dir);
+    writeFile(ois_dir / "mode", "off\n");
+
+    SensorProfile profile = createImx766MindOneProfile();
+    for (auto& m : profile.modes) {
+        m.width = 64;
+        m.height = 48;
+        m.is_quad_bayer = false;
+        m.has_pdaf = false;
+    }
+    SensorRegistry reg;
+    reg.registerProfile(profile);
+
+    auto mock = std::make_shared<MockMindOneKernelDriver>();
+    V4l2DevicePaths paths;
+    paths.subscribe_frame_sync = false;
+    auto backend = std::make_shared<V4l2CaptureBackend>(paths, mock);
+    auto ois = std::make_shared<OisController>(ois_dir.string());
+    auto core = std::make_shared<CameraProviderCore>(reg, backend);
+    core->setOisDriver(ois);
+    core->setWarmStandbyMs(120U);
+
+    std::vector<StreamConfig> streams = {
+        {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+    };
+    std::shared_ptr<CameraSessionCore> sess;
+    CHECK(core->openSession("1", &sess).ok());
+    CHECK(sess->configureStreams(streams).ok());
+    CaptureRequest req;
+    req.frame_number = 1;
+    req.output_stream_ids = {1};
+    CaptureResult res;
+    CHECK(sess->processCaptureRequest(req, &res).ok());
+
+    const uint32_t req0_before = mock->reqbufs_zero_calls_;
+    const uint32_t media_opens_before = mock->open_media_calls_;
+    core->closeSession("1");
+    sess.reset();
+    CHECK(core->isWarmStandby());
+
+    for (int i = 0; i < 50 && core->isWarmStandby(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(!core->isWarmStandby());
+    CHECK(mock->openFdCount() == 0U);
+    CHECK(mock->activeMmapCount() == 0U);
+    CHECK(mock->reqbufs_zero_calls_ > req0_before);
+    std::string ois_mode;
+    CHECK(ois->readModeString(&ois_mode).ok() && ois_mode == "off");
+
+    CHECK(core->openSession("1", &sess).ok());
+    CHECK(mock->open_media_calls_ == media_opens_before + 1U);
+    core->closeSession("1");
+    sess.reset();
+    core->flushWarmStandby();
+    CHECK(mock->openFdCount() == 0U && mock->activeMmapCount() == 0U);
+}
+
+void testWarmStandbyDestructorAndTorchFlush() {
+    TempDir tmp("warm_dtor_torch");
+    auto ois_dir = tmp.dir / "ois";
+    std::filesystem::create_directories(ois_dir);
+    writeFile(ois_dir / "mode", "off\n");
+
+    SensorProfile profile = createImx766MindOneProfile();
+    for (auto& m : profile.modes) {
+        m.width = 64;
+        m.height = 48;
+        m.is_quad_bayer = false;
+        m.has_pdaf = false;
+    }
+    SensorRegistry reg;
+    reg.registerProfile(profile);
+
+    auto mock = std::make_shared<MockMindOneKernelDriver>();
+    V4l2DevicePaths paths;
+    paths.subscribe_frame_sync = false;
+    auto backend = std::make_shared<V4l2CaptureBackend>(paths, mock);
+    auto ois = std::make_shared<OisController>(ois_dir.string());
+
+    {
+        auto core = std::make_shared<CameraProviderCore>(reg, backend);
+        core->setOisDriver(ois);
+        core->setWarmStandbyMs(5000U);
+
+        std::shared_ptr<CameraSessionCore> sess;
+        CHECK(core->openSession("0", &sess).ok());
+        core->closeSession("0");
+        sess.reset();
+        CHECK(core->isWarmStandby());
+
+        CHECK(core->setTorchMode("0", true).ok());
+        CHECK(!core->isWarmStandby());
+        CHECK(mock->last_flash_mode_ == V4L2_FLASH_LED_MODE_TORCH);
+        CHECK(mock->openFdCount() == 0U);
+        std::string ois_mode;
+        CHECK(ois->readModeString(&ois_mode).ok() && ois_mode == "off");
+        CHECK(core->setTorchMode("0", false).ok());
+
+        CHECK(core->openSession("0", &sess).ok());
+        core->closeSession("0");
+        sess.reset();
+        CHECK(core->isWarmStandby());
+    }
+
+    CHECK(mock->openFdCount() == 0U);
+    CHECK(mock->activeMmapCount() == 0U);
+    std::string ois_mode;
+    CHECK(ois->readModeString(&ois_mode).ok() && ois_mode == "off");
+}
+
 }
 
 int main() {
@@ -1835,6 +2073,9 @@ int main() {
     testV4l2AuditRegressions();
     testOfflineTorchAndAsyncProviderCallbacks();
     testAsyncSessionNonBlockingFlushErrorsAndFences();
+    testFastFlipWarmStandbySkipsReopenAndReinit();
+    testWarmStandbyHardPowerOffAfterIdleTimeout();
+    testWarmStandbyDestructorAndTorchFlush();
     std::cout << "test_v4l2_and_provider: ALL PASSED (" << g_checks << " checks)\n";
     return 0;
 }

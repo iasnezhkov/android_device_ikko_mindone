@@ -4,6 +4,7 @@
  */
 #include "SileadDevice.h"
 #include "SileadTaProtocol.h"
+#include "TkKeyMintHatVerifier.h"
 #include "TkTeecClient.h"
 
 #include <array>
@@ -18,8 +19,26 @@ namespace {
 void usage(const char* argv0) {
     std::fprintf(stderr,
                  "usage: %s [--dev /dev/silead_fp] [--tee /dev/tkcoredrv] "
-                 "[--store-path /data/vendor_de/0/fpdata] [--gid 0] [--no-hw-reset]\n",
+                 "[--store-path /data/vendor_de/0/fpdata] [--gid 0] [--no-hw-reset] "
+                 "[--hw-probe] [--probe-hat-verify] [--hat-hex 138HEX]\n",
                  argv0);
+}
+
+bool decodeHex69(const std::string& hex, std::array<uint8_t, mindone::kHwAuthTokenSize>& out) {
+    if (hex.size() != mindone::kHwAuthTokenSize * 2u) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < mindone::kHwAuthTokenSize; ++i) {
+        const int hi = nib(hex[i * 2u]);
+        const int lo = nib(hex[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
 }
 }
 
@@ -29,6 +48,9 @@ int main(int argc, char** argv) {
     std::string storePath = "/data/vendor_de/0/fpdata";
     uint32_t gid = 0u;
     bool doHwReset = true;
+    bool doHwProbe = false;
+    bool doProbeHatVerify = false;
+    std::string hatHex;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dev") == 0 && i + 1 < argc) {
@@ -41,12 +63,59 @@ int main(int argc, char** argv) {
             gid = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
         } else if (std::strcmp(argv[i], "--no-hw-reset") == 0) {
             doHwReset = false;
+        } else if (std::strcmp(argv[i], "--hw-probe") == 0) {
+            doHwProbe = true;
+        } else if (std::strcmp(argv[i], "--probe-hat-verify") == 0) {
+            doProbeHatVerify = true;
+        } else if (std::strcmp(argv[i], "--hat-hex") == 0 && i + 1 < argc) {
+            hatHex = argv[++i];
         } else if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
             return 0;
         } else {
             usage(argv[0]);
             return 2;
+        }
+    }
+
+    if (doProbeHatVerify) {
+        mindone::TkKeyMintHatVerifier kmVerifier(teePath);
+        std::array<uint8_t, mindone::kHwAuthTokenSize> forged{};
+        forged[9] = 1u;
+        forged[28] = 1u;
+        forged[37] = 0x5au;
+        int32_t kmErr = 0;
+        const auto forgedRes = kmVerifier.verify(forged, &kmErr);
+        std::printf("KM_VERIFY_FORGED_HAT result=%d km_err=%d (expect %d rejected)\n",
+                    static_cast<int>(forgedRes), kmErr,
+                    static_cast<int>(mindone::HatValidationResult::kTeeRejected));
+        bool hatVerifyOk = (forgedRes == mindone::HatValidationResult::kTeeRejected);
+        if (!hatHex.empty()) {
+            std::array<uint8_t, mindone::kHwAuthTokenSize> supplied{};
+            if (!decodeHex69(hatHex, supplied)) {
+                std::fprintf(stderr, "ERROR: --hat-hex must be 138 hex chars\n");
+                return 2;
+            }
+            int32_t supErr = 0;
+            const auto supRes = kmVerifier.verify(supplied, &supErr);
+            std::printf("KM_VERIFY_SUPPLIED_HAT result=%d km_err=%d\n",
+                        static_cast<int>(supRes), supErr);
+            std::array<uint8_t, mindone::kHwAuthTokenSize> mutated = supplied;
+            mutated[mindone::kHwAuthTokenSize - 1u] ^= 0x01u;
+            int32_t mutErr = 0;
+            const auto mutRes = kmVerifier.verify(mutated, &mutErr);
+            std::printf("KM_VERIFY_MUTATED_HAT result=%d km_err=%d (expect %d rejected)\n",
+                        static_cast<int>(mutRes), mutErr,
+                        static_cast<int>(mindone::HatValidationResult::kTeeRejected));
+            if (mutRes != mindone::HatValidationResult::kTeeRejected) {
+                hatVerifyOk = false;
+            }
+        }
+        if (!doHwProbe) {
+            return hatVerifyOk ? 0 : 1;
+        }
+        if (!hatVerifyOk) {
+            return 1;
         }
     }
 
@@ -151,6 +220,81 @@ int main(int argc, char** argv) {
             std::printf("%s0x%08x", i == 0 ? "" : ",", diskIds[i]);
         }
         std::printf("\n");
+    }
+
+    if (doHwProbe) {
+        mindone::TaOtpInfo otp{};
+        const int32_t otpRc = ta.getOtp(otp);
+        std::printf("GET_OTP rc=%d w0=0x%08x w1=0x%08x w2=0x%08x\n",
+                    otpRc, otp.word0, otp.word1, otp.word2);
+
+        std::vector<uint8_t> taCfg;
+        const int32_t cfgRc = ta.getConfig(taCfg, 16384u);
+        std::printf("GET_CONFIG rc=%d bytes=%zu\n", cfgRc, taCfg.size());
+
+        uint32_t enrollNum = 0u;
+        const int32_t enNumRc = ta.getEnrollNum(enrollNum);
+        std::printf("GET_ENROLL_NUM rc=%d num=%u\n", enNumRc, enrollNum);
+
+        std::array<uint8_t, 64> verExtBuf{};
+        uint32_t verExtLen = static_cast<uint32_t>(verExtBuf.size());
+        uint32_t verExtStatus = 0u;
+        const int32_t verExtRc =
+            ta.sendCmdWithBufGet(mindone::kSileadSubCmdVersionExt, verExtBuf.data(), verExtLen,
+                                 &verExtStatus);
+        std::printf("VERSION_EXT rc=%d len=%u status=0x%08x\n", verExtRc, verExtLen, verExtStatus);
+
+        uint64_t challenge = 0u;
+        const int32_t chRc = ta.loadEnrollChallenge(challenge);
+        std::printf("LOAD_ENROLL_CHALLENGE rc=%d challenge=0x%016" PRIx64 "\n", chRc, challenge);
+
+        std::array<uint8_t, mindone::kSileadHatSize> badHat{};
+        const int32_t badHatRc = ta.verifyEnrollChallenge(badHat);
+        std::printf("VERIFY_INVALID_HAT rc=%d (expect<0)\n", badHatRc);
+
+        const int32_t modeNormRc = ta.modeDownload(mindone::kSileadModeNormal, 0u);
+        std::printf("MODE_DOWNLOAD(NORMAL) rc=%d\n", modeNormRc);
+
+        const int32_t esdRc = ta.checkEsd();
+        std::printf("CHECK_ESD rc=%d\n", esdRc);
+
+        const int32_t authStartRc = ta.authStart();
+        std::printf("AUTH_START rc=%d\n", authStartRc);
+
+        mindone::TaFingerStatus fstat{};
+        const int32_t fstatRc = ta.getFingerStatus(fstat);
+        std::printf("GET_FINGER_STATUS rc=%d status=0x%08x flags=0x%08x\n",
+                    fstatRc, fstat.status, fstat.flags);
+
+        const int32_t capRc = ta.captureImg(0u, 0u);
+        std::printf("CAPTURE_IMG_NOFINGER rc=%d (expect <0 nofinger, not -1026 SpiTimeout)\n",
+                    capRc);
+
+        const int32_t authEndRc = ta.authEnd();
+        std::printf("AUTH_END rc=%d\n", authEndRc);
+
+        const int32_t modeIrqRc = ta.modeDownload(mindone::kSileadModeWaitIrq, 0u);
+        std::printf("MODE_DOWNLOAD(WAIT_IRQ) rc=%d\n", modeIrqRc);
+
+        dev.hwReset(0);
+        (void)ta.modeDownload(mindone::kSileadModeNormal, 0u);
+        dev.clearIrq();
+        const int32_t modeDownRc = ta.modeDownload(mindone::kSileadModeWaitDown, 0u);
+        std::printf("MODE_DOWNLOAD(WAIT_DOWN) rc=%d\n", modeDownRc);
+
+        dev.hwReset(0);
+        (void)ta.modeDownload(mindone::kSileadModeNormal, 0u);
+        dev.clearIrq();
+        const int32_t modeUpRc = ta.modeDownload(mindone::kSileadModeWaitUp, 0u);
+        std::printf("MODE_DOWNLOAD(WAIT_UP) rc=%d\n", modeUpRc);
+
+        const uint8_t pwdnZero = 0u;
+        const int32_t pwdnRc =
+            ta.sendCmdWithBuf(mindone::kSileadSubCmdPwdnNotify, &pwdnZero, 1u);
+        std::printf("PWDN_NOTIFY rc=%d\n", pwdnRc);
+
+        const int32_t deinitRc = ta.deinit();
+        std::printf("DEINIT rc=%d\n", deinitRc);
     }
 
     ta.closeSession();

@@ -88,11 +88,17 @@ struct StatsGrid {
     }
 };
 
+StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols = 32U, uint32_t rows = 24U);
+
 struct ThreeAInput {
     uint64_t frame_number = 0;
     uint64_t sof_boottime_ns = 0;
     AfMode af_mode = AfMode::ContinuousPicture;
     bool af_trigger_start = false;
+    bool af_trigger_cancel = false;
+    bool has_af_roi = false;
+    std::array<float, 4> af_roi_norm = {0.30f, 0.30f, 0.70f, 0.70f};
+    uint8_t vcm_pipeline_lag_frames = 0;
     bool ae_lock = false;
     bool awb_lock = false;
     bool flipped_front = false;
@@ -146,6 +152,10 @@ class OpenThreeAEngine : public IThreeAEngine {
     int32_t cdaf_step_ = 24;
     float cdaf_best_sharpness_ = -1.0f;
     uint16_t cdaf_best_code_ = 240;
+    bool cdaf_coarse_sweep_ = false;
+    float cdaf_locked_sharpness_ = 0.0f;
+    float cdaf_locked_luma_ = 0.0f;
+    uint8_t vcm_settle_skip_ = 0;
     uint32_t af_stable_frames_ = 0;
     float smooth_log_rg_ = 0.67f;
     float smooth_log_bg_ = 0.44f;

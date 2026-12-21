@@ -380,3 +380,22 @@ pub unsafe extern "C" fn mindone_hf_calibration_command(
     let command = core::calibration_command(sensor_type, data);
     unsafe { store_command(command, output, capacity) }
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn mindone_hf_raw_data_command(
+    sensor_type: u8,
+    enabled: u8,
+    output: *mut u8,
+    capacity: usize,
+) -> i32 {
+    if enabled > 1 {
+        return -1;
+    }
+    unsafe {
+        store_command(
+            core::raw_data_command(sensor_type, enabled != 0),
+            output,
+            capacity,
+        )
+    }
+}

@@ -995,8 +995,8 @@ mod tests {
                         ViciSection::new().section(
                             "child_sim0_cid1",
                             ViciSection::new()
-                                .kv_str("if-id-in", "257")
-                                .kv_str("if-id-out", "257"),
+                                .kv_str("if-id-in", "00000101")
+                                .kv_str("if-id-out", "00000101"),
                         ),
                     ),
                 ),
@@ -1442,5 +1442,208 @@ mod tests {
             poll_res,
             Err(ViciError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
         ));
+    }
+
+    #[test]
+    fn vici_hex_if_id_load_cert_and_pcscf_dns_parsing() {
+        let child_msg = ViciSection::new().kv_str("up", "yes").section(
+            "epdg_sim0_cid10",
+            ViciSection::new().section(
+                "child-sas",
+                ViciSection::new().section(
+                    "child_sim0_cid10",
+                    ViciSection::new()
+                        .kv_str("if-id-in", "0000010a")
+                        .kv_str("if-id-out", "0x10b"),
+                ),
+            ),
+        );
+        assert_eq!(
+            parse_sa_event("child-updown", &child_msg),
+            Some(ViciSaEvent::ChildUpDown {
+                ike_name: "epdg_sim0_cid10".to_string(),
+                child_name: "child_sim0_cid10".to_string(),
+                up: true,
+                if_id_in: Some(0x10a),
+                if_id_out: Some(0x10b),
+            })
+        );
+
+        let ike_msg = ViciSection::new().kv_str("up", "yes").section(
+            "epdg_sim0_cid1",
+            ViciSection::new()
+                .kv_str("local-host", "192.168.1.50")
+                .kv_str("remote-host", "203.0.113.10")
+                .list_str("local-vips", &["10.0.0.2", "2001:db8::2"])
+                .list_str("pcscf-v4", &["10.20.30.40"])
+                .list_str("pcscf-v6", &["2001:db8::10"])
+                .list_str("dns-v4", &["8.8.8.8"])
+                .list_str("dns-v6", &["2001:4860:4860::8888"]),
+        );
+        assert_eq!(
+            parse_sa_event("ike-updown", &ike_msg),
+            Some(ViciSaEvent::IkeUpDown {
+                conn_name: "epdg_sim0_cid1".to_string(),
+                up: true,
+                local_host: "192.168.1.50".to_string(),
+                remote_host: "203.0.113.10".to_string(),
+                local_vips: vec!["10.0.0.2".to_string(), "2001:db8::2".to_string()],
+                pcscf_v4: vec!["10.20.30.40".to_string()],
+                pcscf_v6: vec!["2001:db8::10".to_string()],
+                dns_v4: vec!["8.8.8.8".to_string()],
+                dns_v6: vec!["2001:4860:4860::8888".to_string()],
+            })
+        );
+
+        let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let cert_bytes = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_vec();
+        let expected_bytes = cert_bytes.clone();
+        let srv = std::thread::spawn(move || {
+            let pkt = ViciPacket::read_from(&mut b).unwrap();
+            match pkt {
+                ViciPacket::CmdRequest { name, msg } => {
+                    assert_eq!(name, "load-cert");
+                    assert_eq!(msg.get_str("type"), Some("X509"));
+                    assert_eq!(msg.get_str("flag"), Some("CA"));
+                    assert_eq!(msg.get_bytes("data"), Some(expected_bytes.as_slice()));
+                }
+                other => panic!("unexpected packet: {other:?}"),
+            }
+            ViciPacket::CmdResponse {
+                msg: ViciSection::new().kv_str("success", "yes"),
+            }
+            .write_to(&mut b)
+            .unwrap();
+        });
+        let mut client = ViciClient::new(a);
+        client.load_cert(&cert_bytes).unwrap();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn sim_peer_eauth_routes_by_peer_id_out_of_order_and_cancels_on_ccci_error() {
+        struct StubVici;
+        impl crate::engine::ViciBackend for StubVici {
+            fn register_events(&mut self) -> Result<(), ViciError> {
+                Ok(())
+            }
+            fn load_conn(&mut self, _cfg: &EpdgConnConfig) -> Result<(), ViciError> {
+                Ok(())
+            }
+            fn unload_conn(&mut self, _name: &str) -> Result<(), ViciError> {
+                Ok(())
+            }
+            fn initiate(&mut self, _i: &str, _c: &str, _t: i32) -> Result<ViciSection, ViciError> {
+                Ok(ViciSection::new())
+            }
+            fn terminate(
+                &mut self,
+                _i: Option<&str>,
+                _c: Option<&str>,
+                _f: bool,
+            ) -> Result<ViciSection, ViciError> {
+                Ok(ViciSection::new())
+            }
+            fn list_sas(&mut self, _i: Option<&str>) -> Result<ViciSection, ViciError> {
+                Ok(ViciSection::new())
+            }
+            fn poll_event(&mut self) -> Result<Option<ViciSaEvent>, ViciError> {
+                Ok(None)
+            }
+        }
+
+        let mut engine = EpdgWodEngine::new(StubVici, MockXfrm::default(), BackoffConfig::default());
+        for (sim_id, imsi) in [(0u32, "440201111111111"), (1u32, "440202222222222")] {
+            let _ = engine.handle_frame(
+                ChannelTarget::CcciWoa,
+                WoaFrame::Command(WoaCommand::WoSim {
+                    sim_id,
+                    imsi: imsi.to_string(),
+                    imei: "351234567890123".to_string(),
+                    impi: format!("{imsi}@ims.mnc020.mcc440.3gppnetwork.org"),
+                    plmn: "44020".to_string(),
+                    sim_type: 2,
+                }),
+                10,
+            );
+        }
+
+        let req1 = engine.handle_frame_from_peer(
+            ChannelTarget::SimSocket,
+            Some(101),
+            WoaFrame::Command(WoaCommand::IpsecEauth {
+                imsi: "440201111111111".to_string(),
+                rand: "aa".to_string(),
+                autn: "bb".to_string(),
+            }),
+            11,
+        );
+        assert_eq!(req1[0].sim_peer_id, Some(101));
+
+        let req2 = engine.handle_frame_from_peer(
+            ChannelTarget::SimSocket,
+            Some(202),
+            WoaFrame::Command(WoaCommand::IpsecEauth {
+                imsi: "440202222222222".to_string(),
+                rand: "cc".to_string(),
+                autn: "dd".to_string(),
+            }),
+            11,
+        );
+        assert_eq!(req2[0].sim_peer_id, Some(202));
+
+        let req3 = engine.handle_frame_from_peer(
+            ChannelTarget::SimSocket,
+            Some(303),
+            WoaFrame::Command(WoaCommand::IpsecEauth {
+                imsi: "440201111111111".to_string(),
+                rand: "ee".to_string(),
+                autn: "ff".to_string(),
+            }),
+            11,
+        );
+        assert_eq!(req3[0].sim_peer_id, Some(303));
+        assert!(engine.cancel_pending_eauth(0, Some(303)));
+        assert!(!engine.cancel_pending_eauth(0, Some(303)));
+
+        let rsp_sim1 = engine.handle_frame(
+            ChannelTarget::CcciWoa,
+            WoaFrame::Response(WoaResponse::WoSimEauth {
+                sim_id: 1,
+                status: 0,
+                len: 4,
+                resp_hex: "22222222".to_string(),
+            }),
+            12,
+        );
+        assert_eq!(rsp_sim1.len(), 1);
+        assert_eq!(rsp_sim1[0].target, ChannelTarget::SimSocket);
+        assert_eq!(rsp_sim1[0].sim_peer_id, Some(202));
+
+        let rsp_sim0 = engine.handle_frame(
+            ChannelTarget::CcciWoa,
+            WoaFrame::Response(WoaResponse::WoSimEauth {
+                sim_id: 0,
+                status: 0,
+                len: 4,
+                resp_hex: "11111111".to_string(),
+            }),
+            12,
+        );
+        assert_eq!(rsp_sim0.len(), 1);
+        assert_eq!(rsp_sim0[0].target, ChannelTarget::SimSocket);
+        assert_eq!(rsp_sim0[0].sim_peer_id, Some(101));
+
+        let stray = engine.handle_frame(
+            ChannelTarget::CcciWoa,
+            WoaFrame::Response(WoaResponse::WoSimEauth {
+                sim_id: 0,
+                status: 0,
+                len: 4,
+                resp_hex: "99999999".to_string(),
+            }),
+            12,
+        );
+        assert!(stray.is_empty());
     }
 }

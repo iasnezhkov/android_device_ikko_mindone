@@ -70,8 +70,24 @@ PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/configs/audio/r_submix_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/r_submix_audio_policy_configuration.xml \
     $(LOCAL_PATH)/configs/audio/usb_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/usb_audio_policy_configuration.xml
 
+MINDONE_OPEN_GPU ?= mali_ddk
+MINDONE_OPEN_GPU_VULKAN ?= none
+MINDONE_OPEN_GRALLOC ?= vendor
+ifeq ($(filter $(MINDONE_OPEN_GPU_VULKAN),none panvk),)
+$(error MINDONE_OPEN_GPU_VULKAN must be none or panvk, got $(MINDONE_OPEN_GPU_VULKAN))
+endif
+ifeq ($(MINDONE_OPEN_GPU_VULKAN),panvk)
+ifneq ($(MINDONE_OPEN_GPU),panfrost)
+$(error MINDONE_OPEN_GPU_VULKAN=panvk requires MINDONE_OPEN_GPU=panfrost)
+endif
+endif
+ifeq ($(MINDONE_OPEN_GPU),panfrost)
+PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)/configs/public.libraries-open-gpu.txt:$(TARGET_COPY_OUT_VENDOR)/etc/public.libraries.txt
+else
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/configs/public.libraries.txt:$(TARGET_COPY_OUT_VENDOR)/etc/public.libraries.txt
+endif
 
 PRODUCT_COPY_FILES += \
     frameworks/av/services/audiopolicy/config/bluetooth_audio_policy_configuration_7_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/bluetooth_audio_policy_configuration.xml
@@ -133,10 +149,13 @@ PRODUCT_PACKAGES += \
     mindone_camera_look_vivid_cube \
     mindone_camera_look_mono_json \
     mindone_camera_look_mono_cube
+
+$(call inherit-product-if-exists, vendor/ikko/mindone/camera-ai/camera-ai.mk)
 else
 PRODUCT_PACKAGES += \
     android.hardware.camera.provider-service.mindone \
-    vendor.mindone.camera.pq-service \
+    vendor.mediatek.hardware.pq@2.0 \
+    vendor.mediatek.hardware.power@2.0 \
     libcameracustom.camera.isp
 
 PRODUCT_PACKAGES_DEBUG += \
@@ -203,7 +222,11 @@ PRODUCT_PACKAGES += \
     mediaextractor.policy \
     mediaswcodec.policy
 
+ifeq ($(MINDONE_OPEN_GRALLOC),minigbm)
+MINDONE_OPEN_MDP_DIRECT := true
+else
 MINDONE_OPEN_MDP_DIRECT ?= false
+endif
 ifeq ($(MINDONE_OPEN_MDP_DIRECT),true)
 PRODUCT_PACKAGES += \
     android.hardware.media.c2-service-v4l2.direct \
@@ -275,7 +298,6 @@ PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.nfc.hce.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.nfc.hce.xml \
     frameworks/native/data/etc/android.hardware.nfc.uicc.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.nfc.uicc.xml \
     frameworks/native/data/etc/android.hardware.nfc.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.nfc.xml \
-    frameworks/native/data/etc/android.hardware.opengles.aep.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.opengles.aep.xml \
     frameworks/native/data/etc/android.hardware.sensor.accelerometer.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.accelerometer.xml \
     frameworks/native/data/etc/android.hardware.sensor.compass.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.compass.xml \
     frameworks/native/data/etc/android.hardware.sensor.gyroscope.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.gyroscope.xml \
@@ -292,9 +314,6 @@ PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.touchscreen.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.touchscreen.xml \
     frameworks/native/data/etc/android.hardware.usb.accessory.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.usb.accessory.xml \
     frameworks/native/data/etc/android.hardware.usb.host.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.usb.host.xml \
-    frameworks/native/data/etc/android.hardware.vulkan.compute-0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.compute.xml \
-    frameworks/native/data/etc/android.hardware.vulkan.level-1.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.level.xml \
-    frameworks/native/data/etc/android.hardware.vulkan.version-1_3.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.version.xml \
     frameworks/native/data/etc/android.hardware.wifi.direct.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.wifi.direct.xml \
     frameworks/native/data/etc/android.hardware.wifi.passpoint.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.wifi.passpoint.xml \
     frameworks/native/data/etc/android.hardware.wifi.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.wifi.xml \
@@ -302,21 +321,44 @@ PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.software.midi.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.midi.xml \
     frameworks/native/data/etc/android.software.opengles.deqp.level-2025-03-01.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.opengles.deqp.level.xml \
     frameworks/native/data/etc/android.software.verified_boot.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.verified_boot.xml \
-    frameworks/native/data/etc/android.software.vulkan.deqp.level-2025-03-01.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.vulkan.deqp.level.xml \
     frameworks/native/data/etc/handheld_core_hardware.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/handheld_core_hardware.xml
+
+ifneq ($(MINDONE_OPEN_GPU),panfrost)
+PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/android.hardware.opengles.aep.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.opengles.aep.xml \
+    frameworks/native/data/etc/android.hardware.vulkan.compute-0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.compute.xml \
+    frameworks/native/data/etc/android.hardware.vulkan.level-1.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.level.xml \
+    frameworks/native/data/etc/android.hardware.vulkan.version-1_3.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.version.xml \
+    frameworks/native/data/etc/android.software.vulkan.deqp.level-2025-03-01.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.vulkan.deqp.level.xml
+else ifeq ($(MINDONE_OPEN_GPU_VULKAN),panvk)
+PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/android.hardware.vulkan.compute-0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.compute.xml \
+    frameworks/native/data/etc/android.hardware.vulkan.level-0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.level.xml \
+    frameworks/native/data/etc/android.hardware.vulkan.version-1_3.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.version.xml
+endif
 
 TARGET_BOARD_PLATFORM := mt6789
 
+ifeq ($(MINDONE_OPEN_GPU),panfrost)
+PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)/configs/perf/powerhint-open-gpu.json:$(TARGET_COPY_OUT_VENDOR)/etc/powerhint.json \
+    $(LOCAL_PATH)/configs/perf/task_profiles.json:$(TARGET_COPY_OUT_VENDOR)/etc/task_profiles.json
+else
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/configs/perf/powerhint.json:$(TARGET_COPY_OUT_VENDOR)/etc/powerhint.json \
     $(LOCAL_PATH)/configs/perf/task_profiles.json:$(TARGET_COPY_OUT_VENDOR)/etc/task_profiles.json
+endif
 
 PRODUCT_PACKAGES += \
     android.hardware.power-service.lineage-libperfmgr \
     libmtkperf_client_vendor \
-    libmtkperf_client \
-    vendor.mediatek.hardware.mtkpower@1.2-service.mindone \
-    vendor.mediatek.hardware.power@2.0
+    libmtkperf_client
+
+MINDONE_OPEN_HWC ?= false
+ifneq ($(MINDONE_OPEN_CAMERA)-$(MINDONE_OPEN_HWC),open-true)
+PRODUCT_PACKAGES += \
+    vendor.mediatek.hardware.mtkpower@1.2-service.mindone
+endif
 
 ENABLE_VENDOR_RIL_SERVICE := true
 
@@ -357,8 +399,14 @@ endif
 PRODUCT_PACKAGES += \
     init.recovery.mt8781.rc
 
+MINDONE_OPEN_SENSORS_RUST ?= false
+ifeq ($(MINDONE_OPEN_SENSORS_RUST),true)
+PRODUCT_PACKAGES += \
+    android.hardware.sensors-service.mindone.rust
+else
 PRODUCT_PACKAGES += \
     android.hardware.sensors-service.mindone
+endif
 
 PRODUCT_COPY_FILES += \
     device/ikko/mindone/audio-hf/mixer_paths.xml:$(TARGET_COPY_OUT_VENDOR)/etc/mixer_paths.xml
@@ -467,7 +515,19 @@ PRODUCT_COPY_FILES += \
 
 PRODUCT_PACKAGES += vendor.lineage.livedisplay-service.mindone
 
+MINDONE_OPEN_CONNSYS_WMT ?= false
+MINDONE_OPEN_MODEM_BOOT ?= false
+MINDONE_OPEN_VOWIFI ?= false
+
+ifneq ($(MINDONE_OPEN_GPU),panfrost)
 PRODUCT_PACKAGES += libged
+else ifneq ($(MINDONE_OPEN_GRALLOC),minigbm)
+PRODUCT_PACKAGES += libged
+else ifneq ($(MINDONE_OPEN_HWC),true)
+PRODUCT_PACKAGES += libged
+else ifneq ($(MINDONE_OPEN_CAMERA),open)
+PRODUCT_PACKAGES += libged
+endif
 
 PRODUCT_PACKAGES += android.hardware.tetheroffload-service.mindone
 
@@ -484,12 +544,11 @@ endif
 
 PRODUCT_PACKAGES += mindone_gauged
 
-MINDONE_OPEN_HWC ?= false
-MINDONE_OPEN_GRALLOC ?= vendor
-MINDONE_OPEN_GPU ?= mali_ddk
-MINDONE_OPEN_CONNSYS_WMT ?= false
-MINDONE_OPEN_MODEM_BOOT ?= false
-MINDONE_OPEN_VOWIFI ?= false
+ifeq ($(MINDONE_OPEN_GPU),panfrost)
+PRODUCT_PACKAGES += \
+    mesa3d \
+    init.mindone-open-gpu.rc
+endif
 
 ifeq ($(MINDONE_OPEN_GRALLOC),vendor)
 PRODUCT_PACKAGES += mapper.mediatek.shim
@@ -510,12 +569,24 @@ libgralloc_extra and ged_ge_get, so the stock camera stack cannot read a plain g
 handle. Switch the camera to the open stack in the same build, or keep \
 MINDONE_OPEN_GRALLOC=vendor)
 endif
+ifneq ($(MINDONE_OPEN_HWC),true)
+$(error MINDONE_OPEN_GRALLOC=minigbm requires MINDONE_OPEN_HWC=true. Stock hwcomposer.mtk_common.so \
+reads MediaTek private_handle_t via libgralloc_extra, which is retired under minigbm. Switch HWC \
+to MINDONE_OPEN_HWC=true in the same build, or keep MINDONE_OPEN_GRALLOC=vendor)
+endif
+$(call soong_config_set,minigbm_upstream,platform,mt6789)
+$(call soong_config_set_bool,minigbm_upstream,enable_gbm_mesa_driver,false)
+PRODUCT_PACKAGES += \
+    android.hardware.graphics.allocator-service.minigbm_upstream \
+    mapper.minigbm_upstream
 endif
 
 ifeq ($(MINDONE_OPEN_HWC),true)
 PRODUCT_PACKAGES += android.hardware.composer.hwc3-service.drm
+ifneq ($(MINDONE_OPEN_GRALLOC),minigbm)
 PRODUCT_COPY_FILES += \
-    $(LOCAL_PATH)/configs/gralloc/dpu_linear.xml:$(TARGET_COPY_OUT_VENDOR)/etc/gralloc/dpu.xml
+    $(LOCAL_PATH)/configs/gralloc/dpu_open_hwc.xml:$(TARGET_COPY_OUT_VENDOR)/etc/gralloc/dpu.xml
+endif
 endif
 
 ifeq ($(MINDONE_OPEN_CONNSYS_WMT),true)
@@ -543,10 +614,13 @@ PRODUCT_PACKAGES += \
 endif
 
 ifeq ($(MINDONE_OPEN_VOWIFI),true)
-PRODUCT_SOONG_NAMESPACES += $(LOCAL_PATH)/vowifi-open
+PRODUCT_SOONG_NAMESPACES += \
+    $(LOCAL_PATH)/vowifi-open \
+    external/strongswan
 PRODUCT_PACKAGES += \
     xcap_open \
     epdg_wod_open \
+    charon_open \
     mindone_strongswan_open_conf \
     mindone_swanctl_open_conf
 endif

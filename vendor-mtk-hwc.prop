@@ -3,3 +3,4 @@
 
 debug.mediatek.disp_decompress=1
 ro.hardware.hwcomposer=mtk_common
+ro.surface_flinger.enable_layer_caching=false

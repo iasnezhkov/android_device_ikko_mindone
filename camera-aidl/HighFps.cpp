@@ -10,7 +10,6 @@
 
 #include <android-base/properties.h>
 #include <log/log.h>
-#include <system/graphics.h>
 
 namespace mindone::camera {
 namespace {
@@ -18,8 +17,6 @@ namespace {
 namespace ad = ::aidl::android::hardware::camera::device;
 
 constexpr char kSwitch[] = "persist.vendor.camera.hfps60";
-constexpr int64_t kMaxWidth = 2048;
-constexpr int64_t kMaxHeight = 1152;
 constexpr uint32_t kHfpsModeTag = 0x80080002;
 
 }
@@ -30,25 +27,24 @@ bool highFpsEnabled() {
 }
 
 bool highFpsOutput(int64_t format, int64_t width, int64_t height) {
-    return (format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED ||
-            format == HAL_PIXEL_FORMAT_YCBCR_420_888) &&
-           width > 0 && height > 0 && width <= kMaxWidth && height <= kMaxHeight;
+    return highFpsOutputEligible(format, width, height);
 }
 
 bool highFpsStreams(const ad::StreamConfiguration& config) {
-    if (config.operationMode != ad::StreamConfigurationMode::NORMAL_MODE ||
-        config.streams.empty()) {
-        return false;
-    }
-    bool hasVideoOutput = false;
+    std::vector<HighFpsStreamSummary> summary;
+    summary.reserve(config.streams.size());
     for (const auto& stream : config.streams) {
-        if (stream.streamType != ad::StreamType::OUTPUT) return false;
-        const auto format = static_cast<int64_t>(stream.format);
-        if (format == HAL_PIXEL_FORMAT_BLOB) continue;
-        if (!highFpsOutput(format, stream.width, stream.height)) return false;
-        hasVideoOutput = true;
+        summary.push_back(HighFpsStreamSummary{
+                .isOutput = stream.streamType == ad::StreamType::OUTPUT,
+                .format = static_cast<int64_t>(stream.format),
+                .width = stream.width,
+                .height = stream.height,
+                .usage = static_cast<int64_t>(stream.usage),
+                .useCase = static_cast<int64_t>(stream.useCase),
+        });
     }
-    return hasVideoOutput;
+    return highFpsStreamsEligible(
+            config.operationMode == ad::StreamConfigurationMode::NORMAL_MODE, summary);
 }
 
 bool highFpsRequested(const std::vector<uint8_t>& sessionParams) {
@@ -73,8 +69,8 @@ bool requestHighFps(std::vector<uint8_t>* sessionParams) {
         return false;
     }
     ALOGI("Session asks for more than %d fps on outputs within %lldx%lld: hfpsMode=%d",
-          kNormalMaxFps, static_cast<long long>(kMaxWidth), static_cast<long long>(kMaxHeight),
-          kHfpsMode60);
+          kNormalMaxFps, static_cast<long long>(kHighFpsMaxWidth),
+          static_cast<long long>(kHighFpsMaxHeight), kHfpsMode60);
     return true;
 }
 

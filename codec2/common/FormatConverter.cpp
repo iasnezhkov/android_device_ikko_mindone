@@ -13,16 +13,12 @@
 
 #include <C2AllocatorGralloc.h>
 #include <C2PlatformSupport.h>
-#include <android/hardware/graphics/common/1.0/types.h>
-#include <inttypes.h>
 #include <libyuv.h>
 #include <ui/GraphicBuffer.h>
 #include <utils/Log.h>
 #include <utils/Trace.h>
 
 #include <v4l2_codec2/common/VideoTypes.h>
-
-using android::hardware::graphics::common::V1_0::BufferUsage;
 
 namespace android {
 
@@ -170,7 +166,7 @@ c2_status_t FormatConverter::allocateBuffers(uint32_t count) {
         status = pool->fetchGraphicBlock(mCodedSize.width, mCodedSize.height,
                                          static_cast<uint32_t>(halFormat),
                                          {(C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE),
-                                          static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER)},
+                                          static_cast<uint64_t>(HalBufferUsage::VIDEO_ENCODER)},
                                          &block);
         if (status != C2_OK) {
             ALOGE("Failed to fetch graphic block (error: %d)", status);

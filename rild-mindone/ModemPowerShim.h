@@ -276,6 +276,7 @@ public:
                     pending_off_generation_ = 0;
                     if (!failed && (state_ == State::kOn || state_ == State::kUnknown) &&
                         pending_queue_.empty() && is_airplane_mode_on_()) {
+                        predicate_dirty_ = false;
                         startSyntheticLocked(kRequestModemPowerOff, State::kPoweringOff, &actions);
                         if (!dispatching_) {
                             dispatching_ = true;
@@ -305,8 +306,10 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             if (active_generation_ != 0 || !pending_queue_.empty() ||
                 !pending_radio_off_tokens_.empty()) {
+                predicate_dirty_ = true;
                 return;
             }
+            predicate_dirty_ = false;
             if (is_airplane_mode_on_()) {
                 if (!radio_off_requested_ ||
                     (state_ != State::kOn && state_ != State::kUnknown)) {
@@ -518,6 +521,22 @@ private:
         actions->push_back(std::move(fwd));
     }
 
+    void reconcilePredicateLocked(std::vector<Action>* actions) {
+        if (!predicate_dirty_ || active_generation_ != 0 || !pending_queue_.empty() ||
+            !pending_radio_off_tokens_.empty() || state_ == State::kPoweringOff ||
+            state_ == State::kPoweringOn) {
+            return;
+        }
+        predicate_dirty_ = false;
+        if (is_airplane_mode_on_()) {
+            if (radio_off_requested_ && (state_ == State::kOn || state_ == State::kUnknown)) {
+                startSyntheticLocked(kRequestModemPowerOff, State::kPoweringOff, actions);
+            }
+        } else if (state_ == State::kOff && airplane_powered_off_) {
+            startSyntheticLocked(kRequestModemPowerOn, State::kPoweringOn, actions);
+        }
+    }
+
     void drainQueueLocked(std::vector<Action>* actions) {
         if (!deferred_actions_.empty()) {
             actions->insert(actions->end(), std::make_move_iterator(deferred_actions_.begin()),
@@ -575,6 +594,7 @@ private:
             pending_queue_.push_front(std::move(item));
             startSyntheticLocked(kRequestModemPowerOn, State::kPoweringOn, actions);
         }
+        reconcilePredicateLocked(actions);
         reconcileEimsessLocked(actions);
     }
 
@@ -613,6 +633,7 @@ private:
     bool airplane_off_failed_ = false;
     bool radio_off_requested_ = false;
     bool airplane_powered_off_ = false;
+    bool predicate_dirty_ = false;
     uint64_t next_generation_ = 0;
     uint64_t active_generation_ = 0;
     uint64_t last_synthetic_generation_ = 0;

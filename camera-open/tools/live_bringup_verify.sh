@@ -64,7 +64,7 @@ mkdir -p "${OUT_DIR}"
 REMOTE="/data/local/tmp/mindone-cam-open"
 adb shell "rm -rf ${REMOTE} && mkdir -p ${REMOTE}/shaders ${REMOTE}/profiles/looks"
 
-for bin in mindone-cam-cli mindone_sim test_isp_core test_hal_and_3a test_comp_photo test_its_cts_contract; do
+for bin in mindone-cam-cli mindone_sim test_isp_core test_hal_and_3a test_comp_photo test_its_cts_contract test_v4l2_and_provider; do
     if [ -f "${BUILD_DIR}/${bin}" ]; then
         adb push "${BUILD_DIR}/${bin}" "${REMOTE}/${bin}" >/dev/null
     fi
@@ -84,7 +84,7 @@ echo "[1/4] Probing hardware + Mali-G57 Vulkan 1.1/1.3 SPIR-V on device..."
 adb shell "${REMOTE}/mindone-cam-cli probe --json --shader-dir ${REMOTE}/shaders" | tee "${OUT_DIR}/probe.json"
 
 echo "[2/4] Running ARM64 Bionic unit tests on device..."
-for t in test_isp_core test_hal_and_3a test_comp_photo test_its_cts_contract; do
+for t in test_isp_core test_hal_and_3a test_comp_photo test_its_cts_contract test_v4l2_and_provider; do
     if adb shell "[ -x ${REMOTE}/${t} ]" >/dev/null 2>&1; then
         adb shell "TMPDIR=${REMOTE} MINDONE_SHADER_DIR=${REMOTE}/shaders MINDONE_PROFILES_DIR=${REMOTE}/profiles ${REMOTE}/${t}" | tee "${OUT_DIR}/${t}.log"
     fi

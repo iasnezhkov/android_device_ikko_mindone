@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <sstream>
 
 namespace mindone::kms {
@@ -19,7 +21,7 @@ struct RoleEntry {
     PropRole role;
 };
 
-constexpr std::array<RoleEntry, 14> kRoles = {{
+constexpr std::array<RoleEntry, 20> kRoles = {{
     {"zpos", PropRole::Zpos},
     {"alpha", PropRole::Alpha},
     {"pixel blend mode", PropRole::PixelBlendMode},
@@ -33,6 +35,12 @@ constexpr std::array<RoleEntry, 14> kRoles = {{
     {"FB_ID", PropRole::FbId},
     {"type", PropRole::PlaneType},
     {"IN_FORMATS", PropRole::InFormats},
+    {"CTM", PropRole::Ctm},
+    {"GAMMA_LUT", PropRole::GammaLut},
+    {"DEGAMMA_LUT", PropRole::DegammaLut},
+    {"COLOR_ENCODING", PropRole::ColorEncoding},
+    {"COLOR_RANGE", PropRole::ColorRange},
+    {"rotation", PropRole::Rotation},
     {"", PropRole::Other},
 }};
 
@@ -237,6 +245,102 @@ AtomicRequest buildAtomicRequest(const std::vector<AtomicItem>& items) {
         req.values.push_back(item.value);
     }
     return req;
+}
+
+bool parseInFormatsBlob(const uint8_t* data, size_t size, std::vector<FormatModifierPair>* out) {
+    if (data == nullptr || out == nullptr || size < sizeof(FormatModifierBlobRaw)) {
+        return false;
+    }
+    FormatModifierBlobRaw hdr {};
+    std::memcpy(&hdr, data, sizeof(hdr));
+    if (hdr.version != 1U) {
+        return false;
+    }
+    const uint64_t fmt_bytes = static_cast<uint64_t>(hdr.count_formats) * sizeof(uint32_t);
+    const uint64_t mod_bytes =
+        static_cast<uint64_t>(hdr.count_modifiers) * sizeof(FormatModifierRaw);
+    if (hdr.formats_offset > size || fmt_bytes > size - hdr.formats_offset) {
+        return false;
+    }
+    if (hdr.modifiers_offset > size || mod_bytes > size - hdr.modifiers_offset) {
+        return false;
+    }
+    std::vector<uint32_t> fmts(hdr.count_formats);
+    for (uint32_t i = 0; i < hdr.count_formats; ++i) {
+        std::memcpy(&fmts[i], data + hdr.formats_offset + static_cast<size_t>(i) * 4U,
+                    sizeof(uint32_t));
+    }
+    out->clear();
+    for (uint32_t m = 0; m < hdr.count_modifiers; ++m) {
+        FormatModifierRaw mod {};
+        std::memcpy(&mod,
+                    data + hdr.modifiers_offset + static_cast<size_t>(m) * sizeof(mod),
+                    sizeof(mod));
+        for (uint32_t bit = 0; bit < 64U; ++bit) {
+            if ((mod.formats & (1ULL << bit)) == 0ULL) {
+                continue;
+            }
+            const uint64_t idx = static_cast<uint64_t>(mod.offset) + bit;
+            if (idx < fmts.size()) {
+                out->push_back({fmts[static_cast<size_t>(idx)], mod.modifier});
+            }
+        }
+    }
+    return true;
+}
+
+bool hasFormatModifier(const std::vector<FormatModifierPair>& pairs, uint32_t fourcc,
+                       uint64_t modifier) {
+    for (const auto& p : pairs) {
+        if (p.fourcc == fourcc && p.modifier == modifier) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool afbc32x8MinSize(uint32_t width, uint32_t height, uint32_t pitch, uint32_t bpp,
+                     uint64_t* out_size) {
+    if (out_size == nullptr || bpp == 0U || width == 0U || height == 0U || pitch == 0U ||
+        pitch > 0xffffU) {
+        return false;
+    }
+    const uint64_t stride_align = 32ULL * static_cast<uint64_t>(bpp);
+    if ((static_cast<uint64_t>(pitch) % stride_align) != 0ULL) {
+        return false;
+    }
+    const uint64_t min_w = ((static_cast<uint64_t>(width) + 31ULL) & ~31ULL) * bpp;
+    if (static_cast<uint64_t>(pitch) < min_w) {
+        return false;
+    }
+    const uint64_t tiles_x = (static_cast<uint64_t>(pitch) / bpp) / 32ULL;
+    const uint64_t tiles_y = ((static_cast<uint64_t>(height) + 15ULL) & ~15ULL) / 8ULL;
+    const uint64_t tiles = tiles_x * tiles_y;
+    if (tiles == 0ULL) {
+        return false;
+    }
+    const uint64_t hdr = ((tiles * 16ULL) + 1023ULL) & ~1023ULL;
+    const uint64_t body = tiles * 32ULL * 8ULL * static_cast<uint64_t>(bpp);
+    *out_size = hdr + body;
+    return true;
+}
+
+ColorCtmRaw encodeCtmS31_32(const double matrix[9]) {
+    ColorCtmRaw out {};
+    for (int i = 0; i < 9; ++i) {
+        double v = matrix[i];
+        if (!std::isfinite(v)) {
+            v = 0.0;
+        }
+        const bool neg = std::signbit(v) && v != 0.0;
+        double mag = std::fabs(v);
+        if (mag > 4.0) {
+            mag = 4.0;
+        }
+        const uint64_t fixed = static_cast<uint64_t>(std::llround(mag * 4294967296.0));
+        out.matrix[i] = neg ? (fixed | (1ULL << 63U)) : fixed;
+    }
+    return out;
 }
 
 std::string jsonEscape(const std::string& in) {

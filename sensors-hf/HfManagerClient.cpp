@@ -222,11 +222,17 @@ bool HfManagerClient::configCalibration(uint8_t sensorType, const void* data, ui
 
 bool HfManagerClient::setRawData(uint8_t sensorType, bool enable) {
     hf_manager_cmd cmd{};
+#if defined(MINDONE_HF_RUST_WIRE)
+    const int32_t encoded = mindone_hf_raw_data_command(
+            sensorType, enable ? 1 : 0, reinterpret_cast<uint8_t*>(&cmd), sizeof(cmd));
+    if (encoded != 0) return false;
+#else
     cmd.sensor_type = sensorType;
     cmd.action = HF_MANAGER_SENSOR_RAWDATA;
     cmd.down_sample = 0;
     cmd.length = 1;
     cmd.data[0] = enable ? 1 : 0;
+#endif
     ssize_t n = ::write(fd_, &cmd, sizeof(cmd));
     if (n < 0) {
         ALOGE("hf_manager write(RAWDATA type=%u en=%d) failed: %s", sensorType, enable,

@@ -389,8 +389,8 @@ pub fn parse_sa_event(event_name: &str, msg: &ViciSection) -> Option<ViciSaEvent
             let (ike_name, ike_sec) = msg.sections().next()?;
             let child_sas = ike_sec.get_section("child-sas")?;
             let (child_name, child_sec) = child_sas.sections().next()?;
-            let if_id_in = child_sec.get_str("if-id-in").and_then(|s| s.parse().ok());
-            let if_id_out = child_sec.get_str("if-id-out").and_then(|s| s.parse().ok());
+            let if_id_in = child_sec.get_str("if-id-in").and_then(parse_vici_hex_u32);
+            let if_id_out = child_sec.get_str("if-id-out").and_then(parse_vici_hex_u32);
             Some(ViciSaEvent::ChildUpDown {
                 ike_name: ike_name.to_string(),
                 child_name: child_name.to_string(),
@@ -558,6 +558,15 @@ impl<S: Read + Write> ViciClient<S> {
         check_vici_success(&rsp)
     }
 
+    pub fn load_cert(&mut self, data: &[u8]) -> Result<(), ViciError> {
+        let req = ViciSection::new()
+            .kv_str("type", "X509")
+            .kv_str("flag", "CA")
+            .kv_bytes("data", data.to_vec());
+        let rsp = self.request("load-cert", req)?;
+        check_vici_success(&rsp)
+    }
+
     pub fn unload_conn(&mut self, name: &str) -> Result<(), ViciError> {
         let req = ViciSection::new().kv_str("name", name);
         let rsp = self.request("unload-conn", req)?;
@@ -645,6 +654,18 @@ impl<S: Read + Write> ViciClient<S> {
         read_res?;
         Ok(collected)
     }
+}
+
+fn parse_vici_hex_u32(s: &str) -> Option<u32> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u32::from_str_radix(hex, 16).ok()
 }
 
 fn check_vici_success(rsp: &ViciSection) -> Result<(), ViciError> {

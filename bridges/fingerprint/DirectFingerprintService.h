@@ -7,6 +7,7 @@
 #include "LockoutTracker.h"
 #include "RemovalBatch.h"
 #include "SileadBackend.h"
+#include "TkKeyMintHatVerifier.h"
 
 #include <aidl/android/hardware/biometrics/common/BnCancellationSignal.h>
 #include <aidl/android/hardware/biometrics/fingerprint/BnFingerprint.h>
@@ -90,6 +91,8 @@ class DirectSession : public fp::BnSession {
     int32_t userId_;
     std::shared_ptr<fp::ISessionCallback> cb_;
     std::shared_ptr<LockoutTracker> lockout_;
+    std::unique_ptr<TkKeyMintHatVerifier> hatVerifier_;
+    std::mutex hatVerifierLock_;
     std::mutex authLock_;
     bool authenticating_ = false;
     bool lockedOut_ = false;

@@ -15,6 +15,7 @@ cc_library {
         "core/src/TileWorkerPool.cpp",
         "core/src/SensorProfile.cpp",
         "core/src/Imx766Profile.cpp",
+        "core/src/Imx766Eeprom.cpp",
         "core/src/RawUnpacker.cpp",
         "core/src/IspPipeline.cpp",
         "core/src/LookPreset.cpp",
@@ -26,7 +27,18 @@ cc_library {
         "core/src/JpegEncoder.cpp",
         "core/src/VideoEisPipeline.cpp",
         "core/src/MrawContainer.cpp",
+        "core/src/AiPhotoEngine.cpp",
     ],
+    target: {
+        android: {
+            shared_libs: [
+                "libdl",
+            ],
+        },
+        host: {
+            host_ldlibs: ["-ldl"],
+        },
+    },
     cpp_std: "c++20",
     rtti: true,
     cflags: [
@@ -34,6 +46,7 @@ cc_library {
         "-Wextra",
         "-Werror",
         "-O3",
+        "-fno-math-errno",
     ],
 }
 
@@ -67,6 +80,7 @@ cc_library {
         "-Wextra",
         "-Werror",
         "-O3",
+        "-fno-math-errno",
     ],
 }
 
@@ -94,7 +108,8 @@ cc_library {
         "-Wall",
         "-Wextra",
         "-Werror",
-        "-O2",
+        "-O3",
+        "-fno-math-errno",
     ],
 }
 
@@ -150,6 +165,7 @@ cc_binary {
         "-Wall",
         "-Wextra",
         "-Werror",
+        "-fno-math-errno",
     ],
 }
 
@@ -176,6 +192,7 @@ cc_binary {
         "-Wextra",
         "-Werror",
         "-O3",
+        "-fno-math-errno",
     ],
 }
 
@@ -191,6 +208,7 @@ cc_binary_host {
         "-Wextra",
         "-Werror",
         "-O3",
+        "-fno-math-errno",
     ],
 }
 

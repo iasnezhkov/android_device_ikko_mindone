@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+service vendor.sensors-mindone /vendor/bin/hw/android.hardware.sensors-service.mindone.rust
+    class hal
+    user system
+    group system
+    rlimit rtprio 10 10

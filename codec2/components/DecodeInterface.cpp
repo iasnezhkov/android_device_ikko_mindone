@@ -7,11 +7,11 @@
 
 #include <C2PlatformSupport.h>
 #include <SimpleC2Interface.h>
-#include <android/hardware/graphics/common/1.0/types.h>
 #include <log/log.h>
 #include <media/stagefright/foundation/MediaDefs.h>
 
 #include <v4l2_codec2/common/Common.h>
+#include <v4l2_codec2/common/VideoTypes.h>
 #include <v4l2_codec2/plugin_store/V4L2AllocatorId.h>
 
 namespace android {
@@ -322,8 +322,7 @@ DecodeInterface::DecodeInterface(const std::string& name,
     addParameter(
             DefineParam(mInputMemoryUsage, C2_PARAMKEY_INPUT_STREAM_USAGE)
                     .withConstValue(new C2StreamUsageTuning::input(
-                            0u, static_cast<uint64_t>(android::hardware::graphics::common::V1_0::
-                                                              BufferUsage::VIDEO_DECODER)))
+                            0u, static_cast<uint64_t>(HalBufferUsage::VIDEO_DECODER)))
                     .build());
 
     addParameter(DefineParam(mOutputFormat, C2_PARAMKEY_OUTPUT_STREAM_BUFFER_TYPE)

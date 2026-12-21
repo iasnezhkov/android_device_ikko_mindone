@@ -114,23 +114,49 @@ constexpr int32_t kPatchedCctTable[10] = {2300, 2850, 3750, 5100, 6500, -417, -3
 
 constexpr size_t kLensAfTableOffset = 0x000c;
 constexpr size_t kLensAfTableStride = 0x3b2c;
+constexpr size_t kLensAfStillIndex = 0;
+constexpr size_t kLensAfSharedIndex = 1;
 constexpr size_t kLensAfVideoIndices[2] = {2, 3};
+
+struct LensAfSimpleFieldFix {
+    size_t offset;
+    int32_t stock;
+    int32_t patched;
+};
 
 struct LensAfFieldFix {
     size_t offset;
     int32_t stock;
-    int32_t legacy;
+    int32_t legacy_v1;
+    int32_t legacy_v2;
     int32_t patched;
 };
 
-constexpr LensAfFieldFix kLensAfVideoFixes[19] = {
-        {0x0518, 90, 95, 94},       {0x051c, 96, 98, 97},       {0x052c, 55, 45, 48},
-        {0x0548, 35, 30, 35},       {0x0554, 40, 30, 40},       {0x063c, 20, 50, 30},
-        {0x0640, 2, 5, 3},          {0x064c, 15, 12, 18},       {0x0664, 100, 120, 100},
-        {0x0678, 5, 8, 5},          {0x0914, 15, 45, 25},       {0x0920, 3010, 3020, 3015},
-        {0x0924, 2002, 3003, 2002}, {0x092c, 2300, 3500, 2600}, {0x0930, 3, 5, 3},
-        {0x0984, 400, 700, 500},    {0x0e38, 55, 40, 50},       {0x0e40, 60, 40, 50},
-        {0x0efc, 40, 20, 35},
+constexpr LensAfSimpleFieldFix kLensAfStillFixes[12] = {
+        {0x052c, 55, 62},         {0x0548, 35, 42},         {0x0554, 40, 45},
+        {0x06ac, 200210, 150160}, {0x06c0, 200200, 150150}, {0x0e38, 55, 70},
+        {0x0e40, 60, 75},         {0x0e44, 50, 65},         {0x0e74, 0, 80},
+        {0x0e78, 0, 85},          {0x0e94, 4, 3},           {0x0efc, 40, 45},
+};
+
+constexpr LensAfSimpleFieldFix kLensAfSharedFixes[9] = {
+        {0x0548, 35, 40},         {0x06ac, 200210, 170180}, {0x06c0, 200200, 170170},
+        {0x0e38, 55, 65},         {0x0e40, 60, 68},         {0x0e44, 50, 60},
+        {0x0e74, 0, 80},          {0x0e78, 0, 85},          {0x0e94, 4, 3},
+};
+
+constexpr LensAfFieldFix kLensAfVideoFixes[21] = {
+        {0x0518, 90, 95, 94, 94},       {0x051c, 96, 98, 97, 97},
+        {0x052c, 55, 45, 48, 48},       {0x0548, 35, 30, 35, 35},
+        {0x0554, 40, 30, 40, 40},       {0x063c, 20, 50, 30, 30},
+        {0x0640, 2, 5, 3, 3},           {0x064c, 15, 12, 18, 18},
+        {0x0664, 100, 120, 100, 100},   {0x0678, 5, 8, 5, 5},
+        {0x0914, 15, 45, 25, 25},       {0x0920, 3010, 3020, 3015, 3015},
+        {0x0924, 2002, 3003, 2002, 2002}, {0x092c, 2300, 3500, 2600, 2600},
+        {0x0930, 3, 5, 3, 3},           {0x0984, 400, 700, 500, 500},
+        {0x0e38, 55, 40, 50, 50},       {0x0e40, 60, 40, 50, 50},
+        {0x0e74, 0, 0, 0, 65},          {0x0e78, 0, 0, 0, 70},
+        {0x0efc, 40, 20, 35, 35},
 };
 
 enum class LensAfTableState {
@@ -985,17 +1011,46 @@ bool contains_size(const size_t* arr, size_t count, size_t value) {
     return false;
 }
 
+LensAfTableState classify_lens_af_simple_table(const uint8_t* base,
+                                               const LensAfSimpleFieldFix* fixes, size_t count) {
+    if (read_i32(base + 0x0518) != 90 || read_i32(base + 0x051c) != 96) {
+        return LensAfTableState::Unknown;
+    }
+    bool all_stock = true;
+    bool all_patched = true;
+    for (size_t i = 0; i < count; ++i) {
+        const int32_t value = read_i32(base + fixes[i].offset);
+        if (value != fixes[i].stock) {
+            all_stock = false;
+        }
+        if (value != fixes[i].patched) {
+            all_patched = false;
+        }
+    }
+    if (all_stock) {
+        return LensAfTableState::Stock;
+    }
+    if (all_patched) {
+        return LensAfTableState::Patched;
+    }
+    return LensAfTableState::Unknown;
+}
+
 LensAfTableState classify_lens_af_table(const uint8_t* base) {
     bool all_stock = true;
-    bool all_legacy = true;
+    bool all_legacy_v1 = true;
+    bool all_legacy_v2 = true;
     bool all_patched = true;
     for (const LensAfFieldFix& fix : kLensAfVideoFixes) {
         const int32_t value = read_i32(base + fix.offset);
         if (value != fix.stock) {
             all_stock = false;
         }
-        if (value != fix.legacy) {
-            all_legacy = false;
+        if (value != fix.legacy_v1) {
+            all_legacy_v1 = false;
+        }
+        if (value != fix.legacy_v2) {
+            all_legacy_v2 = false;
         }
         if (value != fix.patched) {
             all_patched = false;
@@ -1004,7 +1059,7 @@ LensAfTableState classify_lens_af_table(const uint8_t* base) {
     if (all_stock) {
         return LensAfTableState::Stock;
     }
-    if (all_legacy) {
+    if (all_legacy_v1 || all_legacy_v2) {
         return LensAfTableState::LegacyPatched;
     }
     if (all_patched) {
@@ -1816,18 +1871,55 @@ void nvram_patch_lens(uint8_t* buf, size_t size, LensAfPatchStats* stats) {
         return;
     }
 
-    LensAfTableState states[2];
+    const uint8_t* still_base = buf + kLensAfTableOffset + kLensAfStillIndex * kLensAfTableStride;
+    const LensAfTableState still_state = classify_lens_af_simple_table(
+            still_base, kLensAfStillFixes, sizeof(kLensAfStillFixes) / sizeof(kLensAfStillFixes[0]));
+    if (still_state == LensAfTableState::Unknown) {
+        stats->aborted = true;
+        return;
+    }
+
+    const uint8_t* shared_base = buf + kLensAfTableOffset + kLensAfSharedIndex * kLensAfTableStride;
+    const LensAfTableState shared_state = classify_lens_af_simple_table(
+            shared_base, kLensAfSharedFixes,
+            sizeof(kLensAfSharedFixes) / sizeof(kLensAfSharedFixes[0]));
+    if (shared_state == LensAfTableState::Unknown) {
+        stats->aborted = true;
+        return;
+    }
+
+    LensAfTableState video_states[2];
     for (size_t i = 0; i < 2; ++i) {
         const uint8_t* base = buf + kLensAfTableOffset + kLensAfVideoIndices[i] * kLensAfTableStride;
-        states[i] = classify_lens_af_table(base);
-        if (states[i] == LensAfTableState::Unknown) {
+        video_states[i] = classify_lens_af_table(base);
+        if (video_states[i] == LensAfTableState::Unknown) {
             stats->aborted = true;
             return;
         }
     }
 
+    if (still_state == LensAfTableState::Patched) {
+        ++stats->tables_already_patched;
+    } else {
+        uint8_t* base = buf + kLensAfTableOffset + kLensAfStillIndex * kLensAfTableStride;
+        for (const LensAfSimpleFieldFix& fix : kLensAfStillFixes) {
+            write_i32(base + fix.offset, fix.patched);
+        }
+        ++stats->tables_patched;
+    }
+
+    if (shared_state == LensAfTableState::Patched) {
+        ++stats->tables_already_patched;
+    } else {
+        uint8_t* base = buf + kLensAfTableOffset + kLensAfSharedIndex * kLensAfTableStride;
+        for (const LensAfSimpleFieldFix& fix : kLensAfSharedFixes) {
+            write_i32(base + fix.offset, fix.patched);
+        }
+        ++stats->tables_patched;
+    }
+
     for (size_t i = 0; i < 2; ++i) {
-        if (states[i] == LensAfTableState::Patched) {
+        if (video_states[i] == LensAfTableState::Patched) {
             ++stats->tables_already_patched;
             continue;
         }

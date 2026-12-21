@@ -33,8 +33,8 @@ enum Operation {
     ImsRegQuery,
     VopsQuery,
     OemHook { command: String, prefix: String },
-    ModemPowerOffEmdt,
-    ModemPowerOffEpof,
+    ModemPowerOffEmdt(u64),
+    ModemPowerOffEpof(u64),
     SapConnect(i32),
     SapPayload { command: String },
     SapInt { command: String },
@@ -63,6 +63,7 @@ pub struct Modem {
     policy_actions: VecDeque<PowerPolicyAction>,
     power: ModemPowerController,
     power_timeout: Option<(u64, u64)>,
+    deferred_radio_on: Vec<(i32, Request, u64)>,
     active_tags: [Option<CommandId>; 9],
     pub tty_mode: i32,
     pub broadcast_config: Vec<GsmBroadcastSmsConfigInfo>,
@@ -349,6 +350,7 @@ impl Modem {
             policy_actions: VecDeque::new(),
             power: ModemPowerController::new(initial_modem_off),
             power_timeout: None,
+            deferred_radio_on: Vec::new(),
             active_tags: [None; 9],
             tty_mode: 0,
             broadcast_config: Vec::new(),
@@ -367,22 +369,38 @@ impl Modem {
     pub fn power_timeout_deadline(&self) -> Option<u64> { self.power_timeout.map(|(_, deadline)| deadline) }
     pub fn pop_update(&mut self) -> Option<(Source, Update)> { self.updates.pop_front() }
 
-    pub fn on_boot_ready(&mut self, now: u64) {
+    fn flush_deferred_radio_on(&mut self, now: u64, channels: &mut Channels) {
+        const DEFERRED_RADIO_ON_CMD_TIMEOUT_MS: u64 = 5_000;
+        let queued = std::mem::take(&mut self.deferred_radio_on);
+        for (serial, request, deadline) in queued {
+            let cmd_deadline = now.saturating_add(DEFERRED_RADIO_ON_CMD_TIMEOUT_MS).min(deadline);
+            self.start(request, Operation::Power(true), vec![serial], cmd_deadline, 0, channels);
+        }
+    }
+
+    pub fn on_boot_ready(&mut self, now: u64, channels: &mut Channels) {
         let actions = self.power.on_modem_boot_ready();
         if self.power.active_generation() == 0 {
             self.power_timeout = None;
         }
-        self.record_power_actions(&actions, now);
+        self.apply_power_actions(actions, now, channels);
+        if !self.power.should_report_radio_off() && !self.deferred_radio_on.is_empty() {
+            self.flush_deferred_radio_on(now, channels);
+        }
     }
 
-    pub fn on_power_timeout(&mut self, now: u64) -> bool {
+    pub fn on_power_timeout(&mut self, now: u64, channels: &mut Channels) -> bool {
         let Some((generation, deadline)) = self.power_timeout else { return false; };
         if now < deadline { return false; }
         self.power_timeout = None;
         let actions = self.power.on_timeout(generation);
-        self.record_power_actions(&actions, now);
-        if self.power.state() == ModemPowerState::Off {
+        let entered_off = actions.iter().any(|a| matches!(a, PowerAction::Ioctl(CcciIoctl::EnterDeepFlightEnhanced)));
+        self.apply_power_actions(actions, now, channels);
+        if entered_off || self.power.state() == ModemPowerState::Off {
             self.updates.push_back((Source::PowerResponse, Update::Radio(Radio::Off)));
+        }
+        if !self.power.should_report_radio_off() && !self.deferred_radio_on.is_empty() {
+            self.flush_deferred_radio_on(now, channels);
         }
         true
     }
@@ -401,6 +419,9 @@ impl Modem {
     pub fn reset(&mut self) {
         let serials: Vec<_> = self.pending.drain(..).flat_map(|pending| pending.serials).collect();
         for serial in serials { self.respond(serial, Err(RadioError::RadioNotAvailable)); }
+        for (serial, _, _) in std::mem::take(&mut self.deferred_radio_on) {
+            self.respond(serial, Err(RadioError::RadioNotAvailable));
+        }
         self.updates.clear();
         self.active_tags.fill(None);
         self.power_timeout = None;
@@ -429,8 +450,9 @@ impl Modem {
     fn apply_power_actions(&mut self, actions: Vec<PowerAction>, now: u64, channels: &mut Channels) {
         let (saw_emdt, saw_epof) = self.record_power_actions(&actions, now);
         if saw_emdt && saw_epof {
+            let gen = self.power.active_generation();
             let power_deadline = now.saturating_add(POWER_OFF_TIMEOUT_MS);
-            self.start(Request::SetModemPower(false), Operation::ModemPowerOffEmdt, Vec::new(), power_deadline, 0, channels);
+            self.start(Request::SetModemPower(false), Operation::ModemPowerOffEmdt(gen), Vec::new(), power_deadline, 0, channels);
         }
     }
 
@@ -444,6 +466,9 @@ impl Modem {
         if matches!(request, Request::SetModemPower(true)) {
             let actions = self.power.on_explicit_modem_power(true);
             self.apply_power_actions(actions, now, channels);
+            if !self.power.should_report_radio_off() && !self.deferred_radio_on.is_empty() {
+                self.flush_deferred_radio_on(now, channels);
+            }
             self.respond(serial, Ok(Value::Void));
             return;
         }
@@ -452,10 +477,24 @@ impl Modem {
             return;
         }
         let operation = match &request {
-            Request::SetRadioPower { on, for_emergency_call: false, preferred_for_emergency_call: false } => {
-                let actions = self.power.on_radio_power_request(*on);
+            Request::SetRadioPower { on, .. } => {
+                let on_val = *on;
+                let actions = self.power.on_radio_power_request(on_val);
                 self.apply_power_actions(actions, now, channels);
-                Some(Operation::Power(*on))
+                if !on_val {
+                    for (deferred_serial, _, _) in std::mem::take(&mut self.deferred_radio_on) {
+                        self.respond(deferred_serial, Err(RadioError::GenericFailure));
+                    }
+                    if self.power.should_report_radio_off() {
+                        self.updates.push_back((Source::PowerResponse, Update::Radio(Radio::Off)));
+                        self.respond(serial, Ok(Value::Void));
+                        return;
+                    }
+                } else if self.power.state() == ModemPowerState::PoweringOff {
+                    self.deferred_radio_on.push((serial, request, deadline));
+                    return;
+                }
+                Some(Operation::Power(on_val))
             }
             Request::GetBasebandVersion => Some(Operation::Baseband),
             Request::GetImei => Some(Operation::Imei),
@@ -563,9 +602,12 @@ impl Modem {
             }
             Request::HangupWithReason { .. } => { self.respond(serial, Err(RadioError::InvalidArguments)); return; }
             Request::SetModemPower(false) => {
+                for (deferred_serial, _, _) in std::mem::take(&mut self.deferred_radio_on) {
+                    self.respond(deferred_serial, Err(RadioError::RadioNotAvailable));
+                }
                 let actions = self.power.on_explicit_modem_power(false);
                 self.record_power_actions(&actions, now);
-                Some(Operation::ModemPowerOffEmdt)
+                Some(Operation::ModemPowerOffEmdt(self.power.active_generation()))
             }
             Request::SendOemHookStrings(strings) => {
                 let Some(cmd) = strings.first() else {
@@ -643,7 +685,7 @@ impl Modem {
                     return;
                 }
             }
-            let effective_deadline = if matches!(operation, Operation::ModemPowerOffEmdt) {
+            let effective_deadline = if matches!(operation, Operation::ModemPowerOffEmdt(_)) {
                 now.saturating_add(POWER_OFF_TIMEOUT_MS)
             } else {
                 deadline
@@ -691,8 +733,8 @@ impl Modem {
             Operation::ImsRegQuery => (8, "AT+CIREG?".into(), "+CIREG:".into()),
             Operation::VopsQuery => (8, "AT+CIREP?".into(), "+CIREP:".into()),
             Operation::OemHook { command, prefix } => (8, command.clone(), prefix.clone()),
-            Operation::ModemPowerOffEmdt => (8, "AT+EMDT=0".into(), String::new()),
-            Operation::ModemPowerOffEpof => (8, "AT+EPOF".into(), String::new()),
+            Operation::ModemPowerOffEmdt(_) => (8, "AT+EMDT=0".into(), String::new()),
+            Operation::ModemPowerOffEpof(_) => (8, "AT+EPOF".into(), String::new()),
             Operation::SapConnect(_) => (6, "AT+EBTSAP=1".into(), "+EBTSAP:".into()),
             Operation::SapPayload { command } => (6, command.clone(), "+EBTSAP:".into()),
             Operation::SapInt { command } => (6, command.clone(), "+EBTSAP:".into()),
@@ -783,19 +825,44 @@ impl Modem {
                         return;
                     }
                 }
-                if pending.operation == Operation::ModemPowerOffEmdt {
-                    let power_deadline = now.saturating_add(POWER_OFF_TIMEOUT_MS);
-                    self.start(pending.request, Operation::ModemPowerOffEpof, pending.serials, power_deadline, pending.attempts, channels);
+                if let Operation::ModemPowerOffEmdt(gen) = pending.operation {
+                    if gen != 0
+                        && gen == self.power.active_generation()
+                        && self.power.state() == ModemPowerState::PoweringOff
+                    {
+                        let power_deadline = now.saturating_add(POWER_OFF_TIMEOUT_MS);
+                        self.start(pending.request, Operation::ModemPowerOffEpof(gen), pending.serials, power_deadline, pending.attempts, channels);
+                    } else {
+                        for serial in pending.serials {
+                            self.respond(serial, Err(RadioError::GenericFailure));
+                        }
+                    }
                     return;
                 }
-                if pending.operation == Operation::ModemPowerOffEpof {
-                    self.power_timeout = None;
-                    let actions = self.power.on_epof_complete(error == RadioError::None);
-                    self.record_power_actions(&actions, now);
-                    if error == RadioError::None {
-                        self.updates.push_back((Source::PowerResponse, Update::Radio(Radio::Off)));
+                if let Operation::ModemPowerOffEpof(gen) = pending.operation {
+                    let gen_matches = gen != 0
+                        && gen == self.power.active_generation()
+                        && self.power.state() == ModemPowerState::PoweringOff;
+                    if gen_matches {
+                        let actions = self.power.on_epof_complete(error == RadioError::None);
+                        if self.power.active_generation() == 0 {
+                            self.power_timeout = None;
+                        }
+                        self.apply_power_actions(actions, now, channels);
+                        if error == RadioError::None {
+                            self.updates.push_back((Source::PowerResponse, Update::Radio(Radio::Off)));
+                        }
+                        if !self.power.should_report_radio_off() && !self.deferred_radio_on.is_empty() {
+                            self.flush_deferred_radio_on(now, channels);
+                        }
                     }
-                    let result = if error == RadioError::None { Ok(Value::Void) } else { Err(error) };
+                    let result = if gen_matches && error == RadioError::None {
+                        Ok(Value::Void)
+                    } else if error != RadioError::None {
+                        Err(error)
+                    } else {
+                        Err(RadioError::GenericFailure)
+                    };
                     for serial in pending.serials { self.respond(serial, result.clone()); }
                     return;
                 }

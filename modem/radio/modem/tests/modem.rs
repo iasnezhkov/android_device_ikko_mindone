@@ -105,11 +105,26 @@ fn failed_power_does_not_change_state() {
 }
 
 #[test]
-fn emergency_power_requires_unimplemented_ccci_coordination() {
+fn emergency_power_wakes_deep_flight_from_off_and_unknown() {
+    use mindone_radio_modem::power::{CcciIoctl, ModemPowerState};
     let mut h = Harness::new();
-    h.request(1, Request::SetRadioPower { on: true, for_emergency_call: true, preferred_for_emergency_call: false });
-    assert_eq!(h.response(1).error, RadioError::RequestNotSupported);
-    assert_eq!(h.channels.get_mut(8).unwrap().queued(), 0);
+    assert_eq!(h.modem.power().state(), ModemPowerState::Unknown);
+    h.request(1, Request::SetRadioPower { on: true, for_emergency_call: true, preferred_for_emergency_call: true });
+    assert_eq!(h.modem.pop_ccci_ioctl(), Some(CcciIoctl::LeaveDeepFlightEnhanced));
+    assert_eq!(h.modem.power().state(), ModemPowerState::PoweringOn);
+    assert_eq!(h.write(8), "AT+EFUN=1\r");
+    h.receive(8, "\r\nOK\r\n");
+    assert_eq!(h.value(1), Value::Void);
+    assert_eq!(h.modem.power().state(), ModemPowerState::On);
+
+    let mut h_off = Harness::new();
+    h_off.modem = Modem::new_with_initial_off(true);
+    h_off.request(2, Request::SetRadioPower { on: true, for_emergency_call: true, preferred_for_emergency_call: false });
+    assert_eq!(h_off.modem.pop_ccci_ioctl(), Some(CcciIoctl::LeaveDeepFlightEnhanced));
+    assert_eq!(h_off.write(8), "AT+EFUN=1\r");
+    h_off.receive(8, "\r\nOK\r\n");
+    assert_eq!(h_off.value(2), Value::Void);
+    assert_eq!(h_off.modem.power().state(), ModemPowerState::On);
 }
 
 #[test]
@@ -1085,4 +1100,143 @@ fn power_off_deadlines_timeout_reset_wedge_and_initial_off() {
     assert_eq!(h.modem.power().state(), ModemPowerState::Unknown);
     assert_eq!(h.modem.power().active_generation(), 0);
     assert_eq!(h.modem.power_timeout_deadline(), None);
+}
+
+#[test]
+fn modem_power_controller_reconciles_dirty_predicate_during_inflight_transitions() {
+    use mindone_radio_modem::power::*;
+    let mut h = Harness::new();
+    h.modem.on_power_predicate_changed(true, false, 100, &mut h.channels);
+    h.request(1, power(false));
+    assert_eq!(h.write(8), "AT+EFUN=0\r");
+    h.receive(8, "\r\nOK\r\n");
+    assert_eq!(h.value(1), Value::Void);
+    assert_eq!(h.modem.power().state(), ModemPowerState::PoweringOff);
+    assert_eq!(h.modem.pop_ccci_ioctl(), Some(CcciIoctl::SetEfun(0)));
+    assert_eq!(h.modem.pop_ccci_ioctl(), Some(CcciIoctl::RildPowerOffMd));
+
+    h.modem.on_power_predicate_changed(true, true, 150, &mut h.channels);
+    assert_eq!(h.modem.pop_ccci_ioctl(), None);
+
+    assert_eq!(h.write(8), "AT+EMDT=0\r");
+    h.receive(8, "\r\nOK\r\n");
+    assert_eq!(h.write(8), "AT+EPOF\r");
+    h.receive(8, "\r\nOK\r\n");
+    assert_eq!(h.modem.pop_ccci_ioctl(), Some(CcciIoctl::EnterDeepFlightEnhanced));
+    assert_eq!(h.modem.pop_ccci_ioctl(), Some(CcciIoctl::LeaveDeepFlightEnhanced));
+    assert_eq!(h.modem.power().state(), ModemPowerState::PoweringOn);
+
+    h.modem.on_power_predicate_changed(true, false, 200, &mut h.channels);
+    assert_eq!(h.modem.pop_ccci_ioctl(), None);
+
+    h.modem.on_boot_ready(250, &mut h.channels);
+    assert_eq!(h.modem.pop_ccci_ioctl(), Some(CcciIoctl::RildPowerOffMd));
+    assert_eq!(h.modem.power().state(), ModemPowerState::PoweringOff);
+    assert_eq!(h.write(8), "AT+EMDT=0\r");
+    h.receive(8, "\r\nOK\r\n");
+    assert_eq!(h.write(8), "AT+EPOF\r");
+    h.receive(8, "\r\nERROR\r\n");
+    assert_eq!(h.modem.power().state(), ModemPowerState::Unknown);
+    assert_eq!(h.modem.pop_ccci_ioctl(), None);
+}
+
+#[test]
+fn emergency_radio_on_during_powering_off_and_stale_epof_timeout_guard() {
+    use mindone_radio_modem::power::*;
+    let mut h = Harness::new();
+    h.modem.on_power_predicate_changed(true, false, 100, &mut h.channels);
+    h.request(1, power(false));
+    assert_eq!(h.write(8), "AT+EFUN=0\r");
+    h.receive(8, "\r\nOK\r\n");
+    assert_eq!(h.value(1), Value::Void);
+    assert_eq!(h.modem.power().state(), ModemPowerState::PoweringOff);
+    assert_eq!(h.modem.pop_ccci_ioctl(), Some(CcciIoctl::SetEfun(0)));
+    assert_eq!(h.modem.pop_ccci_ioctl(), Some(CcciIoctl::RildPowerOffMd));
+
+    h.request(2, Request::SetRadioPower { on: true, for_emergency_call: true, preferred_for_emergency_call: true });
+    assert_eq!(h.modem.power().state(), ModemPowerState::PoweringOff);
+    assert_eq!(h.write(8), "AT+EMDT=0\r");
+    h.receive(8, "\r\nOK\r\n");
+    assert_eq!(h.write(8), "AT+EPOF\r");
+    h.receive(8, "\r\nOK\r\n");
+    assert_eq!(h.modem.pop_ccci_ioctl(), Some(CcciIoctl::EnterDeepFlightEnhanced));
+    assert_eq!(h.modem.pop_ccci_ioctl(), Some(CcciIoctl::LeaveDeepFlightEnhanced));
+    assert_eq!(h.modem.power().state(), ModemPowerState::PoweringOn);
+    assert_eq!(h.write(8), "AT+EFUN=1\r");
+    h.receive(8, "\r\nOK\r\n");
+    assert_eq!(h.value(2), Value::Void);
+    assert_eq!(h.modem.power().state(), ModemPowerState::On);
+
+    let mut h2 = Harness::new();
+    h2.modem.on_power_predicate_changed(true, false, 100, &mut h2.channels);
+    h2.request(10, power(false));
+    assert_eq!(h2.write(8), "AT+EFUN=0\r");
+    h2.receive(8, "\r\nOK\r\n");
+    assert_eq!(h2.write(8), "AT+EMDT=0\r");
+    h2.receive(8, "\r\nOK\r\n");
+    assert_eq!(h2.write(8), "AT+EPOF\r");
+    h2.modem.on_power_predicate_changed(true, true, 500, &mut h2.channels);
+    let dl = h2.modem.power_timeout_deadline().unwrap();
+    assert!(h2.modem.on_power_timeout(dl, &mut h2.channels));
+    assert_eq!(h2.modem.power().state(), ModemPowerState::PoweringOn);
+    let power_on_dl = h2.modem.power_timeout_deadline();
+    assert!(power_on_dl.is_some());
+    h2.receive(8, "\r\nOK\r\n");
+    assert_eq!(h2.modem.power().state(), ModemPowerState::PoweringOn);
+    assert_eq!(h2.modem.power_timeout_deadline(), power_on_dl);
+}
+
+#[test]
+fn radio_off_cancels_deferred_radio_on_and_stale_emdt_or_cross_gen_epof_is_ignored() {
+    use mindone_radio_modem::power::*;
+
+    let mut h = Harness::new();
+    h.modem.on_power_predicate_changed(true, false, 100, &mut h.channels);
+    h.request(1, power(false));
+    assert_eq!(h.write(8), "AT+EFUN=0\r");
+    h.receive(8, "\r\nOK\r\n");
+    assert_eq!(h.value(1), Value::Void);
+    assert_eq!(h.modem.power().state(), ModemPowerState::PoweringOff);
+
+    h.request(2, power(true));
+    h.request(3, power(false));
+    assert_eq!(h.response(2).error, RadioError::GenericFailure);
+    assert_eq!(h.value(3), Value::Void);
+    assert_eq!(h.write(8), "AT+EMDT=0\r");
+    h.receive(8, "\r\nOK\r\n");
+    assert_eq!(h.write(8), "AT+EPOF\r");
+    h.receive(8, "\r\nOK\r\n");
+    assert_eq!(h.modem.power().state(), ModemPowerState::Off);
+    assert!(h.channels.get_mut(8).unwrap().pending_write().is_none());
+
+    let mut h2 = Harness::new();
+    h2.modem.on_power_predicate_changed(true, false, 100, &mut h2.channels);
+    h2.request(1, power(false));
+    assert_eq!(h2.write(8), "AT+EFUN=0\r");
+    h2.receive(8, "\r\nOK\r\n");
+    assert_eq!(h2.write(8), "AT+EMDT=0\r");
+    h2.modem.on_power_predicate_changed(true, true, 500, &mut h2.channels);
+    let dl = h2.modem.power_timeout_deadline().unwrap();
+    assert!(h2.modem.on_power_timeout(dl, &mut h2.channels));
+    assert_eq!(h2.modem.power().state(), ModemPowerState::PoweringOn);
+    h2.receive(8, "\r\nOK\r\n");
+    assert!(h2.channels.get_mut(8).unwrap().pending_write().is_none());
+
+    let mut h3 = Harness::new();
+    h3.modem.on_power_predicate_changed(true, false, 100, &mut h3.channels);
+    h3.request(1, power(false));
+    assert_eq!(h3.write(8), "AT+EFUN=0\r");
+    h3.receive(8, "\r\nOK\r\n");
+    assert_eq!(h3.write(8), "AT+EMDT=0\r");
+    h3.receive(8, "\r\nOK\r\n");
+    assert_eq!(h3.write(8), "AT+EPOF\r");
+    let dl1 = h3.modem.power_timeout_deadline().unwrap();
+    assert!(h3.modem.on_power_timeout(dl1, &mut h3.channels));
+    assert_eq!(h3.modem.power().state(), ModemPowerState::Off);
+    h3.request(2, Request::SetModemPower(false));
+    assert_eq!(h3.modem.power().state(), ModemPowerState::PoweringOff);
+    let gen2_dl = h3.modem.power_timeout_deadline();
+    h3.receive(8, "\r\nOK\r\n");
+    assert_eq!(h3.modem.power().state(), ModemPowerState::PoweringOff);
+    assert_eq!(h3.modem.power_timeout_deadline(), gen2_dl);
 }

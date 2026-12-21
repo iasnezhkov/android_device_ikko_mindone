@@ -55,6 +55,10 @@ class FastFloatBuf {
     size_t cap_ = 0;
 };
 
+inline float finiteOr(float v, float fallback) {
+    return std::isfinite(v) ? v : fallback;
+}
+
 inline float smoothstep(float edge0, float edge1, float x) {
     if (edge1 <= edge0) {
         return x >= edge1 ? 1.0f : 0.0f;
@@ -81,6 +85,13 @@ inline float atClampedPtr(const float* img, uint32_t w, uint32_t h, int32_t x, i
 
 inline float32x4_t neonClamp01(float32x4_t x) {
     return vminq_f32(vmaxq_f32(x, vdupq_n_f32(0.0f)), vdupq_n_f32(1.0f));
+}
+
+inline float32x4_t neonSanitizeFinite(float32x4_t x, float32x4_t fallback) {
+    uint32x4_t finite = vcltq_u32(
+        vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x7F800000U)),
+        vdupq_n_u32(0x7F800000U));
+    return vbslq_f32(finite, x, fallback);
 }
 
 inline float32x4_t neonSmoothstep(float32x4_t edge0, float32x4_t inv_span, float32x4_t x) {
@@ -605,6 +616,14 @@ void demosaicQuadBayerSnrAdaptive(const float* plane, uint32_t w, uint32_t h, Cf
     demosaicBayerEdgeAwareFast(binned.data(), hw, hh, pat, pool, use_neon, scratch_a, scratch_b,
                                binned_rgb.data());
 
+    const float g_clamped = std::max(cfg.analog_gain, 1.0f);
+    const float temp_scale =
+        std::exp(noise.temp_dark_current_k * std::max(cfg.sensor_temp_c - 25.0f, 0.0f));
+    const float read_var = 4.0f * noise.read_noise_var_base * g_clamped * g_clamped * temp_scale;
+    const float shot_k = 4.0f * noise.shot_noise_slope * g_clamped;
+    const float damp_hi = std::max(cfg.quad_gain_damp_high, cfg.quad_gain_damp_low + 1e-4f);
+    const float gain_damp = 1.0f - smoothstep(cfg.quad_gain_damp_low, damp_hi, g_clamped);
+
     FastFloatBuf remosaiced(static_cast<size_t>(w) * h);
     pool.parallelFor(0U, h, 32U, [&](uint32_t y0, uint32_t y1, uint32_t) {
         for (uint32_t y = y0; y < y1; ++y) {
@@ -613,15 +632,15 @@ void demosaicQuadBayerSnrAdaptive(const float* plane, uint32_t w, uint32_t h, Cf
                 uint8_t quad_color = cfaColorAt(pat, x, y, true);
                 uint8_t bayer_color = cfaColorAt(pat, x, y, false);
                 size_t idx = static_cast<size_t>(y) * w + x;
-                if (quad_color == bayer_color) {
-                    remosaiced[idx] = plane[idx];
-                } else {
-                    uint32_t bx = std::min(x / 2U, hw - 1U);
-                    size_t bidx = (static_cast<size_t>(by) * hw + bx) * 3U;
-                    float bin_same = binned_rgb[bidx + quad_color];
-                    float bin_target = binned_rgb[bidx + bayer_color];
-                    remosaiced[idx] = std::max(0.0f, bin_target + (plane[idx] - bin_same));
-                }
+                uint32_t bx = std::min(x / 2U, hw - 1U);
+                size_t bidx = (static_cast<size_t>(by) * hw + bx) * 3U;
+                float bin_same = binned_rgb[bidx + quad_color];
+                float sigma_px = std::sqrt(std::max(read_var + shot_k * std::max(bin_same, 0.0f), 1e-9f));
+                float hf = plane[idx] - bin_same;
+                float shrink = smoothstep(0.75f * sigma_px, 2.25f * sigma_px, std::abs(hf));
+                float hf_clean = hf * shrink;
+                float base_val = (quad_color == bayer_color) ? bin_same : binned_rgb[bidx + bayer_color];
+                remosaiced[idx] = std::max(0.0f, base_val + hf_clean);
             }
         }
     });
@@ -630,12 +649,6 @@ void demosaicQuadBayerSnrAdaptive(const float* plane, uint32_t w, uint32_t h, Cf
     demosaicBayerEdgeAwareFast(remosaiced.data(), w, h, pat, pool, use_neon, scratch_a, scratch_b,
                                full_rgb.data());
 
-    const float g_clamped = std::max(cfg.analog_gain, 1.0f);
-    const float temp_scale =
-        std::exp(noise.temp_dark_current_k * std::max(cfg.sensor_temp_c - 25.0f, 0.0f));
-    const float read_var = noise.read_noise_var_base * g_clamped * g_clamped * temp_scale;
-    const float shot_k = noise.shot_noise_slope * g_clamped;
-
     pool.parallelFor(0U, h, 32U, [&](uint32_t ry0, uint32_t ry1, uint32_t) {
         for (uint32_t y = ry0; y < ry1; ++y) {
             float fy = (static_cast<float>(y) + 0.5f) * 0.5f - 0.5f;
@@ -643,7 +656,6 @@ void demosaicQuadBayerSnrAdaptive(const float* plane, uint32_t w, uint32_t h, Cf
                 static_cast<uint32_t>(std::clamp(std::floor(fy), 0.0f, static_cast<float>(hh - 1)));
             uint32_t y1 = std::min(y0 + 1U, hh - 1U);
             float ty = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
-            uint32_t by = std::min(y / 2U, hh - 1U);
             for (uint32_t x = 0; x < w; ++x) {
                 float fx = (static_cast<float>(x) + 0.5f) * 0.5f - 0.5f;
                 uint32_t x0 = static_cast<uint32_t>(
@@ -651,23 +663,26 @@ void demosaicQuadBayerSnrAdaptive(const float* plane, uint32_t w, uint32_t h, Cf
                 uint32_t x1 = std::min(x0 + 1U, hw - 1U);
                 float tx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
 
-                float bin_val = binned[static_cast<size_t>(by) * hw + std::min(x / 2U, hw - 1U)];
-                float var = std::max(read_var + shot_k * std::max(bin_val, 0.0f), 1e-9f);
-                float sigma = std::sqrt(var);
-                float snr_loc = bin_val / std::max(sigma, 1e-6f);
-                float alpha = smoothstep(cfg.quad_snr_low, cfg.quad_snr_high, snr_loc);
-
                 size_t idx = (static_cast<size_t>(y) * w + x) * 3U;
                 size_t i00 = (static_cast<size_t>(y0) * hw + x0) * 3U;
                 size_t i10 = (static_cast<size_t>(y0) * hw + x1) * 3U;
                 size_t i01 = (static_cast<size_t>(y1) * hw + x0) * 3U;
                 size_t i11 = (static_cast<size_t>(y1) * hw + x1) * 3U;
+                float b_interp[3];
                 for (int c = 0; c < 3; ++c) {
-                    float b_interp =
+                    b_interp[c] =
                         (binned_rgb[i00 + c] * (1.0f - tx) + binned_rgb[i10 + c] * tx) *
                             (1.0f - ty) +
                         (binned_rgb[i01 + c] * (1.0f - tx) + binned_rgb[i11 + c] * tx) * ty;
-                    out_rgb[idx + c] = b_interp * (1.0f - alpha) + full_rgb[idx + c] * alpha;
+                }
+                float bin_luma = 0.2126f * b_interp[0] + 0.7152f * b_interp[1] + 0.0722f * b_interp[2];
+                float var = std::max(read_var + shot_k * std::max(bin_luma, 0.0f), 1e-9f);
+                float sigma = std::sqrt(var);
+                float snr_loc = bin_luma / std::max(sigma, 1e-6f);
+                float alpha = smoothstep(cfg.quad_snr_low, cfg.quad_snr_high, snr_loc) * gain_damp;
+
+                for (int c = 0; c < 3; ++c) {
+                    out_rgb[idx + c] = b_interp[c] * (1.0f - alpha) + full_rgb[idx + c] * alpha;
                 }
             }
         }
@@ -739,20 +754,23 @@ void boxBlurSeparable(const float* s_data, uint32_t w, uint32_t h, int32_t radiu
         return;
     }
 
-    pool.parallelFor(0U, h, 48U, [&](uint32_t y0, uint32_t y1, uint32_t) {
-        constexpr uint32_t kBlock = 256U;
+    constexpr uint32_t kBlock = 128U;
+    const uint32_t num_blocks = (w + kBlock - 1U) / kBlock;
+    pool.parallelFor(0U, num_blocks, 1U, [&](uint32_t b0, uint32_t b1, uint32_t) {
         alignas(16) float acc_buf[kBlock];
-        for (uint32_t bx = 0; bx < w; bx += kBlock) {
-            uint32_t bw = std::min(kBlock, w - bx);
+        for (uint32_t bi = b0; bi < b1; ++bi) {
+            const uint32_t bx = bi * kBlock;
+            const uint32_t bw = std::min(kBlock, w - bx);
             std::memset(acc_buf, 0, bw * sizeof(float));
             for (int32_t k = -radius; k <= radius; ++k) {
-                int32_t cy = std::clamp(static_cast<int32_t>(y0) + k, 0, ih - 1);
+                int32_t cy = std::clamp(k, 0, ih - 1);
                 const float* row = t_data + static_cast<size_t>(cy) * w + bx;
                 uint32_t j = 0;
 #if defined(__aarch64__)
                 if (use_neon) {
                     for (; j + 4U <= bw; j += 4U) {
-                        vst1q_f32(acc_buf + j, vaddq_f32(vld1q_f32(acc_buf + j), vld1q_f32(row + j)));
+                        vst1q_f32(acc_buf + j,
+                                  vaddq_f32(vld1q_f32(acc_buf + j), vld1q_f32(row + j)));
                     }
                 }
 #endif
@@ -760,7 +778,7 @@ void boxBlurSeparable(const float* s_data, uint32_t w, uint32_t h, int32_t radiu
                     acc_buf[j] += row[j];
                 }
             }
-            float* d0 = d_data + static_cast<size_t>(y0) * w + bx;
+            float* d0 = d_data + bx;
             {
                 uint32_t j = 0;
 #if defined(__aarch64__)
@@ -775,7 +793,7 @@ void boxBlurSeparable(const float* s_data, uint32_t w, uint32_t h, int32_t radiu
                     d0[j] = acc_buf[j] * inv;
                 }
             }
-            for (uint32_t y = y0 + 1U; y < y1; ++y) {
+            for (uint32_t y = 1U; y < h; ++y) {
                 int32_t add_y = std::min(static_cast<int32_t>(y) + radius, ih - 1);
                 int32_t sub_y = std::max(static_cast<int32_t>(y) - radius - 1, 0);
                 const float* add_row = t_data + static_cast<size_t>(add_y) * w + bx;
@@ -787,7 +805,8 @@ void boxBlurSeparable(const float* s_data, uint32_t w, uint32_t h, int32_t radiu
                     float32x4_t vinv = vdupq_n_f32(inv);
                     for (; j + 4U <= bw; j += 4U) {
                         float32x4_t a = vld1q_f32(acc_buf + j);
-                        float32x4_t diff = vsubq_f32(vld1q_f32(add_row + j), vld1q_f32(sub_row + j));
+                        float32x4_t diff =
+                            vsubq_f32(vld1q_f32(add_row + j), vld1q_f32(sub_row + j));
                         a = vaddq_f32(a, diff);
                         vst1q_f32(acc_buf + j, a);
                         vst1q_f32(drow + j, vmulq_f32(a, vinv));
@@ -1049,13 +1068,16 @@ void extractLuma(const float* rgb_data, uint32_t w, uint32_t h, float cr, float 
 
 inline Vec3f sampleTetrahedralFast(const float* table, uint32_t size, float max_i, size_t stride_g,
                                    size_t stride_b, float rx, float gx, float bx) {
-    float fr = std::clamp(rx, 0.0f, 1.0f) * max_i;
-    float fg = std::clamp(gx, 0.0f, 1.0f) * max_i;
-    float fb = std::clamp(bx, 0.0f, 1.0f) * max_i;
+    const float rx_s = std::isfinite(rx) ? std::clamp(rx, 0.0f, 1.0f) : 0.0f;
+    const float gx_s = std::isfinite(gx) ? std::clamp(gx, 0.0f, 1.0f) : 0.0f;
+    const float bx_s = std::isfinite(bx) ? std::clamp(bx, 0.0f, 1.0f) : 0.0f;
+    float fr = rx_s * max_i;
+    float fg = gx_s * max_i;
+    float fb = bx_s * max_i;
 
-    uint32_t r0 = static_cast<uint32_t>(fr);
-    uint32_t g0 = static_cast<uint32_t>(fg);
-    uint32_t b0 = static_cast<uint32_t>(fb);
+    uint32_t r0 = std::min(static_cast<uint32_t>(fr), size - 1U);
+    uint32_t g0 = std::min(static_cast<uint32_t>(fg), size - 1U);
+    uint32_t b0 = std::min(static_cast<uint32_t>(fb), size - 1U);
     uint32_t r1 = r0 + (r0 + 1U < size ? 1U : 0U);
     uint32_t g1 = g0 + (g0 + 1U < size ? 1U : 0U);
     uint32_t b1 = b0 + (b0 + 1U < size ? 1U : 0U);
@@ -1148,17 +1170,49 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
     const bool use_neon = false;
 #endif
 
-    const Matrix3x3 ccm = profile.interpolateCcm(cfg.cct_kelvin);
-    const float iso_desat = 1.0f - 0.14f * smoothstep(16.0f, 64.0f, cfg.analog_gain);
-    const float eff_sat = std::clamp(cfg.saturation, 0.0f, 2.0f) * iso_desat;
+    const float safe_cct = finiteOr(cfg.cct_kelvin, 5200.0f);
+    const float safe_gain = std::max(finiteOr(cfg.analog_gain, 1.0f), 1.0f);
+    const float safe_temp = finiteOr(cfg.sensor_temp_c, 35.0f);
+    const float safe_sat = finiteOr(cfg.saturation, 1.10f);
+    const float safe_cnr = finiteOr(cfg.chroma_nr_strength, 0.45f);
+    const float safe_rl_str = finiteOr(cfg.rl_strength, 0.30f);
+    const float safe_rl_sigma = finiteOr(cfg.rl_psf_sigma, 0.65f);
+    const float safe_rl_damp = finiteOr(cfg.rl_damping, 0.04f);
+    const float safe_sharp = finiteOr(cfg.sharpen_amount, 0.16f);
+    const float safe_over = finiteOr(cfg.sharpen_overshoot_limit, 0.052f);
+    const float safe_cas = finiteOr(cfg.cas_strength, 0.65f);
+    const float safe_cor = finiteOr(cfg.cas_coring, 0.005f);
+    const float safe_detail = finiteOr(cfg.detail_boost, 0.22f);
+    const float safe_lc_fine = finiteOr(cfg.local_contrast_fine, 0.14f);
+    const float safe_lc_mid = finiteOr(cfg.local_contrast_mid, 0.10f);
+    const float safe_shadow_lift = finiteOr(cfg.shadow_lift, 0.42f);
+    const float safe_hi_rolloff = finiteOr(cfg.highlight_rolloff, 0.88f);
+    const float safe_despill_luma = std::clamp(finiteOr(cfg.highlight_despill_luma, 190.0f / 255.0f), 0.10f, 0.99f);
+
+    const Matrix3x3 ccm = profile.interpolateCcm(safe_cct);
+    const float hi_iso_t = smoothstep(4.0f, 32.0f, safe_gain);
+    const float iso_desat = 1.0f - 0.14f * smoothstep(16.0f, 64.0f, safe_gain);
+    const float eff_sat = std::clamp(safe_sat, 0.0f, 2.0f) * iso_desat;
+    const float eff_cnr = std::clamp(
+        safe_cnr + (0.90f - safe_cnr) * hi_iso_t, 0.0f, 0.94f);
+    const float sharp_iso_scale = 1.0f - 0.72f * hi_iso_t;
+    const float eff_rl_strength = std::clamp(safe_rl_str * sharp_iso_scale, 0.0f, 1.0f);
+    const float eff_sharpen = std::max(safe_sharp, 0.0f) * sharp_iso_scale;
+    const float eff_cas_strength = std::clamp(safe_cas * (1.0f - 0.55f * hi_iso_t), 0.0f, 1.0f);
+    const float eff_cas_coring = std::max(safe_cor, 0.0f) + 0.014f * hi_iso_t;
+    const float eff_detail = std::max(safe_detail, 0.0f) * sharp_iso_scale;
+    const float eff_lc_fine = std::max(safe_lc_fine, 0.0f) * (1.0f - 0.55f * hi_iso_t);
+    const float eff_lc_mid = std::max(safe_lc_mid, 0.0f);
 
     const bool do_ltm = cfg.enable_ltm;
     const bool do_lc =
-        cfg.enable_local_contrast && (cfg.local_contrast_fine > 0.0f || cfg.local_contrast_mid > 0.0f);
+        cfg.enable_local_contrast && (eff_lc_fine > 0.0f || eff_lc_mid > 0.0f);
     const bool do_lut = cfg.enable_lut && cfg.lut.valid();
-    const bool do_cnr = cfg.enable_chroma_nr && cfg.chroma_nr_strength > 0.0f;
-    const bool do_rl = cfg.enable_rl_deconv && cfg.rl_strength > 0.0f && cfg.rl_iterations > 0U;
-    const bool do_sharp = cfg.enable_sharpen && cfg.sharpen_amount > 0.0f;
+    const bool do_cnr = cfg.enable_chroma_nr && safe_cnr > 0.0f;
+    const bool do_rl = cfg.enable_rl_deconv && safe_rl_str > 0.0f && cfg.rl_iterations > 0U;
+    const bool do_sharp =
+        cfg.enable_sharpen &&
+        (safe_sharp > 0.0f || safe_cas > 0.0f || safe_detail > 0.0f);
 
     if (out_linear) {
         out_linear->width = w;
@@ -1206,8 +1260,8 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
             const float32x4_t vinv046 = vdupq_n_f32(1.0f / (1.38f - 0.92f));
             const float32x4_t v045 = vdupq_n_f32(0.45f);
             const float32x4_t vinv040 = vdupq_n_f32(1.0f / (0.85f - 0.45f));
-            const float32x4_t vdesp_lo = vdupq_n_f32(cfg.highlight_despill_luma);
-            const float desp_span = std::max(0.83f - cfg.highlight_despill_luma, 1e-5f);
+            const float32x4_t vdesp_lo = vdupq_n_f32(safe_despill_luma);
+            const float desp_span = std::max(0.83f - safe_despill_luma, 1e-5f);
             const float32x4_t vdesp_inv = vdupq_n_f32(1.0f / desp_span);
             const float32x4_t v022 = vdupq_n_f32(0.22f);
             const float32x4_t vinv016 = vdupq_n_f32(1.0f / (0.38f - 0.22f));
@@ -1219,6 +1273,9 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
 
             for (; i + 4U <= end; i += 4U) {
                 float32x4x3_t in = vld3q_f32(rgb_data + i * 3U);
+                in.val[0] = neonSanitizeFinite(in.val[0], vzero);
+                in.val[1] = neonSanitizeFinite(in.val[1], vzero);
+                in.val[2] = neonSanitizeFinite(in.val[2], vzero);
                 float32x4_t cx = vmaxq_f32(
                     vzero,
                     vfmaq_f32(vfmaq_f32(vmulq_f32(m00, in.val[0]), m01, in.val[1]), m02, in.val[2]));
@@ -1234,7 +1291,7 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
                 float32x4_t g_out = vmaxq_f32(vzero, vfmaq_f32(y_lin, vsat, vsubq_f32(cy, y_lin)));
                 float32x4_t b_out = vmaxq_f32(vzero, vfmaq_f32(y_lin, vsat, vsubq_f32(cz, y_lin)));
 
-                float32x4_t sm = sat_ptr ? vld1q_f32(sat_ptr + i) : vzero;
+                float32x4_t sm = sat_ptr ? neonClamp01(neonSanitizeFinite(vld1q_f32(sat_ptr + i), vzero)) : vzero;
                 float32x4_t c_max = vmaxq_f32(vmaxq_f32(r_out, g_out), b_out);
                 float32x4_t c_min = vminq_f32(vminq_f32(r_out, g_out), b_out);
                 float32x4_t hi_sh = vmulq_f32(neonSmoothstep(v092, vinv046, c_max),
@@ -1285,21 +1342,26 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
                     vst3q_f32(lin_out_ptr + i * 3U, out);
                 }
                 if (do_ltm) {
-                    float32x4_t l = vmaxq_f32(
-                        vfmaq_f32(vfmaq_f32(vmulq_f32(vkr, r_out), vkg, g_out), vkb, b_out), veps6);
+                    float32x4_t raw_l =
+                        vfmaq_f32(vfmaq_f32(vmulq_f32(vkr, r_out), vkg, g_out), vkb, b_out);
+                    uint32x4_t not_nan = vceqq_f32(raw_l, raw_l);
+                    float32x4_t l = vmaxq_f32(vbslq_f32(not_nan, raw_l, veps6), veps6);
                     vst1q_f32(ltm_lum_data + i, l);
-                    uint32x4_t bv = vcvtq_u32_f32(vminq_f32(vmulq_f32(l, vbs), vmax511));
+                    uint32x4_t bv =
+                        vcvtq_u32_f32(vminq_f32(vmaxq_f32(vmulq_f32(l, vbs), vzero), vmax511));
                     vst1q_u32(bins, bv);
-                    (*lh)[bins[0]]++;
-                    (*lh)[bins[1]]++;
-                    (*lh)[bins[2]]++;
-                    (*lh)[bins[3]]++;
+                    (*lh)[std::min<uint32_t>(bins[0], 511U)]++;
+                    (*lh)[std::min<uint32_t>(bins[1], 511U)]++;
+                    (*lh)[std::min<uint32_t>(bins[2], 511U)]++;
+                    (*lh)[std::min<uint32_t>(bins[3], 511U)]++;
                 }
             }
         }
 #endif
         for (; i < end; ++i) {
-            Vec3f in = {rgb_data[i * 3U + 0U], rgb_data[i * 3U + 1U], rgb_data[i * 3U + 2U]};
+            Vec3f in = {finiteOr(rgb_data[i * 3U + 0U], 0.0f),
+                        finiteOr(rgb_data[i * 3U + 1U], 0.0f),
+                        finiteOr(rgb_data[i * 3U + 2U], 0.0f)};
             Vec3f c = ccm.mul(in);
             c.x = std::max(0.0f, c.x);
             c.y = std::max(0.0f, c.y);
@@ -1308,7 +1370,7 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
             float r_out = std::max(0.0f, y_lin + (c.x - y_lin) * eff_sat);
             float g_out = std::max(0.0f, y_lin + (c.y - y_lin) * eff_sat);
             float b_out = std::max(0.0f, y_lin + (c.z - y_lin) * eff_sat);
-            float sm = sat_ptr ? sat_ptr[i] : 0.0f;
+            float sm = sat_ptr ? std::clamp(finiteOr(sat_ptr[i], 0.0f), 0.0f, 1.0f) : 0.0f;
             float c_max = std::max({r_out, g_out, b_out});
             float c_min = std::min({r_out, g_out, b_out});
             float hi_shoulder = smoothstep(0.92f, 1.38f, c_max) * smoothstep(0.45f, 0.85f, c_min);
@@ -1323,14 +1385,14 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
                 float y_post = 0.2126f * r_out + 0.7152f * g_out + 0.0722f * b_out;
                 float srgb_l = srgbOetf(std::min(y_post, 1.0f));
                 float mag_excess = std::min(r_out, b_out) - g_out;
-                if (srgb_l > cfg.highlight_despill_luma && mag_excess > 0.0f) {
+                if (srgb_l > safe_despill_luma && mag_excess > 0.0f) {
                     float sr = srgbOetf(std::min(r_out, 1.0f));
                     float sg = srgbOetf(std::min(g_out, 1.0f));
                     float sb = srgbOetf(std::min(b_out, 1.0f));
                     float smax = std::max({sr, sg, sb, 1e-4f});
                     float smin = std::min({sr, sg, sb});
                     float srgb_chroma = (smax - smin) / smax;
-                    float luma_w = smoothstep(cfg.highlight_despill_luma, 0.83f, srgb_l);
+                    float luma_w = smoothstep(safe_despill_luma, 0.83f, srgb_l);
                     float neutral_w = 1.0f - smoothstep(0.22f, 0.38f, srgb_chroma);
                     float despill = luma_w * neutral_w * 0.92f;
                     r_out = r_out * (1.0f - despill) + y_post * despill;
@@ -1399,10 +1461,10 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
         const float* base_data = scratch1.data();
 
         const float knee = 0.62f;
-        const float w_span = std::max(cfg.highlight_rolloff * 2.2f - knee, 0.45f);
+        const float w_span = std::max(safe_hi_rolloff * 2.2f - knee, 0.45f);
         const float inv_w_span = 1.0f / w_span;
         const float alpha = (1.0f - knee) / w_span;
-        const float shadow_k = cfg.shadow_lift * 0.85f;
+        const float shadow_k = std::clamp(safe_shadow_lift, 0.0f, 2.0f) * 0.85f;
         const float backlit_k = backlit_w * 0.88f;
         lc_luma_ready = do_lc;
 
@@ -1548,10 +1610,10 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
         int32_t mid_r = std::clamp(static_cast<int32_t>(std::min(w, h) / 48U), 4, 12);
         boxBlurSeparable(scratch1.data(), w, h, mid_r, pool, use_neon, scratch4, scratch2);
 
-        const float lim = std::clamp(cfg.sharpen_overshoot_limit * 0.9f, 0.01f, 0.06f);
-        const float g_clamped = std::max(cfg.analog_gain, 1.0f);
+        const float lim = std::clamp(safe_over * 0.9f, 0.01f, 0.06f);
+        const float g_clamped = safe_gain;
         const float temp_scale = std::exp(
-            profile.noise_model.temp_dark_current_k * std::max(cfg.sensor_temp_c - 25.0f, 0.0f));
+            profile.noise_model.temp_dark_current_k * std::max(safe_temp - 25.0f, 0.0f));
         const float read_var =
             profile.noise_model.read_noise_var_base * g_clamped * g_clamped * temp_scale;
         const float shot_k = profile.noise_model.shot_noise_slope * g_clamped;
@@ -1593,8 +1655,8 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
                 const float32x4_t v08 = vdupq_n_f32(0.8f);
                 const float32x4_t v05 = vdupq_n_f32(0.5f);
                 const float32x4_t vinv16 = vdupq_n_f32(1.0f / 1.6f);
-                const float32x4_t vcf = vdupq_n_f32(cfg.local_contrast_fine);
-                const float32x4_t vcm = vdupq_n_f32(cfg.local_contrast_mid);
+                const float32x4_t vcf = vdupq_n_f32(eff_lc_fine);
+                const float32x4_t vcm = vdupq_n_f32(eff_lc_mid);
                 const float32x4_t vone = vdupq_n_f32(1.0f);
                 const float32x4_t v086 = vdupq_n_f32(0.86f);
                 const float32x4_t vinv012 = vdupq_n_f32(1.0f / (0.98f - 0.86f));
@@ -1676,8 +1738,8 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
                     smoothstep(noise_floor * 0.8f, noise_floor * 2.4f, std::abs(d_mid));
                 float hi_taper = 1.0f - smoothstep(0.86f, 0.98f, l);
                 float sh_taper = smoothstep(0.05f, 0.16f, l);
-                float delta = (d_fine * cfg.local_contrast_fine * gate_fine +
-                               d_mid * cfg.local_contrast_mid * gate_mid) *
+                float delta = (d_fine * eff_lc_fine * gate_fine +
+                               d_mid * eff_lc_mid * gate_mid) *
                               hi_taper * sh_taper;
                 delta = std::clamp(delta, -lim, lim);
                 float r = std::clamp(rgb_data[i * 3U + 0U] + delta, 0.0f, 1.0f);
@@ -1770,7 +1832,7 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
         FastFloatBuf cr_blur;
         boxBlurSeparable(scratch3.data(), w, h, 2, pool, use_neon, scratch1, scratch2);
         boxBlurSeparable(scratch4.data(), w, h, 2, pool, use_neon, scratch1, cr_blur);
-        const float k = std::clamp(cfg.chroma_nr_strength, 0.0f, 1.0f);
+        const float k = eff_cnr;
         const float inv_k = 1.0f - k;
         float* y_ptr = scratch0.data();
         const float* cb_ptr = scratch3.data();
@@ -1836,12 +1898,12 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
             extractLuma(rgb_data, w, h, 0.2126f, 0.7152f, 0.0722f, pool, use_neon, scratch0);
         }
         FastFloatBuf y_rl;
-        float eff_damp = cfg.rl_damping * (1.0f + 0.35f * std::max(cfg.analog_gain - 1.0f, 0.0f));
-        richardsonLucyDeconvLuma(scratch0.data(), w, h, cfg.rl_iterations, cfg.rl_psf_sigma,
+        float eff_damp = safe_rl_damp * (1.0f + 0.18f * std::max(safe_gain - 1.0f, 0.0f));
+        richardsonLucyDeconvLuma(scratch0.data(), w, h, cfg.rl_iterations, safe_rl_sigma,
                                  eff_damp, pool, use_neon, scratch4, scratch1, scratch2, scratch3,
                                  y_rl);
-        const float lim = std::clamp(cfg.sharpen_overshoot_limit, 0.01f, 0.08f);
-        const float strength = std::clamp(cfg.rl_strength, 0.0f, 1.0f);
+        const float lim = std::clamp(safe_over, 0.01f, 0.08f);
+        const float strength = eff_rl_strength;
         float* y_ptr = scratch0.data();
         const float* rl_ptr = y_rl.data();
         sharp_luma_ready = do_sharp;
@@ -1902,10 +1964,17 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
         if (!sharp_luma_ready) {
             extractLuma(rgb_data, w, h, 0.2126f, 0.7152f, 0.0722f, pool, use_neon, scratch0);
         }
-        boxBlurSeparable(scratch0.data(), w, h, 1, pool, use_neon, scratch4, scratch1);
-        const float lim = std::clamp(cfg.sharpen_overshoot_limit, 0.01f, 0.08f);
+        const float lim = std::clamp(safe_over, 0.01f, 0.08f);
+        const float cas_s = eff_cas_strength;
+        const float coring = eff_cas_coring;
+        const float detail_amt = eff_detail;
+        const float cas_peak = -1.0f / (9.5f - 3.5f * cas_s);
+        const bool use_cas_or_detail = (cas_s > 0.0f || detail_amt > 0.0f);
+        if (!use_cas_or_detail) {
+            boxBlurSeparable(scratch0.data(), w, h, 1, pool, use_neon, scratch4, scratch1);
+        }
         const float* y_ptr = scratch0.data();
-        const float* b_ptr = scratch1.data();
+        const float* b_ptr = use_cas_or_detail ? nullptr : scratch1.data();
         uint8_t* dst_u8 = nullptr;
         if (out_srgb) {
             out_srgb->width = w;
@@ -1916,46 +1985,116 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
         }
 
         pool.parallelFor(0U, h, 32U, [&](uint32_t y0, uint32_t y1, uint32_t) {
-            size_t begin = static_cast<size_t>(y0) * w;
-            size_t end = static_cast<size_t>(y1) * w;
-            size_t i = begin;
+            if (!use_cas_or_detail) {
+                size_t begin = static_cast<size_t>(y0) * w;
+                size_t end = static_cast<size_t>(y1) * w;
+                size_t i = begin;
 #if defined(__aarch64__)
-            if (use_neon) {
-                const float32x4_t vamt = vdupq_n_f32(cfg.sharpen_amount);
-                const float32x4_t vlim = vdupq_n_f32(lim);
-                const float32x4_t vnlim = vdupq_n_f32(-lim);
-                const float32x4_t v255 = vdupq_n_f32(255.0f);
-                const float32x4_t vhalf = vdupq_n_f32(0.5f);
-                for (; i + 4U <= end; i += 4U) {
-                    float32x4_t diff = vsubq_f32(vld1q_f32(y_ptr + i), vld1q_f32(b_ptr + i));
-                    float32x4_t delta = vminq_f32(vmaxq_f32(vmulq_f32(diff, vamt), vnlim), vlim);
-                    float32x4x3_t p = vld3q_f32(rgb_data + i * 3U);
-                    p.val[0] = neonClamp01(vaddq_f32(p.val[0], delta));
-                    p.val[1] = neonClamp01(vaddq_f32(p.val[1], delta));
-                    p.val[2] = neonClamp01(vaddq_f32(p.val[2], delta));
-                    if (dst_u8) {
-                        uint16x4_t r16 = vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(vhalf, p.val[0], v255)));
-                        uint16x4_t g16 = vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(vhalf, p.val[1], v255)));
-                        uint16x4_t b16 = vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(vhalf, p.val[2], v255)));
-                        uint8x8x3_t out8;
-                        out8.val[0] = vqmovn_u16(vcombine_u16(r16, r16));
-                        out8.val[1] = vqmovn_u16(vcombine_u16(g16, g16));
-                        out8.val[2] = vqmovn_u16(vcombine_u16(b16, b16));
-                        uint8_t tmp12[24];
-                        vst3_u8(tmp12, out8);
-                        std::memcpy(dst_u8 + i * 3U, tmp12, 12U);
-                    } else {
-                        vst3q_f32(rgb_data + i * 3U, p);
+                if (use_neon) {
+                    const float32x4_t vamt = vdupq_n_f32(eff_sharpen);
+                    const float32x4_t vlim = vdupq_n_f32(lim);
+                    const float32x4_t vnlim = vdupq_n_f32(-lim);
+                    const float32x4_t v255 = vdupq_n_f32(255.0f);
+                    const float32x4_t vhalf = vdupq_n_f32(0.5f);
+                    for (; i + 4U <= end; i += 4U) {
+                        float32x4_t diff = vsubq_f32(vld1q_f32(y_ptr + i), vld1q_f32(b_ptr + i));
+                        float32x4_t delta = vminq_f32(vmaxq_f32(vmulq_f32(diff, vamt), vnlim), vlim);
+                        float32x4x3_t p = vld3q_f32(rgb_data + i * 3U);
+                        p.val[0] = neonClamp01(vaddq_f32(p.val[0], delta));
+                        p.val[1] = neonClamp01(vaddq_f32(p.val[1], delta));
+                        p.val[2] = neonClamp01(vaddq_f32(p.val[2], delta));
+                        if (dst_u8) {
+                            uint16x4_t r16 = vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(vhalf, p.val[0], v255)));
+                            uint16x4_t g16 = vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(vhalf, p.val[1], v255)));
+                            uint16x4_t b16 = vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(vhalf, p.val[2], v255)));
+                            uint8x8x3_t out8;
+                            out8.val[0] = vqmovn_u16(vcombine_u16(r16, r16));
+                            out8.val[1] = vqmovn_u16(vcombine_u16(g16, g16));
+                            out8.val[2] = vqmovn_u16(vcombine_u16(b16, b16));
+                            uint8_t tmp12[24];
+                            vst3_u8(tmp12, out8);
+                            std::memcpy(dst_u8 + i * 3U, tmp12, 12U);
+                        } else {
+                            vst3q_f32(rgb_data + i * 3U, p);
+                        }
                     }
                 }
-            }
 #endif
-            for (; i < end; ++i) {
-                float diff = y_ptr[i] - b_ptr[i];
-                float delta = std::clamp(diff * cfg.sharpen_amount, -lim, lim);
-                float r = std::clamp(rgb_data[i * 3U + 0U] + delta, 0.0f, 1.0f);
-                float g = std::clamp(rgb_data[i * 3U + 1U] + delta, 0.0f, 1.0f);
-                float b = std::clamp(rgb_data[i * 3U + 2U] + delta, 0.0f, 1.0f);
+                for (; i < end; ++i) {
+                    float diff = y_ptr[i] - b_ptr[i];
+                    float delta = std::clamp(diff * eff_sharpen, -lim, lim);
+                    float r = std::clamp(rgb_data[i * 3U + 0U] + delta, 0.0f, 1.0f);
+                    float g = std::clamp(rgb_data[i * 3U + 1U] + delta, 0.0f, 1.0f);
+                    float b = std::clamp(rgb_data[i * 3U + 2U] + delta, 0.0f, 1.0f);
+                    if (dst_u8) {
+                        dst_u8[i * 3U + 0U] = static_cast<uint8_t>(std::lround(r * 255.0f));
+                        dst_u8[i * 3U + 1U] = static_cast<uint8_t>(std::lround(g * 255.0f));
+                        dst_u8[i * 3U + 2U] = static_cast<uint8_t>(std::lround(b * 255.0f));
+                    } else {
+                        rgb_data[i * 3U + 0U] = r;
+                        rgb_data[i * 3U + 1U] = g;
+                        rgb_data[i * 3U + 2U] = b;
+                    }
+                }
+                return;
+            }
+
+            constexpr float kInv9 = 1.0f / 9.0f;
+            auto processScalarPixel = [&](const float* row_t, const float* row_c,
+                                          const float* row_b, size_t row_off, uint32_t x) {
+                const uint32_t xm = (x > 0U) ? (x - 1U) : 0U;
+                const uint32_t xp = (x + 1U < w) ? (x + 1U) : (w - 1U);
+                const float center = row_c[x];
+                const float yt = row_t[x];
+                const float yb = row_b[x];
+                const float yl = row_c[xm];
+                const float yr = row_c[xp];
+                const float ytl = row_t[xm];
+                const float ytr = row_t[xp];
+                const float ybl = row_b[xm];
+                const float ybr = row_b[xp];
+                const float blur =
+                    ((ytl + yt + ytr) + (yl + center + yr) + (ybl + yb + ybr)) * kInv9;
+                const float diff = center - blur;
+                const float mn5 =
+                    std::min(center, std::min(std::min(yt, yb), std::min(yl, yr)));
+                const float mx5 =
+                    std::max(center, std::max(std::max(yt, yb), std::max(yl, yr)));
+                const float mn9 =
+                    std::min(mn5, std::min(std::min(ytl, ytr), std::min(ybl, ybr)));
+                const float mx9 =
+                    std::max(mx5, std::max(std::max(ytl, ytr), std::max(ybl, ybr)));
+                const float span = mx9 - mn9;
+                float u_delta = diff * eff_sharpen;
+                if (detail_amt > 0.0f) {
+                    const float d_gate = (coring > 0.0f)
+                                             ? smoothstep(coring, coring * 2.5f, std::abs(diff))
+                                             : 1.0f;
+                    u_delta += diff * detail_amt * d_gate;
+                }
+                float cas_delta = 0.0f;
+                if (cas_s > 0.0f) {
+                    const float mn = 0.5f * (mn5 + mn9);
+                    const float mx = 0.5f * (mx5 + mx9);
+                    const float c_gate = (coring > 0.0f)
+                                             ? smoothstep(coring, coring * 2.5f, span)
+                                             : 1.0f;
+                    const float amp = std::sqrt(
+                        std::clamp(std::min(mn, 1.0f - mx) / std::max(mx, 1e-4f), 0.0f, 1.0f));
+                    const float wt = amp * cas_peak * c_gate;
+                    const float cas_y = (center + wt * (yt + yb + yl + yr)) / (1.0f + 4.0f * wt);
+                    cas_delta = cas_y - center;
+                }
+                const float raw_delta = std::clamp(u_delta + cas_delta, -lim, lim);
+                const float edge_taper = 0.22f + 0.78f * (1.0f - smoothstep(0.10f, 0.30f, span));
+                const float max_over = std::min(lim, 0.010f + span * 0.28f * edge_taper);
+                const float out_y =
+                    std::clamp(center + raw_delta, mn9 - max_over, mx9 + max_over);
+                const float delta = out_y - center;
+                const size_t i = row_off + x;
+                const float r = std::clamp(rgb_data[i * 3U + 0U] + delta, 0.0f, 1.0f);
+                const float g = std::clamp(rgb_data[i * 3U + 1U] + delta, 0.0f, 1.0f);
+                const float b = std::clamp(rgb_data[i * 3U + 2U] + delta, 0.0f, 1.0f);
                 if (dst_u8) {
                     dst_u8[i * 3U + 0U] = static_cast<uint8_t>(std::lround(r * 255.0f));
                     dst_u8[i * 3U + 1U] = static_cast<uint8_t>(std::lround(g * 255.0f));
@@ -1964,6 +2103,139 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
                     rgb_data[i * 3U + 0U] = r;
                     rgb_data[i * 3U + 1U] = g;
                     rgb_data[i * 3U + 2U] = b;
+                }
+            };
+
+#if defined(__aarch64__)
+            const float32x4_t vinv9 = vdupq_n_f32(kInv9);
+            const float32x4_t vsharp = vdupq_n_f32(eff_sharpen);
+            const float32x4_t vdetail = vdupq_n_f32(detail_amt);
+            const float32x4_t vcoring = vdupq_n_f32(coring);
+            const float32x4_t vinv_cor =
+                vdupq_n_f32(coring > 0.0f ? (1.0f / (1.5f * coring)) : 0.0f);
+            const float32x4_t vzero = vdupq_n_f32(0.0f);
+            const float32x4_t vone = vdupq_n_f32(1.0f);
+            const float32x4_t vhalf = vdupq_n_f32(0.5f);
+            const float32x4_t vfour = vdupq_n_f32(4.0f);
+            const float32x4_t veps4 = vdupq_n_f32(1e-4f);
+            const float32x4_t vcas_peak = vdupq_n_f32(cas_peak);
+            const float32x4_t vlim = vdupq_n_f32(lim);
+            const float32x4_t vnlim = vdupq_n_f32(-lim);
+            const float32x4_t v010 = vdupq_n_f32(0.10f);
+            const float32x4_t vinv020 = vdupq_n_f32(1.0f / (0.30f - 0.10f));
+            const float32x4_t v022 = vdupq_n_f32(0.22f);
+            const float32x4_t v078 = vdupq_n_f32(0.78f);
+            const float32x4_t v0010 = vdupq_n_f32(0.010f);
+            const float32x4_t v028 = vdupq_n_f32(0.28f);
+            const float32x4_t v255 = vdupq_n_f32(255.0f);
+#endif
+
+            for (uint32_t y = y0; y < y1; ++y) {
+                const uint32_t ym = (y > 0U) ? (y - 1U) : 0U;
+                const uint32_t yp = (y + 1U < h) ? (y + 1U) : (h - 1U);
+                const float* row_t = y_ptr + static_cast<size_t>(ym) * w;
+                const float* row_c = y_ptr + static_cast<size_t>(y) * w;
+                const float* row_b = y_ptr + static_cast<size_t>(yp) * w;
+                const size_t row_off = static_cast<size_t>(y) * w;
+                uint32_t x = 0U;
+#if defined(__aarch64__)
+                if (use_neon && w >= 6U) {
+                    processScalarPixel(row_t, row_c, row_b, row_off, 0U);
+                    x = 1U;
+                    for (; x + 4U <= w - 1U; x += 4U) {
+                        const float32x4_t v_ytl = vld1q_f32(row_t + x - 1U);
+                        const float32x4_t v_yt = vld1q_f32(row_t + x);
+                        const float32x4_t v_ytr = vld1q_f32(row_t + x + 1U);
+                        const float32x4_t v_yl = vld1q_f32(row_c + x - 1U);
+                        const float32x4_t v_c = vld1q_f32(row_c + x);
+                        const float32x4_t v_yr = vld1q_f32(row_c + x + 1U);
+                        const float32x4_t v_ybl = vld1q_f32(row_b + x - 1U);
+                        const float32x4_t v_yb = vld1q_f32(row_b + x);
+                        const float32x4_t v_ybr = vld1q_f32(row_b + x + 1U);
+
+                        const float32x4_t sum_t = vaddq_f32(vaddq_f32(v_ytl, v_yt), v_ytr);
+                        const float32x4_t sum_c = vaddq_f32(vaddq_f32(v_yl, v_c), v_yr);
+                        const float32x4_t sum_b = vaddq_f32(vaddq_f32(v_ybl, v_yb), v_ybr);
+                        const float32x4_t v_blur =
+                            vmulq_f32(vaddq_f32(vaddq_f32(sum_t, sum_c), sum_b), vinv9);
+                        const float32x4_t v_diff = vsubq_f32(v_c, v_blur);
+
+                        const float32x4_t v_mn5 = vminq_f32(
+                            v_c, vminq_f32(vminq_f32(v_yt, v_yb), vminq_f32(v_yl, v_yr)));
+                        const float32x4_t v_mx5 = vmaxq_f32(
+                            v_c, vmaxq_f32(vmaxq_f32(v_yt, v_yb), vmaxq_f32(v_yl, v_yr)));
+                        const float32x4_t v_mn9 = vminq_f32(
+                            v_mn5, vminq_f32(vminq_f32(v_ytl, v_ytr), vminq_f32(v_ybl, v_ybr)));
+                        const float32x4_t v_mx9 = vmaxq_f32(
+                            v_mx5, vmaxq_f32(vmaxq_f32(v_ytl, v_ytr), vmaxq_f32(v_ybl, v_ybr)));
+                        const float32x4_t v_span = vsubq_f32(v_mx9, v_mn9);
+
+                        float32x4_t v_udelta = vmulq_f32(v_diff, vsharp);
+                        if (detail_amt > 0.0f) {
+                            const float32x4_t v_dgate =
+                                (coring > 0.0f)
+                                    ? neonSmoothstep(vcoring, vinv_cor, vabsq_f32(v_diff))
+                                    : vone;
+                            v_udelta = vfmaq_f32(v_udelta, vmulq_f32(v_diff, vdetail), v_dgate);
+                        }
+
+                        float32x4_t v_cas_delta = vzero;
+                        if (cas_s > 0.0f) {
+                            const float32x4_t v_mn = vmulq_f32(vhalf, vaddq_f32(v_mn5, v_mn9));
+                            const float32x4_t v_mx = vmulq_f32(vhalf, vaddq_f32(v_mx5, v_mx9));
+                            const float32x4_t v_cgate =
+                                (coring > 0.0f) ? neonSmoothstep(vcoring, vinv_cor, v_span) : vone;
+                            const float32x4_t v_num = vminq_f32(v_mn, vsubq_f32(vone, v_mx));
+                            const float32x4_t v_den = vmaxq_f32(v_mx, veps4);
+                            const float32x4_t v_amp = vsqrtq_f32(neonClamp01(vdivq_f32(v_num, v_den)));
+                            const float32x4_t v_wt =
+                                vmulq_f32(vmulq_f32(v_amp, vcas_peak), v_cgate);
+                            const float32x4_t v_cross =
+                                vaddq_f32(vaddq_f32(v_yt, v_yb), vaddq_f32(v_yl, v_yr));
+                            const float32x4_t v_casy = vdivq_f32(
+                                vfmaq_f32(v_c, v_wt, v_cross), vfmaq_f32(vone, vfour, v_wt));
+                            v_cas_delta = vsubq_f32(v_casy, v_c);
+                        }
+
+                        const float32x4_t v_raw_delta =
+                            vminq_f32(vmaxq_f32(vaddq_f32(v_udelta, v_cas_delta), vnlim), vlim);
+                        const float32x4_t v_edge_taper = vfmaq_f32(
+                            v022, v078, vsubq_f32(vone, neonSmoothstep(v010, vinv020, v_span)));
+                        const float32x4_t v_max_over = vminq_f32(
+                            vlim, vfmaq_f32(v0010, vmulq_f32(v_span, v028), v_edge_taper));
+                        const float32x4_t v_out_y =
+                            vminq_f32(vmaxq_f32(vaddq_f32(v_c, v_raw_delta),
+                                                vsubq_f32(v_mn9, v_max_over)),
+                                      vaddq_f32(v_mx9, v_max_over));
+                        const float32x4_t v_delta = vsubq_f32(v_out_y, v_c);
+
+                        const size_t i = row_off + x;
+                        float32x4x3_t p = vld3q_f32(rgb_data + i * 3U);
+                        p.val[0] = neonClamp01(vaddq_f32(p.val[0], v_delta));
+                        p.val[1] = neonClamp01(vaddq_f32(p.val[1], v_delta));
+                        p.val[2] = neonClamp01(vaddq_f32(p.val[2], v_delta));
+                        if (dst_u8) {
+                            uint16x4_t r16 =
+                                vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(vhalf, p.val[0], v255)));
+                            uint16x4_t g16 =
+                                vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(vhalf, p.val[1], v255)));
+                            uint16x4_t b16 =
+                                vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(vhalf, p.val[2], v255)));
+                            uint8x8x3_t out8;
+                            out8.val[0] = vqmovn_u16(vcombine_u16(r16, r16));
+                            out8.val[1] = vqmovn_u16(vcombine_u16(g16, g16));
+                            out8.val[2] = vqmovn_u16(vcombine_u16(b16, b16));
+                            uint8_t tmp12[24];
+                            vst3_u8(tmp12, out8);
+                            std::memcpy(dst_u8 + i * 3U, tmp12, 12U);
+                        } else {
+                            vst3q_f32(rgb_data + i * 3U, p);
+                        }
+                    }
+                }
+#endif
+                for (; x < w; ++x) {
+                    processScalarPixel(row_t, row_c, row_b, row_off, x);
                 }
             }
         });
@@ -2007,7 +2279,7 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
 
 Lut3D Lut3D::createIdentity(uint32_t dim) {
     Lut3D lut;
-    lut.size = std::max(dim, 2U);
+    lut.size = std::clamp(dim, 2U, 65U);
     lut.table.resize(static_cast<size_t>(lut.size) * lut.size * lut.size * 3U);
     float scale = 1.0f / static_cast<float>(lut.size - 1U);
     for (uint32_t b = 0; b < lut.size; ++b) {
@@ -2027,11 +2299,19 @@ Status Lut3D::loadCubeFile(const std::string& path, Lut3D* out_lut) {
     if (!out_lut) {
         return Status::Error(ErrorCode::InvalidArgument, "out_lut is null");
     }
-    std::ifstream f(path);
+    constexpr std::streamoff kMaxCubeFileBytes = 16 * 1024 * 1024;
+    constexpr size_t kMaxLutFloats = 65U * 65U * 65U * 3U;
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) {
         return Status::Error(ErrorCode::NotFound, "failed opening cube LUT: " + path);
     }
+    const std::streamoff file_len = f.tellg();
+    if (file_len <= 0 || file_len > kMaxCubeFileBytes) {
+        return Status::Error(ErrorCode::UnsupportedFormat, "cube LUT file size out of range");
+    }
+    f.seekg(0, std::ios::beg);
     Lut3D lut;
+    size_t max_expected_floats = kMaxLutFloats;
     std::string line;
     while (std::getline(f, line)) {
         if (line.empty() || line[0] == '#') {
@@ -2046,7 +2326,8 @@ Status Lut3D::loadCubeFile(const std::string& path, Lut3D* out_lut) {
                 return Status::Error(ErrorCode::UnsupportedFormat, "invalid LUT_3D_SIZE");
             }
             lut.size = parsed_sz;
-            lut.table.reserve(static_cast<size_t>(lut.size) * lut.size * lut.size * 3U);
+            max_expected_floats = static_cast<size_t>(lut.size) * lut.size * lut.size * 3U;
+            lut.table.reserve(max_expected_floats);
         } else if (tok == "TITLE" || tok == "DOMAIN_MIN" || tok == "DOMAIN_MAX") {
             continue;
         } else {
@@ -2061,6 +2342,9 @@ Status Lut3D::loadCubeFile(const std::string& path, Lut3D* out_lut) {
             if (iss >> g >> b) {
                 if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
                     return Status::Error(ErrorCode::UnsupportedFormat, "non-finite LUT value");
+                }
+                if (lut.table.size() + 3U > max_expected_floats) {
+                    return Status::Error(ErrorCode::UnsupportedFormat, "cube LUT entry overflow");
                 }
                 lut.table.push_back(r);
                 lut.table.push_back(g);
@@ -2109,6 +2393,89 @@ Status LinearIspPipeline::finishLinearRgb(const RgbImageF32& camera_rgb,
                                   profile, cfg, pool, s0, s1, s2, s3, s4, out_linear, out_srgb);
 }
 
+std::array<float, 8> estimateQuadRowFpn8(const RawImage& raw, const NoiseModel& noise,
+                                         const LinearIspConfig& cfg) {
+    std::array<float, 8> out = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (!cfg.enable_quad_row_fpn || !raw.is_quad_bayer || raw.height < 16U || raw.width < 16U ||
+        raw.pixels.size() < static_cast<size_t>(raw.width) * raw.height) {
+        return out;
+    }
+
+    const float wl = std::max(finiteOr(raw.white_level, 1023.0f), 1.0f);
+    const float dn_scale = wl / 1023.0f;
+    const float max_dn =
+        std::clamp(finiteOr(cfg.quad_row_fpn_max_dn, 4.0f), 0.0f, 16.0f) * dn_scale;
+    if (max_dn <= 0.0f) {
+        return out;
+    }
+
+    float bl_sum = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        bl_sum += finiteOr(raw.black_level[i], 0.0f);
+    }
+    const float bl_avg = 0.25f * bl_sum;
+    const float g = std::max(finiteOr(cfg.analog_gain, 1.0f), 1.0f);
+    const float temp_scale = std::exp(
+        noise.temp_dark_current_k * std::max(finiteOr(cfg.sensor_temp_c, 35.0f) - 25.0f, 0.0f));
+    const float sigma_lin =
+        std::sqrt(std::max(4.0f * (noise.read_noise_var_base * g * g * temp_scale +
+                                   noise.shot_noise_slope * g * 0.05f),
+                           1e-9f));
+    const float sigma_dn = sigma_lin * std::max(wl - bl_avg, 1.0f);
+    const float grad_thresh = std::max(8.0f * dn_scale, 3.0f * sigma_dn);
+    const float resid_thresh = std::max(6.0f * dn_scale, 3.0f * sigma_dn);
+    const float hi_thresh = 0.85f * wl;
+
+    const uint32_t w = raw.width;
+    const uint32_t h = raw.height;
+    const uint32_t step_x = (w >= 2048U) ? 6U : 2U;
+    const uint16_t* raw_ptr = raw.pixels.data();
+
+    std::array<double, 8> sum = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    std::array<uint64_t, 8> count = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (uint32_t y = 4U; y + 4U < h; ++y) {
+        const uint32_t phase = (raw.sensor_crop_y + y) & 7U;
+        const uint16_t* row_c = raw_ptr + static_cast<size_t>(y) * w;
+        const uint16_t* row_u = raw_ptr + static_cast<size_t>(y - 4U) * w;
+        const uint16_t* row_d = raw_ptr + static_cast<size_t>(y + 4U) * w;
+        for (uint32_t x = 0U; x < w; x += step_x) {
+            const uint8_t quad_ch = cfaChannelAt(raw.cfa, x >> 1U, y >> 1U);
+            const float bl_ch = finiteOr(raw.black_level[quad_ch], 0.0f);
+            const float lo_thresh = bl_ch - 4.0f * dn_scale;
+            const float c = static_cast<float>(row_c[x]);
+            const float u = static_cast<float>(row_u[x]);
+            const float d = static_cast<float>(row_d[x]);
+            const float vmax = std::max({c, u, d});
+            const float vmin = std::min({c, u, d});
+            if (vmax > hi_thresh || vmin <= lo_thresh) {
+                continue;
+            }
+            if (std::abs(d - u) > grad_thresh) {
+                continue;
+            }
+            const float r = c - 0.5f * (u + d);
+            if (std::abs(r) > resid_thresh) {
+                continue;
+            }
+            sum[phase] += static_cast<double>(r);
+            count[phase] += 1ULL;
+        }
+    }
+
+    for (uint32_t p = 0U; p < 4U; ++p) {
+        if (count[p] >= 64ULL && count[p + 4U] >= 64ULL) {
+            const double mean_p = sum[p] / static_cast<double>(count[p]);
+            const double mean_q = sum[p + 4U] / static_cast<double>(count[p + 4U]);
+            const float off =
+                std::clamp(static_cast<float>(0.25 * (mean_p - mean_q)), -max_dn, max_dn);
+            out[p] = off;
+            out[p + 4U] = -off;
+        }
+    }
+    return out;
+}
+
 Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& profile,
                                   const LinearIspConfig& cfg, RgbImageF32* out_linear,
                                   RgbImageU8* out_srgb) {
@@ -2133,7 +2500,12 @@ Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& prof
     FastFloatBuf scratch3;
     FastFloatBuf scratch4;
 
-    const float ev_scale = std::pow(2.0f, cfg.exposure_ev_offset);
+    const float ev_scale = std::pow(2.0f, std::clamp(finiteOr(cfg.exposure_ev_offset, 0.0f), -12.0f, 12.0f));
+    const std::array<float, 3> safe_wb = {
+        std::clamp(finiteOr(cfg.wb_gains[0], 1.0f), 0.1f, 16.0f),
+        std::clamp(finiteOr(cfg.wb_gains[1], 1.0f), 0.1f, 16.0f),
+        std::clamp(finiteOr(cfg.wb_gains[2], 1.0f), 0.1f, 16.0f),
+    };
     const uint32_t full_w = raw.sensor_full_width >= w ? raw.sensor_full_width : w;
     const uint32_t full_h = raw.sensor_full_height >= h ? raw.sensor_full_height : h;
     const float inv_full_w = full_w > 1U ? 1.0f / static_cast<float>(full_w - 1U) : 0.0f;
@@ -2141,10 +2513,10 @@ Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& prof
     const LscTable& lsc = cfg.custom_lsc.valid() ? cfg.custom_lsc : profile.default_lsc;
     const bool do_lsc = cfg.enable_lsc && lsc.valid();
 
-    const float sat_lo = std::clamp(cfg.highlight_sat_threshold, 0.70f, 0.94f);
+    const float sat_lo = std::clamp(finiteOr(cfg.highlight_sat_threshold, 0.88f), 0.70f, 0.94f);
     const float sat_hi = std::min(sat_lo + 0.08f, 0.97f);
     const float inv_sat_span = 1.0f / std::max(sat_hi - sat_lo, 1e-5f);
-    const float wl = std::max(raw.white_level, 1.0f);
+    const float wl = std::max(finiteOr(raw.white_level, 1023.0f), 1.0f);
     const float inv_wl = 1.0f / wl;
 
     std::vector<uint32_t> lsc_x0;
@@ -2168,6 +2540,7 @@ Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& prof
     const uint16_t* raw_ptr = raw.pixels.data();
     float* plane_ptr = plane.data();
     float* sat_ptr = sat_mask.data();
+    const std::array<float, 8> quad_row_fpn = estimateQuadRowFpn8(raw, profile.noise_model, cfg);
 
     pool.parallelFor(0U, h, 32U, [&](uint32_t ry0, uint32_t ry1, uint32_t) {
         std::vector<float> row_lsc;
@@ -2202,14 +2575,14 @@ Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& prof
             if (!raw.is_quad_bayer) {
                 const uint8_t ch0 = cfaChannelAt(raw.cfa, 0U, y);
                 const uint8_t ch1 = cfaChannelAt(raw.cfa, 1U, y);
-                const float bl0 = raw.black_level[ch0];
-                const float bl1 = raw.black_level[ch1];
-                const float denom0 = std::max(raw.white_level - bl0, 1.0f);
-                const float denom1 = std::max(raw.white_level - bl1, 1.0f);
+                const float bl0 = finiteOr(raw.black_level[ch0], 0.0f);
+                const float bl1 = finiteOr(raw.black_level[ch1], 0.0f);
+                const float denom0 = std::max(wl - bl0, 1.0f);
+                const float denom1 = std::max(wl - bl1, 1.0f);
                 const float scale0 =
-                    (cfg.wb_gains[cfaColorAt(raw.cfa, 0U, y, false)] * ev_scale) / denom0;
+                    (safe_wb[cfaColorAt(raw.cfa, 0U, y, false)] * ev_scale) / denom0;
                 const float scale1 =
-                    (cfg.wb_gains[cfaColorAt(raw.cfa, 1U, y, false)] * ev_scale) / denom1;
+                    (safe_wb[cfaColorAt(raw.cfa, 1U, y, false)] * ev_scale) / denom1;
 
                 uint32_t x = 0;
 #if defined(__aarch64__)
@@ -2288,6 +2661,7 @@ Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& prof
                     p_row[x] = std::min(v, 3.0f);
                 }
             } else {
+                const float row_off = quad_row_fpn[(raw.sensor_crop_y + y) & 7U];
                 for (uint32_t x = 0; x < w; ++x) {
                     uint32_t qx0 = x & ~1U;
                     uint32_t qx1 = std::min(qx0 + 1U, w - 1U);
@@ -2295,9 +2669,9 @@ Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& prof
                         std::max({row_qy0[qx0], row_qy0[qx1], row_qy1[qx0], row_qy1[qx1]});
                     s_row[x] = smoothstep(sat_lo, sat_hi, static_cast<float>(max_quad) * inv_wl);
                     uint8_t quad_ch = cfaChannelAt(raw.cfa, x >> 1U, y >> 1U);
-                    float bl = raw.black_level[quad_ch];
-                    float denom = std::max(raw.white_level - bl, 1.0f);
-                    float v = std::max(static_cast<float>(row_y[x]) - bl, 0.0f) / denom;
+                    float bl = finiteOr(raw.black_level[quad_ch], 0.0f);
+                    float denom = std::max(wl - bl, 1.0f);
+                    float v = std::max(static_cast<float>(row_y[x]) - bl - row_off, 0.0f) / denom;
                     if (do_lsc) {
                         float tx = lsc_tx[x];
                         float lg = row_lsc[lsc_x0[x] * 4U + quad_ch] * (1.0f - tx) +
@@ -2305,7 +2679,7 @@ Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& prof
                         v *= std::clamp(lg, 1.0f, lsc.max_gain_clamp);
                     }
                     uint8_t color = cfaColorAt(raw.cfa, x, y, true);
-                    p_row[x] = std::min(v * cfg.wb_gains[color] * ev_scale, 3.0f);
+                    p_row[x] = std::min(v * safe_wb[color] * ev_scale, 3.0f);
                 }
             }
         }
@@ -2611,13 +2985,14 @@ Status convertDisplayP3ToSrgb(const RgbImageU8& p3_img, RgbImageU8* out_srgb) {
         -0.0420569f, 1.0420571f, 0.0000000f,
         -0.0196376f, -0.0786361f, 1.0982735f,
     }};
-    auto srgbEotf = [](uint8_t v) -> float {
-        float c = static_cast<float>(v) / 255.0f;
-        if (c <= 0.04045f) {
-            return c / 12.92f;
+    static const std::array<float, 256> kSrgbEotfLut = []() {
+        std::array<float, 256> lut{};
+        for (size_t i = 0; i < 256U; ++i) {
+            float c = static_cast<float>(i) / 255.0f;
+            lut[i] = (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
         }
-        return std::pow((c + 0.055f) / 1.055f, 2.4f);
-    };
+        return lut;
+    }();
 
     out_srgb->width = p3_img.width;
     out_srgb->height = p3_img.height;
@@ -2625,9 +3000,9 @@ Status convertDisplayP3ToSrgb(const RgbImageU8& p3_img, RgbImageU8* out_srgb) {
     size_t npix = static_cast<size_t>(p3_img.width) * p3_img.height;
     for (size_t i = 0; i < npix; ++i) {
         Vec3f lin_p3 = {
-            srgbEotf(p3_img.rgb[i * 3U + 0U]),
-            srgbEotf(p3_img.rgb[i * 3U + 1U]),
-            srgbEotf(p3_img.rgb[i * 3U + 2U]),
+            kSrgbEotfLut[p3_img.rgb[i * 3U + 0U]],
+            kSrgbEotfLut[p3_img.rgb[i * 3U + 1U]],
+            kSrgbEotfLut[p3_img.rgb[i * 3U + 2U]],
         };
         Vec3f lin_srgb = kP3ToSrgb.mul(lin_p3);
         out_srgb->rgb[i * 3U + 0U] =

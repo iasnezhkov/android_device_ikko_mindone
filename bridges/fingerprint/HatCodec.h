@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
+#include "HatTypes.h"
 #include <aidl/android/hardware/keymaster/HardwareAuthToken.h>
 #include <endian.h>
 #include <cstring>
@@ -10,8 +11,6 @@
 #include <vector>
 
 namespace mindone {
-
-constexpr size_t kHwAuthTokenSize = 69;
 
 inline std::array<uint8_t, kHwAuthTokenSize> hatToBytes(const aidl::android::hardware::keymaster::HardwareAuthToken& t) {
     std::array<uint8_t, kHwAuthTokenSize> out{};

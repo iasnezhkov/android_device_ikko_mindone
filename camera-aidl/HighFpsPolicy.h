@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <vector>
 
 namespace mindone::camera {
 
@@ -14,6 +15,47 @@ constexpr int32_t kNormalMaxFps = 30;
 constexpr int32_t kHighFps = 60;
 constexpr int64_t kHighFpsFrameDuration = 16666666;
 constexpr int32_t kHfpsMode60 = 1;
+constexpr int64_t kHighFpsMaxWidth = 2048;
+constexpr int64_t kHighFpsMaxHeight = 1152;
+constexpr int64_t kHighFpsUsageVideoEncoder = 0x10000;
+constexpr int64_t kHighFpsUseCaseVideoRecord = 3;
+
+struct HighFpsStreamSummary {
+    bool isOutput = true;
+    int64_t format = 0;
+    int64_t width = 0;
+    int64_t height = 0;
+    int64_t usage = 0;
+    int64_t useCase = 0;
+};
+
+inline bool highFpsOutputEligible(int64_t format, int64_t width, int64_t height) {
+    return (format == 34 || format == 35) && width > 0 && height > 0 &&
+           width <= kHighFpsMaxWidth && height <= kHighFpsMaxHeight;
+}
+
+inline bool highFpsStreamsEligible(bool normalMode,
+                                   const std::vector<HighFpsStreamSummary>& streams) {
+    if (!normalMode || streams.empty()) return false;
+    bool hasVideoOutput = false;
+    bool hasBlobOutput = false;
+    bool hasEncoderOutput = false;
+    for (const auto& stream : streams) {
+        if (!stream.isOutput) return false;
+        if (stream.format == 33) {
+            hasBlobOutput = true;
+            continue;
+        }
+        if (!highFpsOutputEligible(stream.format, stream.width, stream.height)) return false;
+        hasVideoOutput = true;
+        if ((stream.usage & kHighFpsUsageVideoEncoder) != 0 ||
+            stream.useCase == kHighFpsUseCaseVideoRecord) {
+            hasEncoderOutput = true;
+        }
+    }
+    if (hasBlobOutput && !hasEncoderOutput) return false;
+    return hasVideoOutput;
+}
 
 struct FpsRange {
     int32_t low = 0;

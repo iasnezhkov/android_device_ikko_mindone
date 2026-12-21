@@ -234,6 +234,8 @@ fn invalid_commands_never_produce_wire_bytes() {
         assert_eq!(enable_command(sensor, true, 0, 0), Err(Error::Sensor));
         assert_eq!(flush_command(sensor), Err(Error::Sensor));
         assert_eq!(calibration_command(sensor, &[]), Err(Error::Sensor));
+        assert_eq!(raw_data_command(sensor, true), Err(Error::Sensor));
+        assert_eq!(raw_data_command(sensor, false), Err(Error::Sensor));
     }
     assert_eq!(enable_command(1, true, -1, 0), Err(Error::Timing));
     assert_eq!(enable_command(1, false, 0, -1), Err(Error::Timing));
@@ -252,6 +254,11 @@ fn calibration_and_flush_zero_all_unused_payload_bytes() {
             assert_eq!(&command[..4], &[sensor, 4, length as u8, 0]);
             assert_eq!(&command[4..4 + length], &data[..length]);
             assert!(command[4 + length..].iter().all(|byte| *byte == 0));
+        }
+        for enabled in [false, true] {
+            let raw = raw_data_command(sensor, enabled).unwrap();
+            assert_eq!(&raw[..5], &[sensor, 6, 1, 0, u8::from(enabled)]);
+            assert!(raw[5..].iter().all(|byte| *byte == 0));
         }
     }
 }

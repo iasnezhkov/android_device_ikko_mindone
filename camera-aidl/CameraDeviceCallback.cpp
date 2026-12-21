@@ -30,9 +30,8 @@ class CameraDeviceCallback : public hd::V3_5::ICameraDeviceCallback {
                 if (code == hd::V3_2::ErrorCode::ERROR_DEVICE) {
                     queues->pixelModes.clear();
                     queues->oisModes.clear();
-                    queues->lastAeState.store(0, std::memory_order_relaxed);
-                    queues->lastAfState.store(0, std::memory_order_relaxed);
-                    queues->lastLensState.store(0, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> zslLock(queues->zslStateMutex);
+                    queues->zslFocusState.reset(zslSteadyNowNs());
                 } else if (code == hd::V3_2::ErrorCode::ERROR_REQUEST ||
                            code == hd::V3_2::ErrorCode::ERROR_RESULT) {
                     queues->pixelModes.forget(message.msg.error.frameNumber);
@@ -95,17 +94,24 @@ class CameraDeviceCallback : public hd::V3_5::ICameraDeviceCallback {
             t.frameNumber = s.frameNumber;
             t.partialResult = s.partialResult;
             auto editResult = [&](std::vector<uint8_t>* bytes) {
-                const auto aeState = peek<uint8_t>(*bytes, ANDROID_CONTROL_AE_STATE);
-                if (!aeState.empty()) {
-                    queues->lastAeState.store(aeState[0], std::memory_order_relaxed);
-                }
-                const auto afState = peek<uint8_t>(*bytes, ANDROID_CONTROL_AF_STATE);
-                if (!afState.empty()) {
-                    queues->lastAfState.store(afState[0], std::memory_order_relaxed);
-                }
-                const auto lensState = peek<uint8_t>(*bytes, ANDROID_LENS_STATE);
-                if (!lensState.empty()) {
-                    queues->lastLensState.store(lensState[0], std::memory_order_relaxed);
+                if (!bytes->empty()) {
+                    const MetadataView view(*bytes);
+                    if (view.valid()) {
+                        const auto aeState = view.read<uint8_t>(ANDROID_CONTROL_AE_STATE);
+                        const auto afState = view.read<uint8_t>(ANDROID_CONTROL_AF_STATE);
+                        const auto lensState = view.read<uint8_t>(ANDROID_LENS_STATE);
+                        const auto focusDist = view.read<float>(ANDROID_LENS_FOCUS_DISTANCE);
+                        if (!aeState.empty() || !afState.empty() || !lensState.empty() ||
+                            !focusDist.empty()) {
+                            std::lock_guard<std::mutex> zslLock(queues->zslStateMutex);
+                            queues->zslFocusState.onResult(
+                                    zslSteadyNowNs(), !aeState.empty(),
+                                    aeState.empty() ? 0 : aeState[0], !afState.empty(),
+                                    afState.empty() ? 0 : afState[0], !lensState.empty(),
+                                    lensState.empty() ? 0 : lensState[0], !focusDist.empty(),
+                                    focusDist.empty() ? 0.0f : focusDist[0]);
+                        }
+                    }
                 }
                 return queues->pixelModes.mapResult(s.frameNumber, s.partialResult, bytes) &&
                        queues->oisModes.mapResult(s.frameNumber, s.partialResult, bytes);

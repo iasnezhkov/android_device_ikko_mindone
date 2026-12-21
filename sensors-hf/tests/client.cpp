@@ -399,6 +399,7 @@ void failures() {
         expect(!client.setEnable(0, true, 1, 2) && !client.setEnable(78, true, 1, 2) &&
                        !client.setEnable(1, true, -1, 0) && !client.setEnable(1, true, 0, -1) &&
                        !client.requestFlush(0) && !client.configCalibration(1, nullptr, 1) &&
+                       !client.setRawData(0, true) && !client.setRawData(78, false) &&
                        context.writes.size() == writes, "invalid Rust command is rejected before write");
         const size_t ioctls = context.ioctls;
         expect(!client.querySensorInfo(1, nullptr) && context.ioctls == ioctls,

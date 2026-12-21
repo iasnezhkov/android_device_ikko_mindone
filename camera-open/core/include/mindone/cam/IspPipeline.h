@@ -20,8 +20,8 @@ struct Lut3D {
     std::vector<float> table;
 
     bool valid() const {
-        return size >= 2 &&
-               table.size() == static_cast<size_t>(size) * size * size * 3;
+        return size >= 2U && size <= 65U &&
+               table.size() == static_cast<size_t>(size) * size * size * 3U;
     }
 
     Vec3f sampleTetrahedral(const Vec3f& rgb) const;
@@ -58,10 +58,17 @@ struct LinearIspConfig {
     float rl_strength = 0.30f;
     float sharpen_amount = 0.16f;
     float sharpen_overshoot_limit = 0.052f;
+    float cas_strength = 0.65f;
+    float cas_coring = 0.005f;
+    float detail_boost = 0.22f;
     float chroma_nr_strength = 0.45f;
     float highlight_sat_threshold = 0.88f;
     float quad_snr_low = 6.0f;
     float quad_snr_high = 18.0f;
+    bool enable_quad_row_fpn = true;
+    float quad_row_fpn_max_dn = 4.0f;
+    float quad_gain_damp_low = 3.0f;
+    float quad_gain_damp_high = 6.0f;
     uint32_t num_threads = 0;
     bool force_scalar = false;
     LscTable custom_lsc;
@@ -88,6 +95,9 @@ class LinearIspPipeline : public IIspPipeline {
 };
 
 IqMetrics evaluateIqMetrics(const RgbImageU8& srgb);
+
+std::array<float, 8> estimateQuadRowFpn8(const RawImage& raw, const NoiseModel& noise,
+                                         const LinearIspConfig& cfg);
 
 Status convertDisplayP3ToSrgb(const RgbImageU8& p3_img, RgbImageU8* out_srgb);
 

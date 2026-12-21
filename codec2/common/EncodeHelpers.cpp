@@ -84,19 +84,36 @@ android_ycbcr getGraphicBlockInfo(const C2ConstGraphicBlock& block) {
     android::_UnwrapNativeCodec2GrallocMetadata(block.handle(), &width, &height, &format, &usage,
                                                 &stride, &generation, &igbp_id, &igbp_slot);
     native_handle_t* grallocHandle = android::UnwrapNativeCodec2GrallocHandle(block.handle());
+    android_ycbcr ycbcr = {};
+    if (!grallocHandle) {
+        ALOGE("UnwrapNativeCodec2GrallocHandle returned null");
+        return ycbcr;
+    }
     sp<GraphicBuffer> buf = new GraphicBuffer(grallocHandle, GraphicBuffer::CLONE_HANDLE, width,
                                               height, format, 1, usage, stride);
     native_handle_delete(grallocHandle);
 
-    android_ycbcr ycbcr = {};
     int32_t status = buf->lockYCbCr(GRALLOC_USAGE_SW_READ_OFTEN, &ycbcr);
-    if (status != OK) ALOGE("lockYCbCr is failed: %d", (int)status);
+    if (status != OK) {
+        ALOGE("lockYCbCr failed: %d", (int)status);
+        return android_ycbcr{};
+    }
     buf->unlock();
 
+    if (!ycbcr.y || !ycbcr.cb || !ycbcr.cr) {
+        ALOGE("lockYCbCr returned null plane pointer");
+        return android_ycbcr{};
+    }
     uintptr_t y = reinterpret_cast<uintptr_t>(ycbcr.y);
+    uintptr_t cb = reinterpret_cast<uintptr_t>(ycbcr.cb);
+    uintptr_t cr = reinterpret_cast<uintptr_t>(ycbcr.cr);
+    if (cb < y || cr < y) {
+        ALOGE("lockYCbCr returned out-of-order chroma planes");
+        return android_ycbcr{};
+    }
     ycbcr.y = nullptr;
-    ycbcr.cb = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ycbcr.cb) - y);
-    ycbcr.cr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ycbcr.cr) - y);
+    ycbcr.cb = reinterpret_cast<void*>(cb - y);
+    ycbcr.cr = reinterpret_cast<void*>(cr - y);
 
     return ycbcr;
 }

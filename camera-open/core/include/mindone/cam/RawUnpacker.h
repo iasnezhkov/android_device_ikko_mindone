@@ -20,8 +20,14 @@ Status unpackMipiRaw10(const uint8_t* src, size_t src_bytes, uint32_t width, uin
 Status unpackMipiRaw10Scalar(const uint8_t* src, size_t src_bytes, uint32_t width, uint32_t height,
                              uint32_t stride_bytes, std::vector<uint16_t>* out_pixels);
 
+Status unpackMtkRaw10(const uint8_t* src, size_t src_bytes, uint32_t width, uint32_t height,
+                      uint32_t stride_bytes, std::vector<uint16_t>* out_pixels);
+
 Status packMipiRaw10(const uint16_t* src, uint32_t width, uint32_t height,
                      std::vector<uint8_t>* out_packed);
+
+Status packMtkRaw10(const uint16_t* src, uint32_t width, uint32_t height,
+                    std::vector<uint8_t>* out_packed);
 
 Status readDngFile(const std::string& path, RawImage* out_raw, DngMetadata* out_meta);
 

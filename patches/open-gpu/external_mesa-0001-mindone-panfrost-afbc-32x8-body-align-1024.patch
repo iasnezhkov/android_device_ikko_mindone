@@ -1,0 +1,41 @@
+From d8bcc902e00b2b4711b0e390fa59cafe139e62b4 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Sun, 20 Dec 2026 22:49:33 +1000
+Subject: [PATCH] panfrost: align AFBC 32x8 body offset to 1024 bytes for
+ MT6789 OVL
+
+MediaTek MT6789 DISP_OVL AFBC v1.2 aligns the compressed payload base
+address (OVL_LX_ADDR) to AFBC_V1_2_HEADER_ALIGN_BYTES (1024 bytes)
+rather than 128 bytes. On 1240x1080 (5304 32x8 superblocks, 84864-byte
+header), 128-byte alignment places the payload at 0x14B80 whereas OVL
+expects 0x14C00.
+
+Return 1024 from pan_afbc_body_align() for 32x8 wide superblocks (which
+Panfrost restricts to WSI scanout images) so Mali-G57 AFBC writes,
+minigbm allocations, open HWC validation, and MT6789 OVL scanout agree
+on the exact body offset.
+---
+ src/panfrost/lib/pan_afbc.h | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/lib/pan_afbc.h b/src/panfrost/lib/pan_afbc.h
+index 393b590..6edc69d 100644
+--- a/src/panfrost/lib/pan_afbc.h
++++ b/src/panfrost/lib/pan_afbc.h
+@@ -377,8 +377,12 @@ pan_afbc_header_align(unsigned arch, uint64_t modifier)
+ static inline uint32_t
+ pan_afbc_body_align(unsigned arch, uint64_t modifier)
+ {
++   uint32_t align = pan_afbc_header_align(arch, modifier);
++   if ((modifier & AFBC_FORMAT_MOD_BLOCK_SIZE_MASK) ==
++       AFBC_FORMAT_MOD_BLOCK_SIZE_32x8)
++      return align < 1024u ? 1024u : align;
+    /* Body and header alignments are actually the same. */
+-   return pan_afbc_header_align(arch, modifier);
++   return align;
+ }
+ 
+ /* Get the body offset for a given AFBC header size. */
+-- 
+2.54.0 (Apple Git-157)
+

@@ -14,10 +14,11 @@ use mindone_epdg_wod_core::vici::{
     DEFAULT_VICI_SOCKET,
 };
 use mindone_epdg_wod_core::wire::{
-    ChannelTarget, CommandSplitter, WoaFrame, CCCI_WOA_DEVICE,
+    ChannelTarget, CommandSplitter, WoaCommand, WoaFrame, WoaResponse, CCCI_WOA_DEVICE,
 };
+use mindone_epdg_wod_core::xfrm_netlink::XfrmNetdevOps;
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
-use mindone_epdg_wod_core::xfrm_netlink::{NetlinkError, PolicyRuleSpec, XfrmNetdevOps};
+use mindone_epdg_wod_core::xfrm_netlink::{NetlinkError, PolicyRuleSpec};
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use mindone_epdg_wod_core::wire::{CCCI_IOC_GET_MD_STATE, MD_STATE_READY};
@@ -225,6 +226,40 @@ struct LazyViciBackend {
     client: Option<ViciClient<UnixStream>>,
 }
 
+const CA_CERT_DIRS: &[&str] = &[
+    "/vendor/etc/ipsec/ipsec.d/carrier_cacerts",
+    "/system/etc/security/cacerts",
+    "/apex/com.android.conscrypt/cacerts",
+];
+const MAX_CA_CERT_BYTES: u64 = 65535;
+
+fn load_trusted_ca_certs(client: &mut ViciClient<UnixStream>) -> Result<usize, ViciError> {
+    let mut loaded = 0usize;
+    for dir in CA_CERT_DIRS {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CA_CERT_BYTES {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            match client.load_cert(&bytes) {
+                Ok(()) => loaded += 1,
+                Err(ViciError::Io(e)) => return Err(ViciError::Io(e)),
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(loaded)
+}
+
 impl LazyViciBackend {
     fn new(socket_path: impl Into<String>) -> Self {
         Self {
@@ -236,6 +271,8 @@ impl LazyViciBackend {
     fn ensure_connected(&mut self) -> Result<&mut ViciClient<UnixStream>, ViciError> {
         if self.client.is_none() {
             let mut c = ViciClient::connect(&self.socket_path)?;
+            let loaded = load_trusted_ca_certs(&mut c)?;
+            log_info(&format!("vici connected; loaded {loaded} trusted CA certs"));
             c.register_event("ike-updown")?;
             c.register_event("child-updown")?;
             c.register_event("ike-rekey")?;
@@ -375,10 +412,89 @@ fn android_init_socket(name: &str) -> Option<UnixListener> {
     Some(listener)
 }
 
-fn dispatch_outbound(
+const MAX_SIM_PEERS: usize = 8;
+
+struct SimPeer {
+    id: u64,
+    stream: UnixStream,
+    splitter: CommandSplitter,
+}
+
+struct SimPeerPool {
+    next_id: u64,
+    peers: Vec<SimPeer>,
+}
+
+impl SimPeerPool {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            peers: Vec::new(),
+        }
+    }
+
+    fn poll(&mut self, listener: &Option<UnixListener>) -> Vec<(u64, String)> {
+        use std::io::Read;
+        if let Some(l) = listener.as_ref() {
+            while self.peers.len() < MAX_SIM_PEERS {
+                match l.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(true);
+                        let id = self.next_id;
+                        self.next_id = self.next_id.wrapping_add(1).max(1);
+                        self.peers.push(SimPeer {
+                            id,
+                            stream,
+                            splitter: CommandSplitter::new(),
+                        });
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        let mut frames = Vec::new();
+        let mut closed_ids = Vec::new();
+        let mut buf = [0u8; 2048];
+        for peer in &mut self.peers {
+            match peer.stream.read(&mut buf) {
+                Ok(0) => closed_ids.push(peer.id),
+                Ok(n) => {
+                    if let Ok(list) = peer.splitter.push(&buf[..n]) {
+                        for raw in list {
+                            frames.push((peer.id, raw));
+                        }
+                    } else {
+                        closed_ids.push(peer.id);
+                    }
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => closed_ids.push(peer.id),
+            }
+        }
+        if !closed_ids.is_empty() {
+            self.peers.retain(|p| !closed_ids.contains(&p.id));
+        }
+        frames
+    }
+
+    fn write_to_peer(&mut self, peer_id: u64, raw: &[u8]) {
+        use std::os::fd::AsRawFd;
+        if let Some(pos) = self.peers.iter().position(|p| p.id == peer_id) {
+            let fd = self.peers[pos].stream.as_raw_fd();
+            if write_fd_all_with_poll(fd, raw, 1000).is_err() {
+                self.peers.remove(pos);
+            }
+        }
+    }
+}
+
+fn dispatch_outbound<V: ViciBackend, X: XfrmNetdevOps>(
+    engine: &mut EpdgWodEngine<V, X>,
     ccci: &CcciWoaDevice,
     ipsec_peer: &mut Option<UnixStream>,
-    sim_peer: &mut Option<UnixStream>,
+    sim_peers: &mut SimPeerPool,
     action_peer: &mut Option<UnixStream>,
     frames: Vec<OutboundFrame>,
 ) {
@@ -389,6 +505,22 @@ fn dispatch_outbound(
             ChannelTarget::CcciWoa => {
                 if let Err(e) = ccci.write_all(&raw) {
                     log_info(&format!("ccci_woa write failed: {e}"));
+                    if let WoaFrame::Command(WoaCommand::WoSimEauth { sim_id, .. }) = out.frame {
+                        engine.cancel_pending_eauth(sim_id, out.sim_peer_id);
+                        let err_rsp = WoaFrame::Response(WoaResponse::IpsecEauth {
+                            status: -1,
+                            len: 0,
+                            resp_hex: String::new(),
+                        })
+                        .encode_nul();
+                        if let Some(peer_id) = out.sim_peer_id {
+                            sim_peers.write_to_peer(peer_id, &err_rsp);
+                        } else if let Some(peer) = ipsec_peer.as_ref() {
+                            if write_fd_all_with_poll(peer.as_raw_fd(), &err_rsp, 1000).is_err() {
+                                *ipsec_peer = None;
+                            }
+                        }
+                    }
                 }
             }
             ChannelTarget::IpsecSocket => {
@@ -399,10 +531,8 @@ fn dispatch_outbound(
                 }
             }
             ChannelTarget::SimSocket => {
-                if let Some(peer) = sim_peer.as_ref() {
-                    if write_fd_all_with_poll(peer.as_raw_fd(), &raw, 1000).is_err() {
-                        *sim_peer = None;
-                    }
+                if let Some(peer_id) = out.sim_peer_id {
+                    sim_peers.write_to_peer(peer_id, &raw);
                 }
             }
             ChannelTarget::ActionSocket => {
@@ -491,12 +621,11 @@ fn main() {
     let ipsec_listener = android_init_socket("wod_ipsec");
 
     let mut action_peer: Option<UnixStream> = None;
-    let mut sim_peer: Option<UnixStream> = None;
+    let mut sim_peers = SimPeerPool::new();
     let mut ipsec_peer: Option<UnixStream> = None;
 
     let mut ccci_splitter = CommandSplitter::new();
     let mut action_splitter = CommandSplitter::new();
-    let mut sim_splitter = CommandSplitter::new();
     let mut ipsec_splitter = CommandSplitter::new();
 
     let boot_time = Instant::now();
@@ -513,9 +642,10 @@ fn main() {
         if !engine.is_md_synced() && should_poll_hs {
             let poll = engine.build_handshake_poll();
             dispatch_outbound(
+                &mut engine,
                 &ccci,
                 &mut ipsec_peer,
-                &mut sim_peer,
+                &mut sim_peers,
                 &mut action_peer,
                 vec![poll],
             );
@@ -536,9 +666,10 @@ fn main() {
                         if let Ok(frame) = WoaFrame::parse(&raw) {
                             let out = engine.handle_frame(ChannelTarget::CcciWoa, frame, now_secs);
                             dispatch_outbound(
+                                &mut engine,
                                 &ccci,
                                 &mut ipsec_peer,
-                                &mut sim_peer,
+                                &mut sim_peers,
                                 &mut action_peer,
                                 out,
                             );
@@ -559,23 +690,30 @@ fn main() {
             if let Ok(frame) = WoaFrame::parse(&raw) {
                 let out = engine.handle_frame(ChannelTarget::ActionSocket, frame, now_secs);
                 dispatch_outbound(
+                    &mut engine,
                     &ccci,
                     &mut ipsec_peer,
-                    &mut sim_peer,
+                    &mut sim_peers,
                     &mut action_peer,
                     out,
                 );
             }
         }
 
-        for raw in poll_unix_peer(&sim_listener, &mut sim_peer, &mut sim_splitter) {
+        for (peer_id, raw) in sim_peers.poll(&sim_listener) {
             did_work = true;
             if let Ok(frame) = WoaFrame::parse(&raw) {
-                let out = engine.handle_frame(ChannelTarget::SimSocket, frame, now_secs);
+                let out = engine.handle_frame_from_peer(
+                    ChannelTarget::SimSocket,
+                    Some(peer_id),
+                    frame,
+                    now_secs,
+                );
                 dispatch_outbound(
+                    &mut engine,
                     &ccci,
                     &mut ipsec_peer,
-                    &mut sim_peer,
+                    &mut sim_peers,
                     &mut action_peer,
                     out,
                 );
@@ -587,9 +725,10 @@ fn main() {
             if let Ok(frame) = WoaFrame::parse(&raw) {
                 let out = engine.handle_frame(ChannelTarget::IpsecSocket, frame, now_secs);
                 dispatch_outbound(
+                    &mut engine,
                     &ccci,
                     &mut ipsec_peer,
-                    &mut sim_peer,
+                    &mut sim_peers,
                     &mut action_peer,
                     out,
                 );
@@ -600,9 +739,10 @@ fn main() {
         if !ev_out.is_empty() {
             did_work = true;
             dispatch_outbound(
+                &mut engine,
                 &ccci,
                 &mut ipsec_peer,
-                &mut sim_peer,
+                &mut sim_peers,
                 &mut action_peer,
                 ev_out,
             );
@@ -612,9 +752,10 @@ fn main() {
         if !tick_out.is_empty() {
             did_work = true;
             dispatch_outbound(
+                &mut engine,
                 &ccci,
                 &mut ipsec_peer,
-                &mut sim_peer,
+                &mut sim_peers,
                 &mut action_peer,
                 tick_out,
             );
@@ -623,5 +764,64 @@ fn main() {
         if !did_work {
             std::thread::sleep(Duration::from_millis(LOOP_SLEEP_MS));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn sim_peer_pool_discards_reply_for_closed_peer_without_misdelivering() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "mindone-sim-pool-test-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let opt_listener = Some(listener);
+
+        let mut c1 = UnixStream::connect(&sock_path).unwrap();
+        let mut c2 = UnixStream::connect(&sock_path).unwrap();
+        c2.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+
+        let mut pool = SimPeerPool::new();
+        c1.write_all(b"ipseceauth,440201111111111,aa,bb\0").unwrap();
+        c2.write_all(b"ipseceauth,440202222222222,cc,dd\0").unwrap();
+
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            got.extend(pool.poll(&opt_listener));
+            if got.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(got.len(), 2);
+        let peer1_id = got[0].0;
+        let peer2_id = got[1].0;
+        assert_ne!(peer1_id, peer2_id);
+
+        drop(c1);
+        for _ in 0..10 {
+            let _ = pool.poll(&opt_listener);
+            if pool.peers.len() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(pool.peers.len(), 1);
+        assert_eq!(pool.peers[0].id, peer2_id);
+
+        pool.write_to_peer(peer1_id, b"ipseceauth,0,4,11111111\0");
+        pool.write_to_peer(peer2_id, b"ipseceauth,0,4,22222222\0");
+
+        let mut buf = [0u8; 64];
+        let n = c2.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ipseceauth,0,4,22222222\0");
+
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

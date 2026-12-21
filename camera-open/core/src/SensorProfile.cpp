@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -34,7 +35,14 @@ struct JsonVal {
         return it == oval.end() ? nullptr : &it->second;
     }
 
-    double numOr(double def) const { return kind == Kind::Number ? nval : def; }
+    double numOr(double def) const { return (kind == Kind::Number && std::isfinite(nval)) ? nval : def; }
+    uint32_t u32Or(uint32_t def, uint32_t max_val = UINT32_MAX) const {
+        if (kind != Kind::Number || !std::isfinite(nval) || nval < 0.0 ||
+            nval > static_cast<double>(max_val)) {
+            return def;
+        }
+        return static_cast<uint32_t>(nval);
+    }
     bool boolOr(bool def) const { return kind == Kind::Bool ? bval : def; }
     std::string strOr(const std::string& def) const { return kind == Kind::String ? sval : def; }
 };
@@ -58,7 +66,7 @@ class MiniJsonParser {
     }
 
     bool parseValue(JsonVal* out, int depth) {
-        if (depth > 32 || pos_ >= s_.size()) return false;
+        if (depth > 32 || pos_ >= s_.size() || ++nodes_ > 65536U) return false;
         skipWs();
         if (pos_ >= s_.size()) return false;
         char ch = s_[pos_];
@@ -191,6 +199,7 @@ class MiniJsonParser {
 
     const std::string& s_;
     size_t pos_ = 0;
+    size_t nodes_ = 0;
 };
 
 uint32_t parseHexOrDec(const JsonVal* v, uint32_t def) {
@@ -349,6 +358,51 @@ Matrix3x3 SensorProfile::interpolateCcm(float cct) const {
     return sorted.back()->ccm_srgb;
 }
 
+std::array<float, 3> SensorProfile::interpolateWbGains(float cct) const {
+    if (illuminants.empty()) {
+        return {1.96f, 1.0f, 1.56f};
+    }
+    std::vector<const IlluminantCalibration*> sorted;
+    sorted.reserve(illuminants.size());
+    for (const auto& cal : illuminants) {
+        if (std::isfinite(cal.cct) && cal.cct >= 1000.0f && cal.wb_rg > 0.05f &&
+            cal.wb_bg > 0.05f) {
+            sorted.push_back(&cal);
+        }
+    }
+    if (sorted.empty()) {
+        return {1.96f, 1.0f, 1.56f};
+    }
+    std::sort(sorted.begin(), sorted.end(),
+              [](const IlluminantCalibration* a, const IlluminantCalibration* b) {
+                  return a->cct < b->cct;
+              });
+    float safe_cct = std::isfinite(cct) ? cct : 5200.0f;
+    float clamped = std::clamp(safe_cct, sorted.front()->cct, sorted.back()->cct);
+    float rg = sorted.back()->wb_rg;
+    float bg = sorted.back()->wb_bg;
+    if (sorted.size() == 1U) {
+        rg = sorted[0]->wb_rg;
+        bg = sorted[0]->wb_bg;
+    } else {
+        for (size_t i = 0; i + 1U < sorted.size(); ++i) {
+            if (clamped >= sorted[i]->cct && clamped <= sorted[i + 1U]->cct) {
+                float inv0 = 1.0f / sorted[i]->cct;
+                float inv1 = 1.0f / sorted[i + 1U]->cct;
+                float invc = 1.0f / clamped;
+                float denom = inv1 - inv0;
+                float t =
+                    std::abs(denom) > 1e-9f ? std::clamp((invc - inv0) / denom, 0.0f, 1.0f) : 0.0f;
+                rg = sorted[i]->wb_rg * (1.0f - t) + sorted[i + 1U]->wb_rg * t;
+                bg = sorted[i]->wb_bg * (1.0f - t) + sorted[i + 1U]->wb_bg * t;
+                break;
+            }
+        }
+    }
+    return {std::clamp(1.0f / std::max(rg, 0.1f), 0.85f, 4.8f), 1.0f,
+            std::clamp(1.0f / std::max(bg, 0.1f), 0.85f, 4.8f)};
+}
+
 void SensorRegistry::registerProfile(SensorProfile profile) {
     for (auto& existing : profiles_) {
         if (existing.sensor_id == profile.sensor_id) {
@@ -382,18 +436,18 @@ Status SensorRegistry::loadProfileFromJson(const std::string& json_text,
         if (const auto* v = cfa->get("bayer_order")) p.cfa = parseCfaName(v->strOr("RGGB"));
         if (const auto* v = cfa->get("quad_bayer")) p.quad_bayer = v->boolOr(p.quad_bayer);
         if (const auto* v = cfa->get("bit_depth")) {
-            p.bit_depth = static_cast<uint32_t>(v->numOr(p.bit_depth));
+            p.bit_depth = v->u32Or(p.bit_depth, 16U);
         }
     }
 
     if (const auto* geo = root.get("geometry")) {
         if (const auto* fa = geo->get("full_array"); fa && fa->aval.size() >= 2) {
-            p.full_width = static_cast<uint32_t>(fa->aval[0].numOr(p.full_width));
-            p.full_height = static_cast<uint32_t>(fa->aval[1].numOr(p.full_height));
+            p.full_width = fa->aval[0].u32Or(p.full_width, 32768U);
+            p.full_height = fa->aval[1].u32Or(p.full_height, 32768U);
         }
         if (const auto* ba = geo->get("binned_array"); ba && ba->aval.size() >= 2) {
-            p.binned_width = static_cast<uint32_t>(ba->aval[0].numOr(p.binned_width));
-            p.binned_height = static_cast<uint32_t>(ba->aval[1].numOr(p.binned_height));
+            p.binned_width = ba->aval[0].u32Or(p.binned_width, 32768U);
+            p.binned_height = ba->aval[1].u32Or(p.binned_height, 32768U);
         }
         if (const auto* v = geo->get("focal_length_mm")) {
             p.focal_length_mm = static_cast<float>(v->numOr(p.focal_length_mm));
@@ -432,10 +486,13 @@ Status SensorRegistry::loadProfileFromJson(const std::string& json_text,
             }
         }
         if (const auto* v = rad->get("white_level_10bit")) {
-            p.white_level = static_cast<float>(v->numOr(p.white_level));
+            float wl = static_cast<float>(v->numOr(p.white_level));
+            if (wl > 0.0f) {
+                p.white_level = wl;
+            }
         }
         if (const auto* v = rad->get("iso_base")) {
-            p.iso_base = static_cast<uint32_t>(v->numOr(p.iso_base));
+            p.iso_base = v->u32Or(p.iso_base, 100000U);
         }
         if (const auto* gr = rad->get("analog_gain_range_binned"); gr && gr->aval.size() >= 2) {
             p.min_analog_gain = static_cast<float>(gr->aval[0].numOr(1.0));
@@ -596,13 +653,21 @@ Status SensorRegistry::loadProfileFromJson(const std::string& json_text,
 
 Status SensorRegistry::loadProfileFromJsonFile(const std::string& path,
                                                SensorProfile* out_profile) {
-    std::ifstream f(path);
+    std::error_code sz_ec;
+    auto fsz = std::filesystem::file_size(path, sz_ec);
+    if (sz_ec || fsz > 1048576ULL) {
+        return Status::Error(ErrorCode::InvalidArgument, "sensor profile JSON unreadable or too large");
+    }
+    std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) {
         return Status::Error(ErrorCode::NotFound, "failed opening sensor profile JSON: " + path);
     }
-    std::ostringstream oss;
-    oss << f.rdbuf();
-    return loadProfileFromJson(oss.str(), out_profile);
+    std::string text(static_cast<size_t>(fsz), '\0');
+    if (fsz > 0ULL) {
+        f.read(text.data(), static_cast<std::streamsize>(fsz));
+        text.resize(static_cast<size_t>(f.gcount()));
+    }
+    return loadProfileFromJson(text, out_profile);
 }
 
 Status SensorRegistry::registerFromJsonFile(const std::string& path) {

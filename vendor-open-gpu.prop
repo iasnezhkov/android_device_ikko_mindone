@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+debug.hwui.renderer=skiagl
+debug.renderengine.backend=skiaglthreaded
+ro.hardware.egl=mesa
+ro.opengles.version=196609
+ro.vendor.mindone.ged_kpi=false

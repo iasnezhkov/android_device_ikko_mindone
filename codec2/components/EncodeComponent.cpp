@@ -12,13 +12,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include <C2AllocatorGralloc.h>
 #include <C2BlockInternal.h>
 #include <C2PlatformSupport.h>
 #include <C2Work.h>
-#include <android/hardware/graphics/common/1.0/types.h>
 #include <base/bind.h>
 #include <base/bind_helpers.h>
 #include <log/log.h>
@@ -32,11 +32,10 @@
 #include <v4l2_codec2/common/EncodeHelpers.h>
 #include <v4l2_codec2/common/FormatConverter.h>
 #include <v4l2_codec2/common/H264.h>
+#include <v4l2_codec2/common/VideoTypes.h>
 #include <v4l2_codec2/components/BitstreamBuffer.h>
 #include <v4l2_codec2/components/EncodeInterface.h>
 #include <v4l2_codec2/components/VideoEncoder.h>
-
-using android::hardware::graphics::common::V1_0::BufferUsage;
 
 namespace android {
 
@@ -96,7 +95,8 @@ std::optional<std::vector<VideoFramePlane>> getVideoFrameLayout(const C2ConstGra
                                                                 VideoPixelFormat* format) {
     ALOGV("%s()", __func__);
 
-    C2PlanarLayout layout = block.map().get().layout();
+    const C2GraphicView view = block.map().get();
+    C2PlanarLayout layout = (view.error() == C2_OK) ? view.layout() : C2PlanarLayout{};
 
     if (layout.type == C2PlanarLayout::TYPE_UNKNOWN) {
         std::unique_ptr<ImplDefinedToRGBXMap> idMap = ImplDefinedToRGBXMap::create(block);
@@ -116,27 +116,46 @@ std::optional<std::vector<VideoFramePlane>> getVideoFrameLayout(const C2ConstGra
     std::vector<uint32_t> strides(layout.numPlanes, 0u);
     switch (layout.type) {
     case C2PlanarLayout::TYPE_YUV: {
-        android_ycbcr ycbcr = getGraphicBlockInfo(block);
-        offsets[C2PlanarLayout::PLANE_Y] =
-                static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ycbcr.y));
-        offsets[C2PlanarLayout::PLANE_U] =
-                static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ycbcr.cb));
-        offsets[C2PlanarLayout::PLANE_V] =
-                static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ycbcr.cr));
-        strides[C2PlanarLayout::PLANE_Y] = static_cast<uint32_t>(ycbcr.ystride);
-        strides[C2PlanarLayout::PLANE_U] = static_cast<uint32_t>(ycbcr.cstride);
-        strides[C2PlanarLayout::PLANE_V] = static_cast<uint32_t>(ycbcr.cstride);
+        const uint8_t* const* data = view.data();
+        if (layout.numPlanes < 3 || !data || !data[C2PlanarLayout::PLANE_Y] ||
+            !data[C2PlanarLayout::PLANE_U] || !data[C2PlanarLayout::PLANE_V] ||
+            layout.planes[C2PlanarLayout::PLANE_Y].rowInc <= 0 ||
+            layout.planes[C2PlanarLayout::PLANE_U].rowInc <= 0 ||
+            layout.planes[C2PlanarLayout::PLANE_V].rowInc <= 0 ||
+            layout.planes[C2PlanarLayout::PLANE_U].colInc <= 0) {
+            ALOGE("Invalid mapped YUV graphic block layout");
+            return std::nullopt;
+        }
+        const uintptr_t yAddr = reinterpret_cast<uintptr_t>(data[C2PlanarLayout::PLANE_Y]);
+        const uintptr_t uAddr = reinterpret_cast<uintptr_t>(data[C2PlanarLayout::PLANE_U]);
+        const uintptr_t vAddr = reinterpret_cast<uintptr_t>(data[C2PlanarLayout::PLANE_V]);
+        if (uAddr < yAddr || vAddr < yAddr ||
+            (uAddr - yAddr) > std::numeric_limits<uint32_t>::max() ||
+            (vAddr - yAddr) > std::numeric_limits<uint32_t>::max()) {
+            ALOGE("Invalid mapped YUV plane addresses");
+            return std::nullopt;
+        }
+        offsets[C2PlanarLayout::PLANE_Y] = 0u;
+        offsets[C2PlanarLayout::PLANE_U] = static_cast<uint32_t>(uAddr - yAddr);
+        offsets[C2PlanarLayout::PLANE_V] = static_cast<uint32_t>(vAddr - yAddr);
+        strides[C2PlanarLayout::PLANE_Y] =
+                static_cast<uint32_t>(layout.planes[C2PlanarLayout::PLANE_Y].rowInc);
+        strides[C2PlanarLayout::PLANE_U] =
+                static_cast<uint32_t>(layout.planes[C2PlanarLayout::PLANE_U].rowInc);
+        strides[C2PlanarLayout::PLANE_V] =
+                static_cast<uint32_t>(layout.planes[C2PlanarLayout::PLANE_V].rowInc);
+        const uint32_t chromaStep =
+                static_cast<uint32_t>(layout.planes[C2PlanarLayout::PLANE_U].colInc);
 
         bool crcb = false;
         if (offsets[C2PlanarLayout::PLANE_U] > offsets[C2PlanarLayout::PLANE_V]) {
-
             std::swap(offsets[C2PlanarLayout::PLANE_U], offsets[C2PlanarLayout::PLANE_V]);
+            std::swap(strides[C2PlanarLayout::PLANE_U], strides[C2PlanarLayout::PLANE_V]);
             crcb = true;
         }
 
         bool semiplanar = false;
-        if (ycbcr.chroma_step >
-            offsets[C2PlanarLayout::PLANE_V] - offsets[C2PlanarLayout::PLANE_U]) {
+        if (chromaStep > offsets[C2PlanarLayout::PLANE_V] - offsets[C2PlanarLayout::PLANE_U]) {
             semiplanar = true;
         }
 
@@ -801,7 +820,7 @@ void EncodeComponent::fetchOutputBlock(uint32_t size, std::unique_ptr<BitstreamB
     c2_status_t status = mOutputBlockPool->fetchLinearBlock(
             size,
             C2MemoryUsage(C2MemoryUsage::CPU_READ |
-                          static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER)),
+                          static_cast<uint64_t>(HalBufferUsage::VIDEO_ENCODER)),
             &block);
     if (status != C2_OK) {
         ALOGE("Failed to fetch linear block (error: %d)", status);

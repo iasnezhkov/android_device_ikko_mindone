@@ -37,7 +37,9 @@ pub struct ModemPowerController {
     airplane_mode_on: bool,
     wfc_enabled: bool,
     radio_off_requested: bool,
+    radio_on_pending: bool,
     airplane_powered_off: bool,
+    predicate_dirty: bool,
     next_generation: u64,
     active_generation: u64,
     last_synthetic_generation: u64,
@@ -50,7 +52,9 @@ impl ModemPowerController {
             airplane_mode_on: false,
             wfc_enabled: false,
             radio_off_requested: false,
+            radio_on_pending: false,
             airplane_powered_off: false,
+            predicate_dirty: false,
             next_generation: 0,
             active_generation: 0,
             last_synthetic_generation: 0,
@@ -66,10 +70,40 @@ impl ModemPowerController {
 
     pub fn reset_in_flight(&mut self) {
         self.active_generation = 0;
+        self.predicate_dirty = false;
+        self.radio_on_pending = false;
         if matches!(self.state, ModemPowerState::PoweringOff | ModemPowerState::PoweringOn) {
             self.state = ModemPowerState::Unknown;
             self.airplane_powered_off = false;
         }
+    }
+
+    fn reconcile_predicate(&mut self) -> Vec<PowerAction> {
+        if (!self.predicate_dirty && !self.radio_on_pending)
+            || self.active_generation != 0
+            || matches!(self.state, ModemPowerState::PoweringOff | ModemPowerState::PoweringOn)
+        {
+            return Vec::new();
+        }
+        if self.radio_on_pending {
+            self.radio_on_pending = false;
+            self.predicate_dirty = false;
+            if matches!(self.state, ModemPowerState::Off | ModemPowerState::Unknown) {
+                return self.start_power_on();
+            }
+            return Vec::new();
+        }
+        self.predicate_dirty = false;
+        if self.should_power_off_for_airplane() {
+            if self.radio_off_requested
+                && matches!(self.state, ModemPowerState::On | ModemPowerState::Unknown)
+            {
+                return self.start_power_off(true);
+            }
+        } else if self.state == ModemPowerState::Off && self.airplane_powered_off {
+            return self.start_power_on();
+        }
+        Vec::new()
     }
 
     fn start_power_off(&mut self, airplane_triggered: bool) -> Vec<PowerAction> {
@@ -103,10 +137,16 @@ impl ModemPowerController {
     pub fn on_radio_power_request(&mut self, on: bool) -> Vec<PowerAction> {
         if !on {
             self.radio_off_requested = true;
+            self.radio_on_pending = false;
             return Vec::new();
         }
         self.radio_off_requested = false;
-        if self.state == ModemPowerState::Off {
+        if self.state == ModemPowerState::PoweringOff {
+            self.radio_on_pending = true;
+            return Vec::new();
+        }
+        self.radio_on_pending = false;
+        if matches!(self.state, ModemPowerState::Off | ModemPowerState::Unknown) {
             return self.start_power_on();
         }
         Vec::new()
@@ -123,20 +163,32 @@ impl ModemPowerController {
             self.active_generation = 0;
             self.airplane_powered_off = false;
             actions.push(PowerAction::ClearImsEssSuppression);
+            actions.extend(self.reconcile_predicate());
         } else if self.should_power_off_for_airplane()
             && matches!(self.state, ModemPowerState::On | ModemPowerState::Unknown)
             && self.active_generation == 0
         {
+            self.predicate_dirty = false;
             actions.extend(self.start_power_off(true));
+        } else if self.should_power_off_for_airplane()
+            && self.state == ModemPowerState::PoweringOn
+        {
+            self.predicate_dirty = true;
+        } else {
+            actions.extend(self.reconcile_predicate());
         }
         actions
     }
 
     pub fn on_explicit_modem_power(&mut self, on: bool) -> Vec<PowerAction> {
         if !on {
+            self.radio_on_pending = false;
+            self.predicate_dirty = false;
             return self.start_power_off(false);
         }
         self.radio_off_requested = false;
+        self.radio_on_pending = false;
+        self.predicate_dirty = false;
         self.start_power_on()
     }
 
@@ -145,7 +197,7 @@ impl ModemPowerController {
             return Vec::new();
         }
         self.active_generation = 0;
-        if success {
+        let mut actions = if success {
             self.state = ModemPowerState::Off;
             vec![
                 PowerAction::Ioctl(CcciIoctl::EnterDeepFlightEnhanced),
@@ -154,14 +206,18 @@ impl ModemPowerController {
         } else {
             self.state = ModemPowerState::Unknown;
             vec![PowerAction::ClearImsEssSuppression]
-        }
+        };
+        actions.extend(self.reconcile_predicate());
+        actions
     }
 
     pub fn on_modem_boot_ready(&mut self) -> Vec<PowerAction> {
         if self.state == ModemPowerState::PoweringOn || self.state == ModemPowerState::Unknown {
             self.active_generation = 0;
             self.state = ModemPowerState::On;
-            return vec![PowerAction::ClearImsEssSuppression];
+            let mut actions = vec![PowerAction::ClearImsEssSuppression];
+            actions.extend(self.reconcile_predicate());
+            return actions;
         }
         Vec::new()
     }
@@ -170,8 +226,10 @@ impl ModemPowerController {
         self.airplane_mode_on = airplane_mode_on;
         self.wfc_enabled = wfc_enabled;
         if self.active_generation != 0 {
+            self.predicate_dirty = true;
             return Vec::new();
         }
+        self.predicate_dirty = false;
         if self.should_power_off_for_airplane() {
             if !self.radio_off_requested
                 || !matches!(self.state, ModemPowerState::On | ModemPowerState::Unknown)
@@ -191,7 +249,7 @@ impl ModemPowerController {
             return Vec::new();
         }
         self.active_generation = 0;
-        match self.state {
+        let mut actions = match self.state {
             ModemPowerState::PoweringOff => {
                 self.state = ModemPowerState::Off;
                 vec![
@@ -204,6 +262,8 @@ impl ModemPowerController {
                 vec![PowerAction::ClearImsEssSuppression]
             }
             _ => Vec::new(),
-        }
+        };
+        actions.extend(self.reconcile_predicate());
+        actions
     }
 }

@@ -3,16 +3,25 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "mindone/cam/BurstAlignMerge.h"
+#include "mindone/cam/Imx766Eeprom.h"
 #include "mindone/cam/Imx766Profile.h"
 #include "mindone/cam/ThreeAEngine.h"
+#include "mindone/cam/gpu/VulkanIspPipeline.h"
 #include "mindone/cam/hal/CameraSessionCore.h"
+#include "mindone/cam/hal/MtkIsp6sLegacyBackend.h"
+#include "mindone/cam/hal/OisController.h"
 #include "mindone/cam/hal/StaticMetadataBuilder.h"
 #include "mindone/cam/hal/V4l2CaptureBackend.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #define CHECK(expr)                                                                         \
@@ -237,8 +246,25 @@ void testV4l2BackendAndSessionLifecycle() {
         CHECK(res.outputs[2].raw_copy.valid());
     }
     CHECK(session.state() == SessionState::Streaming);
-    CHECK(session.zslBufferedFrames() == 4);
+    CHECK(session.zslBufferedFrames() == 0);
     CHECK(video_bridge->submittedCount() == 6);
+
+    CHECK(session.flush().ok());
+    CHECK(session.state() == SessionState::Configured);
+
+    std::vector<StreamConfig> photo_streams = {
+        {1, 1440, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},
+        {3, 4096, 3072, StreamFormat::Raw16, StreamUseCase::StillCapture, false, false},
+    };
+    CHECK(session.configureStreams(photo_streams).ok());
+    for (uint32_t f = 7; f <= 12; ++f) {
+        CaptureRequest req;
+        req.frame_number = f;
+        req.output_stream_ids = {1, 3};
+        CaptureResult res;
+        CHECK(session.processCaptureRequest(req, &res).ok());
+    }
+    CHECK(session.zslBufferedFrames() == 4);
 
     CHECK(session.flush().ok());
     CHECK(session.state() == SessionState::Configured);
@@ -266,12 +292,325 @@ void testV4l2BackendAndSessionLifecycle() {
     provider.closeSession("1");
 }
 
+void testLegacyTransportAndOisRing() {
+    auto profile = createImx766MindOneProfile();
+    auto synth = MtkIsp6sLegacyBackend::createSyntheticTransport(64, 48, 360);
+    MtkIsp6sLegacyBackend backend(LegacyMtkDevicePaths{}, synth);
+    CHECK(backend.open(profile).ok());
+    CHECK(backend.setTestPattern(true).ok());
+    CHECK(backend.configureMode(profile.modes[0]).ok());
+    CHECK(backend.applyExposure(12000000ULL, 2.5f).ok());
+    CHECK(backend.startStreaming().ok());
+
+    CapturedFrame cf;
+    CHECK(backend.dequeueFrame(&cf).ok());
+    CHECK(cf.raw.width == 64U && cf.raw.height == 48U);
+    CHECK(cf.exposure_ns == 12000000ULL);
+    CHECK(std::fabs(cf.analog_gain - 2.5f) < 1e-3f);
+
+    LegacySensorDiag diag;
+    CHECK(backend.queryDiagnostics(&diag).ok());
+    CHECK(diag.sensor_id == 0x0766U);
+    CHECK(diag.test_pattern_enabled);
+
+    std::vector<uint8_t> ee;
+    CHECK(backend.readEeprom(0U, 32U, &ee).ok());
+    CHECK(ee.size() == 32U);
+    backend.close();
+
+    namespace fs = std::filesystem;
+    fs::path tmp_ois = fs::temp_directory_path() / "mindone_test_ois_ring";
+    std::error_code ec;
+    fs::remove_all(tmp_ois, ec);
+    fs::create_directories(tmp_ois, ec);
+    {
+        std::ofstream(tmp_ois / "mode") << "ois\n";
+        std::ofstream(tmp_ois / "status")
+            << "powered=1 ready=1 sensor_idx=0 chip_id=0x0407 target=ois active=ois\n";
+        std::ofstream(tmp_ois / "telemetry")
+            << "id=0x0407 x=12 y=-8 gx=3 gy=-2 fx=100 fy=200 tick=42\n";
+    }
+
+    OisController ois(tmp_ois.string());
+    CHECK(ois.startPolling(100U).ok());
+    CHECK(ois.isPolling());
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    ois.stopPolling();
+    CHECK(!ois.isPolling());
+
+    VideoEisPipeline eis;
+    size_t fed = ois.feedEisFromRing(&eis);
+    CHECK(fed >= 2U);
+    auto stats = ois.pollStats();
+    CHECK(stats.total_reads >= fed && stats.online_samples >= fed);
+    fs::remove_all(tmp_ois, ec);
+}
+
+void testEepromAndWarmAwbAndSensorDriver() {
+    auto profile = createImx766MindOneProfile();
+    auto wb_warm = profile.interpolateWbGains(2856.0f);
+    auto wb_day = profile.interpolateWbGains(6500.0f);
+    CHECK(wb_warm[2] > wb_day[2] + 0.3f);
+    CHECK(wb_day[0] > wb_warm[0] + 0.2f);
+
+    std::vector<uint8_t> blob(8192U, 0xFFU);
+    auto calcChk = [&](size_t start, size_t end_incl) -> uint8_t {
+        uint32_t sum = 0U;
+        for (size_t i = start; i <= end_incl; ++i) {
+            sum += blob[i];
+        }
+        return static_cast<uint8_t>((sum % 255U) + 1U);
+    };
+    blob[0x0000] = 0x01U;
+    blob[0x0001] = 25U;
+    blob[0x0002] = 12U;
+    blob[0x0003] = 30U;
+    blob[0x0004] = 0x01U;
+    blob[0x0005] = 0x0BU;
+    blob[0x0006] = 0x00U;
+    blob[0x0007] = 0xFFU;
+    for (size_t i = 0x0008; i <= 0x0011; ++i) {
+        blob[i] = 0x00U;
+    }
+    blob[0x001F] = calcChk(0x0001, 0x0011);
+
+    blob[0x0020] = 0x01U;
+    blob[0x0021] = 0x00U;
+    blob[0x0022] = 0x01U;
+    blob[0x0023] = 0x69U;
+    blob[0x0024] = 0x03U;
+    blob[0x0025] = 0x4CU;
+    blob[0x002F] = calcChk(0x0021, 0x0025);
+
+    blob[0x0030] = 0x01U;
+    blob[0x0031] = 86U;
+    blob[0x0032] = 195U;
+    blob[0x0033] = 195U;
+    blob[0x0034] = 91U;
+    blob[0x0035] = 87U;
+    blob[0x0036] = 195U;
+    blob[0x0037] = 195U;
+    blob[0x0038] = 93U;
+    blob[0x003F] = calcChk(0x0031, 0x0038);
+
+    blob[0x0040] = 0x01U;
+    blob[0x0041] = 0x07U;
+    blob[0x0042] = 0x4CU;
+    for (size_t i = 0x0043; i < 0x0087; ++i) {
+        blob[i] = 0x00U;
+    }
+    for (size_t idx = 0; idx < 15U * 15U * 4U; ++idx) {
+        uint16_t v = 8192U;
+        blob[0x0087 + idx * 2U] = static_cast<uint8_t>(v & 0xFFU);
+        blob[0x0087 + idx * 2U + 1U] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+    }
+    blob[0x08FF] = calcChk(0x0041, 0x078E);
+
+    blob[0x109A] = 0x01U;
+    for (size_t i = 0; i < 3072U; ++i) {
+        blob[0x109B + i] = static_cast<uint8_t>(i & 0xFFU);
+    }
+    blob[0x1C9B] = calcChk(0x109B, 0x1C9A);
+
+    Imx766EepromData ee;
+    CHECK(parseImx766Eeprom(blob, &ee).ok());
+    CHECK(ee.module_info_valid && ee.year == 2025U && ee.month == 12U && ee.day == 30U);
+    CHECK(ee.af_valid && ee.af_infinity == 361U && ee.af_macro == 844U);
+    CHECK(ee.awb_valid && std::fabs(ee.awb_unit_rg - (86.0f / 195.0f)) < 1e-4f);
+    CHECK(ee.lsc_valid && ee.lsc.grid_w == 15U && ee.lsc.grid_h == 15U);
+    CHECK(ee.qsc_valid && ee.qsc_bytes.size() == 3072U);
+
+    SensorProfile cal_prof = profile;
+    applyImx766EepromToProfile(ee, &cal_prof, true);
+    CHECK(cal_prof.vcm_gravity.infinity_code_horiz == 361U);
+    CHECK(cal_prof.vcm_gravity.macro_code_horiz == 844U);
+    CHECK(cal_prof.default_lsc.grid_w == 15U && cal_prof.default_lsc.grid_h == 15U);
+
+    OpenThreeAEngine warm_eng(profile);
+    ThreeAInput warm_in;
+    warm_in.af_mode = AfMode::Off;
+    warm_in.ae_lock = true;
+    warm_in.stats.cols = 16U;
+    warm_in.stats.rows = 12U;
+    warm_in.stats.linear_rgb.assign(192U, {0.060f, 0.055f, 0.014f});
+    warm_in.stats.sharpness.assign(192U, 0.01f);
+    ThreeAOutput warm_out = warm_eng.process(warm_in);
+    CHECK(warm_out.wb_gains[2] > 3.2f && warm_out.wb_gains[0] < 1.3f);
+    CHECK(warm_out.estimated_cct < 3400.0f);
+
+    auto synth = MtkIsp6sLegacyBackend::createSyntheticTransport(64, 48, 360);
+    std::shared_ptr<ICaptureBackend> base =
+        std::make_shared<MtkIsp6sLegacyBackend>(LegacyMtkDevicePaths{}, synth);
+    auto sensor = std::dynamic_pointer_cast<ISensorDriver>(base);
+    CHECK(sensor != nullptr);
+    CHECK(base->open(profile).ok());
+    CHECK(sensor->setMode(0U, false).ok());
+    CHECK(sensor->applyExposure(8000000ULL, 2.0f, 33333333ULL).ok());
+    float temp_c = -100.0f;
+    CHECK(sensor->readTemperatureC(&temp_c).ok());
+    base->close();
+}
+
+void testRound2ThreeAAndSessionRegressions() {
+    auto profile = createImx766MindOneProfile();
+
+    RawImage flat_raw;
+    flat_raw.width = 64;
+    flat_raw.height = 48;
+    flat_raw.bit_depth = 10;
+    flat_raw.cfa = CfaPattern::Rggb;
+    flat_raw.black_level = profile.black_level;
+    flat_raw.white_level = profile.white_level;
+    flat_raw.pixels.assign(64U * 48U, 300U);
+
+    RawImage edge_raw = flat_raw;
+    for (uint32_t y = 0; y < edge_raw.height; ++y) {
+        for (uint32_t x = 0; x < edge_raw.width; ++x) {
+            edge_raw.pixels[static_cast<size_t>(y) * edge_raw.width + x] =
+                ((x / 4U) & 1U) ? 720U : 180U;
+        }
+    }
+    StatsGrid s_flat = extractStatsGridFromRaw(flat_raw, 8U, 6U);
+    StatsGrid s_edge = extractStatsGridFromRaw(edge_raw, 8U, 6U);
+    double sum_flat = 0.0;
+    double sum_edge = 0.0;
+    for (size_t i = 0; i < s_flat.sharpness.size(); ++i) {
+        sum_flat += s_flat.sharpness[i];
+        sum_edge += s_edge.sharpness[i];
+    }
+    CHECK(sum_edge > sum_flat * 10.0 + 1e-4);
+
+    OpenThreeAEngine cdaf(profile);
+    const int32_t peak_vcm = 420;
+    uint16_t cur_vcm = 680;
+    bool locked = false;
+    for (uint64_t f = 0; f < 90U; ++f) {
+        ThreeAInput in;
+        in.frame_number = f;
+        in.af_mode = AfMode::Auto;
+        in.af_trigger_start = (f == 0U);
+        in.vcm_pipeline_lag_frames = 2U;
+        in.current_vcm_code = cur_vcm;
+        in.stats.cols = 8U;
+        in.stats.rows = 6U;
+        in.stats.linear_rgb.assign(48U, {0.18f, 0.18f, 0.18f});
+        const float dist = static_cast<float>(static_cast<int32_t>(cur_vcm) - peak_vcm);
+        const float sharp = 0.05f + 0.95f * std::exp(-(dist * dist) / (75.0f * 75.0f));
+        in.stats.sharpness.assign(48U, sharp);
+        ThreeAOutput out = cdaf.process(in);
+        cur_vcm = out.target_vcm_code;
+        if (out.af_state == AfState::FocusedLocked) {
+            locked = true;
+            break;
+        }
+    }
+    CHECK(locked);
+    CHECK(std::abs(static_cast<int32_t>(cur_vcm) - peak_vcm) <= 32);
+
+    const uint16_t vcm_before_cancel = cur_vcm;
+    ThreeAInput cancel_in;
+    cancel_in.af_mode = AfMode::Auto;
+    cancel_in.af_trigger_cancel = true;
+    cancel_in.current_vcm_code = vcm_before_cancel;
+    cancel_in.stats.cols = 8U;
+    cancel_in.stats.rows = 6U;
+    cancel_in.stats.linear_rgb.assign(48U, {0.18f, 0.18f, 0.18f});
+    cancel_in.stats.sharpness.assign(48U, 0.5f);
+    ThreeAOutput cancel_out = cdaf.process(cancel_in);
+    CHECK(cancel_out.af_state == AfState::Inactive);
+    CHECK(cancel_out.target_vcm_code == vcm_before_cancel);
+    CHECK(cancel_out.ois_mode == OisRequestMode::StabilizeStill);
+
+    cancel_in.af_trigger_cancel = false;
+    ThreeAOutput post_cancel_out = cdaf.process(cancel_in);
+    CHECK(post_cancel_out.af_state == AfState::Inactive);
+    CHECK(post_cancel_out.target_vcm_code == vcm_before_cancel);
+
+    auto synth50 = MtkIsp6sLegacyBackend::createSyntheticTransport(64, 48, 360);
+    MtkIsp6sLegacyBackend backend50(LegacyMtkDevicePaths{}, synth50);
+    CHECK(backend50.open(profile).ok());
+    CHECK(backend50.configureMode(profile.modes[4]).ok());
+    CHECK(backend50.startStreaming().ok());
+    CapturedFrame cf50;
+    CHECK(backend50.dequeueFrame(&cf50).ok());
+    CHECK(!cf50.raw.is_quad_bayer);
+    backend50.close();
+
+    auto vk_isp = std::make_shared<mindone::cam::gpu::VulkanIspPipeline>();
+    (void)vk_isp->initialize();
+    auto fake_t = std::make_shared<FakeV4l2Transport>();
+    auto fake_b = std::make_shared<V4l2CaptureBackend>(V4l2DevicePaths{}, fake_t);
+    LogicalCameraInfo rear{"0", profile.sensor_id, false, 90, true};
+    CameraSessionCore nv12_sess(profile, rear, fake_b, vk_isp);
+    nv12_sess.setPreferNv12Preview(true);
+    CHECK(nv12_sess.open().ok());
+    StreamConfig psc{1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false};
+    CHECK(nv12_sess.configureStreams({psc}).ok());
+    CaptureRequest preq;
+    preq.frame_number = 1;
+    preq.output_stream_ids = {1};
+    CaptureResult pres;
+    CHECK(nv12_sess.processCaptureRequest(preq, &pres).ok());
+    CHECK(pres.outputs.size() == 1U);
+    CHECK(pres.outputs[0].nv12.valid());
+    CHECK(!pres.outputs[0].preview_or_still.valid());
+    nv12_sess.close();
+
+    const std::array<int, 4> shift_x = {0, 2, 4, -2};
+    const std::array<int, 4> shift_y = {0, -2, 2, 4};
+    std::vector<RawImage> burst(4);
+    for (size_t i = 0; i < 4U; ++i) {
+        burst[i].width = 128;
+        burst[i].height = 96;
+        burst[i].bit_depth = 10;
+        burst[i].cfa = CfaPattern::Rggb;
+        burst[i].black_level = profile.black_level;
+        burst[i].white_level = profile.white_level;
+        burst[i].pixels.resize(128U * 96U);
+        const int sx = shift_x[i];
+        const int sy = shift_y[i];
+        auto sampleScene = [](int x, int y) -> float {
+            const int cx = std::clamp(x, 0, 127);
+            const int cy = std::clamp(y, 0, 95);
+            uint32_t h = static_cast<uint32_t>(cx / 4) * 73856093U ^
+                         static_cast<uint32_t>(cy / 4) * 19349663U;
+            h = (h ^ (h >> 13U)) * 1274126177U;
+            const float block = static_cast<float>((h ^ (h >> 16U)) & 255U) * (1.0f / 255.0f);
+            return 220.0f + 520.0f * block;
+        };
+        for (uint32_t y = 0; y < 96U; ++y) {
+            for (uint32_t x = 0; x < 128U; ++x) {
+                const float sig =
+                    sampleScene(static_cast<int>(x) - sx, static_cast<int>(y) - sy);
+                burst[i].pixels[static_cast<size_t>(y) * 128U + x] =
+                    static_cast<uint16_t>(std::clamp(sig, 80.0f, 950.0f));
+            }
+        }
+    }
+    BurstAlignConfig bcfg;
+    bcfg.analog_gain = 2.0f;
+    bcfg.ref_frame_index = 0;
+    BurstMergeResult bres;
+    CHECK(mergeHdrPlusBurst(burst, profile, bcfg, &bres).ok());
+    CHECK(bres.merged_raw.valid() && bres.motion_fields.size() == 4U);
+    for (size_t i = 1; i < 4U; ++i) {
+        const auto& mf = bres.motion_fields[i];
+        const size_t mid = (mf.grid_h / 2U) * mf.grid_w + (mf.grid_w / 2U);
+        CHECK(std::fabs(mf.shifts[mid].dx - static_cast<float>(shift_x[i]) * 0.5f) < 0.25f);
+        CHECK(std::fabs(mf.shifts[mid].dy - static_cast<float>(shift_y[i]) * 0.5f) < 0.25f);
+    }
+    CHECK(bres.mean_abs_shift_px > 2.0f && bres.mean_abs_shift_px < 6.5f);
+}
+
 }
 
 int main() {
     testSensorRegistryAndMetadata();
     testThreeAPdafGravityAeAwb();
     testV4l2BackendAndSessionLifecycle();
+    testLegacyTransportAndOisRing();
+    testEepromAndWarmAwbAndSensorDriver();
+    testRound2ThreeAAndSessionRegressions();
     std::cout << "test_hal_and_3a: ALL PASSED\n";
     return 0;
 }

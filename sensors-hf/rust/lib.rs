@@ -227,6 +227,16 @@ pub fn calibration_command(
     Ok(output)
 }
 
+pub fn raw_data_command(sensor_type: u8, enabled: bool) -> Result<[u8; COMMAND_BYTES], Error> {
+    sensor(sensor_type)?;
+    let mut output = [0; COMMAND_BYTES];
+    output[0] = sensor_type;
+    output[1] = 6;
+    output[2] = 1;
+    output[4] = u8::from(enabled);
+    Ok(output)
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DrainBudget {
     records: usize,

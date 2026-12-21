@@ -146,6 +146,7 @@ struct SensorProfile {
     const SensorMode* findMode(uint32_t id) const;
     const SensorMode* findModeBySize(uint32_t width, uint32_t height) const;
     Matrix3x3 interpolateCcm(float cct) const;
+    std::array<float, 3> interpolateWbGains(float cct) const;
 };
 
 class SensorRegistry {
