@@ -174,7 +174,10 @@ cc_binary {
     vendor: true,
     host_supported: true,
     compile_multilib: "64",
-    srcs: ["tools/mindone_cam_cli.cpp"],
+    srcs: [
+        "tools/mindone_cam_cli.cpp",
+        "hal/src/CameraProviderAidl.cpp",
+    ],
     shared_libs: [
         "libmindone_isp_core",
         "libmindone_isp_gpu",

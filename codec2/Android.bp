@@ -75,6 +75,7 @@ cc_library_shared {
     export_include_dirs: ["plugin_store/include"],
     header_libs: ["libcodec2_internal"],
     shared_libs: [
+        "android.hardware.graphics.bufferqueue@2.0",
         "libcutils",
         "libhardware",
         "libnativewindow",
