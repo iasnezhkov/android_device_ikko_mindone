@@ -37,6 +37,7 @@ cc_library_shared {
     cflags: ["-DMINDONE_AUDIO_RUST_ROUTES"],
     static_libs: [
         "libmindone_audio_routes_ffi",
+        "libmindone_sco_codec_ffi",
         "libmindone_speech_param_ffi",
     ],
     export_include_dirs: ["."],
@@ -152,5 +153,55 @@ rust_test_host {
     flags: ["-Dunsafe_op_in_unsafe_fn"],
     edition: "2021",
     srcs: ["rust_speech/src/lib.rs"],
+    test_suites: ["general-tests"],
+}
+
+rust_library_rlib {
+    name: "libmindone_sco_codec",
+    crate_name: "mindone_sco_codec",
+    vendor: true,
+    host_supported: true,
+    lints: "vendor",
+    clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
+    target: {
+        glibc: {
+            enabled: false,
+        },
+    },
+    compile_multilib: "64",
+    edition: "2021",
+    srcs: ["rust_sco/src/lib.rs"],
+}
+
+rust_ffi_static {
+    name: "libmindone_sco_codec_ffi",
+    crate_name: "mindone_sco_codec_ffi",
+    vendor: true,
+    host_supported: true,
+    lints: "vendor",
+    clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
+    target: {
+        glibc: {
+            enabled: false,
+        },
+    },
+    compile_multilib: "64",
+    edition: "2021",
+    srcs: ["rust_sco/ffi/lib.rs"],
+    rustlibs: ["libmindone_sco_codec"],
+    prefer_rlib: true,
+    export_include_dirs: ["."],
+}
+
+rust_test_host {
+    name: "mindone_sco_codec_test",
+    crate_name: "mindone_sco_codec_test",
+    lints: "vendor",
+    clippy_lints: "vendor",
+    flags: ["-Dunsafe_op_in_unsafe_fn"],
+    edition: "2021",
+    srcs: ["rust_sco/src/lib.rs"],
     test_suites: ["general-tests"],
 }

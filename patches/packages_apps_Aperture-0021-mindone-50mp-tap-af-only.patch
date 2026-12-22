@@ -1,0 +1,112 @@
+From 9f3af54f682aed5df5bdc6a4d644d511038a7f14 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Tue, 22 Dec 2026 12:05:23 +0800
+Subject: [PATCH] mindone: keep 50MP tap-to-focus AF-only and cancel prior tap
+ trigger
+
+- Omit CONTROL_AE_REGIONS on 50MP preview and still tap-to-focus requests
+  so MediaTek Touch-AE does not blow out highlights when focusing on dark
+  subjects; full-frame evaluative AE stays active alongside the EV slider.
+- Size the 50MP AF region to 1/6 of activeArray (682x512) matching CameraX.
+- Send CONTROL_AF_TRIGGER_CANCEL before restarting AUTO AF on rapid re-tap.
+---
+ .../aperture/MindOneMaxResCapturer.kt         | 32 ++++++++++---------
+ 1 file changed, 17 insertions(+), 15 deletions(-)
+
+diff --git a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+index 717c5fb..9853931 100644
+--- a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
++++ b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
+@@ -64,7 +64,6 @@ import java.util.concurrent.atomic.AtomicBoolean
+ import java.util.concurrent.atomic.AtomicInteger
+ import java.util.concurrent.atomic.AtomicLong
+ import java.util.concurrent.atomic.AtomicReference
+-import kotlin.math.min
+ import kotlin.math.roundToInt
+ 
+ object MindOneMaxResCapturer {
+@@ -229,8 +228,6 @@ object MindOneMaxResCapturer {
+         @Volatile
+         private var maxAfRegions = 0
+         @Volatile
+-        private var maxAeRegions = 0
+-        @Volatile
+         private var currentFlashMode = FlashMode.OFF
+         @Volatile
+         private var currentEvIndex = 0
+@@ -454,7 +451,6 @@ object MindOneMaxResCapturer {
+                 CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE_MAXIMUM_RESOLUTION
+             )
+             maxAfRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+-            maxAeRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+             currentFlashMode = flashMode
+             currentEvIndex = evIndex
+             meteringRegion = null
+@@ -825,11 +821,12 @@ object MindOneMaxResCapturer {
+             }
+             val cx = rect.left + (sx * rect.width()).roundToInt()
+             val cy = rect.top + (sy * rect.height()).roundToInt()
+-            val half = (min(rect.width(), rect.height()) * 0.08f).roundToInt().coerceAtLeast(32)
+-            val left = (cx - half).coerceIn(rect.left, rect.right - 2)
+-            val top = (cy - half).coerceIn(rect.top, rect.bottom - 2)
+-            val right = (cx + half).coerceIn(left + 1, rect.right)
+-            val bottom = (cy + half).coerceIn(top + 1, rect.bottom)
++            val halfX = (rect.width() / 12).coerceAtLeast(32)
++            val halfY = (rect.height() / 12).coerceAtLeast(32)
++            val left = (cx - halfX).coerceIn(rect.left, rect.right - 2)
++            val top = (cy - halfY).coerceIn(rect.top, rect.bottom - 2)
++            val right = (cx + halfX).coerceIn(left + 1, rect.right)
++            val bottom = (cy + halfY).coerceIn(top + 1, rect.bottom)
+             val newRegion = MeteringRectangle(
+                 left,
+                 top,
+@@ -838,8 +835,10 @@ object MindOneMaxResCapturer {
+                 MeteringRectangle.METERING_WEIGHT_MAX,
+             )
+             var scheduledReset: Runnable? = null
++            var hadPriorTap = false
+             val gen = synchronized(focusLock) {
+                 if (isCapturing || active !== snap) return
++                hadPriorTap = meteringRegion != null
+                 val nextGen = tapFocusGeneration.incrementAndGet()
+                 cancelScheduledResetLocked(snap.handler)
+                 meteringRegion = newRegion
+@@ -880,6 +879,15 @@ object MindOneMaxResCapturer {
+                 if (!stillValid) return@post
+                 val submitted = runCatching {
+                     val autoMode = CaptureRequest.CONTROL_AF_MODE_AUTO
++                    if (hadPriorTap) {
++                        val cancelReq = buildPreviewRequestBuilder(snap, autoMode).apply {
++                            set(
++                                CaptureRequest.CONTROL_AF_TRIGGER,
++                                CaptureRequest.CONTROL_AF_TRIGGER_CANCEL,
++                            )
++                        }.build()
++                        snap.session.capture(cancelReq, repeatingCallback, snap.handler)
++                    }
+                     snap.session.setRepeatingRequest(
+                         buildPreviewRequest(snap, autoMode),
+                         repeatingCallback,
+@@ -1390,9 +1398,6 @@ object MindOneMaxResCapturer {
+                             if (maxAfRegions > 0) {
+                                 set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(stillRegion))
+                             }
+-                            if (maxAeRegions > 0) {
+-                                set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(stillRegion))
+-                            }
+                         }
+                         set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
+                         if (wantJpeg) {
+@@ -1793,9 +1798,6 @@ object MindOneMaxResCapturer {
+                     if (maxAfRegions > 0) {
+                         set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                     }
+-                    if (maxAeRegions > 0) {
+-                        set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+-                    }
+                 }
+                 if (supportsOis) {
+                     set(
+-- 
+2.54.0 (Apple Git-157)
+

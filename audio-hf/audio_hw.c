@@ -35,6 +35,7 @@
 _Static_assert(sizeof(struct pcm_config) == 64, "tinyalsa v2 LP64 configuration ABI");
 #include <audio_route/audio_route.h>
 
+#include "sco_codec.h"
 #include "speech_param_packer.h"
 
 #if defined(MINDONE_AUDIO_RUST_ROUTES)
@@ -166,11 +167,8 @@ struct mindone_stream_out {
     struct timespec aidl_timestamp;
     uint64_t written_frames;
 
-    int16_t *sco_buf;
-    size_t sco_buf_frames;
+    struct mindone_sco_tx *sco_tx;
     size_t sco_staged;
-    int32_t sco_acc;
-    unsigned int sco_acc_n;
 
     int16_t *dsp_buf;
     size_t dsp_frames;
@@ -202,9 +200,7 @@ struct mindone_stream_in {
     uint64_t read_frames;
     size_t capture_settle_done;
 
-    int16_t *sco_in_buf;
-    size_t sco_in_frames;
-    int16_t sco_last;
+    struct mindone_sco_rx *sco_rx;
 
     int16_t *downmix_buf;
     size_t downmix_frames;
@@ -666,8 +662,8 @@ static void set_hw_output_volume(struct mindone_audio_device *adev,
     }
 }
 
-#define SCO_PCM_PACKET_BYTES    60
-#define SCO_PCM_PACKET_FRAMES   (SCO_PCM_PACKET_BYTES / (int)sizeof(int16_t))
+#define SCO_PCM_PACKET_BYTES    MINDONE_SCO_TX_PACKET_BYTES
+#define SCO_PCM_PACKET_FRAMES   MINDONE_SCO_TX_PACKET_ALSA_FRAMES
 #define SCO_PERIOD_FRAMES       240
 #define SCO_PERIOD_COUNT        4
 
@@ -684,6 +680,7 @@ static void sco_pcm_config(const struct mindone_audio_device *adev, struct pcm_c
     c->format = PCM_FORMAT_S16_LE;
     c->period_size = SCO_PERIOD_FRAMES;
     c->period_count = SCO_PERIOD_COUNT;
+    c->start_threshold = 1;
 }
 
 static void bt_sco_configure(struct mindone_audio_device *adev)
@@ -1734,9 +1731,9 @@ static int do_out_standby(struct mindone_stream_out *out)
     memset(out->hp_y1, 0, sizeof(out->hp_y1));
     memset(out->hp_y2, 0, sizeof(out->hp_y2));
     out->lim_gain = 1.0f;
+    if (out->sco_tx)
+        mindone_sco_tx_reset(out->sco_tx, out->hw_config.rate == SCO_RATE_WB);
     out->sco_staged = 0;
-    out->sco_acc = 0;
-    out->sco_acc_n = 0;
     return 0;
 }
 
@@ -1866,10 +1863,23 @@ static int start_output_stream(struct mindone_stream_out *out)
         }
     }
 #endif
-    if (new_dev == OUT_DEVICE_BT_SCO)
+    if (new_dev == OUT_DEVICE_BT_SCO) {
+        const bool wb = adev->bt_wb;
+        if (!out->sco_tx) {
+            out->sco_tx = mindone_sco_tx_create(wb);
+            if (!out->sco_tx) {
+                pthread_mutex_unlock(&adev->lock);
+                pcm_close(pcm);
+                return -ENOMEM;
+            }
+        } else {
+            mindone_sco_tx_reset(out->sco_tx, wb);
+        }
+        out->sco_staged = 0;
         bt_sco_configure(adev);
-    else
+    } else {
         apply_output_route(adev, OUT_DEVICE_NONE, new_dev);
+    }
     out->pcm = pcm;
     out->hw_config = hw_config;
     out->reopen_pending = false;
@@ -1952,35 +1962,6 @@ static void speaker_dsp_process(struct mindone_stream_out *out, int16_t *data, s
     }
 }
 
-static int sco_out_convert(struct mindone_stream_out *out, const int16_t *in, size_t frames)
-{
-    const unsigned int ratio = out->config.rate / out->hw_config.rate;
-    const unsigned int ch = out->config.channels;
-    const size_t need = out->sco_staged + frames / ratio + 1;
-    size_t i;
-
-    if (out->sco_buf_frames < need) {
-        int16_t *nb = (int16_t *)realloc(out->sco_buf, need * sizeof(int16_t));
-        if (!nb)
-            return -ENOMEM;
-        out->sco_buf = nb;
-        out->sco_buf_frames = need;
-    }
-
-    for (i = 0; i < frames; i++) {
-        int32_t mono = in[i * ch];
-        if (ch > 1)
-            mono = (mono + in[i * ch + 1]) / 2;
-        out->sco_acc += mono;
-        if (++out->sco_acc_n == ratio) {
-            out->sco_buf[out->sco_staged++] = (int16_t)(out->sco_acc / (int32_t)ratio);
-            out->sco_acc = 0;
-            out->sco_acc_n = 0;
-        }
-    }
-    return (int)out->sco_staged;
-}
-
 static int pcm_transfer_frames(struct pcm *pcm, const void *buffer, size_t frames,
                                size_t frame_size, bool input)
 {
@@ -2007,19 +1988,41 @@ static int pcm_transfer_frames(struct pcm *pcm, const void *buffer, size_t frame
     return 0;
 }
 
-static int sco_out_flush(struct mindone_stream_out *out)
+static int sco_out_write_encoded(struct mindone_stream_out *out, const int16_t *in, size_t frames)
 {
-    const size_t whole = (out->sco_staged / SCO_PCM_PACKET_FRAMES) * SCO_PCM_PACKET_FRAMES;
-    int ret;
-
-    if (whole == 0)
-        return 0;
-    ret = pcm_transfer_frames(out->pcm, out->sco_buf, whole, sizeof(int16_t), false);
-    if (ret)
-        return ret;
-    out->sco_staged -= whole;
-    if (out->sco_staged)
-        memmove(out->sco_buf, out->sco_buf + whole, out->sco_staged * sizeof(int16_t));
+    const bool wb = out->hw_config.rate == SCO_RATE_WB;
+    if (!out->sco_tx) {
+        out->sco_tx = mindone_sco_tx_create(wb);
+        if (!out->sco_tx)
+            return -ENOMEM;
+    }
+    const size_t chunk_max = MINDONE_SCO_PACKET_CLIENT_FRAMES_48K * 4;
+    uint8_t pkts[5 * MINDONE_SCO_TX_PACKET_BYTES];
+    size_t offset = 0;
+    while (offset < frames) {
+        size_t chunk = frames - offset;
+        if (chunk > chunk_max)
+            chunk = chunk_max;
+        size_t out_bytes = 0;
+        int rc = mindone_sco_tx_push(out->sco_tx, in + offset * out->config.channels, chunk,
+                                     out->config.channels, pkts, sizeof(pkts), &out_bytes);
+        if (rc) {
+            mindone_sco_tx_reset(out->sco_tx, wb);
+            out->sco_staged = 0;
+            return rc;
+        }
+        out->sco_staged = mindone_sco_tx_staged_frames(out->sco_tx);
+        if (out_bytes) {
+            rc = pcm_transfer_frames(out->pcm, pkts, out_bytes / sizeof(int16_t),
+                                     sizeof(int16_t), false);
+            if (rc) {
+                mindone_sco_tx_reset(out->sco_tx, wb);
+                out->sco_staged = 0;
+                return rc;
+            }
+        }
+        offset += chunk;
+    }
     return 0;
 }
 
@@ -2073,8 +2076,11 @@ static int out_aidl_position(struct mindone_stream_out *out, uint64_t *frames,
     if (clock_gettime(CLOCK_MONOTONIC, timestamp))
         return -errno;
     uint64_t queued = delay > 0 ? (uint64_t)delay : 0;
-    queued += out->sco_staged;
-    queued = queued * out->config.rate / out->hw_config.rate + out->sco_acc_n;
+    if (out->routed_device == OUT_DEVICE_BT_SCO) {
+        queued = queued * MINDONE_SCO_TX_CLIENT_FRAMES_PER_ALSA_FRAME + out->sco_staged;
+    } else {
+        queued = queued * out->config.rate / out->hw_config.rate;
+    }
     uint64_t submitted = out->written_frames - out->aidl_discarded;
     uint64_t presented = submitted - (queued < submitted ? queued : submitted);
     if (presented > out->aidl_presented)
@@ -2116,27 +2122,68 @@ static int out_aidl_align(struct mindone_stream_out *out)
 
 static int out_aidl_tail(struct mindone_stream_out *out)
 {
-    if (out->routed_device != OUT_DEVICE_BT_SCO ||
-        (!out->sco_staged && !out->sco_acc_n))
+    if (out->routed_device != OUT_DEVICE_BT_SCO)
         return 0;
-    size_t count = out->sco_staged + (out->sco_acc_n != 0);
-    size_t padded = (count + SCO_PCM_PACKET_FRAMES - 1) /
-                    SCO_PCM_PACKET_FRAMES * SCO_PCM_PACKET_FRAMES;
-    if (out->sco_buf_frames < padded) {
-        int16_t *next = realloc(out->sco_buf, padded * sizeof(*next));
-        if (!next)
+    snd_pcm_sframes_t delay = 0;
+    int rc = aidl_pcm_ioctl(out->pcm, SNDRV_PCM_IOCTL_DELAY, &delay);
+    if (rc)
+        return rc;
+    uint64_t queued_pkts = delay > 0
+        ? ((uint64_t)delay + MINDONE_SCO_TX_PACKET_ALSA_FRAMES - 1) /
+          MINDONE_SCO_TX_PACKET_ALSA_FRAMES
+        : 0;
+    bool has_tail = out->sco_tx && out->sco_staged > 0;
+    uint64_t total_pkts = queued_pkts + (has_tail ? 1 : 0);
+    if (!total_pkts)
+        return 0;
+    const size_t drain_quantum = 6;
+    size_t rem = (size_t)(total_pkts % drain_quantum);
+    size_t pad_pkts = rem ? (drain_quantum - rem) : 0;
+    if (!has_tail && !pad_pkts)
+        return 0;
+    const bool wb = out->hw_config.rate == SCO_RATE_WB;
+    if (!out->sco_tx) {
+        out->sco_tx = mindone_sco_tx_create(wb);
+        if (!out->sco_tx)
             return -ENOMEM;
-        out->sco_buf = next;
-        out->sco_buf_frames = padded;
     }
-    if (out->sco_acc_n)
-        out->sco_buf[out->sco_staged++] = out->sco_acc / (int32_t)out->sco_acc_n;
-    memset(out->sco_buf + out->sco_staged, 0,
-           (padded - out->sco_staged) * sizeof(*out->sco_buf));
-    out->sco_staged = padded;
-    out->sco_acc = 0;
-    out->sco_acc_n = 0;
-    return sco_out_flush(out);
+    uint8_t pkts[6 * MINDONE_SCO_TX_PACKET_BYTES];
+    size_t total_bytes = 0;
+    if (has_tail) {
+        size_t out_bytes = 0;
+        rc = mindone_sco_tx_flush_tail(out->sco_tx, pkts, MINDONE_SCO_TX_PACKET_BYTES, &out_bytes);
+        if (rc) {
+            mindone_sco_tx_reset(out->sco_tx, wb);
+            out->sco_staged = 0;
+            return rc;
+        }
+        out->sco_staged = mindone_sco_tx_staged_frames(out->sco_tx);
+        total_bytes += out_bytes;
+    }
+    if (pad_pkts) {
+        int16_t silence[MINDONE_SCO_PACKET_CLIENT_FRAMES_48K] = {0};
+        for (size_t i = 0; i < pad_pkts; i++) {
+            size_t out_bytes = 0;
+            rc = mindone_sco_tx_push(out->sco_tx, silence, MINDONE_SCO_PACKET_CLIENT_FRAMES_48K,
+                                     1, pkts + total_bytes, sizeof(pkts) - total_bytes, &out_bytes);
+            if (rc) {
+                mindone_sco_tx_reset(out->sco_tx, wb);
+                out->sco_staged = 0;
+                return rc;
+            }
+            total_bytes += out_bytes;
+        }
+        out->sco_staged = mindone_sco_tx_staged_frames(out->sco_tx);
+    }
+    if (!total_bytes)
+        return 0;
+    rc = pcm_transfer_frames(out->pcm, pkts, total_bytes / sizeof(int16_t),
+                             sizeof(int16_t), false);
+    if (rc) {
+        mindone_sco_tx_reset(out->sco_tx, wb);
+        out->sco_staged = 0;
+    }
+    return rc;
 }
 
 static int out_aidl_get_position(struct mindone_stream_out *out, uint64_t *frames,
@@ -2208,9 +2255,9 @@ static int out_aidl_state(struct mindone_stream_out *out, enum mindone_audio_com
                 rc = pcm_stop(out->pcm);
                 if (!rc) {
                     out->aidl_discarded = out->written_frames - out->aidl_presented;
+                    if (out->sco_tx)
+                        mindone_sco_tx_reset(out->sco_tx, out->hw_config.rate == SCO_RATE_WB);
                     out->sco_staged = 0;
-                    out->sco_acc = 0;
-                    out->sco_acc_n = 0;
                 }
             }
             if (!rc)
@@ -2219,9 +2266,9 @@ static int out_aidl_state(struct mindone_stream_out *out, enum mindone_audio_com
             rc = pcm_stop(out->pcm);
             if (!rc) {
                 out->aidl_discarded = out->written_frames - out->aidl_presented;
+                if (out->sco_tx)
+                    mindone_sco_tx_reset(out->sco_tx, out->hw_config.rate == SCO_RATE_WB);
                 out->sco_staged = 0;
-                out->sco_acc = 0;
-                out->sco_acc_n = 0;
                 out->aidl_paused = false;
                 out->aidl_hw_paused = false;
                 rc = out_aidl_run(out);
@@ -2309,9 +2356,7 @@ static ssize_t out_write(struct mindone_stream_out *out, const void *buffer,
     }
 
     if (routed_device == OUT_DEVICE_BT_SCO) {
-        ret = sco_out_convert(out, buffer, frames);
-        if (ret >= 0)
-            ret = sco_out_flush(out);
+        ret = sco_out_write_encoded(out, buffer, frames);
     } else {
         ret = pcm_write_recovering(out, buffer, bytes);
     }
@@ -2353,6 +2398,8 @@ static int do_in_standby(struct mindone_stream_in *in)
     in->routed_device = IN_DEVICE_NONE;
     in->standby = true;
     pthread_mutex_unlock(&adev->lock);
+    if (in->sco_rx)
+        mindone_sco_rx_reset(in->sco_rx, in->hw_config.rate == SCO_RATE_WB);
     return 0;
 }
 
@@ -2481,6 +2528,18 @@ static int start_input_stream(struct mindone_stream_in *in)
         return -EAGAIN;
     }
     if (new_dev == IN_DEVICE_BT_SCO) {
+        const bool wb = adev->bt_wb;
+        if (!in->sco_rx) {
+            in->sco_rx = mindone_sco_rx_create(wb);
+            if (!in->sco_rx) {
+                pthread_mutex_unlock(&adev->lock);
+                pcm_close(in->pcm);
+                in->pcm = NULL;
+                return -ENOMEM;
+            }
+        } else {
+            mindone_sco_rx_reset(in->sco_rx, wb);
+        }
         bt_sco_configure(adev);
         apply_input_route(adev, IN_DEVICE_NONE, new_dev);
     }
@@ -2574,49 +2633,55 @@ static ssize_t in_read(struct mindone_stream_in *in, void *buffer, size_t bytes)
     const size_t frames = bytes / frame_size;
 
     if (routed_device == IN_DEVICE_BT_SCO) {
-        if (!in->hw_config.rate || in->config.rate < in->hw_config.rate ||
-            in->config.rate % in->hw_config.rate) {
+        if (in->hw_config.rate != SCO_RATE_NB && in->hw_config.rate != SCO_RATE_WB) {
             result = -EINVAL;
             goto done;
         }
-        const unsigned int ratio = in->config.rate / in->hw_config.rate;
-        const size_t src_frames = frames / ratio;
-        int16_t *dst = (int16_t *)buffer;
-        size_t i;
-
-        if (frames % ratio) {
-            result = -EINVAL;
-            goto done;
-        }
-        if (in->sco_in_frames < src_frames) {
-            int16_t *nb = (int16_t *)realloc(in->sco_in_buf, src_frames * sizeof(int16_t));
-            if (!nb) {
+        if (!in->sco_rx) {
+            in->sco_rx = mindone_sco_rx_create(in->hw_config.rate == SCO_RATE_WB);
+            if (!in->sco_rx) {
                 result = -ENOMEM;
                 goto done;
             }
-            in->sco_in_buf = nb;
-            in->sco_in_frames = src_frames;
         }
-        ret = pcm_transfer_frames(in->pcm, in->sco_in_buf, src_frames, sizeof(int16_t), true);
-        if (ret != 0) {
-            result = ret < 0 ? ret : -EIO;
-            goto done;
-        }
-        for (i = 0; i < src_frames * ratio; i++) {
-            const size_t k = i / ratio;
-            const int32_t prev = (k == 0) ? in->sco_last : in->sco_in_buf[k - 1];
-            const int32_t cur = in->sco_in_buf[k];
-            const int32_t step = (int32_t)(i % ratio) + 1;
-            const int16_t sample = (int16_t)(prev + (cur - prev) * step / (int32_t)ratio);
-            if (client_ch == 2) {
-                dst[i * 2] = sample;
-                dst[i * 2 + 1] = sample;
-            } else {
-                dst[i] = sample;
+        int16_t *dst = (int16_t *)buffer;
+        size_t done_frames = 0;
+        unsigned int stall_reads = 0;
+        while (done_frames < frames) {
+            size_t avail = mindone_sco_rx_available(in->sco_rx);
+            if (avail > 0) {
+                size_t want = frames - done_frames;
+                if (want > avail)
+                    want = avail;
+                size_t got = mindone_sco_rx_pop(in->sco_rx, dst + done_frames * client_ch,
+                                                want, (uint32_t)client_ch);
+                if (!got) {
+                    result = -EIO;
+                    goto done;
+                }
+                done_frames += got;
+                stall_reads = 0;
+                continue;
             }
+            if (stall_reads >= 4) {
+                result = -EIO;
+                goto done;
+            }
+            uint8_t raw[MINDONE_SCO_RX_READ_BYTES];
+            memset(raw, 0, sizeof(raw));
+            ret = pcm_transfer_frames(in->pcm, raw, MINDONE_SCO_RX_READ_ALSA_FRAMES,
+                                      sizeof(int16_t), true);
+            if (ret != 0) {
+                result = ret < 0 ? ret : -EIO;
+                goto done;
+            }
+            ret = mindone_sco_rx_push(in->sco_rx, raw, sizeof(raw));
+            if (ret != 0) {
+                result = ret;
+                goto done;
+            }
+            stall_reads++;
         }
-        if (src_frames)
-            in->sco_last = in->sco_in_buf[src_frames - 1];
         in->read_frames += frames;
         goto done;
     }
@@ -2851,7 +2916,7 @@ static void close_output_stream(struct mindone_stream_out *out)
 
     pthread_mutex_destroy(&out->lock);
     free(out->dsp_buf);
-    free(out->sco_buf);
+    mindone_sco_tx_destroy(out->sco_tx);
     free(out);
 }
 
@@ -2939,7 +3004,7 @@ static void close_input_stream(struct mindone_stream_in *in)
     pthread_mutex_unlock(&adev->lock);
     pthread_mutex_destroy(&in->lock);
     free(in->downmix_buf);
-    free(in->sco_in_buf);
+    mindone_sco_rx_destroy(in->sco_rx);
     free(in);
 }
 

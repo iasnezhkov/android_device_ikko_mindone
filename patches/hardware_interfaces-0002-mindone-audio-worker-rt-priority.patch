@@ -1,28 +1,21 @@
-From 0917fd6c676fed32c2420dec48f3bc0848c53666 Mon Sep 17 00:00:00 2001
-From: Ilia Snezhkov <iasnezhkov@nonbiri.dev>
-Date: Sun, 6 Dec 2026 21:38:31 +0900
-Subject: [PATCH] audio: run non-fast output HAL workers at SCHED_FIFO priority
- 2
+From ebd316563aa492261b2378b92491635944106282 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Tue, 22 Dec 2026 17:00:23 +0800
+Subject: [PATCH] audio: run non-fast HAL stream workers at SCHED_FIFO priority
+ 1
 
-AudioFlinger attaches a SCHED_FIFO FastMixer whenever an output port's
-HAL frame count is 20 ms or below (5 ms speaker, 5.33-10 ms USB DAC),
-but StreamCommonImpl::setWorkerThreadPriority() only elevates worker
-threads for FAST and SPATIALIZER outputs. Non-FAST USB, Bluetooth, and
-primary output workers therefore run as CFS and suffer 15-197 ms
-preemption stalls during screen-wake UI/DRM bursts.
+AudioFlinger attaches a SCHED_FIFO FastMixer whenever an output port's HAL frame count is 20 ms or below (5 ms speaker, 5.33-10 ms USB DAC), but StreamCommonImpl::setWorkerThreadPriority() only elevates worker threads for FAST and SPATIALIZER streams. Non-FAST USB, Bluetooth, primary output, and remote submix input capture workers (used by Android Auto audio projection) therefore run as CFS and suffer preemption stalls during UI, DRM, or video encode bursts.
 
-Elevate non-FAST output stream workers to SCHED_FIFO priority 2 (below
-FastMixer priority 3, above all CFS threads) while leaving FAST input,
-FAST output, and SPATIALIZER priorities unchanged.
+Elevate non-FAST non-offload/non-deep-buffer output and non-FAST input stream workers to SCHED_FIFO priority 1 (above all CFS threads, below SurfaceFlinger priority 2 and FastMixer/FastCapture priority 3, and without inverting SPATIALIZER priority 1) while leaving FAST input, FAST output, DEEP_BUFFER, COMPRESS_OFFLOAD, and SPATIALIZER priorities unchanged.
 ---
- audio/aidl/default/Stream.cpp | 24 ++++++++++++------------
- 1 file changed, 12 insertions(+), 12 deletions(-)
+ audio/aidl/default/Stream.cpp | 31 +++++++++++++++++++------------
+ 1 file changed, 19 insertions(+), 12 deletions(-)
 
 diff --git a/audio/aidl/default/Stream.cpp b/audio/aidl/default/Stream.cpp
-index 2670c40..df30d8b 100644
+index 2670c40..03e6a4a 100644
 --- a/audio/aidl/default/Stream.cpp
 +++ b/audio/aidl/default/Stream.cpp
-@@ -994,21 +994,17 @@ void StreamCommonImpl::cleanupWorker() {
+@@ -994,21 +994,21 @@ void StreamCommonImpl::cleanupWorker() {
  void StreamCommonImpl::setWorkerThreadPriority(pid_t workerTid) {
      // FAST workers should be run with a SCHED_FIFO scheduler, however the host process
      // might be lacking the capability to request it, thus a failure to set is not an error.
@@ -36,11 +29,15 @@ index 2670c40..df30d8b 100644
 -          isBitPositionFlagSet(flags.template get<AudioIoFlags::Tag::output>(),
 -                               AudioOutputFlags::SPATIALIZER)))) {
 +    const auto flags = getContext().getFlags();
-+    const bool isFastInput = flags.getTag() == AudioIoFlags::Tag::input &&
-+                             isBitPositionFlagSet(flags.template get<AudioIoFlags::Tag::input>(),
-+                                                  AudioInputFlags::FAST);
++    const bool isInput = flags.getTag() == AudioIoFlags::Tag::input;
 +    const bool isOutput = flags.getTag() == AudioIoFlags::Tag::output;
-+    if (isFastInput || isOutput) {
++    const bool isNonRtOutput =
++            isOutput &&
++            (isBitPositionFlagSet(flags.template get<AudioIoFlags::Tag::output>(),
++                                  AudioOutputFlags::DEEP_BUFFER) ||
++             isBitPositionFlagSet(flags.template get<AudioIoFlags::Tag::output>(),
++                                  AudioOutputFlags::COMPRESS_OFFLOAD));
++    if (isInput || (isOutput && !isNonRtOutput)) {
          constexpr int32_t kRTPriorityMin = 1;  // SchedulingPolicyService.PRIORITY_MIN (Java).
          constexpr int32_t kRTPriorityMax = 3;  // SchedulingPolicyService.PRIORITY_MAX (Java).
          int priorityBoost = kRTPriorityMax;
@@ -52,14 +49,17 @@ index 2670c40..df30d8b 100644
              const int32_t sptPrio =
                      property_get_int32("audio.spatializer.priority", kRTPriorityMin);
              if (sptPrio >= kRTPriorityMin && sptPrio <= kRTPriorityMax) {
-@@ -1017,6 +1013,10 @@ void StreamCommonImpl::setWorkerThreadPriority(pid_t workerTid) {
+@@ -1017,6 +1017,13 @@ void StreamCommonImpl::setWorkerThreadPriority(pid_t workerTid) {
                  LOG(WARNING) << __func__ << ": invalid spatializer priority: " << sptPrio;
                  return;
              }
-+        } else if (isOutput &&
-+                   !isBitPositionFlagSet(flags.template get<AudioIoFlags::Tag::output>(),
-+                                         AudioOutputFlags::FAST)) {
-+            priorityBoost = kRTPriorityMin + 1;
++        } else if ((isOutput &&
++                    !isBitPositionFlagSet(flags.template get<AudioIoFlags::Tag::output>(),
++                                          AudioOutputFlags::FAST)) ||
++                   (isInput &&
++                    !isBitPositionFlagSet(flags.template get<AudioIoFlags::Tag::input>(),
++                                          AudioInputFlags::FAST))) {
++            priorityBoost = kRTPriorityMin;
          }
          struct sched_param param = {
                  .sched_priority = priorityBoost,

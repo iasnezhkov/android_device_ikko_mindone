@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -13,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+
+#include "sco_codec.h"
 
 #define ALOGI(...) ((void)0)
 #define ALOGW(...) ((void)0)
@@ -25,6 +28,8 @@
 #define PCM_DEVICE_CAPTURE_MAIN 9
 #define PCM_DEVICE_CAPTURE_VOICE 17
 #define PCM_DEVICE_BTCVSD 46
+#define SCO_RATE_NB 8000
+#define SCO_RATE_WB 16000
 
 #define IN_SAMPLING_RATE 48000
 #define IN_PERIOD_SIZE 960
@@ -97,6 +102,9 @@ PRODUCTION_STRUCTS
 static struct pcm g_pcm;
 static int16_t g_fake_pcm_samples[8192];
 static size_t g_fake_pcm_len;
+static uint8_t g_fake_sco_rx[4096];
+static size_t g_fake_sco_rx_len;
+static size_t g_fake_sco_rx_pos;
 static unsigned int g_pcm_opens;
 static unsigned int g_pcm_closes;
 static unsigned int g_bt_sco_cfgs;
@@ -175,6 +183,16 @@ static int pcm_transfer_frames(struct pcm *pcm, void *buf, size_t frames,
 {
     assert(pcm && pcm->alive && is_read);
     size_t total_bytes = frames * frame_bytes;
+    if (pcm->dev_id == PCM_DEVICE_BTCVSD) {
+        assert(total_bytes == MINDONE_SCO_RX_READ_BYTES);
+        if (g_fake_sco_rx_pos + total_bytes <= g_fake_sco_rx_len) {
+            memcpy(buf, g_fake_sco_rx + g_fake_sco_rx_pos, total_bytes);
+            g_fake_sco_rx_pos += total_bytes;
+        } else {
+            memset(buf, 0, total_bytes);
+        }
+        return 0;
+    }
     assert(total_bytes <= g_fake_pcm_len * sizeof(int16_t));
     memcpy(buf, g_fake_pcm_samples, total_bytes);
     return 0;
@@ -191,6 +209,36 @@ static void reset_device(struct mindone_audio_device *adev, struct audio_route *
     g_pcm_opens = 0;
     g_pcm_closes = 0;
     g_bt_sco_cfgs = 0;
+    g_fake_sco_rx_len = 0;
+    g_fake_sco_rx_pos = 0;
+}
+
+static void prepare_sco_rx_sine(bool wb, size_t packets_60b)
+{
+    struct mindone_sco_tx *tx = mindone_sco_tx_create(wb);
+    assert(tx != NULL);
+    g_fake_sco_rx_len = 0;
+    g_fake_sco_rx_pos = 0;
+    for (size_t p = 0; p < packets_60b; p++) {
+        int16_t pcm[MINDONE_SCO_PACKET_CLIENT_FRAMES_48K];
+        for (size_t n = 0; n < MINDONE_SCO_PACKET_CLIENT_FRAMES_48K; n++) {
+            double t = (double)(p * MINDONE_SCO_PACKET_CLIENT_FRAMES_48K + n) / 48000.0;
+            pcm[n] = (int16_t)lrint(12000.0 * sin(2.0 * 3.14159265358979323846 * 1000.0 * t));
+        }
+        uint8_t enc[MINDONE_SCO_TX_PACKET_BYTES];
+        size_t out_bytes = 0;
+        assert(mindone_sco_tx_push(tx, pcm, MINDONE_SCO_PACKET_CLIENT_FRAMES_48K, 1,
+                                   enc, sizeof(enc), &out_bytes) == 0);
+        assert(out_bytes == MINDONE_SCO_TX_PACKET_BYTES);
+        for (size_t half = 0; half < 2; half++) {
+            assert(g_fake_sco_rx_len + MINDONE_SCO_RX_PACKET_BYTES <= sizeof(g_fake_sco_rx));
+            memcpy(g_fake_sco_rx + g_fake_sco_rx_len, enc + half * 30, 30);
+            g_fake_sco_rx[g_fake_sco_rx_len + 30] = 1;
+            g_fake_sco_rx[g_fake_sco_rx_len + 31] = 0;
+            g_fake_sco_rx_len += MINDONE_SCO_RX_PACKET_BYTES;
+        }
+    }
+    mindone_sco_tx_destroy(tx);
 }
 
 int main(void)
@@ -293,20 +341,29 @@ int main(void)
     assert(hs_out[0] == 1800);
     close_input_stream(in);
 
-    reset_device(&adev, &route);
-    adev.bt_wb = true;
-    cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_STEREO, .format = AUDIO_FORMAT_PCM_16_BIT };
-    assert(open_input_stream(&adev, 4, AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET, 0, &cfg, &in) == 0);
-    g_fake_pcm_samples[0] = 300;
-    g_fake_pcm_samples[1] = 600;
-    g_fake_pcm_len = 2;
-    int16_t sco_stereo[12] = {0};
-    assert(in_read(in, sco_stereo, sizeof(sco_stereo)) == (ssize_t)sizeof(sco_stereo));
-    assert(sco_stereo[0] == 100 && sco_stereo[1] == 100);
-    assert(sco_stereo[4] == 300 && sco_stereo[5] == 300);
-    assert(sco_stereo[10] == 600 && sco_stereo[11] == 600);
-    assert(in->read_frames == 6);
-    close_input_stream(in);
+    for (int wb = 0; wb <= 1; wb++) {
+        reset_device(&adev, &route);
+        adev.bt_wb = wb != 0;
+        prepare_sco_rx_sine(adev.bt_wb, 8);
+        cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_STEREO, .format = AUDIO_FORMAT_PCM_16_BIT };
+        assert(open_input_stream(&adev, 4, AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET, 0, &cfg, &in) == 0);
+        int16_t sco_stereo[960 * 2] = {0};
+        assert(in_read(in, sco_stereo, sizeof(sco_stereo)) == (ssize_t)sizeof(sco_stereo));
+        int32_t peak = 0;
+        for (size_t i = 0; i < 960; i++) {
+            assert(sco_stereo[i * 2] == sco_stereo[i * 2 + 1]);
+            int32_t a = abs((int)sco_stereo[i * 2]);
+            if (a > peak)
+                peak = a;
+        }
+        assert(peak > 5000);
+        int16_t odd_stereo[7 * 2] = {0};
+        assert(in_read(in, odd_stereo, sizeof(odd_stereo)) == (ssize_t)sizeof(odd_stereo));
+        for (size_t i = 0; i < 7; i++)
+            assert(odd_stereo[i * 2] == odd_stereo[i * 2 + 1]);
+        assert(in->read_frames == 967);
+        close_input_stream(in);
+    }
 
     reset_device(&adev, &route);
     cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_STEREO, .format = AUDIO_FORMAT_PCM_16_BIT };

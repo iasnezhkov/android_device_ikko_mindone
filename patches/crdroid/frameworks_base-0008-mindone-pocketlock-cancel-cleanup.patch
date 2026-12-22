@@ -1,0 +1,106 @@
+From d2ac6ebcdae8447abd7e114c498d678966a5e20d Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Tue, 22 Dec 2026 17:00:22 +0800
+Subject: [PATCH] mindone: attach PocketLock synchronously and detach cleanly
+ on cancel
+
+Avoid deferring WindowManager.addView() to the next choreographer frame via withStartAction(), where a rapid hide() exits early because mAttached is still false and leaves the fullscreen TYPE_SECURE_SYSTEM_OVERLAY stranded on the next frame. Track mShowing separately from mAttached, cancel pending animators with listeners and start actions cleared before state checks, and detach the overlay in onAnimationCancel() as well as onAnimationEnd().
+---
+ .../server/policy/pocket/PocketLock.java      | 39 ++++++++++++-------
+ 1 file changed, 24 insertions(+), 15 deletions(-)
+
+diff --git a/services/core/java/com/android/server/policy/pocket/PocketLock.java b/services/core/java/com/android/server/policy/pocket/PocketLock.java
+index c7757ca..93cb85e 100644
+--- a/services/core/java/com/android/server/policy/pocket/PocketLock.java
++++ b/services/core/java/com/android/server/policy/pocket/PocketLock.java
+@@ -42,6 +42,7 @@ public class PocketLock {
+ 
+     private boolean mAttached;
+     private boolean mAnimating;
++    private boolean mShowing;
+ 
+     /**
+      * Creates pocket lock objects, inflate view and set layout parameters.
+@@ -60,15 +61,23 @@ public class PocketLock {
+         final Runnable r = new Runnable() {
+             @Override
+             public void run() {
+-                if (mAttached) {
++                if (mShowing && mAttached) {
+                     return;
+                 }
+ 
+-                if (mAnimating) {
+-                    mView.animate().cancel();
+-                }
++                mView.animate().setListener(null).withStartAction(null).cancel();
++                mView.setLayerType(View.LAYER_TYPE_NONE, null);
++                mAnimating = false;
++                mShowing = true;
+ 
+                 if (animate) {
++                    if (!mAttached) {
++                        mView.setAlpha(0.0f);
++                        mView.setVisibility(View.VISIBLE);
++                        addView();
++                    } else {
++                        mView.setVisibility(View.VISIBLE);
++                    }
+                     mView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                     mView.animate().alpha(1.0f).setListener(new Animator.AnimatorListener() {
+                         @Override
+@@ -84,18 +93,13 @@ public class PocketLock {
+ 
+                         @Override
+                         public void onAnimationCancel(Animator animator) {
++                            mView.setLayerType(View.LAYER_TYPE_NONE, null);
++                            mAnimating = false;
+                         }
+ 
+                         @Override
+                         public void onAnimationRepeat(Animator animator) {
+                         }
+-                    }).withStartAction(new Runnable() {
+-                        @Override
+-                        public void run() {
+-                            mView.setAlpha(0.0f);
+-                            mView.setVisibility(View.VISIBLE);
+-                            addView();
+-                        }
+                     }).start();
+                 } else {
+                     mView.setVisibility(View.VISIBLE);
+@@ -112,14 +116,15 @@ public class PocketLock {
+         final Runnable r = new Runnable() {
+             @Override
+             public void run() {
++                mView.animate().setListener(null).withStartAction(null).cancel();
++                mView.setLayerType(View.LAYER_TYPE_NONE, null);
++                mAnimating = false;
++                mShowing = false;
++
+                 if (!mAttached) {
+                     return;
+                 }
+ 
+-                if (mAnimating) {
+-                    mView.animate().cancel();
+-                }
+-
+                 if (animate) {
+                     mView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                     mView.animate().alpha(0.0f).setListener(new Animator.AnimatorListener() {
+@@ -138,6 +143,10 @@ public class PocketLock {
+ 
+                         @Override
+                         public void onAnimationCancel(Animator animator) {
++                            mView.setVisibility(View.GONE);
++                            mView.setLayerType(View.LAYER_TYPE_NONE, null);
++                            mAnimating = false;
++                            removeView();
+                         }
+ 
+                         @Override
+-- 
+2.54.0 (Apple Git-157)
+

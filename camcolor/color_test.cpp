@@ -1270,7 +1270,7 @@ void test_nvram_patch_3a() {
         }
     };
 
-    auto apply_legacy_table = [&](size_t base) {
+    auto apply_legacy_v1_table = [&](size_t base) {
         auto scale_ch = [](int32_t v, int64_t num, int64_t den) {
             return static_cast<int32_t>((static_cast<int64_t>(v) * num + den / 2) / den);
         };
@@ -1326,6 +1326,69 @@ void test_nvram_patch_3a() {
         }
     };
 
+    auto apply_legacy_v2_table = [&](size_t base) {
+        auto scale_ch = [](int32_t v, int64_t num, int64_t den) {
+            return static_cast<int32_t>((static_cast<int64_t>(v) * num + den / 2) / den);
+        };
+        auto scale_g = [&](size_t off) {
+            const int32_t r = get_i32(off);
+            const int32_t g = get_i32(off + 4);
+            const int32_t b = get_i32(off + 8);
+            if (g != 512 || (r == 512 && b == 512) || r <= 0 || b <= 0) {
+                return;
+            }
+            put_i32(off, scale_ch(r, 1410, 1369));
+            put_i32(off + 8, scale_ch(b, 960, 1017));
+        };
+        auto shift_w = [&](size_t off) {
+            int32_t w[4];
+            for (size_t k = 0; k < 4; ++k) {
+                w[k] = get_i32(off + k * 4);
+                if (w[k] >= 4096 || w[k] <= -4096) {
+                    return;
+                }
+            }
+            if ((w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0) || w[0] < w[1] || w[2] < w[3]) {
+                return;
+            }
+            put_win(off, w[0] + 34, w[1] + 34, w[2] + 4, w[3] + 4);
+        };
+        scale_g(base + 0x054);
+        for (size_t k = 0; k < 8; ++k) {
+            scale_g(base + 0x140 + k * 12);
+            scale_g(base + 0x300 + k * 12);
+        }
+        for (size_t k = 0; k < 5; ++k) {
+            scale_g(base + 0x1b4 + k * 12);
+        }
+        for (size_t k = 0; k < 16; ++k) {
+            scale_g(base + 0x1064 + k * 0x78);
+            shift_w(base + 0x1070 + k * 0x78);
+        }
+        for (size_t k = 1; k < 8; ++k) {
+            const int32_t ox = get_i32(base + 0x0c0 + k * 8);
+            const int32_t oy = get_i32(base + 0x0c0 + k * 8 + 4);
+            if (ox != 0 || oy != 0) {
+                put_xy(base + 0x0c0 + k * 8, ox + 32, oy + 10);
+            }
+            const int32_t rx = get_i32(base + 0x100 + k * 8);
+            const int32_t ry = get_i32(base + 0x100 + k * 8 + 4);
+            if (rx != 0 || ry != 0) {
+                put_xy(base + 0x100 + k * 8, rx + 34, ry + 4);
+            }
+        }
+        for (size_t k = 1; k < 16; ++k) {
+            shift_w(base + 0x1f0 + k * 16);
+        }
+        for (size_t k = 0; k < 5; ++k) {
+            const size_t off = base + 0x374 + k * 4;
+            put_i32(off, get_i32(off) + 34);
+        }
+        for (size_t k = 0; k < 8 * 23; ++k) {
+            put_gain(base + 0x3dc + k * 12, 512, 512, 512);
+        }
+    };
+
     fill_donor();
     put_gain(0x17a8e8 + 4 * 0x3858 + 0x054, 1291, 512, 962);
     camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
@@ -1339,35 +1402,72 @@ void test_nvram_patch_3a() {
     CHECK(get_i32(0x17a8e8 + 0x054) == 1369);
 
     fill_donor();
+    put_i32(0x17a8e8 + 2 * 0x3858 + 0x0c0 + 1 * 8, INT32_MAX - 5);
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+    CHECK(stats.aborted && stats.tables_patched == 0);
+    CHECK(get_i32(0x17a8e8 + 0x054) == 1369);
+
+    fill_donor();
+    apply_legacy_v2_table(0x17a8e8 + 2 * 0x3858);
+    put_i32(0x17a8e8 + 2 * 0x3858 + 0x100 + 2 * 8, INT32_MIN + 5);
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+    CHECK(stats.aborted && stats.tables_patched == 0);
+    CHECK(get_i32(0x17a8e8 + 0x054) == 1369);
+
+    fill_donor();
     camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
     CHECK(!stats.aborted && stats.tables_patched == 5 && stats.tables_already_patched == 0);
-    const int32_t expected_cct[10] = {2300, 2850, 3750, 5100, 6500, -417, -337, -182, -95, 34};
+    const int32_t expected_cct[10] = {2300, 2850, 3750, 5100, 6500, -430, -350, -188, -73, 21};
     for (size_t i = 0; i < 5; ++i) {
         const size_t base = 0x17a8e8 + i * 0x3858;
-        CHECK(get_i32(base + 0x054) == 1410 && get_i32(base + 0x058) == 512 &&
-              get_i32(base + 0x05c) == 960);
+        CHECK(get_i32(base + 0x054) == 1340 && get_i32(base + 0x058) == 512 &&
+              get_i32(base + 0x05c) == 955);
         CHECK(get_i32(base + 0x140) == 512 && get_i32(base + 0x148) == 512);
-        CHECK(get_i32(base + 0x140 + 1 * 12) == 878 &&
-              get_i32(base + 0x140 + 1 * 12 + 8) == 1979);
-        CHECK(get_i32(base + 0x140 + 5 * 12) == 1248 &&
-              get_i32(base + 0x140 + 5 * 12 + 8) == 1190);
-        CHECK(get_i32(base + 0x140 + 6 * 12) == 1410 &&
-              get_i32(base + 0x140 + 6 * 12 + 8) == 960);
+        CHECK(get_i32(base + 0x140 + 1 * 12) == 834 &&
+              get_i32(base + 0x140 + 1 * 12 + 8) == 1968);
+        CHECK(get_i32(base + 0x140 + 2 * 12) == 926 &&
+              get_i32(base + 0x140 + 2 * 12 + 8) == 1750);
+        CHECK(get_i32(base + 0x140 + 3 * 12) == 1108 &&
+              get_i32(base + 0x140 + 3 * 12 + 8) == 1362);
+        CHECK(get_i32(base + 0x140 + 4 * 12) == 1202 &&
+              get_i32(base + 0x140 + 4 * 12 + 8) == 1308);
+        CHECK(get_i32(base + 0x140 + 5 * 12) == 1178 &&
+              get_i32(base + 0x140 + 5 * 12 + 8) == 1088);
+        CHECK(get_i32(base + 0x140 + 6 * 12) == 1340 &&
+              get_i32(base + 0x140 + 6 * 12 + 8) == 955);
         CHECK(get_i32(base + 0x140 + 7 * 12) == 512 &&
               get_i32(base + 0x140 + 7 * 12 + 8) == 512);
-        CHECK(get_i32(base + 0x1b4) == 1410 && get_i32(base + 0x1bc) == 960);
-        CHECK(get_i32(base + 0x300) == 1318 && get_i32(base + 0x308) == 1033);
+        CHECK(get_i32(base + 0x1b4) == 1340 && get_i32(base + 0x1bc) == 955);
+        CHECK(get_i32(base + 0x1b4 + 1 * 12) == 1176 &&
+              get_i32(base + 0x1b4 + 1 * 12 + 8) == 1088);
+        CHECK(get_i32(base + 0x1b4 + 2 * 12) == 1105 &&
+              get_i32(base + 0x1b4 + 2 * 12 + 8) == 1154);
+        CHECK(get_i32(base + 0x300) == 1253 && get_i32(base + 0x308) == 1027);
         CHECK(get_i32(base + 0x300 + 7 * 12) == 512 &&
               get_i32(base + 0x300 + 7 * 12 + 8) == 512);
-        CHECK(get_i32(base + 0x0c0 + 6 * 8) == 142 && get_i32(base + 0x0c0 + 6 * 8 + 4) == -607);
-        CHECK(get_i32(base + 0x100 + 6 * 8) == 21 && get_i32(base + 0x100 + 6 * 8 + 4) == -622);
-        CHECK(get_i32(base + 0x100 + 7 * 8) == 4 && get_i32(base + 0x100 + 7 * 8 + 4) == -689);
+        CHECK(get_i32(base + 0x0c0 + 3 * 8) == -76 && get_i32(base + 0x0c0 + 3 * 8 + 4) == -646);
+        CHECK(get_i32(base + 0x0c0 + 4 * 8) == -31 && get_i32(base + 0x0c0 + 4 * 8 + 4) == -662);
+        CHECK(get_i32(base + 0x0c0 + 5 * 8) == 29 && get_i32(base + 0x0c0 + 5 * 8 + 4) == -586);
+        CHECK(get_i32(base + 0x0c0 + 6 * 8) == 125 && get_i32(base + 0x0c0 + 6 * 8 + 4) == -586);
+        CHECK(get_i32(base + 0x100 + 3 * 8) == -201 && get_i32(base + 0x100 + 3 * 8 + 4) == -619);
+        CHECK(get_i32(base + 0x100 + 4 * 8) == -160 && get_i32(base + 0x100 + 4 * 8 + 4) == -643);
+        CHECK(get_i32(base + 0x100 + 5 * 8) == -86 && get_i32(base + 0x100 + 5 * 8 + 4) == -580);
+        CHECK(get_i32(base + 0x100 + 6 * 8) == 8 && get_i32(base + 0x100 + 6 * 8 + 4) == -598);
+        CHECK(get_i32(base + 0x100 + 7 * 8) == -9 && get_i32(base + 0x100 + 7 * 8 + 4) == -665);
         CHECK(get_i32(base + 0x1f0) == 0 && get_i32(base + 0x1f4) == 0 &&
               get_i32(base + 0x1f8) == 0 && get_i32(base + 0x1fc) == 0);
-        CHECK(get_i32(base + 0x200) == -257 && get_i32(base + 0x204) == -603 &&
-              get_i32(base + 0x208) == -551 && get_i32(base + 0x20c) == -655);
-        CHECK(get_i32(base + 0x2e0) == -250 && get_i32(base + 0x2e4) == -450 &&
-              get_i32(base + 0x2e8) == -542 && get_i32(base + 0x2ec) == -686);
+        CHECK(get_i32(base + 0x200) == -270 && get_i32(base + 0x204) == -616 &&
+              get_i32(base + 0x208) == -527 && get_i32(base + 0x20c) == -631);
+        CHECK(get_i32(base + 0x220) == -149 && get_i32(base + 0x224) == -270 &&
+              get_i32(base + 0x228) == -518 && get_i32(base + 0x22c) == -634);
+        CHECK(get_i32(base + 0x230) == -97 && get_i32(base + 0x234) == -270 &&
+              get_i32(base + 0x238) == -634 && get_i32(base + 0x23c) == -690);
+        CHECK(get_i32(base + 0x240) == 38 && get_i32(base + 0x244) == -149 &&
+              get_i32(base + 0x248) == -518 && get_i32(base + 0x24c) == -634);
+        CHECK(get_i32(base + 0x260) == 38 && get_i32(base + 0x264) == -97 &&
+              get_i32(base + 0x268) == -634 && get_i32(base + 0x26c) == -690);
+        CHECK(get_i32(base + 0x2e0) == -263 && get_i32(base + 0x2e4) == -463 &&
+              get_i32(base + 0x2e8) == -518 && get_i32(base + 0x2ec) == -662);
         CHECK(get_i32(base + 0x2f0) == 5000 && get_i32(base + 0x2f4) == -5000 &&
               get_i32(base + 0x2f8) == 5000 && get_i32(base + 0x2fc) == -5000);
         for (size_t k = 0; k < 10; ++k) {
@@ -1381,11 +1481,11 @@ void test_nvram_patch_3a() {
         }
         CHECK(get_i32(base + 0xc7c) == 115 && get_i32(base + 0xc80) == 155 &&
               get_i32(base + 0xc84) == 80 && get_i32(base + 0xc88) == 135);
-        CHECK(get_i32(base + 0x1064) == 1410 && get_i32(base + 0x106c) == 960);
-        CHECK(get_i32(base + 0x1070) == -34 && get_i32(base + 0x1074) == -307 &&
-              get_i32(base + 0x1078) == -778 && get_i32(base + 0x107c) == -878);
-        CHECK(get_i32(base + 0x1064 + 15 * 0x78) == 1410 &&
-              get_i32(base + 0x1064 + 15 * 0x78 + 8) == 960);
+        CHECK(get_i32(base + 0x1064) == 1340 && get_i32(base + 0x106c) == 955);
+        CHECK(get_i32(base + 0x1070) == -47 && get_i32(base + 0x1074) == -320 &&
+              get_i32(base + 0x1078) == -754 && get_i32(base + 0x107c) == -854);
+        CHECK(get_i32(base + 0x1064 + 15 * 0x78) == 1340 &&
+              get_i32(base + 0x1064 + 15 * 0x78 + 8) == 955);
     }
 
     uint8_t* snap = static_cast<uint8_t*>(malloc(camcolor::k3aNvramSize));
@@ -1395,9 +1495,23 @@ void test_nvram_patch_3a() {
     CHECK(!stats.aborted && stats.tables_patched == 0 && stats.tables_already_patched == 5);
     CHECK(memcmp(buf, snap, camcolor::k3aNvramSize) == 0);
 
+    const size_t mutated_offsets[] = {
+            0x0c0 + 3 * 8, 0x0c0 + 4 * 8, 0x0c0 + 5 * 8,
+            0x100 + 3 * 8, 0x100 + 4 * 8, 0x100 + 5 * 8,
+            0x1b4, 0x1b4 + 1 * 12, 0x1b4 + 2 * 12,
+            0x220 + 12, 0x230 + 12, 0x240 + 12, 0x260 + 12,
+    };
+    for (size_t off : mutated_offsets) {
+        memcpy(buf, snap, camcolor::k3aNvramSize);
+        const size_t target = 0x17a8e8 + 3 * 0x3858 + off;
+        put_i32(target, get_i32(target) + 1);
+        camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+        CHECK(stats.aborted && stats.tables_patched == 0 && stats.tables_already_patched == 0);
+    }
+
     fill_donor();
     for (size_t i = 0; i < 5; ++i) {
-        apply_legacy_table(0x17a8e8 + i * 0x3858);
+        apply_legacy_v1_table(0x17a8e8 + i * 0x3858);
     }
     camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
     CHECK(!stats.aborted && stats.tables_patched == 5 && stats.tables_already_patched == 0);
@@ -1422,13 +1536,130 @@ void test_nvram_patch_3a() {
     CHECK(memcmp(buf, mig_snap, camcolor::k3aNvramSize) == 0);
 
     fill_donor();
+    for (size_t i = 0; i < 5; ++i) {
+        apply_legacy_v2_table(0x17a8e8 + i * 0x3858);
+    }
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+    CHECK(!stats.aborted && stats.tables_patched == 5 && stats.tables_already_patched == 0);
+    for (size_t i = 0; i < 5; ++i) {
+        const size_t base = 0x17a8e8 + i * 0x3858;
+        for (size_t off = 0; off < 0x3858; off += 4) {
+            int32_t expected = 0;
+            memcpy(&expected, snap + base + off, sizeof(expected));
+            const int32_t got = get_i32(base + off);
+            if (off == 0x154 || off == 0x160 || off == 0x1e0) {
+                CHECK(abs(got - expected) <= 1);
+            } else {
+                CHECK(got == expected);
+            }
+        }
+    }
+    memcpy(mig_snap, buf, camcolor::k3aNvramSize);
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+    CHECK(!stats.aborted && stats.tables_patched == 0 && stats.tables_already_patched == 5);
+    CHECK(memcmp(buf, mig_snap, camcolor::k3aNvramSize) == 0);
+
+    fill_donor();
+    for (size_t i = 0; i < 5; ++i) {
+        const size_t base = 0x17a8e8 + i * 0x3858;
+        apply_legacy_v1_table(base);
+        auto scale_ch = [](int32_t v, int64_t num, int64_t den) {
+            return static_cast<int32_t>((static_cast<int64_t>(v) * num + den / 2) / den);
+        };
+        auto undo_g = [&](size_t off) {
+            const int32_t r = get_i32(off);
+            const int32_t g = get_i32(off + 4);
+            const int32_t b = get_i32(off + 8);
+            if (g != 512 || (r == 512 && b == 512) || r <= 0 || b <= 0) {
+                return;
+            }
+            put_i32(off, scale_ch(r, 1212, 1148));
+            put_i32(off + 8, scale_ch(b, 1261, 1074));
+        };
+        auto undo_w = [&](size_t off) {
+            int32_t w[4];
+            for (size_t k = 0; k < 4; ++k) {
+                w[k] = get_i32(off + k * 4);
+                if (w[k] >= 4096 || w[k] <= -4096) {
+                    return;
+                }
+            }
+            if ((w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0) || w[0] < w[1] || w[2] < w[3]) {
+                return;
+            }
+            put_win(off, w[0] - 54, w[1] - 54, w[2] - 70, w[3] - 70);
+        };
+        undo_g(base + 0x054);
+        for (size_t k = 0; k < 8; ++k) {
+            undo_g(base + 0x140 + k * 12);
+            undo_g(base + 0x300 + k * 12);
+        }
+        for (size_t k = 0; k < 5; ++k) {
+            undo_g(base + 0x1b4 + k * 12);
+        }
+        for (size_t k = 0; k < 16; ++k) {
+            undo_g(base + 0x1064 + k * 0x78);
+            undo_w(base + 0x1070 + k * 0x78);
+        }
+        for (size_t k = 1; k < 8; ++k) {
+            const int32_t ox = get_i32(base + 0x0c0 + k * 8);
+            const int32_t oy = get_i32(base + 0x0c0 + k * 8 + 4);
+            if (ox != 0 || oy != 0) {
+                put_xy(base + 0x0c0 + k * 8, ox - 39, oy - 79);
+            }
+            const int32_t rx = get_i32(base + 0x100 + k * 8);
+            const int32_t ry = get_i32(base + 0x100 + k * 8 + 4);
+            if (rx != 0 || ry != 0) {
+                put_xy(base + 0x100 + k * 8, rx - 54, ry - 70);
+            }
+        }
+        for (size_t k = 1; k < 16; ++k) {
+            undo_w(base + 0x1f0 + k * 16);
+        }
+        apply_legacy_v2_table(base);
+    }
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+    CHECK(!stats.aborted && stats.tables_patched == 5 && stats.tables_already_patched == 0);
+    for (size_t i = 0; i < 5; ++i) {
+        const size_t base = 0x17a8e8 + i * 0x3858;
+        for (size_t off = 0; off < 0x3858; off += 4) {
+            int32_t expected = 0;
+            memcpy(&expected, snap + base + off, sizeof(expected));
+            const int32_t got = get_i32(base + off);
+            if (off == 0x154 || off == 0x160 || off == 0x1e0 || off == 0x344) {
+                CHECK(abs(got - expected) <= 1);
+            } else {
+                CHECK(got == expected);
+            }
+        }
+    }
+
+    fill_donor();
     memcpy(buf + 0x17a8e8, snap + 0x17a8e8, 2 * 0x3858);
-    apply_legacy_table(0x17a8e8 + 2 * 0x3858);
-    apply_legacy_table(0x17a8e8 + 3 * 0x3858);
+    apply_legacy_v1_table(0x17a8e8 + 2 * 0x3858);
+    apply_legacy_v2_table(0x17a8e8 + 3 * 0x3858);
     camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
     CHECK(!stats.aborted && stats.tables_patched == 3 && stats.tables_already_patched == 2);
     camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
     CHECK(!stats.aborted && stats.tables_patched == 0 && stats.tables_already_patched == 5);
+
+    fill_donor();
+    memcpy(buf + 0x17a8e8, snap + 0x17a8e8, 1 * 0x3858);
+    apply_legacy_v1_table(0x17a8e8 + 1 * 0x3858);
+    put_i32(0x17a8e8 + 1 * 0x3858 + 0x140 + 3 * 12, 1122);
+    memcpy(mig_snap, buf, camcolor::k3aNvramSize);
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+    CHECK(stats.aborted && stats.tables_patched == 0 && stats.tables_already_patched == 0);
+    CHECK(memcmp(buf, mig_snap, camcolor::k3aNvramSize) == 0);
+
+    fill_donor();
+    memcpy(buf + 0x17a8e8, snap + 0x17a8e8, 1 * 0x3858);
+    apply_legacy_v2_table(0x17a8e8 + 1 * 0x3858);
+    put_i32(0x17a8e8 + 1 * 0x3858 + 0x140 + 4 * 12, 1321);
+    memcpy(mig_snap, buf, camcolor::k3aNvramSize);
+    camcolor::nvram_patch_3a(buf, camcolor::k3aNvramSize, &stats);
+    CHECK(stats.aborted && stats.tables_patched == 0 && stats.tables_already_patched == 0);
+    CHECK(memcmp(buf, mig_snap, camcolor::k3aNvramSize) == 0);
 
     free(mig_snap);
     free(snap);

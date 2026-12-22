@@ -204,7 +204,11 @@
     { "PowerHint": "CAMERA_STREAMING_MID", "Node": "CPUBigClusterMinFreq", "Value": "1000000", "Duration": 0 },
 
     { "PowerHint": "CAMERA_STREAMING_HIGH", "Node": "CPULittleClusterMinFreq", "Value": "1200000", "Duration": 0 },
-    { "PowerHint": "CAMERA_STREAMING_HIGH", "Node": "CPUBigClusterMinFreq", "Value": "1300000", "Duration": 0 }
+    { "PowerHint": "CAMERA_STREAMING_HIGH", "Node": "CPUBigClusterMinFreq", "Value": "1300000", "Duration": 0 },
+
+    { "PowerHint": "AUTOMOTIVE_PROJECTION", "Node": "CPULittleClusterMinFreq", "Value": "1000000", "Duration": 0 },
+    { "PowerHint": "AUTOMOTIVE_PROJECTION", "Node": "CPUBigClusterMinFreq", "Value": "1000000", "Duration": 0 },
+    { "PowerHint": "AUTOMOTIVE_PROJECTION", "Node": "FGUClampBoost", "Value": "20", "Duration": 0 }
   ],
   "AdpfConfig": [
     {

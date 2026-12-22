@@ -22,8 +22,8 @@ struct BitstreamBuffer;
 class VideoEncoder {
 public:
 
-    static constexpr size_t kInputBufferCount = 2;
-    static constexpr size_t kOutputBufferCount = 2;
+    static constexpr size_t kInputBufferCount = 4;
+    static constexpr size_t kOutputBufferCount = 4;
     static constexpr VideoPixelFormat kInputPixelFormat = VideoPixelFormat::NV12;
 
     static constexpr uint32_t kPeakBitrateMultiplier = 2u;

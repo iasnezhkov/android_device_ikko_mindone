@@ -286,6 +286,7 @@ jobs:
         run: |
           set -euo pipefail
           export RUSTFLAGS="-D warnings -D unsafe_op_in_unsafe_fn"
+          cargo test --manifest-path audio-hf/rust_sco/Cargo.toml --workspace --target-dir "$RUNNER_TEMP/cargo-audio-sco"
           cargo test --manifest-path gauge/Cargo.toml --target-dir "$RUNNER_TEMP/cargo-gauge"
           cargo test --manifest-path vsim-adaptor/Cargo.toml --target-dir "$RUNNER_TEMP/cargo-vsim"
           cargo test --manifest-path connsys-wmt/Cargo.toml --target-dir "$RUNNER_TEMP/cargo-connsys-wmt"

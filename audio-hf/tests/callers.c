@@ -209,11 +209,17 @@ static void output_volume_process(struct mindone_stream_out *out, int16_t *data,
 {
     (void)data; (void)frames; out->dev->route->effects++;
 }
-static int sco_out_convert(struct mindone_stream_out *out, const void *data, size_t frames)
+#define SCO_RATE_NB 8000
+#define SCO_RATE_WB 16000
+struct mindone_sco_tx { int unused; };
+struct mindone_sco_rx { int unused; };
+static struct mindone_sco_tx *mindone_sco_tx_create(bool wb) { (void)wb; return malloc(sizeof(struct mindone_sco_tx)); }
+static int32_t mindone_sco_tx_reset(struct mindone_sco_tx *tx, bool wb) { (void)tx; (void)wb; return 0; }
+static void mindone_sco_tx_destroy(struct mindone_sco_tx *tx) { if (tx) freed++; free(tx); }
+static int sco_out_write_encoded(struct mindone_stream_out *out, const void *data, size_t frames)
 {
     (void)data; (void)frames; out->dev->route->effects++; return 0;
 }
-static int sco_out_flush(struct mindone_stream_out *out) { out->dev->route->effects++; return 0; }
 static int pcm_write_recovering(struct mindone_stream_out *out, const void *data, size_t bytes)
 {
     (void)data; (void)bytes; out->dev->route->effects++; return 0;
@@ -436,7 +442,7 @@ static void close_after_rejection(bool shared)
     out->crossbar_on = true;
     out->reopen_pending = true;
     out->dsp_buf = malloc(8);
-    out->sco_buf = malloc(8);
+    out->sco_tx = mindone_sco_tx_create(false);
     device.active_out = out;
     device.out_ep_users[OUT_DEVICE_SPEAKER] = 0;
     device.out_ep_users[OUT_DEVICE_EARPIECE] = 1;

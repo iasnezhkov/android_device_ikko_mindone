@@ -92,25 +92,76 @@ constexpr size_t kAwbExtraGainOffset = 0x1064;
 constexpr size_t kAwbExtraAreaOffset = 0x1070;
 constexpr size_t kAwbExtraStride = 0x78;
 constexpr size_t kAwbExtraCount = 16;
-constexpr int64_t kAwbScaleRNum = 1410;
+constexpr int64_t kAwbScaleRNum = 1340;
 constexpr int64_t kAwbScaleRDen = 1369;
-constexpr int64_t kAwbScaleBNum = 960;
+constexpr int64_t kAwbScaleBNum = 955;
 constexpr int64_t kAwbScaleBDen = 1017;
-constexpr int32_t kAwbDx = 32;
-constexpr int32_t kAwbDy = 10;
-constexpr int32_t kAwbDxr = 34;
-constexpr int32_t kAwbDyr = 4;
-constexpr int64_t kLegacyAwbScaleRNum = 1148;
-constexpr int64_t kLegacyAwbScaleRDen = 1212;
-constexpr int64_t kLegacyAwbScaleBNum = 1074;
-constexpr int64_t kLegacyAwbScaleBDen = 1261;
-constexpr int32_t kLegacyAwbDx = 39;
-constexpr int32_t kLegacyAwbDy = 79;
-constexpr int32_t kLegacyAwbDxr = 54;
-constexpr int32_t kLegacyAwbDyr = 70;
+constexpr int32_t kAwbDx = 15;
+constexpr int32_t kAwbDy = 31;
+constexpr int32_t kAwbDxr = 21;
+constexpr int32_t kAwbDyr = 28;
+constexpr int64_t kLegacyV1AwbScaleRNum = 1148;
+constexpr int64_t kLegacyV1AwbScaleRDen = 1212;
+constexpr int64_t kLegacyV1AwbScaleBNum = 1074;
+constexpr int64_t kLegacyV1AwbScaleBDen = 1261;
+constexpr int32_t kLegacyV1AwbDx = 39;
+constexpr int32_t kLegacyV1AwbDy = 79;
+constexpr int32_t kLegacyV1AwbDxr = 54;
+constexpr int32_t kLegacyV1AwbDyr = 70;
+constexpr int64_t kLegacyV2AwbScaleRNum = 1410;
+constexpr int64_t kLegacyV2AwbScaleRDen = 1369;
+constexpr int64_t kLegacyV2AwbScaleBNum = 960;
+constexpr int64_t kLegacyV2AwbScaleBDen = 1017;
+constexpr int32_t kLegacyV2AwbDx = 32;
+constexpr int32_t kLegacyV2AwbDy = 10;
+constexpr int32_t kLegacyV2AwbDxr = 34;
+constexpr int32_t kLegacyV2AwbDyr = 4;
 constexpr int32_t kDonorRotMatrix[5] = {11, 251, 50, -183, 128};
 constexpr int32_t kDonorCctTable[10] = {2300, 2850, 3750, 5100, 6500, -451, -371, -216, -129, 0};
-constexpr int32_t kPatchedCctTable[10] = {2300, 2850, 3750, 5100, 6500, -417, -337, -182, -95, 34};
+constexpr int32_t kLegacyV2CctTable[10] = {2300, 2850, 3750, 5100, 6500, -417, -337, -182, -95, 34};
+constexpr int32_t kPatchedCctTable[10] = {2300, 2850, 3750, 5100, 6500, -430, -350, -188, -73, 21};
+
+struct AwbLightOverride {
+    size_t index;
+    int32_t gain_r;
+    int32_t gain_b;
+    int32_t orig_x;
+    int32_t orig_y;
+    int32_t rot_x;
+    int32_t rot_y;
+};
+
+constexpr AwbLightOverride kAwbLightOverrides[3] = {
+        {3, 1108, 1362, -76, -646, -201, -619},
+        {4, 1202, 1308, -31, -662, -160, -643},
+        {5, 1178, 1088, 29, -586, -86, -580},
+};
+
+struct AwbWinOverride {
+    size_t index;
+    int32_t right;
+    int32_t left;
+    int32_t upper;
+    int32_t lower;
+};
+
+constexpr AwbWinOverride kAwbWinOverrides[4] = {
+        {3, -149, -270, -518, -634},
+        {4, -97, -270, -634, -690},
+        {5, 38, -149, -518, -634},
+        {7, 38, -97, -634, -690},
+};
+
+struct AwbRefGainOverride {
+    size_t index;
+    int32_t gain_r;
+    int32_t gain_b;
+};
+
+constexpr AwbRefGainOverride kAwbRefGainOverrides[2] = {
+        {1, 1176, 1088},
+        {2, 1105, 1154},
+};
 
 constexpr size_t kLensAfTableOffset = 0x000c;
 constexpr size_t kLensAfTableStride = 0x3b2c;
@@ -714,7 +765,8 @@ char* trim(char* begin, char* end) {
 
 enum class AwbTableState {
     Donor,
-    LegacyPatched,
+    LegacyV1,
+    LegacyV2,
     Patched,
     Unknown,
 };
@@ -806,6 +858,24 @@ bool pref_gains_neutral(const uint8_t* base) {
     return true;
 }
 
+bool xy_in_range(int32_t x, int32_t y) {
+    return x > -4096 && x < 4096 && y > -4096 && y < 4096;
+}
+
+bool xy_coords_valid(const uint8_t* base) {
+    for (size_t k = 1; k < 8; ++k) {
+        const uint8_t* oxy = base + kAwbOrigXyOffset + k * 8;
+        if (!xy_in_range(read_i32(oxy), read_i32(oxy + 4))) {
+            return false;
+        }
+        const uint8_t* rxy = base + kAwbRotXyOffset + k * 8;
+        if (!xy_in_range(read_i32(rxy), read_i32(rxy + 4))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void transform_awb_table(uint8_t* base, int64_t r_num, int64_t r_den, int64_t b_num, int64_t b_den,
                          int32_t dx, int32_t dy, int32_t dxr, int32_t dyr) {
     scale_awb_gain(base + kAwbD65Offset, r_num, r_den, b_num, b_den);
@@ -825,14 +895,14 @@ void transform_awb_table(uint8_t* base, int64_t r_num, int64_t r_den, int64_t b_
         uint8_t* oxy = base + kAwbOrigXyOffset + k * 8;
         const int32_t ox = read_i32(oxy);
         const int32_t oy = read_i32(oxy + 4);
-        if (ox != 0 || oy != 0) {
+        if ((ox != 0 || oy != 0) && xy_in_range(ox, oy)) {
             write_i32(oxy, ox + dx);
             write_i32(oxy + 4, oy + dy);
         }
         uint8_t* rxy = base + kAwbRotXyOffset + k * 8;
         const int32_t rx = read_i32(rxy);
         const int32_t ry = read_i32(rxy + 4);
-        if (rx != 0 || ry != 0) {
+        if ((rx != 0 || ry != 0) && xy_in_range(rx, ry)) {
             write_i32(rxy, rx + dxr);
             write_i32(rxy + 4, ry + dyr);
         }
@@ -842,33 +912,96 @@ void transform_awb_table(uint8_t* base, int64_t r_num, int64_t r_den, int64_t b_
     }
 }
 
+void apply_awb_v3_overrides(uint8_t* base) {
+    for (const AwbLightOverride& ov : kAwbLightOverrides) {
+        uint8_t* gain = base + kAwbLightGainOffset + ov.index * 12;
+        write_i32(gain, ov.gain_r);
+        write_i32(gain + 4, 512);
+        write_i32(gain + 8, ov.gain_b);
+        uint8_t* oxy = base + kAwbOrigXyOffset + ov.index * 8;
+        write_i32(oxy, ov.orig_x);
+        write_i32(oxy + 4, ov.orig_y);
+        uint8_t* rxy = base + kAwbRotXyOffset + ov.index * 8;
+        write_i32(rxy, ov.rot_x);
+        write_i32(rxy + 4, ov.rot_y);
+    }
+    for (const AwbWinOverride& ov : kAwbWinOverrides) {
+        uint8_t* win = base + kAwbWinOffset + ov.index * 16;
+        write_i32(win + 0, ov.right);
+        write_i32(win + 4, ov.left);
+        write_i32(win + 8, ov.upper);
+        write_i32(win + 12, ov.lower);
+    }
+    for (const AwbRefGainOverride& ov : kAwbRefGainOverrides) {
+        uint8_t* ref = base + kAwbRefGainOffset + ov.index * 12;
+        write_i32(ref, ov.gain_r);
+        write_i32(ref + 4, 512);
+        write_i32(ref + 8, ov.gain_b);
+    }
+}
+
+bool is_donor_awb_geometry(const uint8_t* base) {
+    return xy_coords_valid(base) && i32_array_equals(base + kAwbCctOffset, kDonorCctTable, 10) &&
+           gain_equals(base + kAwbD65Offset, 1369, 512, 1017) &&
+           gain_equals(base + kAwbLightGainOffset + 3 * 12, 1183, 512, 1516) &&
+           gain_equals(base + kAwbLightGainOffset + 4 * 12, 1282, 512, 1456) &&
+           gain_equals(base + kAwbLightGainOffset + 5 * 12, 1212, 512, 1261) &&
+           gain_equals(base + kAwbLightGainOffset + 6 * 12, 1369, 512, 1017) &&
+           win_equals(base + kAwbWinOffset + 16, -291, -637, -555, -659) &&
+           xy_equals(base + kAwbRotXyOffset + 6 * 8, -13, -626);
+}
+
 AwbTableState classify_awb_table(const uint8_t* base) {
-    if (!i32_array_equals(base + kAwbRotMatrixOffset, kDonorRotMatrix, 5)) {
+    if (!i32_array_equals(base + kAwbRotMatrixOffset, kDonorRotMatrix, 5) ||
+        !xy_coords_valid(base)) {
         return AwbTableState::Unknown;
     }
     if (i32_array_equals(base + kAwbCctOffset, kDonorCctTable, 10) && pref_gains_valid(base) &&
         gain_equals(base + kAwbPrefGainOffset + 23 * 12, 518, 512, 502)) {
-        if (gain_equals(base + kAwbD65Offset, 1369, 512, 1017) &&
-            gain_equals(base + kAwbLightGainOffset + 5 * 12, 1212, 512, 1261) &&
-            gain_equals(base + kAwbLightGainOffset + 6 * 12, 1369, 512, 1017) &&
-            win_equals(base + kAwbWinOffset + 16, -291, -637, -555, -659) &&
-            xy_equals(base + kAwbRotXyOffset + 6 * 8, -13, -626)) {
+        if (is_donor_awb_geometry(base)) {
             return AwbTableState::Donor;
         }
         if (gain_equals(base + kAwbD65Offset, 1297, 512, 866) &&
+            gain_equals(base + kAwbLightGainOffset + 3 * 12, 1121, 512, 1291) &&
+            gain_equals(base + kAwbLightGainOffset + 4 * 12, 1214, 512, 1240) &&
             gain_equals(base + kAwbLightGainOffset + 5 * 12, 1148, 512, 1074) &&
             gain_equals(base + kAwbLightGainOffset + 6 * 12, 1297, 512, 866) &&
             win_equals(base + kAwbWinOffset + 16, -237, -583, -485, -589) &&
             xy_equals(base + kAwbRotXyOffset + 6 * 8, 41, -556)) {
-            return AwbTableState::LegacyPatched;
+            return AwbTableState::LegacyV1;
         }
     }
-    if (i32_array_equals(base + kAwbCctOffset, kPatchedCctTable, 10) && pref_gains_neutral(base) &&
-        gain_equals(base + kAwbD65Offset, 1410, 512, 960) &&
+    if (i32_array_equals(base + kAwbCctOffset, kLegacyV2CctTable, 10) &&
+        pref_gains_neutral(base) && gain_equals(base + kAwbD65Offset, 1410, 512, 960) &&
+        gain_equals(base + kAwbLightGainOffset + 3 * 12, 1218, 512, 1431) &&
+        gain_equals(base + kAwbLightGainOffset + 4 * 12, 1320, 512, 1374) &&
         gain_equals(base + kAwbLightGainOffset + 5 * 12, 1248, 512, 1190) &&
         gain_equals(base + kAwbLightGainOffset + 6 * 12, 1410, 512, 960) &&
         win_equals(base + kAwbWinOffset + 16, -257, -603, -551, -655) &&
         xy_equals(base + kAwbRotXyOffset + 6 * 8, 21, -622)) {
+        return AwbTableState::LegacyV2;
+    }
+    if (i32_array_equals(base + kAwbCctOffset, kPatchedCctTable, 10) && pref_gains_neutral(base) &&
+        gain_equals(base + kAwbD65Offset, 1340, 512, 955) &&
+        gain_equals(base + kAwbLightGainOffset + 3 * 12, 1108, 512, 1362) &&
+        gain_equals(base + kAwbLightGainOffset + 4 * 12, 1202, 512, 1308) &&
+        gain_equals(base + kAwbLightGainOffset + 5 * 12, 1178, 512, 1088) &&
+        gain_equals(base + kAwbLightGainOffset + 6 * 12, 1340, 512, 955) &&
+        gain_equals(base + kAwbRefGainOffset + 0 * 12, 1340, 512, 955) &&
+        gain_equals(base + kAwbRefGainOffset + 1 * 12, 1176, 512, 1088) &&
+        gain_equals(base + kAwbRefGainOffset + 2 * 12, 1105, 512, 1154) &&
+        xy_equals(base + kAwbOrigXyOffset + 3 * 8, -76, -646) &&
+        xy_equals(base + kAwbOrigXyOffset + 4 * 8, -31, -662) &&
+        xy_equals(base + kAwbOrigXyOffset + 5 * 8, 29, -586) &&
+        xy_equals(base + kAwbRotXyOffset + 3 * 8, -201, -619) &&
+        xy_equals(base + kAwbRotXyOffset + 4 * 8, -160, -643) &&
+        xy_equals(base + kAwbRotXyOffset + 5 * 8, -86, -580) &&
+        xy_equals(base + kAwbRotXyOffset + 6 * 8, 8, -598) &&
+        win_equals(base + kAwbWinOffset + 1 * 16, -270, -616, -527, -631) &&
+        win_equals(base + kAwbWinOffset + 3 * 16, -149, -270, -518, -634) &&
+        win_equals(base + kAwbWinOffset + 4 * 16, -97, -270, -634, -690) &&
+        win_equals(base + kAwbWinOffset + 5 * 16, 38, -149, -518, -634) &&
+        win_equals(base + kAwbWinOffset + 7 * 16, 38, -97, -634, -690)) {
         return AwbTableState::Patched;
     }
     return AwbTableState::Unknown;
@@ -1684,11 +1817,26 @@ void nvram_patch_3a(uint8_t* buf, size_t size, Awb3aPatchStats* stats) {
             ++stats->tables_already_patched;
             continue;
         }
-        if (state == AwbTableState::LegacyPatched) {
-            transform_awb_table(base, kLegacyAwbScaleRDen, kLegacyAwbScaleRNum,
-                                kLegacyAwbScaleBDen, kLegacyAwbScaleBNum, -kLegacyAwbDx,
-                                -kLegacyAwbDy, -kLegacyAwbDxr, -kLegacyAwbDyr);
+        if (state == AwbTableState::LegacyV1) {
+            transform_awb_table(base, kLegacyV1AwbScaleRDen, kLegacyV1AwbScaleRNum,
+                                kLegacyV1AwbScaleBDen, kLegacyV1AwbScaleBNum, -kLegacyV1AwbDx,
+                                -kLegacyV1AwbDy, -kLegacyV1AwbDxr, -kLegacyV1AwbDyr);
             if (classify_awb_table(base) != AwbTableState::Donor) {
+                stats->tables_patched = 0;
+                stats->tables_already_patched = 0;
+                stats->aborted = true;
+                free(work);
+                return;
+            }
+        } else if (state == AwbTableState::LegacyV2) {
+            transform_awb_table(base, kLegacyV2AwbScaleRDen, kLegacyV2AwbScaleRNum,
+                                kLegacyV2AwbScaleBDen, kLegacyV2AwbScaleBNum, -kLegacyV2AwbDx,
+                                -kLegacyV2AwbDy, -kLegacyV2AwbDxr, -kLegacyV2AwbDyr);
+            for (size_t k = 0; k < kAwbCctCount; ++k) {
+                uint8_t* xr = base + kAwbCctXrOffset + k * 4;
+                write_i32(xr, read_i32(xr) - kLegacyV2AwbDxr);
+            }
+            if (!is_donor_awb_geometry(base) || !pref_gains_neutral(base)) {
                 stats->tables_patched = 0;
                 stats->tables_already_patched = 0;
                 stats->aborted = true;
@@ -1699,9 +1847,9 @@ void nvram_patch_3a(uint8_t* buf, size_t size, Awb3aPatchStats* stats) {
 
         transform_awb_table(base, kAwbScaleRNum, kAwbScaleRDen, kAwbScaleBNum, kAwbScaleBDen,
                             kAwbDx, kAwbDy, kAwbDxr, kAwbDyr);
-        for (size_t k = 0; k < kAwbCctCount; ++k) {
-            uint8_t* xr = base + kAwbCctXrOffset + k * 4;
-            write_i32(xr, read_i32(xr) + kAwbDxr);
+        apply_awb_v3_overrides(base);
+        for (size_t k = 0; k < 10; ++k) {
+            write_i32(base + kAwbCctOffset + k * 4, kPatchedCctTable[k]);
         }
         for (size_t k = 0; k < kAwbPrefGainCount; ++k) {
             uint8_t* pref = base + kAwbPrefGainOffset + k * 12;

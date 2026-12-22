@@ -533,6 +533,7 @@ PRODUCT_PACKAGES += android.hardware.tetheroffload-service.mindone
 
 PRODUCT_PACKAGES += \
     CarrierConfigOverlayMindone \
+    MssiWifiCountryOverlay \
     SettingsOverlayMindone \
     TetheringConfigOverlayMindone
 

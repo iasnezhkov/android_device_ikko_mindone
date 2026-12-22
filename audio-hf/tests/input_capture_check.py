@@ -4,6 +4,8 @@
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import subprocess
 import tempfile
 
@@ -13,6 +15,29 @@ def extract(source, signature):
         raise ValueError(f"Expected one definition of {signature}")
     start = source.index(signature)
     return source[start:source.index("\n}", start) + 2]
+
+
+def build_sco_rust_static(crate_dir, out_dir):
+    rustc = os.environ.get("RUSTC", shutil.which("rustc") or "rustc")
+    rlib = out_dir / "libmindone_sco_codec.rlib"
+    archive = out_dir / "libmindone_sco_codec_ffi.a"
+    subprocess.run([
+        rustc, "--edition=2021", "-Dwarnings", "--crate-type=rlib",
+        "--crate-name=mindone_sco_codec", str(crate_dir / "src" / "lib.rs"),
+        "-o", str(rlib),
+    ], check=True, timeout=60)
+    linked = subprocess.run([
+        rustc, "--edition=2021", "-Dwarnings", "-Dunsafe_op_in_unsafe_fn",
+        "--crate-type=staticlib", "--crate-name=mindone_sco_codec_ffi",
+        "--extern", f"mindone_sco_codec={rlib}",
+        "--print=native-static-libs", str(crate_dir / "ffi" / "lib.rs"),
+        "-o", str(archive),
+    ], capture_output=True, text=True, check=True, timeout=60)
+    native = []
+    for line in linked.stderr.splitlines():
+        if "native-static-libs:" in line:
+            native = list(dict.fromkeys(shlex.split(line.split("native-static-libs:", 1)[1])))
+    return archive, native
 
 
 def main():
@@ -54,13 +79,15 @@ def main():
     )
     cc = os.environ.get("CC", "clang")
     with tempfile.TemporaryDirectory(prefix="mindone-audio-input-capture-") as tmp:
-        src = Path(tmp) / "input_capture.c"
-        bin_path = Path(tmp) / "input_capture"
+        tmp_path = Path(tmp)
+        archive, native = build_sco_rust_static(audio_hf_dir / "rust_sco", tmp_path)
+        src = tmp_path / "input_capture.c"
+        bin_path = tmp_path / "input_capture"
         src.write_text(code, encoding="utf-8")
         subprocess.run([
             cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
             "-pthread", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-            str(src), "-o", str(bin_path),
+            f"-I{audio_hf_dir}", str(src), str(archive), *native, "-o", str(bin_path),
         ], check=True, timeout=60)
         env = dict(
             os.environ,

@@ -1,0 +1,134 @@
+From d8193c56791718fba75f0f395e79a59893fadb9d Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Tue, 22 Dec 2026 17:00:22 +0800
+Subject: [PATCH] mindone: guard Wi-Fi QR sharing KeyStore errors and hotspot
+ QR button race
+
+Catch IllegalStateException and ProviderException in WifiDppUtils auth checks so Wi-Fi QR sharing does not crash Settings when no secure lock screen is configured or KeyMint rejects auth-bound key creation. Apply WifiTetherSsidPreference button updates explicitly on Dispatchers.Main.immediate and call notifyChanged() whenever visibility flips or the click listener changes while visible.
+---
+ .../settings/wifi/dpp/WifiDppUtils.java       | 16 +++++++++++---
+ .../wifi/tether/WifiHotspotNamePreference.kt  | 22 +++++++++++--------
+ .../wifi/tether/WifiTetherSsidPreference.java | 12 ++++++++--
+ 3 files changed, 36 insertions(+), 14 deletions(-)
+
+diff --git a/src/com/android/settings/wifi/dpp/WifiDppUtils.java b/src/com/android/settings/wifi/dpp/WifiDppUtils.java
+index ad6638b..2b03d45 100644
+--- a/src/com/android/settings/wifi/dpp/WifiDppUtils.java
++++ b/src/com/android/settings/wifi/dpp/WifiDppUtils.java
+@@ -47,6 +47,7 @@ import com.android.wifitrackerlib.WifiEntry;
+ import java.security.InvalidAlgorithmParameterException;
+ import java.security.InvalidKeyException;
+ import java.security.NoSuchAlgorithmException;
++import java.security.ProviderException;
+ import java.time.Duration;
+ import java.util.List;
+ 
+@@ -393,15 +394,21 @@ public class WifiDppUtils {
+      */
+     public static boolean isUnlockedWithinSeconds(String keyStoreAlias, int seconds) {
+         try {
++            SecretKey key = generateSecretKey(keyStoreAlias, seconds);
++            if (key == null) {
++                return false;
++            }
+             Cipher cipher = Cipher.getInstance(AES_CBC_PKCS7_PADDING);
+-            cipher.init(Cipher.ENCRYPT_MODE, generateSecretKey(keyStoreAlias, seconds));
++            cipher.init(Cipher.ENCRYPT_MODE, key);
+             cipher.doFinal();
+             return true;
+         } catch (NoSuchPaddingException
+                 | IllegalBlockSizeException
+                 | NoSuchAlgorithmException
+                 | BadPaddingException
+-                | InvalidKeyException e) {
++                | InvalidKeyException
++                | IllegalStateException
++                | ProviderException e) {
+             return false;
+         }
+     }
+@@ -421,7 +428,10 @@ public class WifiDppUtils {
+             KeyGenerator keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES);
+             keyGenerator.init(spec);
+             return keyGenerator.generateKey();
+-        } catch (NoSuchAlgorithmException | InvalidAlgorithmParameterException e) {
++        } catch (NoSuchAlgorithmException
++                | InvalidAlgorithmParameterException
++                | IllegalStateException
++                | ProviderException e) {
+             return null;
+         }
+     }
+diff --git a/src/com/android/settings/wifi/tether/WifiHotspotNamePreference.kt b/src/com/android/settings/wifi/tether/WifiHotspotNamePreference.kt
+index d6ca844..da316cd 100644
+--- a/src/com/android/settings/wifi/tether/WifiHotspotNamePreference.kt
++++ b/src/com/android/settings/wifi/tether/WifiHotspotNamePreference.kt
+@@ -171,11 +171,10 @@ class WifiHotspotNamePreference(
+     }
+ 
+     private suspend fun showQrCodeButton(preference: WifiTetherSsidPreference) {
+-        withContext(Dispatchers.Default) {
++        val (visible, listener) = withContext(Dispatchers.Default) {
+             val context = preference.context
+             if (context.wifiApState != WifiManager.WIFI_AP_STATE_ENABLED) {
+-                preference.setButtonVisible(false)
+-                return@withContext
++                return@withContext Pair(false, null)
+             }
+ 
+             val intent = WifiDppUtils.getHotspotConfiguratorIntentOrNull(
+@@ -184,14 +183,19 @@ class WifiHotspotNamePreference(
+                 context.wifiSoftApConfig
+             )
+             if (intent == null) {
+-                preference.setButtonVisible(false)
+-                return@withContext
++                return@withContext Pair(false, null)
+             }
+ 
+-            preference.setButtonOnClickListener { _: View? ->
+-                launchQrCodeSettings(context, intent)
+-            }
+-            preference.setButtonVisible(true)
++            Pair(
++                true,
++                View.OnClickListener { _: View? ->
++                    launchQrCodeSettings(context, intent)
++                }
++            )
++        }
++        withContext(Dispatchers.Main.immediate) {
++            preference.setButtonOnClickListener(listener)
++            preference.setButtonVisible(visible)
+         }
+     }
+ 
+diff --git a/src/com/android/settings/wifi/tether/WifiTetherSsidPreference.java b/src/com/android/settings/wifi/tether/WifiTetherSsidPreference.java
+index e5d3b3d..9964f53 100644
+--- a/src/com/android/settings/wifi/tether/WifiTetherSsidPreference.java
++++ b/src/com/android/settings/wifi/tether/WifiTetherSsidPreference.java
+@@ -98,11 +98,19 @@ public class WifiTetherSsidPreference extends ValidatedEditTextPreference {
+     }
+ 
+     public void setButtonOnClickListener(View.OnClickListener listener) {
+-        mClickListener = listener;
++        if (mClickListener != listener) {
++            mClickListener = listener;
++            if (mVisible) {
++                notifyChanged();
++            }
++        }
+     }
+ 
+     public void setButtonVisible(boolean visible) {
+-        mVisible = visible;
++        if (mVisible != visible) {
++            mVisible = visible;
++            notifyChanged();
++        }
+     }
+ 
+     private Drawable getDrawable(@DrawableRes int iconResId) {
+-- 
+2.54.0 (Apple Git-157)
+
