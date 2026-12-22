@@ -157,7 +157,7 @@ Full self-built packages can optionally include the ten stock firmware images in
 
 Build device modules and DTB/DTBO in
 [`android_kernel_ikko_mindone`](https://github.com/iasnezhkov/android_kernel_ikko_mindone) on
-`android17-6.18`, keeping the r15 core image, GKI `system_dlkm`, and device modules from one
+`android17-6.18`, keeping the `r1` core image, GKI `system_dlkm`, and device modules from one
 reviewed set:
 
 ```text

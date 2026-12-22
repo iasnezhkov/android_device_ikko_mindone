@@ -20,8 +20,8 @@ packaging.
   killswitch bound compute usage strictly inside monthly credits.
 - **Kernel builds (GitHub Actions):** built on GitHub-hosted `ubuntu-24.04` runners in the
   companion kernel repository (`android_kernel_ikko_mindone`, branch `android17-6.18`) via Kleaf
-  DDK against Google's pinned `android17-6.18-2026-09_r15` GKI prebuilt (**Linux 6.18.32**,
-  CI `16990439`).
+  DDK against Google's pinned `android17-6.18-2026-12_r1` GKI prebuilt (**Linux 6.18.39**,
+  CI `17093686`).
 - **OTA CDN mirroring (Cloudflare R2):** verified release bundles are mirrored to Cloudflare R2
   (`https://dl.nonbiri.dev/releases/<tag>/`) with automated `SHA256SUMS` and `HTTP/2 206`
   byte-range verification via [`ci/r2-release.py`](../ci/r2-release.py) and
