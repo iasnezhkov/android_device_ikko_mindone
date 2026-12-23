@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Wed, 23 Dec 2026 12:55:00 +0000
+Subject: [PATCH] mindone: default OTA update checks to daily
+
+---
+ .../org/lineageos/updater/data/CheckInterval.kt               | 2 +-
+ .../org/lineageos/updater/updatescheck/UpdatesCheckWorker.kt  | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/app/src/main/java/org/lineageos/updater/data/CheckInterval.kt b/app/src/main/java/org/lineageos/updater/data/CheckInterval.kt
+index 7a5e1e6..54d71aa 100644
+--- a/app/src/main/java/org/lineageos/updater/data/CheckInterval.kt
++++ b/app/src/main/java/org/lineageos/updater/data/CheckInterval.kt
+@@ -14,7 +14,7 @@ enum class CheckInterval(val duration: Duration, val storageValue: String) {
+     MONTHLY(30.days, "monthly");
+ 
+     companion object {
+-        val default = WEEKLY
++        val default = DAILY
+ 
+         fun fromStorageValue(value: String?) =
+             entries.find { it.storageValue == value } ?: default
+diff --git a/app/src/main/java/org/lineageos/updater/updatescheck/UpdatesCheckWorker.kt b/app/src/main/java/org/lineageos/updater/updatescheck/UpdatesCheckWorker.kt
+index 3e12c9a..9a45f01 100644
+--- a/app/src/main/java/org/lineageos/updater/updatescheck/UpdatesCheckWorker.kt
++++ b/app/src/main/java/org/lineageos/updater/updatescheck/UpdatesCheckWorker.kt
+@@ -85,7 +85,7 @@ class UpdatesCheckWorker(
+                     enqueuePeriodicCheck(
+                         context,
+                         prefs.getCheckInterval(),
+-                        ExistingPeriodicWorkPolicy.KEEP
++                        ExistingPeriodicWorkPolicy.UPDATE
+                     )
+                 }
+             }
+-- 
+2.54.0 (Apple Git-157)

@@ -2493,50 +2493,148 @@ void testStoreNormalZeroAuthIdAndKeyMintHatVerifier() {
         hat[9] = 0x42u;
         hat[28] = 0x01u;
         hat[37] = 0xaau;
-        const auto wire = encodeKeyMintVerifyAuthRequest(0u, hat);
-        expect(wire.size() == 89u, "KeyMint 0x1D request size is 89 bytes");
-        expect(wire[8] == 4u && wire[9] == 0u && wire[12] == 0u && wire[16] == 69u,
-               "KeyMint 0x1D empty ParamSet and 69B HAT prefix");
-        expect(std::memcmp(wire.data() + 20u, hat.data(), hat.size()) == 0,
-               "KeyMint 0x1D payload matches HAT bytes");
 
-        int invocations = 0;
-        bool failFirstTransport = false;
-        int32_t mockKmErr = 0;
-        size_t mockRespLen = 52u;
+        const auto genWire = encodeKeyMintGenerateHmacKeyRequest(0x42u, 60u);
+        expect(genWire.size() == 204u, "KeyMint 0x0D request size is 204 bytes");
+        expect(genWire[0] == 196u && genWire[4] == 8u && genWire[200] == 0u,
+               "KeyMint 0x0D header has 196B paramSet (8 params) and 0 attestation");
+
+        const std::vector<uint8_t> fakeBlob = {0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04};
+        const auto beginWire = encodeKeyMintBeginHmacRequest(fakeBlob, hat);
+        expect(beginWire.size() == 4u + fakeBlob.size() + 4u + 52u + 4u + 69u,
+               "KeyMint 0x10 begin request exact size");
+        expect(std::memcmp(beginWire.data() + beginWire.size() - 69u, hat.data(), hat.size()) == 0,
+               "KeyMint 0x10 trailing 69B HAT matches input");
+
+        const auto finWire = encodeKeyMintFinishHmacRequest(hat);
+        expect(finWire.size() == 85u, "KeyMint 0x12 finish request exact size");
+        expect(finWire[0] == 0u && finWire[4] == 4u && finWire[8] == 0u && finWire[12] == 69u,
+               "KeyMint 0x12 empty sig/params and 69B HAT");
+
+        int genCalls = 0;
+        int beginCalls = 0;
+        int finCalls = 0;
+        int abortCalls = 0;
+        bool failFirstBeginTransport = false;
+        bool failFinishTaOriginErr = false;
+        bool staleKeyOnce = false;
+        int32_t mockBeginErr = 0;
+        int32_t mockFinErr = 0;
+        uint32_t nextOpHandle = 77u;
+
         auto mockTransport = std::make_unique<MockTeecTransport>();
         mockTransport->handler = [&](uint32_t cmdId, TeecOperation& op) -> uint32_t {
-            ++invocations;
-            expect(cmdId == kKeyMintCmdVerifyAuthorization, "cmdId == 0x1D");
-            expect(op.paramTypes == kKeyMintVerifyParamTypes, "paramTypes == 0x0653");
-            expect(op.params[1].tmpref.size == 89u, "req size == 89");
-            if (failFirstTransport && invocations == 1) {
-                return kTeecErrorCommunication;
+            if (cmdId == kKeyMintCmdGenerateKey) {
+                ++genCalls;
+                expect(op.paramTypes == kKeyMintIoParamTypes, "0x0D paramTypes == 0x0653");
+                expect(op.params[1].tmpref.size == 204u, "0x0D req size == 204");
+                auto* out = static_cast<uint8_t*>(op.params[2].tmpref.buffer);
+                const uint32_t n = static_cast<uint32_t>(fakeBlob.size());
+                std::memcpy(out, &n, 4u);
+                std::memcpy(out + 4u, fakeBlob.data(), fakeBlob.size());
+                op.params[0].value.a = 0u;
+                op.params[2].tmpref.size = 4u + fakeBlob.size();
+                return kTeecSuccess;
             }
-            op.params[0].value.a = static_cast<uint32_t>(mockKmErr);
-            op.params[2].tmpref.size = mockRespLen;
-            return kTeecSuccess;
+            if (cmdId == kKeyMintCmdBegin) {
+                ++beginCalls;
+                expect(op.paramTypes == kKeyMintIoParamTypes, "0x10 paramTypes == 0x0653");
+                expect(op.params[0].value.a == kKmPurposeSign, "0x10 purpose == SIGN");
+                if (failFirstBeginTransport) {
+                    failFirstBeginTransport = false;
+                    return kTeecErrorCommunication;
+                }
+                if (staleKeyOnce) {
+                    staleKeyOnce = false;
+                    op.params[0].value.a = static_cast<uint32_t>(kKmErrInvalidKeyBlob);
+                    op.params[2].tmpref.size = 0u;
+                    return kTeecSuccess;
+                }
+                op.params[0].value.a = static_cast<uint32_t>(mockBeginErr);
+                op.params[0].value.b = nextOpHandle++;
+                op.params[2].tmpref.size = 0u;
+                return kTeecSuccess;
+            }
+            if (cmdId == kKeyMintCmdFinish) {
+                ++finCalls;
+                expect(op.paramTypes == kKeyMintIoParamTypes, "0x12 paramTypes == 0x0653");
+                expect(op.params[1].tmpref.size == 85u, "0x12 req size == 85");
+                if (failFinishTaOriginErr) {
+                    failFinishTaOriginErr = false;
+                    return 0xffff0006u;
+                }
+                op.params[0].value.a = static_cast<uint32_t>(mockFinErr);
+                op.params[2].tmpref.size = 0u;
+                return kTeecSuccess;
+            }
+            if (cmdId == kKeyMintCmdAbort) {
+                ++abortCalls;
+                expect(op.paramTypes == kKeyMintAbortParamTypes, "0x17 paramTypes == 0x0003");
+                op.params[0].value.a = 0u;
+                return kTeecSuccess;
+            }
+            expect(false, "unexpected KeyMint cmd");
+            return kTeecErrorCommunication;
         };
         TkKeyMintHatVerifier verifier(std::move(mockTransport));
 
         int32_t errOut = -1;
         expect(verifier.verify(hat, &errOut) == HatValidationResult::kOk && errOut == 0,
-               "KeyMint 0x1D valid token accepted");
+               "KeyMint Option E valid token accepted");
+        expect(genCalls == 1 && beginCalls == 1 && finCalls == 1,
+               "first verify generates key + begin + finish");
 
-        mockKmErr = -26;
-        expect(verifier.verify(hat, &errOut) == HatValidationResult::kTeeRejected && errOut == -26,
-               "KeyMint 0x1D invalid MAC rejected");
+        expect(verifier.verify(hat, &errOut) == HatValidationResult::kOk && errOut == 0,
+               "second verify reuses cached key");
+        expect(genCalls == 1 && beginCalls == 2 && finCalls == 2,
+               "second verify skips generateKey via LRU cache");
 
-        mockKmErr = 0;
-        mockRespLen = 16u;
-        expect(verifier.verify(hat, &errOut) == HatValidationResult::kTeeRejected,
-               "KeyMint 0x1D truncated verification token rejected");
+        mockBeginErr = kKmErrKeyUserNotAuthenticated;
+        expect(verifier.verify(hat, &errOut) == HatValidationResult::kTeeRejected &&
+                       errOut == kKmErrKeyUserNotAuthenticated,
+               "forged HAT rejected at begin with -26");
+        expect(finCalls == 2, "rejected begin does not call finish");
 
-        invocations = 0;
-        failFirstTransport = true;
-        mockRespLen = 52u;
-        expect(verifier.verify(hat, &errOut) == HatValidationResult::kOk && invocations == 2,
-               "KeyMint 0x1D retries once after comms failure and succeeds");
+        mockBeginErr = 0;
+        mockFinErr = kKmErrKeyUserNotAuthenticated;
+        expect(verifier.verify(hat, &errOut) == HatValidationResult::kTeeRejected &&
+                       errOut == kKmErrKeyUserNotAuthenticated,
+               "forged HAT rejected at finish with -26");
+
+        mockFinErr = 0;
+        staleKeyOnce = true;
+        expect(verifier.verify(hat, &errOut) == HatValidationResult::kOk && errOut == 0,
+               "INVALID_KEY_BLOB triggers cache eviction + regenerate + retry");
+        expect(genCalls == 2, "regenerateKey invoked once on INVALID_KEY_BLOB");
+
+        failFirstBeginTransport = true;
+        expect(verifier.verify(hat, &errOut) == HatValidationResult::kOk && errOut == 0,
+               "transient comms failure on begin retries once and succeeds");
+
+        std::array<uint8_t, kHwAuthTokenSize> zeroUidHat = hat;
+        zeroUidHat[9] = 0u;
+        expect(verifier.verify(zeroUidHat, &errOut) == HatValidationResult::kInvalidStructure,
+               "zero userId rejected structurally before TEE");
+
+        std::array<uint8_t, kHwAuthTokenSize> chHat = hat;
+        chHat[1] = 0x55u;
+        expect(verifier.verify(chHat, &errOut, 0x99u) == HatValidationResult::kInvalidStructure,
+               "mismatched non-zero challenge rejected structurally before TEE");
+        expect(verifier.verify(chHat, &errOut, 0x55u) == HatValidationResult::kOk,
+               "matching non-zero challenge accepted");
+
+        failFinishTaOriginErr = true;
+        expect(verifier.verify(hat, &errOut) == HatValidationResult::kTeeUnavailable,
+               "TA-origin TEEC error on finish returns kTeeUnavailable");
+        expect(abortCalls == 1, "TA-origin TEEC error on finish invokes abort(0x17) to avoid op leak");
+
+        for (uint8_t u = 1u; u <= 6u; ++u) {
+            std::array<uint8_t, kHwAuthTokenSize> uHat = hat;
+            uHat[9] = u;
+            expect(verifier.verify(uHat, &errOut) == HatValidationResult::kOk,
+                   "LRU cache evicts cleanly across >4 distinct userIds");
+        }
+        expect(abortCalls == 1, "no extra aborts on normal finish paths");
     }
 }
 
@@ -2559,6 +2657,6 @@ int main() {
     testFix7SyncTaTemplatesPassesStatusAndLen();
     testFix8AuthRetriesStickyMismatchAndPostMatchWaitUp();
     testStoreNormalZeroAuthIdAndKeyMintHatVerifier();
-    std::printf("PASS silead_direct_test: TkTeecClient, SileadDevice, SileadTaProtocol, silead.tpl, SileadBackend (store_normal=0 & store_normal=1), R2 fixes, 8 TA binary-contract fixes, KeyMint 0x1D HAT verifier, LockoutTracker\n");
+    std::printf("PASS silead_direct_test: TkTeecClient, SileadDevice, SileadTaProtocol, silead.tpl, SileadBackend (store_normal=0 & store_normal=1), R2 fixes, 8 TA binary-contract fixes, KeyMint Option E HAT verifier, LockoutTracker\n");
     return 0;
 }

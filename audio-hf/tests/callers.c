@@ -130,8 +130,9 @@ static int output_pcm_device(struct mindone_stream_out *out, enum output_device 
     return next == OUT_DEVICE_BT_SCO ? 46 : out->pcm_device;
 }
 static unsigned int sco_rate(struct mindone_audio_device *adev) { return adev->bt_wb ? 16000 : 8000; }
-static void sco_pcm_config(struct mindone_audio_device *adev, struct pcm_config *config)
+static void sco_pcm_config(struct mindone_audio_device *adev, struct pcm_config *config, bool input)
 {
+    (void)input;
     *config = (struct pcm_config){.rate = sco_rate(adev), .channels = 1};
 }
 static void bt_sco_configure(struct mindone_audio_device *adev) { adev->route->effects++; }

@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Wed, 23 Dec 2026 12:55:00 +0000
+Subject: [PATCH] mindone: use default importance for new update notifications
+
+---
+ .../org/lineageos/updater/notifications/NotificationHelper.kt | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/app/src/main/java/org/lineageos/updater/notifications/NotificationHelper.kt b/app/src/main/java/org/lineageos/updater/notifications/NotificationHelper.kt
+index 47489ac..2b7f40e 100644
+--- a/app/src/main/java/org/lineageos/updater/notifications/NotificationHelper.kt
++++ b/app/src/main/java/org/lineageos/updater/notifications/NotificationHelper.kt
+@@ -26,6 +26,7 @@ class NotificationHelper(context: Context) {
+         context.getSystemService() ?: throw IllegalStateException()
+ 
+     fun setUpNotificationChannels() {
++        notificationManager.deleteNotificationChannel(LEGACY_CHANNEL_NEW_UPDATES)
+         notificationManager.createNotificationChannels(
+             listOf(
+                 NotificationChannel(
+@@ -40,7 +41,7 @@ class NotificationHelper(context: Context) {
+                 NotificationChannel(
+                     CHANNEL_NEW_UPDATES,
+                     appContext.getString(R.string.new_updates_channel_title),
+-                    NotificationManager.IMPORTANCE_LOW,
++                    NotificationManager.IMPORTANCE_DEFAULT,
+                 ),
+                 NotificationChannel(
+                     CHANNEL_INSTALL_ERROR,
+@@ -101,7 +102,8 @@ class NotificationHelper(context: Context) {
+     companion object {
+         const val CHANNEL_EXPORT = "export_notification_channel"
+         private const val CHANNEL_INSTALL_ERROR = "install_error_notification_channel"
+-        private const val CHANNEL_NEW_UPDATES = "new_updates_notification_channel"
++        private const val LEGACY_CHANNEL_NEW_UPDATES = "new_updates_notification_channel"
++        private const val CHANNEL_NEW_UPDATES = "new_updates_notification_channel_v2"
+         const val CHANNEL_ONGOING = "ongoing_notification_channel"
+ 
+         private const val ID_EXPORT = 16
+-- 
+2.54.0 (Apple Git-157)

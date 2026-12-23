@@ -1371,6 +1371,8 @@ void testNanResilienceCore() {
         cfg.saturation = qnan;
         cfg.local_contrast_fine = qnan;
         cfg.local_contrast_mid = inf;
+        cfg.chroma_nr_strength = qnan;
+        cfg.luma_nr_strength = inf;
         mindone::cam::RgbImageF32 lin;
         mindone::cam::RgbImageU8 srgb;
         CHECK(pipe.process(raw, profile, cfg, &lin, &srgb).ok());
@@ -1445,6 +1447,138 @@ void testNanResilienceCore() {
     }
 }
 
+void testHighIsoWideCnrAndNoiseGatedYnr() {
+    auto profile = mindone::cam::createImx766MindOneProfile();
+    mindone::cam::RawImage raw;
+    raw.width = 160;
+    raw.height = 160;
+    raw.sensor_full_width = 4096;
+    raw.sensor_full_height = 3072;
+    raw.bit_depth = 10;
+    raw.cfa = mindone::cam::CfaPattern::Rggb;
+    raw.black_level = {64.0f, 64.0f, 64.0f, 64.0f};
+    raw.white_level = 1023.0f;
+    raw.pixels.resize(static_cast<size_t>(raw.width) * raw.height);
+
+    uint32_t rng = 0x51A7F00DU;
+    for (uint32_t y = 0; y < raw.height; ++y) {
+        for (uint32_t x = 0; x < raw.width; ++x) {
+            const bool right_half = (x >= 112U);
+            const float base = right_half ? 420.0f : 165.0f;
+            const bool is_b = ((y & 1U) == 1U) && ((x & 1U) == 1U);
+            const bool is_r = ((y & 1U) == 0U) && ((x & 1U) == 0U);
+            const float blotch_b =
+                (!right_half && is_b)
+                    ? (14.0f * std::sin(static_cast<float>(x) * 0.45f) *
+                       std::cos(static_cast<float>(y) * 0.45f))
+                    : 0.0f;
+            rng = rng * 1664525U + 1013904223U;
+            const float u0 = static_cast<float>((rng >> 8) & 0xFFFFU) / 65536.0f;
+            rng = rng * 1664525U + 1013904223U;
+            const float u1 = static_cast<float>((rng >> 8) & 0xFFFFU) / 65536.0f;
+            const float amp = is_b ? 14.0f : (is_r ? 10.0f : 9.0f);
+            const float val = base + blotch_b + (u0 + u1 - 1.0f) * amp;
+            raw.pixels[static_cast<size_t>(y) * raw.width + x] =
+                static_cast<uint16_t>(std::clamp(std::round(val), 0.0f, 1023.0f));
+        }
+    }
+
+    mindone::cam::LinearIspPipeline pipe;
+    mindone::cam::LinearIspConfig cfg_nr;
+    cfg_nr.analog_gain = 7.5f;
+    cfg_nr.wb_gains = {1.65f, 1.0f, 3.80f};
+    cfg_nr.cct_kelvin = 2900.0f;
+    cfg_nr.enable_lsc = false;
+    cfg_nr.enable_dpc = false;
+    cfg_nr.enable_chroma_nr = true;
+    cfg_nr.enable_luma_nr = true;
+
+    mindone::cam::LinearIspConfig cfg_off = cfg_nr;
+    cfg_off.enable_chroma_nr = false;
+    cfg_off.enable_luma_nr = false;
+
+    mindone::cam::RgbImageU8 img_nr;
+    mindone::cam::RgbImageU8 img_off;
+    CHECK(pipe.process(raw, profile, cfg_nr, nullptr, &img_nr).ok());
+    CHECK(pipe.process(raw, profile, cfg_off, nullptr, &img_off).ok());
+
+    auto measureStats = [](const mindone::cam::RgbImageU8& img, double* out_y_std,
+                           double* out_cb_std, double* out_edge_grad) {
+        double sum_y = 0.0;
+        double sum_y2 = 0.0;
+        double sum_cb = 0.0;
+        double sum_cb2 = 0.0;
+        uint64_t cnt = 0;
+        for (uint32_t y = 24; y < 136; ++y) {
+            for (uint32_t x = 24; x < 96; ++x) {
+                const size_t i = (static_cast<size_t>(y) * img.width + x) * 3U;
+                const double r = img.rgb[i + 0U];
+                const double g = img.rgb[i + 1U];
+                const double b = img.rgb[i + 2U];
+                const double yv = 0.299 * r + 0.587 * g + 0.114 * b;
+                const double cb = (b - yv) * 0.564;
+                sum_y += yv;
+                sum_y2 += yv * yv;
+                sum_cb += cb;
+                sum_cb2 += cb * cb;
+                cnt++;
+            }
+        }
+        const double inv = 1.0 / static_cast<double>(cnt);
+        *out_y_std = std::sqrt(std::max(0.0, sum_y2 * inv - (sum_y * inv) * (sum_y * inv)));
+        *out_cb_std = std::sqrt(std::max(0.0, sum_cb2 * inv - (sum_cb * inv) * (sum_cb * inv)));
+
+        double edge_sum = 0.0;
+        uint64_t ecnt = 0;
+        for (uint32_t y = 24; y < 136; ++y) {
+            double row_max = 0.0;
+            for (uint32_t x = 108; x < 118; ++x) {
+                const size_t i0 = (static_cast<size_t>(y) * img.width + x) * 3U;
+                const size_t i1 = (static_cast<size_t>(y) * img.width + x + 1U) * 3U;
+                const double y0 =
+                    0.299 * img.rgb[i0] + 0.587 * img.rgb[i0 + 1U] + 0.114 * img.rgb[i0 + 2U];
+                const double y1 =
+                    0.299 * img.rgb[i1] + 0.587 * img.rgb[i1 + 1U] + 0.114 * img.rgb[i1 + 2U];
+                row_max = std::max(row_max, std::abs(y1 - y0));
+            }
+            edge_sum += row_max;
+            ecnt++;
+        }
+        *out_edge_grad = edge_sum / static_cast<double>(ecnt);
+    };
+
+    double y_std_nr = 0.0;
+    double cb_std_nr = 0.0;
+    double edge_nr = 0.0;
+    double y_std_off = 0.0;
+    double cb_std_off = 0.0;
+    double edge_off = 0.0;
+    measureStats(img_nr, &y_std_nr, &cb_std_nr, &edge_nr);
+    measureStats(img_off, &y_std_off, &cb_std_off, &edge_off);
+    CHECK(cb_std_nr < cb_std_off * 0.45);
+    CHECK(y_std_nr < y_std_off * 0.78);
+    CHECK(edge_nr > edge_off * 0.85);
+
+    mindone::cam::LinearIspConfig cfg_day_on;
+    cfg_day_on.analog_gain = 1.0f;
+    cfg_day_on.enable_lsc = false;
+    cfg_day_on.enable_chroma_nr = false;
+    cfg_day_on.enable_luma_nr = true;
+    mindone::cam::LinearIspConfig cfg_day_off = cfg_day_on;
+    cfg_day_off.enable_luma_nr = false;
+    mindone::cam::RgbImageU8 day_on;
+    mindone::cam::RgbImageU8 day_off;
+    CHECK(pipe.process(raw, profile, cfg_day_on, nullptr, &day_on).ok());
+    CHECK(pipe.process(raw, profile, cfg_day_off, nullptr, &day_off).ok());
+    CHECK(day_on.rgb == day_off.rgb);
+
+    mindone::cam::LinearIspConfig cfg_lsc = cfg_nr;
+    cfg_lsc.enable_lsc = true;
+    mindone::cam::RgbImageU8 img_lsc;
+    CHECK(pipe.process(raw, profile, cfg_lsc, nullptr, &img_lsc).ok());
+    CHECK(img_lsc.valid());
+}
+
 }
 
 int main() {
@@ -1464,6 +1598,7 @@ int main() {
     testJpegMpfWraparoundAndOversizedSegment();
     testDngMrawLookPresetLut3dSecurityRejects();
     testNanResilienceCore();
+    testHighIsoWideCnrAndNoiseGatedYnr();
     testRealMindOneGoldenDngs();
     std::cout << "test_isp_core: ALL PASSED\n";
     return 0;

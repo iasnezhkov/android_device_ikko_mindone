@@ -233,13 +233,14 @@ LscTable buildRadialLscFromCorners(uint32_t gw, uint32_t gh, float max_clamp,
     tbl.grid_h = std::max(gh, 2U);
     tbl.max_gain_clamp = std::max(max_clamp, 1.0f);
     tbl.gains.resize(static_cast<size_t>(tbl.grid_w) * tbl.grid_h * 4U);
-    static constexpr float kCenter[4] = {1.020f, 1.019f, 1.019f, 1.018f};
+    static constexpr float kCenter[4] = {1.019f, 1.019f, 1.019f, 1.018f};
     for (uint32_t y = 0; y < tbl.grid_h; ++y) {
         float ny = (static_cast<float>(y) / static_cast<float>(tbl.grid_h - 1U)) * 2.0f - 1.0f;
+        float ry = ny * 0.75f;
         for (uint32_t x = 0; x < tbl.grid_w; ++x) {
             float nx = (static_cast<float>(x) / static_cast<float>(tbl.grid_w - 1U)) * 2.0f - 1.0f;
-            float r2 = std::min((nx * nx + ny * ny) * 0.5f, 1.0f);
-            float radial = 0.55f * r2 + 0.45f * r2 * r2;
+            float r2 = std::min((nx * nx + ry * ry) / 1.5625f, 1.0f);
+            float radial = 1.25f * r2 - 0.25f * r2 * r2;
             size_t idx = (static_cast<size_t>(y) * tbl.grid_w + x) * 4U;
             for (uint32_t c = 0; c < 4U; ++c) {
                 float gain = kCenter[c] + (corner[c] - kCenter[c]) * radial;
@@ -534,8 +535,8 @@ Status SensorRegistry::loadProfileFromJson(const std::string& json_text,
                 gh = static_cast<uint32_t>(std::clamp(g->aval[1].numOr(17), 2.0, 129.0));
             }
             float clamp_g = static_cast<float>(
-                lsc->get("max_gain_clamp") ? lsc->get("max_gain_clamp")->numOr(4.0) : 4.0);
-            std::array<float, 4> corners = {3.663f, 3.217f, 3.217f, 2.974f};
+                lsc->get("max_gain_clamp") ? lsc->get("max_gain_clamp")->numOr(4.5) : 4.5);
+            std::array<float, 4> corners = {3.900f, 3.580f, 3.580f, 3.380f};
             if (const auto* cg = lsc->get("corner_gain_rggb"); cg && cg->aval.size() >= 4) {
                 for (size_t i = 0; i < 4; ++i) {
                     corners[i] = static_cast<float>(cg->aval[i].numOr(corners[i]));
@@ -629,8 +630,8 @@ Status SensorRegistry::loadProfileFromJson(const std::string& json_text,
                     cal.cct = static_cast<float>(std::clamp(v->numOr(5000.0), 1000.0, 20000.0));
                 }
                 if (const auto* wb = iv.get("wb_rg_bg"); wb && wb->aval.size() >= 2) {
-                    cal.wb_rg = static_cast<float>(wb->aval[0].numOr(0.54));
-                    cal.wb_bg = static_cast<float>(wb->aval[1].numOr(0.59));
+                    cal.wb_rg = static_cast<float>(wb->aval[0].numOr(0.4406));
+                    cal.wb_bg = static_cast<float>(wb->aval[1].numOr(0.4672));
                 }
                 if (const auto* mat = iv.get("ccm_srgb"); mat && mat->aval.size() >= 3) {
                     for (size_t r = 0; r < 3; ++r) {

@@ -12,10 +12,32 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
 namespace {
+uint64_t bootClockNowMs() {
+    struct timespec ts {};
+#if defined(CLOCK_BOOTTIME)
+    if (::clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+        return static_cast<uint64_t>(ts.tv_sec) * 1000ull +
+               static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
+    }
+#endif
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return static_cast<uint64_t>(ts.tv_sec) * 1000ull +
+               static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
+    }
+    return 0ull;
+}
+
+void writeU64Be(uint8_t* dst, uint64_t v) {
+    for (int i = 7; i >= 0; --i) {
+        dst[7 - i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+    }
+}
+
 void usage(const char* argv0) {
     std::fprintf(stderr,
                  "usage: %s [--dev /dev/silead_fp] [--tee /dev/tkcoredrv] "
@@ -86,10 +108,24 @@ int main(int argc, char** argv) {
         forged[37] = 0x5au;
         int32_t kmErr = 0;
         const auto forgedRes = kmVerifier.verify(forged, &kmErr);
-        std::printf("KM_VERIFY_FORGED_HAT result=%d km_err=%d (expect %d rejected)\n",
+        std::printf("KM_VERIFY_FORGED_ZERO_TS result=%d km_err=%d (expect %d rejected)\n",
                     static_cast<int>(forgedRes), kmErr,
                     static_cast<int>(mindone::HatValidationResult::kTeeRejected));
         bool hatVerifyOk = (forgedRes == mindone::HatValidationResult::kTeeRejected);
+
+        std::array<uint8_t, mindone::kHwAuthTokenSize> forgedFresh = forged;
+        const uint64_t nowMs = bootClockNowMs();
+        writeU64Be(forgedFresh.data() + 29u, nowMs);
+        int32_t freshErr = 0;
+        const auto freshRes = kmVerifier.verify(forgedFresh, &freshErr);
+        std::printf("KM_VERIFY_FORGED_FRESH_TS now_ms=%" PRIu64
+                    " result=%d km_err=%d (expect %d rejected)\n",
+                    nowMs, static_cast<int>(freshRes), freshErr,
+                    static_cast<int>(mindone::HatValidationResult::kTeeRejected));
+        if (freshRes != mindone::HatValidationResult::kTeeRejected) {
+            hatVerifyOk = false;
+        }
+
         if (!hatHex.empty()) {
             std::array<uint8_t, mindone::kHwAuthTokenSize> supplied{};
             if (!decodeHex69(hatHex, supplied)) {
@@ -98,16 +134,35 @@ int main(int argc, char** argv) {
             }
             int32_t supErr = 0;
             const auto supRes = kmVerifier.verify(supplied, &supErr);
-            std::printf("KM_VERIFY_SUPPLIED_HAT result=%d km_err=%d\n",
-                        static_cast<int>(supRes), supErr);
+            std::printf("KM_VERIFY_SUPPLIED_HAT result=%d km_err=%d (expect %d ok)\n",
+                        static_cast<int>(supRes), supErr,
+                        static_cast<int>(mindone::HatValidationResult::kOk));
+            if (supRes != mindone::HatValidationResult::kOk) {
+                hatVerifyOk = false;
+            }
+
             std::array<uint8_t, mindone::kHwAuthTokenSize> mutated = supplied;
             mutated[mindone::kHwAuthTokenSize - 1u] ^= 0x01u;
             int32_t mutErr = 0;
             const auto mutRes = kmVerifier.verify(mutated, &mutErr);
-            std::printf("KM_VERIFY_MUTATED_HAT result=%d km_err=%d (expect %d rejected)\n",
+            std::printf("KM_VERIFY_MUTATED_MAC result=%d km_err=%d (expect %d rejected)\n",
                         static_cast<int>(mutRes), mutErr,
                         static_cast<int>(mindone::HatValidationResult::kTeeRejected));
             if (mutRes != mindone::HatValidationResult::kTeeRejected) {
+                hatVerifyOk = false;
+            }
+
+            std::array<uint8_t, mindone::kHwAuthTokenSize> fpType = supplied;
+            fpType[25] = 0u;
+            fpType[26] = 0u;
+            fpType[27] = 0u;
+            fpType[28] = 2u;
+            int32_t fpErr = 0;
+            const auto fpRes = kmVerifier.verify(fpType, &fpErr);
+            std::printf("KM_VERIFY_FP_AUTH_TYPE result=%d km_err=%d (expect %d rejected)\n",
+                        static_cast<int>(fpRes), fpErr,
+                        static_cast<int>(mindone::HatValidationResult::kTeeRejected));
+            if (fpRes != mindone::HatValidationResult::kTeeRejected) {
                 hatVerifyOk = false;
             }
         }

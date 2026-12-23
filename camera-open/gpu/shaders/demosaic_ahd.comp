@@ -48,11 +48,7 @@ int mirrorIndex(int idx, int lim) {
 uint cfaColorAt(uint x, uint y, uint quad) {
     uint cx = (quad != 0u) ? (x >> 1u) : x;
     uint cy = (quad != 0u) ? (y >> 1u) : y;
-    uint q = ((cy & 1u) << 1u) | (cx & 1u);
-    uint ch = q;
-    if (pc.cfa_pattern == 1u) ch = q ^ 1u;
-    else if (pc.cfa_pattern == 2u) ch = q ^ 2u;
-    else if (pc.cfa_pattern == 3u) ch = q ^ 3u;
+    uint ch = (((cy & 1u) << 1u) | (cx & 1u)) ^ (pc.cfa_pattern & 3u);
     if (ch == 0u) return 0u;
     if (ch == 3u) return 2u;
     return 1u;
@@ -129,25 +125,22 @@ float interpGreenShared(int lx, int ly, uint x, uint y) {
 }
 
 void main() {
-    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    uint lx_u = gl_LocalInvocationID.x;
+    uint ly_u = gl_LocalInvocationID.y;
     uint x = gl_GlobalInvocationID.x;
     uint y = gl_GlobalInvocationID.y;
 
     if (kIsQuadBayer != 0u) {
         int qbase_x = int(gl_WorkGroupID.x * 8u) - 2;
         int qbase_y = int(gl_WorkGroupID.y * 8u) - 2;
-        if (tid < 144u) {
-            uint qly_i = tid / 12u;
-            uint qlx_i = tid % 12u;
-            s_green[qly_i][qlx_i] = quadCellAvg(qbase_x + int(qlx_i), qbase_y + int(qly_i));
+        if (lx_u < 12u && ly_u < 12u) {
+            s_green[ly_u][lx_u] = quadCellAvg(qbase_x + int(lx_u), qbase_y + int(ly_u));
         }
         barrier();
-        if (tid < 100u) {
-            uint qy_i = tid / 10u;
-            uint qx_i = tid % 10u;
-            vec3 cval = demosaicQuadBinnedShared(qbase_x + int(qx_i) + 1, qbase_y + int(qy_i) + 1,
-                                                 int(qx_i) + 1, int(qy_i) + 1);
-            uint qoff = (qy_i * 10u + qx_i) * 3u;
+        if (lx_u < 10u && ly_u < 10u) {
+            vec3 cval = demosaicQuadBinnedShared(qbase_x + int(lx_u) + 1, qbase_y + int(ly_u) + 1,
+                                                 int(lx_u) + 1, int(ly_u) + 1);
+            uint qoff = (ly_u * 10u + lx_u) * 3u;
             s_tile[qoff] = cval.r;
             s_tile[qoff + 1u] = cval.g;
             s_tile[qoff + 2u] = cval.b;
@@ -214,23 +207,31 @@ void main() {
         return;
     }
 
+    uint tid = ly_u * 16u + lx_u;
     int base_x = int(gl_WorkGroupID.x * 16u) - 3;
     int base_y = int(gl_WorkGroupID.y * 16u) - 3;
-    for (uint i = tid; i < 484u; i += 256u) {
-        uint ty = i / 22u;
-        uint tx = i % 22u;
-        s_tile[i] = loadClamped(base_x + int(tx), base_y + int(ty));
+    bool interior = (base_x >= 0) && (base_x + 22 <= int(pc.width)) &&
+                    (base_y >= 0) && (base_y + 22 <= int(pc.height));
+    if (interior) {
+        for (uint i = tid; i < 484u; i += 256u) {
+            uint ty = (i * 2979u) >> 16u;
+            uint tx = i - ty * 22u;
+            s_tile[i] = plane_in[uint(base_y + int(ty)) * pc.width + uint(base_x + int(tx))];
+        }
+    } else {
+        for (uint i = tid; i < 484u; i += 256u) {
+            uint ty = (i * 2979u) >> 16u;
+            uint tx = i - ty * 22u;
+            s_tile[i] = loadClamped(base_x + int(tx), base_y + int(ty));
+        }
     }
     barrier();
-
-    int lx = int(gl_LocalInvocationID.x) + 3;
-    int ly = int(gl_LocalInvocationID.y) + 3;
 
     int gbase_x = int(gl_WorkGroupID.x * 16u) - 1;
     int gbase_y = int(gl_WorkGroupID.y * 16u) - 1;
     for (uint i = tid; i < 324u; i += 256u) {
-        uint gy = i / 18u;
-        uint gx = i % 18u;
+        uint gy = (i * 3641u) >> 16u;
+        uint gx = i - gy * 18u;
         uint cx = uint(clamp(gbase_x + int(gx), 0, int(pc.width) - 1));
         uint cy = uint(clamp(gbase_y + int(gy), 0, int(pc.height) - 1));
         s_green[gy][gx] = interpGreenShared(int(gx) + 2, int(gy) + 2, cx, cy);
@@ -241,8 +242,10 @@ void main() {
         return;
     }
 
-    int sx = int(gl_LocalInvocationID.x) + 1;
-    int sy = int(gl_LocalInvocationID.y) + 1;
+    int lx = int(lx_u) + 3;
+    int ly = int(ly_u) + 3;
+    int sx = int(lx_u) + 1;
+    int sy = int(ly_u) + 1;
     uint color = cfaColorAt(x, y, 0u);
     float g = s_green[sy][sx];
     float r = g;

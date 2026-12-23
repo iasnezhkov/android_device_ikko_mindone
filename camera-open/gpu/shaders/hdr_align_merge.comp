@@ -10,7 +10,7 @@ layout(std430, set = 0, binding = 0) buffer RefPlaneBuf {
     float ref_plane[];
 };
 
-layout(std430, set = 0, binding = 1) readonly buffer AltPlaneBuf {
+layout(std430, set = 0, binding = 1) buffer AltPlaneBuf {
     float alt_plane[];
 };
 
@@ -22,8 +22,8 @@ layout(std430, set = 0, binding = 3) buffer MergedAccumBuf {
     float merged_acc[];
 };
 
-layout(std430, set = 0, binding = 4) buffer WeightAccumBuf {
-    float weight_acc[];
+layout(std430, set = 0, binding = 4) readonly buffer RawBurstInBuf {
+    uint raw_in[];
 };
 
 layout(std430, set = 0, binding = 5) buffer RefPyramidBuf {
@@ -34,11 +34,17 @@ layout(std430, set = 0, binding = 6) buffer AltPyramidBuf {
     float alt_pyr[];
 };
 
-layout(std140, set = 0, binding = 7) uniform DctBasis {
-    vec4 cos_basis[64];
-    vec4 cos_basis_t[64];
+layout(std140, set = 0, binding = 7) uniform HdrBasisUbo {
     vec4 hann_win[4];
+    vec4 bl_arr;
+    vec4 inv_span;
+    vec4 span_arr;
+    vec4 max_dn_pad;
 } b;
+
+layout(std430, set = 0, binding = 8) buffer RawMergedOutBuf {
+    uint raw_out[];
+};
 
 layout(push_constant) uniform PushParams {
     uint width;
@@ -89,17 +95,28 @@ const float kC15 = 0.098017140;
 const float kS = 0.353553391;
 const float kSc8 = 0.250000000;
 
-const uint kMRef = 0u;
-const uint kMAcc = 256u;
-const uint kMTmp = 512u;
-const uint kMAlt = 768u;
-
-shared float s_wls[1152];
-shared float s_dc[2];
-shared int s_best[2];
+shared uint s_mem[512];
 
 float hannWin(uint i) {
     return b.hann_win[i >> 2u][i & 3u];
+}
+
+float hannWeight1D(uint p, uint dim, uint grid, uint max_t) {
+    if (dim <= 16u) {
+        return hannWin(p);
+    }
+    float w = 0.0;
+    uint ga = p >> 3u;
+    if (ga + 1u < grid) {
+        w += hannWin(p - (ga << 3u));
+    }
+    if (ga >= 1u && ga < grid) {
+        w += hannWin(p - ((ga - 1u) << 3u));
+    }
+    if (p >= max_t) {
+        w += hannWin(p - max_t);
+    }
+    return w;
 }
 
 uint levelOffset(uint lv, out uint lw, out uint lh) {
@@ -107,8 +124,8 @@ uint levelOffset(uint lv, out uint lw, out uint lh) {
     uint h = pc.height;
     uint off = 0u;
     for (uint l = 1u; l <= lv; ++l) {
-        uint nw = (w + 1u) / 2u;
-        uint nh = (h + 1u) / 2u;
+        uint nw = (w + 1u) >> 1u;
+        uint nh = (h + 1u) >> 1u;
         if (l > 1u) {
             off += w * h;
         }
@@ -154,474 +171,133 @@ float sampleAltBilinear(uint ai, float fx, float fy) {
     return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
 }
 
-float winCostSerial(uint ref_off, uint win_off, uint ltile, int win_w, int win_rad, int cand_dx,
-                    int cand_dy, bool use_l2) {
-    float total = 0.0;
-    for (uint row = 0u; row < ltile; ++row) {
-        int sy = int(row) + cand_dy + win_rad;
-        uint rbase = ref_off + row * ltile;
-        uint wbase = win_off + uint(sy * win_w + cand_dx + win_rad);
-        for (uint col = 0u; col < ltile; ++col) {
-            float d = s_wls[rbase + col] - s_wls[wbase + col];
-            total += use_l2 ? (d * d) : abs(d);
-        }
+#define DCT16_EVEN(s0, s1, s2, s3, s4, s5, s6, s7, y0, y2, y4, y6, y8, y10, y12, y14) \
+    {                                                                                 \
+        float ee0 = (s0) + (s7);                                                      \
+        float ee1 = (s1) + (s6);                                                      \
+        float ee2 = (s2) + (s5);                                                      \
+        float ee3 = (s3) + (s4);                                                      \
+        float da0 = ee0 + ee3;                                                        \
+        float db0 = ee0 - ee3;                                                        \
+        float da1 = ee1 + ee2;                                                        \
+        float db1 = ee1 - ee2;                                                        \
+        (y0) = (da0 + da1) * kSc8;                                                    \
+        (y8) = (da0 - da1) * kSc8;                                                    \
+        (y4) = (db0 * kC4 + db1 * kC12) * kS;                                         \
+        (y12) = (db0 * kC12 - db1 * kC4) * kS;                                        \
+        float eo0 = (s0) - (s7);                                                      \
+        float eo1 = (s1) - (s6);                                                      \
+        float eo2 = (s2) - (s5);                                                      \
+        float eo3 = (s3) - (s4);                                                      \
+        float ep0 = eo0 * kC2 + eo3 * kC14;                                           \
+        float eq0 = -eo0 * kC14 + eo3 * kC2;                                          \
+        float ep1 = eo1 * kC6 + eo2 * kC10;                                           \
+        float eq1 = -eo1 * kC10 + eo2 * kC6;                                          \
+        float euc1 = (ep0 - ep1) * kC8;                                               \
+        float eus1 = (eq0 + eq1) * kC8;                                               \
+        (y2) = (ep0 + ep1) * kS;                                                      \
+        (y6) = (euc1 - eus1) * kS;                                                    \
+        (y10) = (euc1 + eus1) * kS;                                                   \
+        (y14) = -(eq0 - eq1) * kS;                                                    \
     }
-    return total / float(ltile * ltile);
-}
 
-void dct16Row4Warp(uint src_base, uint dst_base, uint lx, uint ly) {
-    uint sb = src_base + lx * 16u;
-    uint db = dst_base + lx * 16u;
-    if (ly == 0u) {
-        float ee0 = (s_wls[sb + 0u] + s_wls[sb + 15u]) + (s_wls[sb + 7u] + s_wls[sb + 8u]);
-        float ee1 = (s_wls[sb + 1u] + s_wls[sb + 14u]) + (s_wls[sb + 6u] + s_wls[sb + 9u]);
-        float ee2 = (s_wls[sb + 2u] + s_wls[sb + 13u]) + (s_wls[sb + 5u] + s_wls[sb + 10u]);
-        float ee3 = (s_wls[sb + 3u] + s_wls[sb + 12u]) + (s_wls[sb + 4u] + s_wls[sb + 11u]);
-        float a0 = ee0 + ee3;
-        float b0 = ee0 - ee3;
-        float a1 = ee1 + ee2;
-        float b1 = ee1 - ee2;
-        s_wls[db + 0u] = (a0 + a1) * kSc8;
-        s_wls[db + 8u] = (a0 - a1) * kSc8;
-        s_wls[db + 4u] = (b0 * kC4 + b1 * kC12) * kS;
-        s_wls[db + 12u] = (b0 * kC12 - b1 * kC4) * kS;
-    } else if (ly == 1u) {
-        float eo0 = (s_wls[sb + 0u] + s_wls[sb + 15u]) - (s_wls[sb + 7u] + s_wls[sb + 8u]);
-        float eo1 = (s_wls[sb + 1u] + s_wls[sb + 14u]) - (s_wls[sb + 6u] + s_wls[sb + 9u]);
-        float eo2 = (s_wls[sb + 2u] + s_wls[sb + 13u]) - (s_wls[sb + 5u] + s_wls[sb + 10u]);
-        float eo3 = (s_wls[sb + 3u] + s_wls[sb + 12u]) - (s_wls[sb + 4u] + s_wls[sb + 11u]);
-        float p0 = eo0 * kC2 + eo3 * kC14;
-        float q0 = -eo0 * kC14 + eo3 * kC2;
-        float p1 = eo1 * kC6 + eo2 * kC10;
-        float q1 = -eo1 * kC10 + eo2 * kC6;
-        float uc0 = p0 + p1;
-        float uc1 = (p0 - p1) * kC8;
-        float us1 = (q0 + q1) * kC8;
-        float us2 = q0 - q1;
-        s_wls[db + 2u] = uc0 * kS;
-        s_wls[db + 6u] = (uc1 - us1) * kS;
-        s_wls[db + 10u] = (uc1 + us1) * kS;
-        s_wls[db + 14u] = (-us2) * kS;
-    } else if (ly == 2u) {
-        float o0 = s_wls[sb + 0u] - s_wls[sb + 15u];
-        float o7 = s_wls[sb + 7u] - s_wls[sb + 8u];
-        float p0 = o0 * kC1 + o7 * kC15;
-        float q0 = -o0 * kC15 + o7 * kC1;
-        float o3 = s_wls[sb + 3u] - s_wls[sb + 12u];
-        float o4 = s_wls[sb + 4u] - s_wls[sb + 11u];
-        float p3 = o3 * kC7 + o4 * kC9;
-        float q3 = -o3 * kC9 + o4 * kC7;
-        float pa0 = p0 + p3;
-        float qa0 = q0 - q3;
-        float o1 = s_wls[sb + 1u] - s_wls[sb + 14u];
-        float o6 = s_wls[sb + 6u] - s_wls[sb + 9u];
-        float p1 = o1 * kC3 + o6 * kC13;
-        float q1 = -o1 * kC13 + o6 * kC3;
-        float o2 = s_wls[sb + 2u] - s_wls[sb + 13u];
-        float o5 = s_wls[sb + 5u] - s_wls[sb + 10u];
-        float p2 = o2 * kC5 + o5 * kC11;
-        float q2 = -o2 * kC11 + o5 * kC5;
-        float pa1 = p1 + p2;
-        float qa1 = -q1 + q2;
-        float uc0 = pa0 + pa1;
-        float uc2 = (pa0 - pa1) * kC8;
-        float us4 = qa0 + qa1;
-        float us2 = (qa0 - qa1) * kC8;
-        s_wls[db + 1u] = uc0 * kS;
-        s_wls[db + 7u] = (uc2 - us2) * kS;
-        s_wls[db + 9u] = (uc2 + us2) * kS;
-        s_wls[db + 15u] = (-us4) * kS;
-    } else {
-        float o0 = s_wls[sb + 0u] - s_wls[sb + 15u];
-        float o7 = s_wls[sb + 7u] - s_wls[sb + 8u];
-        float p0 = o0 * kC1 + o7 * kC15;
-        float q0 = -o0 * kC15 + o7 * kC1;
-        float o3 = s_wls[sb + 3u] - s_wls[sb + 12u];
-        float o4 = s_wls[sb + 4u] - s_wls[sb + 11u];
-        float p3 = o3 * kC7 + o4 * kC9;
-        float q3 = -o3 * kC9 + o4 * kC7;
-        float pb0 = p0 - p3;
-        float qb0 = q0 + q3;
-        float o1 = s_wls[sb + 1u] - s_wls[sb + 14u];
-        float o6 = s_wls[sb + 6u] - s_wls[sb + 9u];
-        float p1 = o1 * kC3 + o6 * kC13;
-        float q1 = -o1 * kC13 + o6 * kC3;
-        float o2 = s_wls[sb + 2u] - s_wls[sb + 13u];
-        float o5 = s_wls[sb + 5u] - s_wls[sb + 10u];
-        float p2 = o2 * kC5 + o5 * kC11;
-        float q2 = -o2 * kC11 + o5 * kC5;
-        float pb1 = p1 - p2;
-        float qb1 = -q1 - q2;
-        float uc1 = pb0 * kC4 + pb1 * kC12;
-        float uc3 = pb0 * kC12 - pb1 * kC4;
-        float us1 = qb0 * kC12 - qb1 * kC4;
-        float us3 = qb0 * kC4 + qb1 * kC12;
-        s_wls[db + 3u] = (uc1 - us1) * kS;
-        s_wls[db + 5u] = (uc1 + us1) * kS;
-        s_wls[db + 11u] = (uc3 - us3) * kS;
-        s_wls[db + 13u] = (uc3 + us3) * kS;
+#define DCT16_ODD(o0, o1, o2, o3, o4, o5, o6, o7, y1, y3, y5, y7, y9, y11, y13, y15) \
+    {                                                                                \
+        float op0 = (o0) * kC1 + (o7) * kC15;                                        \
+        float oq0 = -(o0) * kC15 + (o7) * kC1;                                       \
+        float op3 = (o3) * kC7 + (o4) * kC9;                                         \
+        float oq3 = -(o3) * kC9 + (o4) * kC7;                                        \
+        float op1 = (o1) * kC3 + (o6) * kC13;                                        \
+        float oq1 = -(o1) * kC13 + (o6) * kC3;                                       \
+        float op2 = (o2) * kC5 + (o5) * kC11;                                        \
+        float oq2 = -(o2) * kC11 + (o5) * kC5;                                       \
+        float pa0 = op0 + op3;                                                       \
+        float qa0 = oq0 - oq3;                                                       \
+        float pa1 = op1 + op2;                                                       \
+        float qa1 = -oq1 + oq2;                                                      \
+        float uc2 = (pa0 - pa1) * kC8;                                               \
+        float us2 = (qa0 - qa1) * kC8;                                               \
+        (y1) = (pa0 + pa1) * kS;                                                     \
+        (y7) = (uc2 - us2) * kS;                                                     \
+        (y9) = (uc2 + us2) * kS;                                                     \
+        (y15) = -(qa0 + qa1) * kS;                                                   \
+        float pb0 = op0 - op3;                                                       \
+        float qb0 = oq0 + oq3;                                                       \
+        float pb1 = op1 - op2;                                                       \
+        float qb1 = -oq1 - oq2;                                                      \
+        float uc1 = pb0 * kC4 + pb1 * kC12;                                          \
+        float uc3 = pb0 * kC12 - pb1 * kC4;                                          \
+        float us1 = qb0 * kC12 - qb1 * kC4;                                          \
+        float us3 = qb0 * kC4 + qb1 * kC12;                                          \
+        (y3) = (uc1 - us1) * kS;                                                     \
+        (y5) = (uc1 + us1) * kS;                                                     \
+        (y11) = (uc3 - us3) * kS;                                                    \
+        (y13) = (uc3 + us3) * kS;                                                    \
     }
-}
 
-void dct16Col4Warp(uint src_base, uint dst_base, uint lx, uint ly, bool write_macc, float init_mult,
-                   uint dc_slot) {
-    uint sb = src_base + lx;
-    uint db = dst_base + lx;
-    if (ly == 0u) {
-        float ee0 = (s_wls[sb + 0u] + s_wls[sb + 240u]) + (s_wls[sb + 112u] + s_wls[sb + 128u]);
-        float ee1 = (s_wls[sb + 16u] + s_wls[sb + 224u]) + (s_wls[sb + 96u] + s_wls[sb + 144u]);
-        float ee2 = (s_wls[sb + 32u] + s_wls[sb + 208u]) + (s_wls[sb + 80u] + s_wls[sb + 160u]);
-        float ee3 = (s_wls[sb + 48u] + s_wls[sb + 192u]) + (s_wls[sb + 64u] + s_wls[sb + 176u]);
-        float a0 = ee0 + ee3;
-        float b0 = ee0 - ee3;
-        float a1 = ee1 + ee2;
-        float b1 = ee1 - ee2;
-        float r0 = (a0 + a1) * kSc8;
-        float r8 = (a0 - a1) * kSc8;
-        float r4 = (b0 * kC4 + b1 * kC12) * kS;
-        float r12 = (b0 * kC12 - b1 * kC4) * kS;
-        s_wls[db + 0u] = r0;
-        s_wls[db + 128u] = r8;
-        s_wls[db + 64u] = r4;
-        s_wls[db + 192u] = r12;
-        if (write_macc) {
-            uint mb = kMAcc + lx;
-            s_wls[mb + 0u] = init_mult * r0;
-            s_wls[mb + 128u] = init_mult * r8;
-            s_wls[mb + 64u] = init_mult * r4;
-            s_wls[mb + 192u] = init_mult * r12;
-        }
-        if (lx == 0u) {
-            s_dc[dc_slot] = r0;
-        }
-    } else if (ly == 1u) {
-        float eo0 = (s_wls[sb + 0u] + s_wls[sb + 240u]) - (s_wls[sb + 112u] + s_wls[sb + 128u]);
-        float eo1 = (s_wls[sb + 16u] + s_wls[sb + 224u]) - (s_wls[sb + 96u] + s_wls[sb + 144u]);
-        float eo2 = (s_wls[sb + 32u] + s_wls[sb + 208u]) - (s_wls[sb + 80u] + s_wls[sb + 160u]);
-        float eo3 = (s_wls[sb + 48u] + s_wls[sb + 192u]) - (s_wls[sb + 64u] + s_wls[sb + 176u]);
-        float p0 = eo0 * kC2 + eo3 * kC14;
-        float q0 = -eo0 * kC14 + eo3 * kC2;
-        float p1 = eo1 * kC6 + eo2 * kC10;
-        float q1 = -eo1 * kC10 + eo2 * kC6;
-        float uc0 = p0 + p1;
-        float uc1 = (p0 - p1) * kC8;
-        float us1 = (q0 + q1) * kC8;
-        float us2 = q0 - q1;
-        float r2 = uc0 * kS;
-        float r6 = (uc1 - us1) * kS;
-        float r10 = (uc1 + us1) * kS;
-        float r14 = (-us2) * kS;
-        s_wls[db + 32u] = r2;
-        s_wls[db + 96u] = r6;
-        s_wls[db + 160u] = r10;
-        s_wls[db + 224u] = r14;
-        if (write_macc) {
-            uint mb = kMAcc + lx;
-            s_wls[mb + 32u] = init_mult * r2;
-            s_wls[mb + 96u] = init_mult * r6;
-            s_wls[mb + 160u] = init_mult * r10;
-            s_wls[mb + 224u] = init_mult * r14;
-        }
-    } else if (ly == 2u) {
-        float o0 = s_wls[sb + 0u] - s_wls[sb + 240u];
-        float o7 = s_wls[sb + 112u] - s_wls[sb + 128u];
-        float p0 = o0 * kC1 + o7 * kC15;
-        float q0 = -o0 * kC15 + o7 * kC1;
-        float o3 = s_wls[sb + 48u] - s_wls[sb + 192u];
-        float o4 = s_wls[sb + 64u] - s_wls[sb + 176u];
-        float p3 = o3 * kC7 + o4 * kC9;
-        float q3 = -o3 * kC9 + o4 * kC7;
-        float pa0 = p0 + p3;
-        float qa0 = q0 - q3;
-        float o1 = s_wls[sb + 16u] - s_wls[sb + 224u];
-        float o6 = s_wls[sb + 96u] - s_wls[sb + 144u];
-        float p1 = o1 * kC3 + o6 * kC13;
-        float q1 = -o1 * kC13 + o6 * kC3;
-        float o2 = s_wls[sb + 32u] - s_wls[sb + 208u];
-        float o5 = s_wls[sb + 80u] - s_wls[sb + 160u];
-        float p2 = o2 * kC5 + o5 * kC11;
-        float q2 = -o2 * kC11 + o5 * kC5;
-        float pa1 = p1 + p2;
-        float qa1 = -q1 + q2;
-        float uc0 = pa0 + pa1;
-        float uc2 = (pa0 - pa1) * kC8;
-        float us4 = qa0 + qa1;
-        float us2 = (qa0 - qa1) * kC8;
-        float r1 = uc0 * kS;
-        float r7 = (uc2 - us2) * kS;
-        float r9 = (uc2 + us2) * kS;
-        float r15 = (-us4) * kS;
-        s_wls[db + 16u] = r1;
-        s_wls[db + 112u] = r7;
-        s_wls[db + 144u] = r9;
-        s_wls[db + 240u] = r15;
-        if (write_macc) {
-            uint mb = kMAcc + lx;
-            s_wls[mb + 16u] = init_mult * r1;
-            s_wls[mb + 112u] = init_mult * r7;
-            s_wls[mb + 144u] = init_mult * r9;
-            s_wls[mb + 240u] = init_mult * r15;
-        }
-    } else {
-        float o0 = s_wls[sb + 0u] - s_wls[sb + 240u];
-        float o7 = s_wls[sb + 112u] - s_wls[sb + 128u];
-        float p0 = o0 * kC1 + o7 * kC15;
-        float q0 = -o0 * kC15 + o7 * kC1;
-        float o3 = s_wls[sb + 48u] - s_wls[sb + 192u];
-        float o4 = s_wls[sb + 64u] - s_wls[sb + 176u];
-        float p3 = o3 * kC7 + o4 * kC9;
-        float q3 = -o3 * kC9 + o4 * kC7;
-        float pb0 = p0 - p3;
-        float qb0 = q0 + q3;
-        float o1 = s_wls[sb + 16u] - s_wls[sb + 224u];
-        float o6 = s_wls[sb + 96u] - s_wls[sb + 144u];
-        float p1 = o1 * kC3 + o6 * kC13;
-        float q1 = -o1 * kC13 + o6 * kC3;
-        float o2 = s_wls[sb + 32u] - s_wls[sb + 208u];
-        float o5 = s_wls[sb + 80u] - s_wls[sb + 160u];
-        float p2 = o2 * kC5 + o5 * kC11;
-        float q2 = -o2 * kC11 + o5 * kC5;
-        float pb1 = p1 - p2;
-        float qb1 = -q1 - q2;
-        float uc1 = pb0 * kC4 + pb1 * kC12;
-        float uc3 = pb0 * kC12 - pb1 * kC4;
-        float us1 = qb0 * kC12 - qb1 * kC4;
-        float us3 = qb0 * kC4 + qb1 * kC12;
-        float r3 = (uc1 - us1) * kS;
-        float r5 = (uc1 + us1) * kS;
-        float r11 = (uc3 - us3) * kS;
-        float r13 = (uc3 + us3) * kS;
-        s_wls[db + 48u] = r3;
-        s_wls[db + 80u] = r5;
-        s_wls[db + 176u] = r11;
-        s_wls[db + 208u] = r13;
-        if (write_macc) {
-            uint mb = kMAcc + lx;
-            s_wls[mb + 48u] = init_mult * r3;
-            s_wls[mb + 80u] = init_mult * r5;
-            s_wls[mb + 176u] = init_mult * r11;
-            s_wls[mb + 208u] = init_mult * r13;
-        }
+#define IDCT16_EVEN(y0, y2, y4, y6, y8, y10, y12, y14, el0, el1, el2, el3, eh0, eh1, eh2, eh3) \
+    {                                                                                          \
+        float da0 = ((y0) + (y8)) * kSc8;                                                      \
+        float da1 = ((y0) - (y8)) * kSc8;                                                      \
+        float db0 = ((y4) * kC4 + (y12) * kC12) * kS;                                          \
+        float db1 = ((y4) * kC12 - (y12) * kC4) * kS;                                          \
+        float ee0 = da0 + db0;                                                                 \
+        float ee1 = da1 + db1;                                                                 \
+        float ee2 = da1 - db1;                                                                 \
+        float ee3 = da0 - db0;                                                                 \
+        float ep0 = (y2) * kC2 + (y14) * kC14;                                                 \
+        float eq0 = -(y2) * kC14 + (y14) * kC2;                                                \
+        float ep1 = (y6) * kC6 + (y10) * kC10;                                                 \
+        float eq1 = -(y6) * kC10 + (y10) * kC6;                                                \
+        float euc1 = (ep0 - ep1) * kC8;                                                        \
+        float eus1 = (eq0 + eq1) * kC8;                                                        \
+        float eo0 = (ep0 + ep1) * kS;                                                          \
+        float eo1 = (euc1 - eus1) * kS;                                                        \
+        float eo2 = (euc1 + eus1) * kS;                                                        \
+        float eo3 = -(eq0 - eq1) * kS;                                                         \
+        (el0) = ee0 + eo0;                                                                     \
+        (eh0) = ee0 - eo0;                                                                     \
+        (el1) = ee1 + eo1;                                                                     \
+        (eh1) = ee1 - eo1;                                                                     \
+        (el2) = ee2 + eo2;                                                                     \
+        (eh2) = ee2 - eo2;                                                                     \
+        (el3) = ee3 + eo3;                                                                     \
+        (eh3) = ee3 - eo3;                                                                     \
     }
-}
 
-void idct16ColStepA(uint src_base, uint sc_base, uint lx, uint ly) {
-    uint sb = src_base + lx;
-    uint db = sc_base + lx;
-    if (ly == 0u) {
-        float y0 = s_wls[sb + 0u];
-        float y8 = s_wls[sb + 128u];
-        float y4 = s_wls[sb + 64u];
-        float y12 = s_wls[sb + 192u];
-        float a0 = (y0 + y8) * kSc8;
-        float a1 = (y0 - y8) * kSc8;
-        float b0 = (y4 * kC4 + y12 * kC12) * kS;
-        float b1 = (y4 * kC12 - y12 * kC4) * kS;
-        s_wls[db + 0u] = a0 + b0;
-        s_wls[db + 16u] = a1 + b1;
-        s_wls[db + 32u] = a1 - b1;
-        s_wls[db + 48u] = a0 - b0;
-    } else if (ly == 1u) {
-        float y2 = s_wls[sb + 32u];
-        float y6 = s_wls[sb + 96u];
-        float y10 = s_wls[sb + 160u];
-        float y14 = s_wls[sb + 224u];
-        float p0 = y2 * kC2 + y14 * kC14;
-        float q0 = -y2 * kC14 + y14 * kC2;
-        float p1 = y6 * kC6 + y10 * kC10;
-        float q1 = -y6 * kC10 + y10 * kC6;
-        float uc0 = p0 + p1;
-        float uc1 = (p0 - p1) * kC8;
-        float us1 = (q0 + q1) * kC8;
-        float us2 = q0 - q1;
-        s_wls[db + 64u] = uc0 * kS;
-        s_wls[db + 80u] = (uc1 - us1) * kS;
-        s_wls[db + 96u] = (uc1 + us1) * kS;
-        s_wls[db + 112u] = (-us2) * kS;
-    } else if (ly == 2u) {
-        float y1 = s_wls[sb + 16u];
-        float y15 = s_wls[sb + 240u];
-        float p0 = y1 * kC1 + y15 * kC15;
-        float q0 = -y1 * kC15 + y15 * kC1;
-        float y7 = s_wls[sb + 112u];
-        float y9 = s_wls[sb + 144u];
-        float p3 = y7 * kC7 + y9 * kC9;
-        float q3 = -y7 * kC9 + y9 * kC7;
-        float pa0 = p0 + p3;
-        float qa0 = q0 - q3;
-        float y3 = s_wls[sb + 48u];
-        float y13 = s_wls[sb + 208u];
-        float p1 = y3 * kC3 + y13 * kC13;
-        float q1 = -y3 * kC13 + y13 * kC3;
-        float y5 = s_wls[sb + 80u];
-        float y11 = s_wls[sb + 176u];
-        float p2 = y5 * kC5 + y11 * kC11;
-        float q2 = -y5 * kC11 + y11 * kC5;
-        float pa1 = p1 + p2;
-        float qa1 = -q1 + q2;
-        float uc0 = pa0 + pa1;
-        float uc2 = (pa0 - pa1) * kC8;
-        float us4 = qa0 + qa1;
-        float us2 = (qa0 - qa1) * kC8;
-        s_wls[db + 128u] = uc0 * kS;
-        s_wls[db + 176u] = (uc2 - us2) * kS;
-        s_wls[db + 192u] = (uc2 + us2) * kS;
-        s_wls[db + 240u] = (-us4) * kS;
-    } else {
-        float y1 = s_wls[sb + 16u];
-        float y15 = s_wls[sb + 240u];
-        float p0 = y1 * kC1 + y15 * kC15;
-        float q0 = -y1 * kC15 + y15 * kC1;
-        float y7 = s_wls[sb + 112u];
-        float y9 = s_wls[sb + 144u];
-        float p3 = y7 * kC7 + y9 * kC9;
-        float q3 = -y7 * kC9 + y9 * kC7;
-        float pb0 = p0 - p3;
-        float qb0 = q0 + q3;
-        float y3 = s_wls[sb + 48u];
-        float y13 = s_wls[sb + 208u];
-        float p1 = y3 * kC3 + y13 * kC13;
-        float q1 = -y3 * kC13 + y13 * kC3;
-        float y5 = s_wls[sb + 80u];
-        float y11 = s_wls[sb + 176u];
-        float p2 = y5 * kC5 + y11 * kC11;
-        float q2 = -y5 * kC11 + y11 * kC5;
-        float pb1 = p1 - p2;
-        float qb1 = -q1 - q2;
-        float uc1 = pb0 * kC4 + pb1 * kC12;
-        float uc3 = pb0 * kC12 - pb1 * kC4;
-        float us1 = qb0 * kC12 - qb1 * kC4;
-        float us3 = qb0 * kC4 + qb1 * kC12;
-        s_wls[db + 144u] = (uc1 - us1) * kS;
-        s_wls[db + 160u] = (uc1 + us1) * kS;
-        s_wls[db + 208u] = (uc3 - us3) * kS;
-        s_wls[db + 224u] = (uc3 + us3) * kS;
+#define IDCT16_ODD(y1, y3, y5, y7, y9, y11, y13, y15, o0, o1, o2, o3, o4, o5, o6, o7) \
+    {                                                                                 \
+        float op0 = (y1) * kC1 + (y15) * kC15;                                        \
+        float oq0 = -(y1) * kC15 + (y15) * kC1;                                       \
+        float op3 = (y7) * kC7 + (y9) * kC9;                                          \
+        float oq3 = -(y7) * kC9 + (y9) * kC7;                                         \
+        float op1 = (y3) * kC3 + (y13) * kC13;                                        \
+        float oq1 = -(y3) * kC13 + (y13) * kC3;                                       \
+        float op2 = (y5) * kC5 + (y11) * kC11;                                        \
+        float oq2 = -(y5) * kC11 + (y11) * kC5;                                       \
+        float pa0 = op0 + op3;                                                        \
+        float qa0 = oq0 - oq3;                                                        \
+        float pa1 = op1 + op2;                                                        \
+        float qa1 = -oq1 + oq2;                                                       \
+        float uc2 = (pa0 - pa1) * kC8;                                                \
+        float us2 = (qa0 - qa1) * kC8;                                                \
+        (o0) = (pa0 + pa1) * kS;                                                      \
+        (o3) = (uc2 - us2) * kS;                                                      \
+        (o4) = (uc2 + us2) * kS;                                                      \
+        (o7) = -(qa0 + qa1) * kS;                                                     \
+        float pb0 = op0 - op3;                                                        \
+        float qb0 = oq0 + oq3;                                                        \
+        float pb1 = op1 - op2;                                                        \
+        float qb1 = -oq1 - oq2;                                                       \
+        float uc1 = pb0 * kC4 + pb1 * kC12;                                           \
+        float uc3 = pb0 * kC12 - pb1 * kC4;                                           \
+        float us1 = qb0 * kC12 - qb1 * kC4;                                           \
+        float us3 = qb0 * kC4 + qb1 * kC12;                                           \
+        (o1) = (uc1 - us1) * kS;                                                      \
+        (o2) = (uc1 + us1) * kS;                                                      \
+        (o5) = (uc3 - us3) * kS;                                                      \
+        (o6) = (uc3 + us3) * kS;                                                      \
     }
-}
-
-void idct16ColStepB(uint sc_base, uint dst_base, uint lx, uint ly) {
-    uint sb = sc_base + lx;
-    uint db = dst_base + lx;
-    float ee = s_wls[sb + ly * 16u];
-    float eo = s_wls[sb + (4u + ly) * 16u];
-    float o_lo = s_wls[sb + (8u + ly) * 16u];
-    float o_hi = s_wls[sb + (15u - ly) * 16u];
-    float e_lo = ee + eo;
-    float e_hi = ee - eo;
-    s_wls[db + ly * 16u] = e_lo + o_lo;
-    s_wls[db + (15u - ly) * 16u] = e_lo - o_lo;
-    s_wls[db + (7u - ly) * 16u] = e_hi + o_hi;
-    s_wls[db + (8u + ly) * 16u] = e_hi - o_hi;
-}
-
-void idct16RowStepA(uint src_base, uint sc_base, uint lx, uint ly) {
-    uint sb = src_base + lx * 16u;
-    uint db = sc_base + lx * 16u;
-    if (ly == 0u) {
-        float y0 = s_wls[sb + 0u];
-        float y8 = s_wls[sb + 8u];
-        float y4 = s_wls[sb + 4u];
-        float y12 = s_wls[sb + 12u];
-        float a0 = (y0 + y8) * kSc8;
-        float a1 = (y0 - y8) * kSc8;
-        float b0 = (y4 * kC4 + y12 * kC12) * kS;
-        float b1 = (y4 * kC12 - y12 * kC4) * kS;
-        s_wls[db + 0u] = a0 + b0;
-        s_wls[db + 1u] = a1 + b1;
-        s_wls[db + 2u] = a1 - b1;
-        s_wls[db + 3u] = a0 - b0;
-    } else if (ly == 1u) {
-        float y2 = s_wls[sb + 2u];
-        float y6 = s_wls[sb + 6u];
-        float y10 = s_wls[sb + 10u];
-        float y14 = s_wls[sb + 14u];
-        float p0 = y2 * kC2 + y14 * kC14;
-        float q0 = -y2 * kC14 + y14 * kC2;
-        float p1 = y6 * kC6 + y10 * kC10;
-        float q1 = -y6 * kC10 + y10 * kC6;
-        float uc0 = p0 + p1;
-        float uc1 = (p0 - p1) * kC8;
-        float us1 = (q0 + q1) * kC8;
-        float us2 = q0 - q1;
-        s_wls[db + 4u] = uc0 * kS;
-        s_wls[db + 5u] = (uc1 - us1) * kS;
-        s_wls[db + 6u] = (uc1 + us1) * kS;
-        s_wls[db + 7u] = (-us2) * kS;
-    } else if (ly == 2u) {
-        float y1 = s_wls[sb + 1u];
-        float y15 = s_wls[sb + 15u];
-        float p0 = y1 * kC1 + y15 * kC15;
-        float q0 = -y1 * kC15 + y15 * kC1;
-        float y7 = s_wls[sb + 7u];
-        float y9 = s_wls[sb + 9u];
-        float p3 = y7 * kC7 + y9 * kC9;
-        float q3 = -y7 * kC9 + y9 * kC7;
-        float pa0 = p0 + p3;
-        float qa0 = q0 - q3;
-        float y3 = s_wls[sb + 3u];
-        float y13 = s_wls[sb + 13u];
-        float p1 = y3 * kC3 + y13 * kC13;
-        float q1 = -y3 * kC13 + y13 * kC3;
-        float y5 = s_wls[sb + 5u];
-        float y11 = s_wls[sb + 11u];
-        float p2 = y5 * kC5 + y11 * kC11;
-        float q2 = -y5 * kC11 + y11 * kC5;
-        float pa1 = p1 + p2;
-        float qa1 = -q1 + q2;
-        float uc0 = pa0 + pa1;
-        float uc2 = (pa0 - pa1) * kC8;
-        float us4 = qa0 + qa1;
-        float us2 = (qa0 - qa1) * kC8;
-        s_wls[db + 8u] = uc0 * kS;
-        s_wls[db + 11u] = (uc2 - us2) * kS;
-        s_wls[db + 12u] = (uc2 + us2) * kS;
-        s_wls[db + 15u] = (-us4) * kS;
-    } else {
-        float y1 = s_wls[sb + 1u];
-        float y15 = s_wls[sb + 15u];
-        float p0 = y1 * kC1 + y15 * kC15;
-        float q0 = -y1 * kC15 + y15 * kC1;
-        float y7 = s_wls[sb + 7u];
-        float y9 = s_wls[sb + 9u];
-        float p3 = y7 * kC7 + y9 * kC9;
-        float q3 = -y7 * kC9 + y9 * kC7;
-        float pb0 = p0 - p3;
-        float qb0 = q0 + q3;
-        float y3 = s_wls[sb + 3u];
-        float y13 = s_wls[sb + 13u];
-        float p1 = y3 * kC3 + y13 * kC13;
-        float q1 = -y3 * kC13 + y13 * kC3;
-        float y5 = s_wls[sb + 5u];
-        float y11 = s_wls[sb + 11u];
-        float p2 = y5 * kC5 + y11 * kC11;
-        float q2 = -y5 * kC11 + y11 * kC5;
-        float pb1 = p1 - p2;
-        float qb1 = -q1 - q2;
-        float uc1 = pb0 * kC4 + pb1 * kC12;
-        float uc3 = pb0 * kC12 - pb1 * kC4;
-        float us1 = qb0 * kC12 - qb1 * kC4;
-        float us3 = qb0 * kC4 + qb1 * kC12;
-        s_wls[db + 9u] = (uc1 - us1) * kS;
-        s_wls[db + 10u] = (uc1 + us1) * kS;
-        s_wls[db + 13u] = (uc3 - us3) * kS;
-        s_wls[db + 14u] = (uc3 + us3) * kS;
-    }
-}
-
-void idct16RowStepB(uint sc_base, uint dst_base, uint lx, uint ly) {
-    uint sb = sc_base + lx * 16u;
-    uint db = dst_base + lx * 16u;
-    float ee = s_wls[sb + ly];
-    float eo = s_wls[sb + 4u + ly];
-    float o_lo = s_wls[sb + 8u + ly];
-    float o_hi = s_wls[sb + 15u - ly];
-    float e_lo = ee + eo;
-    float e_hi = ee - eo;
-    s_wls[db + ly] = e_lo + o_lo;
-    s_wls[db + 15u - ly] = e_lo - o_lo;
-    s_wls[db + 7u - ly] = e_hi + o_hi;
-    s_wls[db + 8u + ly] = e_hi - o_hi;
-}
 
 void main() {
     uint lx = gl_LocalInvocationID.x;
@@ -631,11 +307,7 @@ void main() {
         uint x = gl_GlobalInvocationID.x;
         uint y = gl_GlobalInvocationID.y;
         if (x < pc.width && y < pc.height) {
-            uint idx = y * pc.width + x;
-            merged_acc[idx] = 0.0;
-            if ((pc.is_ref_frame & 2u) != 0u) {
-                weight_acc[idx] = 0.0;
-            }
+            merged_acc[y * pc.width + x] = 0.0;
         }
         return;
     }
@@ -643,22 +315,62 @@ void main() {
     if (kMode == 3u) {
         uint x = gl_GlobalInvocationID.x;
         uint y = gl_GlobalInvocationID.y;
-        if (x < pc.width && y < pc.height) {
-            uint idx = y * pc.width + x;
-            merged_acc[idx] = merged_acc[idx] / max(weight_acc[idx], 1e-6);
+        uint f = gl_GlobalInvocationID.z;
+        if (x >= pc.width || y >= pc.height || f > pc.num_alts) {
+            return;
+        }
+        uint f_stride = pc.width * pc.height * 2u;
+        uint base = f * f_stride;
+        uint ch = pc.level;
+        float val;
+        if (ch == 4u) {
+            uint w0 = raw_in[base + (y * 2u) * pc.width + x];
+            uint w1 = raw_in[base + (y * 2u + 1u) * pc.width + x];
+            float v0 = max(float(w0 & 0xFFFFu) - b.bl_arr.x, 0.0) * b.inv_span.x;
+            float v1 = max(float(w0 >> 16u) - b.bl_arr.y, 0.0) * b.inv_span.y;
+            float v2 = max(float(w1 & 0xFFFFu) - b.bl_arr.z, 0.0) * b.inv_span.z;
+            float v3 = max(float(w1 >> 16u) - b.bl_arr.w, 0.0) * b.inv_span.w;
+            val = 0.25 * (v0 + v1 + v2 + v3);
+        } else {
+            uint row = (ch < 2u) ? (y * 2u) : (y * 2u + 1u);
+            uint w = raw_in[base + row * pc.width + x];
+            float raw_v = float(((ch & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u));
+            float bl = (ch == 0u) ? b.bl_arr.x
+                                  : ((ch == 1u) ? b.bl_arr.y : ((ch == 2u) ? b.bl_arr.z : b.bl_arr.w));
+            float inv_s =
+                (ch == 0u) ? b.inv_span.x
+                           : ((ch == 1u) ? b.inv_span.y : ((ch == 2u) ? b.inv_span.z : b.inv_span.w));
+            val = max(raw_v - bl, 0.0) * inv_s;
+        }
+        uint idx = y * pc.width + x;
+        if (f == 0u) {
+            ref_plane[idx] = val;
+        } else {
+            alt_plane[(f - 1u) * pc.alt_stride + idx] = val;
         }
         return;
     }
 
     if (kMode == 4u) {
-        uint gx = gl_GlobalInvocationID.x;
-        uint gy = gl_GlobalInvocationID.y;
-        if (gx < pc.grid_w && gy < pc.grid_h) {
-            uint n = max(pc.num_alts, 1u);
-            for (uint a = 0u; a < n; ++a) {
-                tile_shifts[pc.shift_dst_base + a * pc.grid_w * pc.grid_h + gy * pc.grid_w + gx] =
-                    vec2(0.0);
-            }
+        uint x = gl_GlobalInvocationID.x;
+        uint y = gl_GlobalInvocationID.y;
+        if (x >= pc.width || y >= pc.height) {
+            return;
+        }
+        uint ch = pc.level;
+        uint idx = y * pc.width + x;
+        float bl = (ch == 0u) ? b.bl_arr.x
+                              : ((ch == 1u) ? b.bl_arr.y : ((ch == 2u) ? b.bl_arr.z : b.bl_arr.w));
+        float sp =
+            (ch == 0u) ? b.span_arr.x
+                       : ((ch == 1u) ? b.span_arr.y : ((ch == 2u) ? b.span_arr.z : b.span_arr.w));
+        float dn = merged_acc[idx] * sp + bl;
+        uint uq = uint(clamp(floor(dn + 0.5), 0.0, b.max_dn_pad.x));
+        uint out_idx = ((ch < 2u) ? (y * 2u) : (y * 2u + 1u)) * pc.width + x;
+        if ((ch & 1u) == 0u) {
+            raw_out[out_idx] = uq;
+        } else {
+            raw_out[out_idx] |= (uq << 16u);
         }
         return;
     }
@@ -670,9 +382,6 @@ void main() {
             uint idx = y * pc.width + x;
             ref_plane[idx] = merged_acc[idx];
             merged_acc[idx] = 0.0;
-            if ((pc.is_ref_frame & 2u) != 0u) {
-                weight_acc[idx] = 0.0;
-            }
         }
         return;
     }
@@ -686,13 +395,14 @@ void main() {
         uint soff = levelOffset(pc.level - 1u, slw, slh);
         uint x = gl_GlobalInvocationID.x;
         uint y = gl_GlobalInvocationID.y;
-        if (x >= dlw || y >= dlh) {
+        uint f = gl_GlobalInvocationID.z;
+        if (x >= dlw || y >= dlh || f > pc.num_alts) {
             return;
         }
         int sx = int(x * 2u);
         int sy = int(y * 2u);
-        uint ai = pc.alt_base;
-        bool is_ref = (pc.is_ref_frame != 0u);
+        bool is_ref = (f == 0u);
+        uint ai = is_ref ? 0u : (f - 1u);
         float acc = 0.0;
         for (int dy = -1; dy <= 1; ++dy) {
             float wy = (dy == 0) ? 2.0 : 1.0;
@@ -750,120 +460,176 @@ void main() {
         }
 
         int win_w = int(ltile) + 2 * win_rad;
-        int win_n = win_w * win_w;
         int span = 2 * rad + 1;
-        uint cand_n = uint(span * span);
-        const uint kRefBase = 576u;
-        const uint kPartBase = 832u;
-        const uint kTotBase = 1072u;
+        uint hw = uint((win_w + 1) >> 1);
+        uint hr = (ltile + 1u) >> 1u;
 
-        for (int i = int(tid); i < win_n; i += 80) {
-            int wy = i / win_w;
-            int wx = i - wy * win_w;
-            s_wls[uint(i)] = loadAltLevel(0u, 0u, lw, lh, ai, base_x + cur_dx + wx - win_rad,
-                                          base_y + cur_dy + wy - win_rad);
+        for (int wy = int(ly); wy < win_w; wy += 5) {
+            if (lx < hw) {
+                int wx0 = int(lx * 2u);
+                float v0 = loadAltLevel(0u, 0u, lw, lh, ai, base_x + cur_dx + wx0 - win_rad,
+                                        base_y + cur_dy + wy - win_rad);
+                float v1 = (wx0 + 1 < win_w)
+                               ? loadAltLevel(0u, 0u, lw, lh, ai,
+                                              base_x + cur_dx + wx0 + 1 - win_rad,
+                                              base_y + cur_dy + wy - win_rad)
+                               : v0;
+                s_mem[128u + uint(wy) * 12u + lx] = packHalf2x16(vec2(v0, v1));
+            }
         }
-        uint ref_n = ltile * ltile;
-        for (uint i = tid; i < ref_n; i += 80u) {
-            uint ry = i / ltile;
-            uint rx = i - ry * ltile;
-            s_wls[kRefBase + ry * 16u + rx] =
-                loadRefLevel(0u, 0u, lw, lh, base_x + int(rx), base_y + int(ry));
+        for (uint ry = ly; ry < ltile; ry += 5u) {
+            if (lx < hr) {
+                uint rx0 = lx * 2u;
+                float r0 = loadRefLevel(0u, 0u, lw, lh, base_x + int(rx0), base_y + int(ry));
+                float r1 = (rx0 + 1u < ltile)
+                               ? loadRefLevel(0u, 0u, lw, lh, base_x + int(rx0 + 1u),
+                                              base_y + int(ry))
+                               : r0;
+                s_mem[ry * 8u + lx] = packHalf2x16(vec2(r0, r1));
+            }
         }
         barrier();
 
-        float inv_area = 1.0 / float(ltile * ltile);
+        float best_c = 1e30;
+        int best_ox = 0;
+        int best_oy = 0;
+        uint rx_pair = lx >> 1u;
+        bool rx_odd = (lx & 1u) != 0u;
+        int x_base = int(lx) + win_rad - rad;
+        uint bx_pair = uint(x_base) >> 1u;
+        bool bx_odd = (uint(x_base) & 1u) != 0u;
+
         for (int oy_pass = 0; oy_pass < span; oy_pass += 5) {
             int oy_i = oy_pass + int(ly);
-            float acc[7];
-            for (int k = 0; k < 7; ++k) {
-                acc[k] = 0.0;
-            }
+            int oy = oy_i - rad;
+            float a0 = 0.0;
+            float a1 = 0.0;
+            float a2 = 0.0;
+            float a3 = 0.0;
+            float a4 = 0.0;
+            float a5 = 0.0;
+            float a6 = 0.0;
             if (oy_i < span && lx < ltile) {
-                int oy = oy_i - rad;
-                int x_base = int(lx) + win_rad - rad;
                 for (uint row = 0u; row < ltile; ++row) {
-                    float rv = s_wls[kRefBase + row * 16u + lx];
-                    uint wrow = uint((int(row) + oy + win_rad) * win_w + x_base);
-                    for (int ox_i = 0; ox_i < span; ++ox_i) {
-                        acc[ox_i] += abs(rv - s_wls[wrow + uint(ox_i)]);
-                    }
-                }
-            }
-            for (int ox_base = 0; ox_base < span; ox_base += 3) {
-                int cnt = min(3, span - ox_base);
-                if (oy_i < span) {
-                    for (int j = 0; j < cnt; ++j) {
-                        s_wls[kPartBase + (uint(j) * 5u + ly) * 16u + lx] = acc[ox_base + j];
-                    }
-                }
-                barrier();
-                uint reduce_n = uint(cnt) * 5u;
-                if (tid < reduce_n) {
-                    uint j = tid / 5u;
-                    uint wy = tid % 5u;
-                    int oy_r = oy_pass + int(wy);
-                    if (oy_r < span) {
-                        uint pbase = kPartBase + tid * 16u;
-                        float total = 0.0;
-                        for (uint k = 0u; k < ltile; ++k) {
-                            total += s_wls[pbase + k];
+                    vec2 rp = unpackHalf2x16(s_mem[row * 8u + rx_pair]);
+                    float rv = rx_odd ? rp.y : rp.x;
+                    uint wrow = 128u + uint(int(row) + oy + win_rad) * 12u + bx_pair;
+                    vec2 p0 = unpackHalf2x16(s_mem[wrow]);
+                    vec2 p1 = unpackHalf2x16(s_mem[wrow + 1u]);
+                    a0 += abs(rv - (bx_odd ? p0.y : p0.x));
+                    a1 += abs(rv - (bx_odd ? p1.x : p0.y));
+                    a2 += abs(rv - (bx_odd ? p1.y : p1.x));
+                    if (span >= 5) {
+                        vec2 p2 = unpackHalf2x16(s_mem[wrow + 2u]);
+                        a3 += abs(rv - (bx_odd ? p2.x : p1.y));
+                        a4 += abs(rv - (bx_odd ? p2.y : p2.x));
+                        if (span >= 7) {
+                            vec2 p3 = unpackHalf2x16(s_mem[wrow + 3u]);
+                            a5 += abs(rv - (bx_odd ? p3.x : p2.y));
+                            a6 += abs(rv - (bx_odd ? p3.y : p3.x));
                         }
-                        s_wls[kTotBase + uint(oy_r * span + ox_base + int(j))] = total * inv_area;
                     }
                 }
-                barrier();
             }
+
+            uint p_slot = 416u + ly * 16u + lx;
+            uint p_base = 416u + ly * 16u;
+#define REDUCE_OX(ACC_VAL, OX_I)                                         \
+    {                                                                    \
+        s_mem[p_slot] = floatBitsToUint(ACC_VAL);                        \
+        barrier();                                                       \
+        if (lx == 0u && oy_i < span) {                                   \
+            float tot = 0.0;                                             \
+            for (uint k = 0u; k < ltile; ++k) {                          \
+                tot += uintBitsToFloat(s_mem[p_base + k]);               \
+            }                                                            \
+            int ox = (OX_I) - rad;                                       \
+            if (tot < best_c || (tot == best_c && ox == 0 && oy == 0)) { \
+                best_c = tot;                                            \
+                best_ox = ox;                                            \
+                best_oy = oy;                                            \
+            }                                                            \
+        }                                                                \
+        barrier();                                                       \
+    }
+            REDUCE_OX(a0, 0)
+            REDUCE_OX(a1, 1)
+            REDUCE_OX(a2, 2)
+            if (span >= 5) {
+                REDUCE_OX(a3, 3)
+                REDUCE_OX(a4, 4)
+                if (span >= 7) {
+                    REDUCE_OX(a5, 5)
+                    REDUCE_OX(a6, 6)
+                }
+            }
+#undef REDUCE_OX
         }
 
-        if (tid == 0u) {
-            uint center = uint(rad * span + rad);
-            uint best_i = center;
-            float best_c = s_wls[kTotBase + center];
-            for (uint c = 0u; c < cand_n; ++c) {
-                float t = s_wls[kTotBase + c];
-                if (t < best_c) {
-                    best_c = t;
-                    best_i = c;
-                }
-            }
-            s_best[0] = int(best_i) % span - rad;
-            s_best[1] = int(best_i) / span - rad;
+        if (lx == 0u) {
+            s_mem[496u + ly] = floatBitsToUint(best_c);
+            s_mem[501u + ly] = uint(best_ox + 8) | (uint(best_oy + 8) << 8u);
         }
         barrier();
 
-        int bx = s_best[0];
-        int by = s_best[1];
+        if (tid == 0u) {
+            float gbest = 1e30;
+            int gbx = 0;
+            int gby = 0;
+            for (uint w = 0u; w < 5u; ++w) {
+                float c = uintBitsToFloat(s_mem[496u + w]);
+                uint packed = s_mem[501u + w];
+                int cx = int(packed & 0xFFu) - 8;
+                int cy = int((packed >> 8u) & 0xFFu) - 8;
+                if (c < gbest || (c == gbest && cx == 0 && cy == 0)) {
+                    gbest = c;
+                    gbx = cx;
+                    gby = cy;
+                }
+            }
+            s_mem[506u] = uint(gbx + 8);
+            s_mem[507u] = uint(gby + 8);
+        }
+        barrier();
+
+        int bx = int(s_mem[506u]) - 8;
+        int by = int(s_mem[507u]) - 8;
         float spart = 0.0;
         if (lx < ltile) {
             int ddx = (ly == 1u) ? -1 : ((ly == 2u) ? 1 : 0);
             int ddy = (ly == 3u) ? -1 : ((ly == 4u) ? 1 : 0);
             int sx_w = int(lx) + bx + ddx + win_rad;
+            uint sx_pair = uint(sx_w) >> 1u;
+            bool sx_odd = (uint(sx_w) & 1u) != 0u;
             for (uint row = 0u; row < ltile; ++row) {
+                vec2 rp = unpackHalf2x16(s_mem[row * 8u + rx_pair]);
+                float rv = rx_odd ? rp.y : rp.x;
                 int sy_w = int(row) + by + ddy + win_rad;
-                float d = s_wls[kRefBase + row * 16u + lx] - s_wls[uint(sy_w * win_w + sx_w)];
+                vec2 wp = unpackHalf2x16(s_mem[128u + uint(sy_w) * 12u + sx_pair]);
+                float wv = sx_odd ? wp.y : wp.x;
+                float d = rv - wv;
                 spart += d * d;
             }
         }
-        s_wls[kPartBase + ly * 16u + lx] = spart;
+        s_mem[416u + ly * 16u + lx] = floatBitsToUint(spart);
         barrier();
 
         if (tid < 5u) {
-            uint pbase = kPartBase + tid * 16u;
+            uint pbase = 416u + tid * 16u;
             float total = 0.0;
             for (uint k = 0u; k < ltile; ++k) {
-                total += s_wls[pbase + k];
+                total += uintBitsToFloat(s_mem[pbase + k]);
             }
-            s_wls[kTotBase + tid] = total * inv_area;
+            s_mem[496u + tid] = floatBitsToUint(total);
         }
         barrier();
 
         if (tid == 0u) {
-            float c0 = s_wls[kTotBase + 0u];
-            float cxm = s_wls[kTotBase + 1u];
-            float cxp = s_wls[kTotBase + 2u];
-            float cym = s_wls[kTotBase + 3u];
-            float cyp = s_wls[kTotBase + 4u];
+            float c0 = uintBitsToFloat(s_mem[496u]);
+            float cxm = uintBitsToFloat(s_mem[497u]);
+            float cxp = uintBitsToFloat(s_mem[498u]);
+            float cym = uintBitsToFloat(s_mem[499u]);
+            float cyp = uintBitsToFloat(s_mem[500u]);
             float den_x = 2.0 * (cxm - 2.0 * c0 + cxp);
             float sub_x = (den_x > 1e-7) ? clamp((cxm - cxp) / den_x, -0.5, 0.5) : 0.0;
             float den_y = 2.0 * (cym - 2.0 * c0 + cyp);
@@ -918,49 +684,78 @@ void main() {
         }
 
         int win_w = int(ltile) + 2 * win_rad;
-        int win_n = win_w * win_w;
-        int span = 2 * rad + 1;
-        uint cand_n = uint(span * span);
-        uint ref_off = 0u;
-        uint ref_n = ltile * ltile;
-        uint win_off = ref_n;
-        uint cost_off = win_off + uint(win_n);
-
-        for (uint i = tid; i < ref_n; i += 32u) {
-            uint ry = i / ltile;
-            uint rx = i - ry * ltile;
-            s_wls[ref_off + i] =
-                loadRefLevel(lv, off, lw, lh, base_x + int(rx), base_y + int(ry));
+        uint hr = (ltile + 1u) >> 1u;
+        uint hw = uint((win_w + 1) >> 1);
+        uint ref_pairs = ltile * hr;
+        for (uint i = tid; i < ref_pairs; i += 32u) {
+            uint ry = i / hr;
+            uint rxp = i - ry * hr;
+            uint rx0 = rxp * 2u;
+            float r0 = loadRefLevel(lv, off, lw, lh, base_x + int(rx0), base_y + int(ry));
+            float r1 = (rx0 + 1u < ltile)
+                           ? loadRefLevel(lv, off, lw, lh, base_x + int(rx0 + 1u), base_y + int(ry))
+                           : r0;
+            s_mem[ry * 4u + rxp] = packHalf2x16(vec2(r0, r1));
         }
-        for (int i = int(tid); i < win_n; i += 32) {
-            int wy = i / win_w;
-            int wx = i - wy * win_w;
-            s_wls[win_off + uint(i)] = loadAltLevel(lv, off, lw, lh, ai,
-                                                    base_x + cur_dx + wx - win_rad,
-                                                    base_y + cur_dy + wy - win_rad);
+        uint win_pairs = uint(win_w) * hw;
+        for (uint i = tid; i < win_pairs; i += 32u) {
+            uint wy = i / hw;
+            uint wxp = i - wy * hw;
+            int wx0 = int(wxp * 2u);
+            float v0 = loadAltLevel(lv, off, lw, lh, ai, base_x + cur_dx + wx0 - win_rad,
+                                    base_y + cur_dy + int(wy) - win_rad);
+            float v1 = (wx0 + 1 < win_w)
+                           ? loadAltLevel(lv, off, lw, lh, ai, base_x + cur_dx + wx0 + 1 - win_rad,
+                                          base_y + cur_dy + int(wy) - win_rad)
+                           : v0;
+            s_mem[32u + wy * 12u + wxp] = packHalf2x16(vec2(v0, v1));
         }
         barrier();
 
+        int span = 2 * rad + 1;
+        uint cand_n = uint(span * span);
+        uint center = uint(rad * span + rad);
+        float best_c = 1e30;
+        uint best_i = center;
         for (uint i = tid; i < cand_n; i += 32u) {
             int ox = int(i) % span - rad;
             int oy = int(i) / span - rad;
-            s_wls[cost_off + i] =
-                winCostSerial(ref_off, win_off, ltile, win_w, win_rad, ox, oy, use_l2);
+            float total = 0.0;
+            for (uint row = 0u; row < ltile; ++row) {
+                uint wy = uint(int(row) + oy + win_rad);
+                int wx_start = ox + win_rad;
+                for (uint col = 0u; col < ltile; ++col) {
+                    vec2 rp = unpackHalf2x16(s_mem[row * 4u + (col >> 1u)]);
+                    float rv = ((col & 1u) != 0u) ? rp.y : rp.x;
+                    uint wx = uint(int(col) + wx_start);
+                    vec2 wp = unpackHalf2x16(s_mem[32u + wy * 12u + (wx >> 1u)]);
+                    float wv = ((wx & 1u) != 0u) ? wp.y : wp.x;
+                    float d = rv - wv;
+                    total += use_l2 ? (d * d) : abs(d);
+                }
+            }
+            if (total < best_c || (total == best_c && i == center)) {
+                best_c = total;
+                best_i = i;
+            }
         }
+        s_mem[320u + tid] = floatBitsToUint(best_c);
+        s_mem[352u + tid] = best_i;
         barrier();
 
         if (tid == 0u) {
-            uint center = uint(rad * span + rad);
-            uint best_i = center;
-            float best_c = s_wls[cost_off + center];
-            for (uint i = 0u; i < cand_n; ++i) {
-                if (s_wls[cost_off + i] < best_c) {
-                    best_c = s_wls[cost_off + i];
-                    best_i = i;
+            float gbest = 1e30;
+            uint gi = center;
+            for (uint k = 0u; k < 32u; ++k) {
+                float c = uintBitsToFloat(s_mem[320u + k]);
+                uint ci = s_mem[352u + k];
+                if (c < gbest || (c == gbest && ci == center)) {
+                    gbest = c;
+                    gi = ci;
                 }
             }
-            int bdx = int(best_i) % span - rad;
-            int bdy = int(best_i) / span - rad;
+            int bdx = int(gi) % span - rad;
+            int bdy = int(gi) / span - rad;
             tile_shifts[pc.shift_dst_base + ai * ntiles + tile_idx] =
                 vec2(float(cur_dx + bdx), float(cur_dy + bdy));
         }
@@ -986,26 +781,102 @@ void main() {
         return;
     }
 
-    uint tid = ly * 16u + lx;
+    uint t = lx;
     uint ntiles = pc.grid_w * pc.grid_h;
     uint tile_idx = gy * pc.grid_w + gx;
-    uint sx = min(tx + lx, pc.width - 1u);
-    for (uint k = 0u; k < 4u; ++k) {
-        uint r = ly * 4u + k;
+    uint sx = min(tx + t, pc.width - 1u);
+    for (uint k = 0u; k < 8u; ++k) {
+        uint r = ly * 8u + k;
         uint sy = min(ty + r, pc.height - 1u);
-        s_wls[kMRef + r * 16u + lx] = ref_plane[sy * pc.width + sx];
+        s_mem[r * 17u + t] = floatBitsToUint(ref_plane[sy * pc.width + sx]);
     }
     barrier();
 
-    dct16Row4Warp(kMRef, kMTmp, lx, ly);
+    float d0, d1, d2, d3, d4, d5, d6, d7;
+    {
+        uint rb = t * 17u;
+        float i0, i1, i2, i3, i4, i5, i6, i7;
+        if (ly == 0u) {
+            i0 = uintBitsToFloat(s_mem[rb + 0u]) + uintBitsToFloat(s_mem[rb + 15u]);
+            i1 = uintBitsToFloat(s_mem[rb + 1u]) + uintBitsToFloat(s_mem[rb + 14u]);
+            i2 = uintBitsToFloat(s_mem[rb + 2u]) + uintBitsToFloat(s_mem[rb + 13u]);
+            i3 = uintBitsToFloat(s_mem[rb + 3u]) + uintBitsToFloat(s_mem[rb + 12u]);
+            i4 = uintBitsToFloat(s_mem[rb + 4u]) + uintBitsToFloat(s_mem[rb + 11u]);
+            i5 = uintBitsToFloat(s_mem[rb + 5u]) + uintBitsToFloat(s_mem[rb + 10u]);
+            i6 = uintBitsToFloat(s_mem[rb + 6u]) + uintBitsToFloat(s_mem[rb + 9u]);
+            i7 = uintBitsToFloat(s_mem[rb + 7u]) + uintBitsToFloat(s_mem[rb + 8u]);
+            DCT16_EVEN(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
+        } else {
+            i0 = uintBitsToFloat(s_mem[rb + 0u]) - uintBitsToFloat(s_mem[rb + 15u]);
+            i1 = uintBitsToFloat(s_mem[rb + 1u]) - uintBitsToFloat(s_mem[rb + 14u]);
+            i2 = uintBitsToFloat(s_mem[rb + 2u]) - uintBitsToFloat(s_mem[rb + 13u]);
+            i3 = uintBitsToFloat(s_mem[rb + 3u]) - uintBitsToFloat(s_mem[rb + 12u]);
+            i4 = uintBitsToFloat(s_mem[rb + 4u]) - uintBitsToFloat(s_mem[rb + 11u]);
+            i5 = uintBitsToFloat(s_mem[rb + 5u]) - uintBitsToFloat(s_mem[rb + 10u]);
+            i6 = uintBitsToFloat(s_mem[rb + 6u]) - uintBitsToFloat(s_mem[rb + 9u]);
+            i7 = uintBitsToFloat(s_mem[rb + 7u]) - uintBitsToFloat(s_mem[rb + 8u]);
+            DCT16_ODD(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
+        }
+        barrier();
+        uint off = rb + ly;
+        s_mem[off + 0u] = floatBitsToUint(d0);
+        s_mem[off + 2u] = floatBitsToUint(d1);
+        s_mem[off + 4u] = floatBitsToUint(d2);
+        s_mem[off + 6u] = floatBitsToUint(d3);
+        s_mem[off + 8u] = floatBitsToUint(d4);
+        s_mem[off + 10u] = floatBitsToUint(d5);
+        s_mem[off + 12u] = floatBitsToUint(d6);
+        s_mem[off + 14u] = floatBitsToUint(d7);
+    }
     barrier();
+
+    {
+        float i0, i1, i2, i3, i4, i5, i6, i7;
+        if (ly == 0u) {
+            i0 = uintBitsToFloat(s_mem[0u * 17u + t]) + uintBitsToFloat(s_mem[15u * 17u + t]);
+            i1 = uintBitsToFloat(s_mem[1u * 17u + t]) + uintBitsToFloat(s_mem[14u * 17u + t]);
+            i2 = uintBitsToFloat(s_mem[2u * 17u + t]) + uintBitsToFloat(s_mem[13u * 17u + t]);
+            i3 = uintBitsToFloat(s_mem[3u * 17u + t]) + uintBitsToFloat(s_mem[12u * 17u + t]);
+            i4 = uintBitsToFloat(s_mem[4u * 17u + t]) + uintBitsToFloat(s_mem[11u * 17u + t]);
+            i5 = uintBitsToFloat(s_mem[5u * 17u + t]) + uintBitsToFloat(s_mem[10u * 17u + t]);
+            i6 = uintBitsToFloat(s_mem[6u * 17u + t]) + uintBitsToFloat(s_mem[9u * 17u + t]);
+            i7 = uintBitsToFloat(s_mem[7u * 17u + t]) + uintBitsToFloat(s_mem[8u * 17u + t]);
+            DCT16_EVEN(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
+            if (t == 0u) {
+                s_mem[417u] = floatBitsToUint(d0);
+            }
+        } else {
+            i0 = uintBitsToFloat(s_mem[0u * 17u + t]) - uintBitsToFloat(s_mem[15u * 17u + t]);
+            i1 = uintBitsToFloat(s_mem[1u * 17u + t]) - uintBitsToFloat(s_mem[14u * 17u + t]);
+            i2 = uintBitsToFloat(s_mem[2u * 17u + t]) - uintBitsToFloat(s_mem[13u * 17u + t]);
+            i3 = uintBitsToFloat(s_mem[3u * 17u + t]) - uintBitsToFloat(s_mem[12u * 17u + t]);
+            i4 = uintBitsToFloat(s_mem[4u * 17u + t]) - uintBitsToFloat(s_mem[11u * 17u + t]);
+            i5 = uintBitsToFloat(s_mem[5u * 17u + t]) - uintBitsToFloat(s_mem[10u * 17u + t]);
+            i6 = uintBitsToFloat(s_mem[6u * 17u + t]) - uintBitsToFloat(s_mem[9u * 17u + t]);
+            i7 = uintBitsToFloat(s_mem[7u * 17u + t]) - uintBitsToFloat(s_mem[8u * 17u + t]);
+            DCT16_ODD(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
+        }
+    }
 
     bool spatial_pass = (pc.is_ref_frame & 4u) != 0u;
     float init_mult = spatial_pass ? float(pc.num_alts + 1u) : float(pc.num_alts);
-    dct16Col4Warp(kMTmp, kMRef, lx, ly, true, init_mult, 0u);
+    float a0 = init_mult * d0;
+    float a1 = init_mult * d1;
+    float a2 = init_mult * d2;
+    float a3 = init_mult * d3;
+    float a4 = init_mult * d4;
+    float a5 = init_mult * d5;
+    float a6 = init_mult * d6;
+    float a7 = init_mult * d7;
+
+    uint ref_slot = 289u + ly * 64u + t;
+    s_mem[ref_slot + 0u] = packHalf2x16(vec2(d0, d1));
+    s_mem[ref_slot + 16u] = packHalf2x16(vec2(d2, d3));
+    s_mem[ref_slot + 32u] = packHalf2x16(vec2(d4, d5));
+    s_mem[ref_slot + 48u] = packHalf2x16(vec2(d6, d7));
     barrier();
 
-    float dc_ref = s_dc[0];
+    float dc_ref = uintBitsToFloat(s_mem[417u]);
     float mean_sig = max(dc_ref * 0.0625, 0.0);
     float cs2 = max(pc.read_noise_c + pc.shot_noise_c * mean_sig, 1e-7);
     float hi_guard = (mean_sig > 0.94) ? 0.35 : 1.0;
@@ -1017,6 +888,7 @@ void main() {
         float by = float(ty) + sh.y;
         bool interior = (pc.width >= 17u) && (pc.height >= 17u) && (bx >= 0.0) && (by >= 0.0) &&
                         (bx + 16.0 < float(pc.width)) && (by + 16.0 < float(pc.height));
+        float i0, i1, i2, i3, i4, i5, i6, i7;
         if (interior) {
             int ix0 = int(floor(bx));
             int iy0 = int(floor(by));
@@ -1026,102 +898,315 @@ void main() {
             float w10 = fx * (1.0 - fy);
             float w01 = (1.0 - fx) * fy;
             float w11 = fx * fy;
-            uint abase = ai * pc.alt_stride;
-            for (uint i = tid; i < 289u; i += 64u) {
-                uint ar = i / 17u;
-                uint ac = i - ar * 17u;
-                s_wls[kMAlt + i] =
-                    alt_plane[abase + uint(iy0 + int(ar)) * pc.width + uint(ix0 + int(ac))];
+            uint abase = ai * pc.alt_stride + uint(iy0) * pc.width + uint(ix0);
+            for (uint r = ly; r < 17u; r += 2u) {
+                uint rptr = abase + r * pc.width;
+                s_mem[r * 17u + t] = floatBitsToUint(alt_plane[rptr + t]);
+                if (t == 0u) {
+                    s_mem[r * 17u + 16u] = floatBitsToUint(alt_plane[rptr + 16u]);
+                }
             }
             barrier();
-            for (uint k = 0u; k < 4u; ++k) {
-                uint r = ly * 4u + k;
-                uint m0 = kMAlt + r * 17u + lx;
-                uint m1 = m0 + 17u;
-                s_wls[kMTmp + r * 16u + lx] =
-                    w00 * s_wls[m0] + w10 * s_wls[m0 + 1u] + w01 * s_wls[m1] + w11 * s_wls[m1 + 1u];
+            uint m0 = t * 17u;
+            uint m1 = m0 + 17u;
+#define BILIN_AT(C)                                                                           \
+    (w00 * uintBitsToFloat(s_mem[m0 + (C)]) + w10 * uintBitsToFloat(s_mem[m0 + (C) + 1u]) +   \
+     w01 * uintBitsToFloat(s_mem[m1 + (C)]) + w11 * uintBitsToFloat(s_mem[m1 + (C) + 1u]))
+            if (ly == 0u) {
+                i0 = BILIN_AT(0u) + BILIN_AT(15u);
+                i1 = BILIN_AT(1u) + BILIN_AT(14u);
+                i2 = BILIN_AT(2u) + BILIN_AT(13u);
+                i3 = BILIN_AT(3u) + BILIN_AT(12u);
+                i4 = BILIN_AT(4u) + BILIN_AT(11u);
+                i5 = BILIN_AT(5u) + BILIN_AT(10u);
+                i6 = BILIN_AT(6u) + BILIN_AT(9u);
+                i7 = BILIN_AT(7u) + BILIN_AT(8u);
+            } else {
+                i0 = BILIN_AT(0u) - BILIN_AT(15u);
+                i1 = BILIN_AT(1u) - BILIN_AT(14u);
+                i2 = BILIN_AT(2u) - BILIN_AT(13u);
+                i3 = BILIN_AT(3u) - BILIN_AT(12u);
+                i4 = BILIN_AT(4u) - BILIN_AT(11u);
+                i5 = BILIN_AT(5u) - BILIN_AT(10u);
+                i6 = BILIN_AT(6u) - BILIN_AT(9u);
+                i7 = BILIN_AT(7u) - BILIN_AT(8u);
+            }
+#undef BILIN_AT
+        } else {
+            float fy_s = by + float(t);
+            if (ly == 0u) {
+                i0 = sampleAltBilinear(ai, bx + 0.0, fy_s) + sampleAltBilinear(ai, bx + 15.0, fy_s);
+                i1 = sampleAltBilinear(ai, bx + 1.0, fy_s) + sampleAltBilinear(ai, bx + 14.0, fy_s);
+                i2 = sampleAltBilinear(ai, bx + 2.0, fy_s) + sampleAltBilinear(ai, bx + 13.0, fy_s);
+                i3 = sampleAltBilinear(ai, bx + 3.0, fy_s) + sampleAltBilinear(ai, bx + 12.0, fy_s);
+                i4 = sampleAltBilinear(ai, bx + 4.0, fy_s) + sampleAltBilinear(ai, bx + 11.0, fy_s);
+                i5 = sampleAltBilinear(ai, bx + 5.0, fy_s) + sampleAltBilinear(ai, bx + 10.0, fy_s);
+                i6 = sampleAltBilinear(ai, bx + 6.0, fy_s) + sampleAltBilinear(ai, bx + 9.0, fy_s);
+                i7 = sampleAltBilinear(ai, bx + 7.0, fy_s) + sampleAltBilinear(ai, bx + 8.0, fy_s);
+            } else {
+                i0 = sampleAltBilinear(ai, bx + 0.0, fy_s) - sampleAltBilinear(ai, bx + 15.0, fy_s);
+                i1 = sampleAltBilinear(ai, bx + 1.0, fy_s) - sampleAltBilinear(ai, bx + 14.0, fy_s);
+                i2 = sampleAltBilinear(ai, bx + 2.0, fy_s) - sampleAltBilinear(ai, bx + 13.0, fy_s);
+                i3 = sampleAltBilinear(ai, bx + 3.0, fy_s) - sampleAltBilinear(ai, bx + 12.0, fy_s);
+                i4 = sampleAltBilinear(ai, bx + 4.0, fy_s) - sampleAltBilinear(ai, bx + 11.0, fy_s);
+                i5 = sampleAltBilinear(ai, bx + 5.0, fy_s) - sampleAltBilinear(ai, bx + 10.0, fy_s);
+                i6 = sampleAltBilinear(ai, bx + 6.0, fy_s) - sampleAltBilinear(ai, bx + 9.0, fy_s);
+                i7 = sampleAltBilinear(ai, bx + 7.0, fy_s) - sampleAltBilinear(ai, bx + 8.0, fy_s);
+            }
+        }
+
+        if (ly == 0u) {
+            DCT16_EVEN(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
+        } else {
+            DCT16_ODD(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
+        }
+
+        barrier();
+        uint off = t * 17u + ly;
+        s_mem[off + 0u] = floatBitsToUint(d0);
+        s_mem[off + 2u] = floatBitsToUint(d1);
+        s_mem[off + 4u] = floatBitsToUint(d2);
+        s_mem[off + 6u] = floatBitsToUint(d3);
+        s_mem[off + 8u] = floatBitsToUint(d4);
+        s_mem[off + 10u] = floatBitsToUint(d5);
+        s_mem[off + 12u] = floatBitsToUint(d6);
+        s_mem[off + 14u] = floatBitsToUint(d7);
+        barrier();
+
+        if (ly == 0u) {
+            i0 = uintBitsToFloat(s_mem[0u * 17u + t]) + uintBitsToFloat(s_mem[15u * 17u + t]);
+            i1 = uintBitsToFloat(s_mem[1u * 17u + t]) + uintBitsToFloat(s_mem[14u * 17u + t]);
+            i2 = uintBitsToFloat(s_mem[2u * 17u + t]) + uintBitsToFloat(s_mem[13u * 17u + t]);
+            i3 = uintBitsToFloat(s_mem[3u * 17u + t]) + uintBitsToFloat(s_mem[12u * 17u + t]);
+            i4 = uintBitsToFloat(s_mem[4u * 17u + t]) + uintBitsToFloat(s_mem[11u * 17u + t]);
+            i5 = uintBitsToFloat(s_mem[5u * 17u + t]) + uintBitsToFloat(s_mem[10u * 17u + t]);
+            i6 = uintBitsToFloat(s_mem[6u * 17u + t]) + uintBitsToFloat(s_mem[9u * 17u + t]);
+            i7 = uintBitsToFloat(s_mem[7u * 17u + t]) + uintBitsToFloat(s_mem[8u * 17u + t]);
+            DCT16_EVEN(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
+            if (t == 0u) {
+                s_mem[417u] = floatBitsToUint(d0);
             }
         } else {
-            for (uint k = 0u; k < 4u; ++k) {
-                uint r = ly * 4u + k;
-                s_wls[kMTmp + r * 16u + lx] = sampleAltBilinear(ai, bx + float(lx), by + float(r));
-            }
+            i0 = uintBitsToFloat(s_mem[0u * 17u + t]) - uintBitsToFloat(s_mem[15u * 17u + t]);
+            i1 = uintBitsToFloat(s_mem[1u * 17u + t]) - uintBitsToFloat(s_mem[14u * 17u + t]);
+            i2 = uintBitsToFloat(s_mem[2u * 17u + t]) - uintBitsToFloat(s_mem[13u * 17u + t]);
+            i3 = uintBitsToFloat(s_mem[3u * 17u + t]) - uintBitsToFloat(s_mem[12u * 17u + t]);
+            i4 = uintBitsToFloat(s_mem[4u * 17u + t]) - uintBitsToFloat(s_mem[11u * 17u + t]);
+            i5 = uintBitsToFloat(s_mem[5u * 17u + t]) - uintBitsToFloat(s_mem[10u * 17u + t]);
+            i6 = uintBitsToFloat(s_mem[6u * 17u + t]) - uintBitsToFloat(s_mem[9u * 17u + t]);
+            i7 = uintBitsToFloat(s_mem[7u * 17u + t]) - uintBitsToFloat(s_mem[8u * 17u + t]);
+            DCT16_ODD(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
         }
         barrier();
 
-        dct16Row4Warp(kMTmp, kMAlt, lx, ly);
-        barrier();
-
-        dct16Col4Warp(kMAlt, kMTmp, lx, ly, false, 0.0, 1u);
-        barrier();
-
-        float dc_d = s_dc[1] - dc_ref;
+        float dc_d = uintBitsToFloat(s_mem[417u]) - dc_ref;
         float dc_gate = (cs2 * 4.0) / (dc_d * dc_d + cs2 * 4.0);
         float w_scale = dc_gate * hi_guard;
-        for (uint k = 0u; k < 4u; ++k) {
-            uint r = ly * 4u + k;
-            uint idx = r * 16u + lx;
-            float d = s_wls[kMTmp + idx] - s_wls[kMRef + idx];
-            float d2 = d * d;
-            float shrink = d2 / (d2 + cs2);
-            s_wls[kMAcc + idx] += (1.0 - shrink) * w_scale * d;
-        }
-        barrier();
+
+#define WIENER_PAIR(OFF, ACC_A, ACC_B, ALT_A, ALT_B, IS_DC)      \
+    {                                                            \
+        vec2 rp = unpackHalf2x16(s_mem[ref_slot + (OFF)]);       \
+        float ra = ((IS_DC) && ly == 0u && t == 0u) ? dc_ref : rp.x; \
+        float da = (ALT_A) - ra;                                 \
+        (ACC_A) += (cs2 / (da * da + cs2)) * w_scale * da;       \
+        float db = (ALT_B) - rp.y;                               \
+        (ACC_B) += (cs2 / (db * db + cs2)) * w_scale * db;       \
+    }
+        WIENER_PAIR(0u, a0, a1, d0, d1, true)
+        WIENER_PAIR(16u, a2, a3, d2, d3, false)
+        WIENER_PAIR(32u, a4, a5, d4, d5, false)
+        WIENER_PAIR(48u, a6, a7, d6, d7, false)
+#undef WIENER_PAIR
     }
 
     if (spatial_pass) {
-        for (uint k = 0u; k < 4u; ++k) {
-            uint r = ly * 4u + k;
-            uint idx = r * 16u + lx;
-            float da = (pc.num_alts == 0u) ? s_wls[kMRef + idx] : (s_wls[kMAcc + idx] * pc.inv_nframes);
-            if (lx > 0u || r > 0u) {
-                float freq = float(lx + r) * (1.0 / 30.0);
-                float sp_t = cs2 * pc.inv_nframes * (0.16 + 0.92 * freq * freq);
-                float p2 = da * da;
-                da *= p2 / (p2 + sp_t);
-            }
-            s_wls[kMAcc + idx] = da;
-        }
-        barrier();
+        float scale = (pc.num_alts == 0u) ? 1.0 : pc.inv_nframes;
+        float cs_sp = cs2 * pc.inv_nframes;
+#define SPATIAL_SHRINK(ACC, R_BASE)                                   \
+    {                                                                 \
+        uint r_idx = (R_BASE) + ly;                                   \
+        float da = (ACC) * scale;                                     \
+        if (t > 0u || r_idx > 0u) {                                   \
+            float freq = float(t + r_idx) * (1.0 / 30.0);             \
+            float sp_t = cs_sp * (0.16 + 0.92 * freq * freq);         \
+            float p2 = da * da;                                       \
+            da *= p2 / (p2 + sp_t);                                   \
+        }                                                             \
+        (ACC) = da;                                                   \
+    }
+        SPATIAL_SHRINK(a0, 0u)
+        SPATIAL_SHRINK(a1, 2u)
+        SPATIAL_SHRINK(a2, 4u)
+        SPATIAL_SHRINK(a3, 6u)
+        SPATIAL_SHRINK(a4, 8u)
+        SPATIAL_SHRINK(a5, 10u)
+        SPATIAL_SHRINK(a6, 12u)
+        SPATIAL_SHRINK(a7, 14u)
+#undef SPATIAL_SHRINK
     }
 
-    idct16ColStepA(kMAcc, kMAlt, lx, ly);
-    barrier();
-    idct16ColStepB(kMAlt, kMTmp, lx, ly);
-    barrier();
-    idct16RowStepA(kMTmp, kMAlt, lx, ly);
-    barrier();
-    idct16RowStepB(kMAlt, kMTmp, lx, ly);
+    {
+        float p0, p1, p2, p3, p4, p5, p6, p7;
+        if (ly == 0u) {
+            IDCT16_EVEN(a0, a1, a2, a3, a4, a5, a6, a7, p0, p1, p2, p3, p4, p5, p6, p7)
+        } else {
+            IDCT16_ODD(a0, a1, a2, a3, a4, a5, a6, a7, p0, p1, p2, p3, p4, p5, p6, p7)
+        }
+        uint bo = ly * 8u;
+        s_mem[(bo + 0u) * 17u + t] = floatBitsToUint(p0);
+        s_mem[(bo + 1u) * 17u + t] = floatBitsToUint(p1);
+        s_mem[(bo + 2u) * 17u + t] = floatBitsToUint(p2);
+        s_mem[(bo + 3u) * 17u + t] = floatBitsToUint(p3);
+        s_mem[(bo + 4u) * 17u + t] = floatBitsToUint(p4);
+        s_mem[(bo + 5u) * 17u + t] = floatBitsToUint(p5);
+        s_mem[(bo + 6u) * 17u + t] = floatBitsToUint(p6);
+        s_mem[(bo + 7u) * 17u + t] = floatBitsToUint(p7);
+        barrier();
+
+        float el0 = uintBitsToFloat(s_mem[0u * 17u + t]);
+        float el1 = uintBitsToFloat(s_mem[1u * 17u + t]);
+        float el2 = uintBitsToFloat(s_mem[2u * 17u + t]);
+        float el3 = uintBitsToFloat(s_mem[3u * 17u + t]);
+        float eh0 = uintBitsToFloat(s_mem[4u * 17u + t]);
+        float eh1 = uintBitsToFloat(s_mem[5u * 17u + t]);
+        float eh2 = uintBitsToFloat(s_mem[6u * 17u + t]);
+        float eh3 = uintBitsToFloat(s_mem[7u * 17u + t]);
+        float oo0 = uintBitsToFloat(s_mem[8u * 17u + t]);
+        float oo1 = uintBitsToFloat(s_mem[9u * 17u + t]);
+        float oo2 = uintBitsToFloat(s_mem[10u * 17u + t]);
+        float oo3 = uintBitsToFloat(s_mem[11u * 17u + t]);
+        float oo4 = uintBitsToFloat(s_mem[12u * 17u + t]);
+        float oo5 = uintBitsToFloat(s_mem[13u * 17u + t]);
+        float oo6 = uintBitsToFloat(s_mem[14u * 17u + t]);
+        float oo7 = uintBitsToFloat(s_mem[15u * 17u + t]);
+        if (ly == 0u) {
+            p0 = el0 + oo0;
+            p1 = el1 + oo1;
+            p2 = el2 + oo2;
+            p3 = el3 + oo3;
+            p4 = eh3 + oo4;
+            p5 = eh2 + oo5;
+            p6 = eh1 + oo6;
+            p7 = eh0 + oo7;
+        } else {
+            p0 = eh0 - oo7;
+            p1 = eh1 - oo6;
+            p2 = eh2 - oo5;
+            p3 = eh3 - oo4;
+            p4 = el3 - oo3;
+            p5 = el2 - oo2;
+            p6 = el1 - oo1;
+            p7 = el0 - oo0;
+        }
+        barrier();
+        s_mem[(bo + 0u) * 17u + t] = floatBitsToUint(p0);
+        s_mem[(bo + 1u) * 17u + t] = floatBitsToUint(p1);
+        s_mem[(bo + 2u) * 17u + t] = floatBitsToUint(p2);
+        s_mem[(bo + 3u) * 17u + t] = floatBitsToUint(p3);
+        s_mem[(bo + 4u) * 17u + t] = floatBitsToUint(p4);
+        s_mem[(bo + 5u) * 17u + t] = floatBitsToUint(p5);
+        s_mem[(bo + 6u) * 17u + t] = floatBitsToUint(p6);
+        s_mem[(bo + 7u) * 17u + t] = floatBitsToUint(p7);
+    }
     barrier();
 
-    if (tx + lx < pc.width) {
-        float wx = hannWin(lx);
-        bool write_w = (pc.is_ref_frame & 2u) != 0u;
+    {
+        uint rb = t * 17u;
+        uint off = rb + ly;
+        float i0 = uintBitsToFloat(s_mem[off + 0u]);
+        float i1 = uintBitsToFloat(s_mem[off + 2u]);
+        float i2 = uintBitsToFloat(s_mem[off + 4u]);
+        float i3 = uintBitsToFloat(s_mem[off + 6u]);
+        float i4 = uintBitsToFloat(s_mem[off + 8u]);
+        float i5 = uintBitsToFloat(s_mem[off + 10u]);
+        float i6 = uintBitsToFloat(s_mem[off + 12u]);
+        float i7 = uintBitsToFloat(s_mem[off + 14u]);
+        float p0, p1, p2, p3, p4, p5, p6, p7;
+        if (ly == 0u) {
+            IDCT16_EVEN(i0, i1, i2, i3, i4, i5, i6, i7, p0, p1, p2, p3, p4, p5, p6, p7)
+        } else {
+            IDCT16_ODD(i0, i1, i2, i3, i4, i5, i6, i7, p0, p1, p2, p3, p4, p5, p6, p7)
+        }
+        barrier();
+        uint bo = rb + ly * 8u;
+        s_mem[bo + 0u] = floatBitsToUint(p0);
+        s_mem[bo + 1u] = floatBitsToUint(p1);
+        s_mem[bo + 2u] = floatBitsToUint(p2);
+        s_mem[bo + 3u] = floatBitsToUint(p3);
+        s_mem[bo + 4u] = floatBitsToUint(p4);
+        s_mem[bo + 5u] = floatBitsToUint(p5);
+        s_mem[bo + 6u] = floatBitsToUint(p6);
+        s_mem[bo + 7u] = floatBitsToUint(p7);
+        barrier();
+
+        float el0 = uintBitsToFloat(s_mem[rb + 0u]);
+        float el1 = uintBitsToFloat(s_mem[rb + 1u]);
+        float el2 = uintBitsToFloat(s_mem[rb + 2u]);
+        float el3 = uintBitsToFloat(s_mem[rb + 3u]);
+        float eh0 = uintBitsToFloat(s_mem[rb + 4u]);
+        float eh1 = uintBitsToFloat(s_mem[rb + 5u]);
+        float eh2 = uintBitsToFloat(s_mem[rb + 6u]);
+        float eh3 = uintBitsToFloat(s_mem[rb + 7u]);
+        float oo0 = uintBitsToFloat(s_mem[rb + 8u]);
+        float oo1 = uintBitsToFloat(s_mem[rb + 9u]);
+        float oo2 = uintBitsToFloat(s_mem[rb + 10u]);
+        float oo3 = uintBitsToFloat(s_mem[rb + 11u]);
+        float oo4 = uintBitsToFloat(s_mem[rb + 12u]);
+        float oo5 = uintBitsToFloat(s_mem[rb + 13u]);
+        float oo6 = uintBitsToFloat(s_mem[rb + 14u]);
+        float oo7 = uintBitsToFloat(s_mem[rb + 15u]);
+        if (ly == 0u) {
+            p0 = el0 + oo0;
+            p1 = el1 + oo1;
+            p2 = el2 + oo2;
+            p3 = el3 + oo3;
+            p4 = eh3 + oo4;
+            p5 = eh2 + oo5;
+            p6 = eh1 + oo6;
+            p7 = eh0 + oo7;
+        } else {
+            p0 = eh0 - oo7;
+            p1 = eh1 - oo6;
+            p2 = eh2 - oo5;
+            p3 = eh3 - oo4;
+            p4 = el3 - oo3;
+            p5 = el2 - oo2;
+            p6 = el1 - oo1;
+            p7 = el0 - oo0;
+        }
+        barrier();
+        s_mem[bo + 0u] = floatBitsToUint(p0);
+        s_mem[bo + 1u] = floatBitsToUint(p1);
+        s_mem[bo + 2u] = floatBitsToUint(p2);
+        s_mem[bo + 3u] = floatBitsToUint(p3);
+        s_mem[bo + 4u] = floatBitsToUint(p4);
+        s_mem[bo + 5u] = floatBitsToUint(p5);
+        s_mem[bo + 6u] = floatBitsToUint(p6);
+        s_mem[bo + 7u] = floatBitsToUint(p7);
+    }
+    barrier();
+
+    if (tx + t < pc.width) {
+        float wx_norm = hannWin(t) / max(hannWeight1D(tx + t, pc.width, pc.grid_w, max_tx), 1e-6);
         bool add_ref = (pc.is_ref_frame & 1u) != 0u;
-        for (uint k = 0u; k < 4u; ++k) {
-            uint r = ly * 4u + k;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint r = ly * 8u + k;
             if (ty + r >= pc.height) {
                 break;
             }
-            float w = wx * hannWin(r);
-            uint dst_idx = (ty + r) * pc.width + (tx + lx);
-            float alt_spatial = s_wls[kMTmp + r * 16u + lx];
+            float wy_norm =
+                hannWin(r) / max(hannWeight1D(ty + r, pc.height, pc.grid_h, max_ty), 1e-6);
+            float w = wx_norm * wy_norm;
+            uint dst_idx = (ty + r) * pc.width + (tx + t);
+            float alt_spatial = uintBitsToFloat(s_mem[r * 17u + t]);
             if (spatial_pass) {
                 merged_acc[dst_idx] += max(alt_spatial, 0.0) * w;
-                if (write_w) {
-                    weight_acc[dst_idx] += w;
-                }
             } else {
                 float contrib = max(alt_spatial, 0.0);
-                float frames = float(pc.num_alts);
                 if (add_ref) {
                     contrib += max(ref_plane[dst_idx], 0.0);
-                    frames += 1.0;
                 }
                 merged_acc[dst_idx] += contrib * w * pc.inv_nframes;
-                if (write_w) {
-                    weight_acc[dst_idx] += frames * w * pc.inv_nframes;
-                }
             }
         }
     }

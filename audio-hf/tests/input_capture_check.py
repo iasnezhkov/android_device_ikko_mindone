@@ -53,7 +53,17 @@ def main():
         re.search(r"struct " + name + r" \{.*?\n\};", audio_hw, re.S).group()
         for name in ("mindone_audio_device", "mindone_stream_in")
     )
+    sco_defs = "\n".join(
+        re.search(r"^#define " + name + r" .+$", audio_hw, re.M).group()
+        for name in ("SCO_TX_PERIOD_FRAMES", "SCO_TX_PERIOD_COUNT",
+                     "SCO_RX_PERIOD_FRAMES", "SCO_RX_PERIOD_COUNT")
+    )
     fns = [
+        sco_defs,
+        extract(audio_hw, "static uint32_t sco_rate("),
+        extract(audio_hw, "static void sco_pcm_config("),
+        extract(audio_hw, "static void bt_sco_configure("),
+        extract(audio_hw, "static int pcm_transfer_frames("),
         extract(audio_hw, "static enum input_device input_device_from_mask("),
         extract(audio_hw, "static int input_pcm_device("),
         extract(audio_hw, "static const char *input_path_name("),
@@ -69,6 +79,7 @@ def main():
         extract(audio_hw, "static ssize_t in_read("),
         extract(audio_hw, "static int open_input_stream("),
         extract(audio_hw, "static void close_input_stream("),
+        extract(audio_hw, "static int set_mic_mute("),
         extract(audio_hw, "int mindone_audio_input_get_config("),
     ]
     code = (

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #version 450
 
-layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(local_size_x_id = 1, local_size_y_id = 2, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint kMode = 0u;
 
 layout(std430, set = 0, binding = 0) readonly buffer RawPackedIn {
     uint raw_packed[];
@@ -36,26 +38,21 @@ layout(std140, set = 0, binding = 5) uniform VideoParams {
     uvec4 crop_full;
     uvec4 meta;
     uvec4 flags;
+    vec4 inv_bl_span;
+    vec4 precomp0;
+    vec4 precomp1;
+    vec4 y_coeff_hi;
+    vec4 u_coeff_lo;
+    vec4 v_coeff_hi;
+    vec4 ae_params;
+    uvec4 ae_grid;
 } u;
 
-float g_wl;
-vec4 g_inv_bl_span;
-vec3 g_wb_scaled;
-uint g_cfa;
-uint g_shift;
-float g_inv_step;
-float g_off;
-uint g_max_qx;
-uint g_max_qy;
-float g_ae_gain;
-float g_w_span;
-float g_alpha;
+layout(std430, set = 0, binding = 6) buffer VideoAeBuf {
+    uint ae_data[];
+};
 
-float readRawPixel(uint x, uint y) {
-    uint idx = y * u.dims.x + x;
-    uint word = raw_packed[idx >> 1u];
-    return float(((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u));
-}
+shared uint s_hist[512];
 
 vec4 sampleLscQuad(float nx, float ny) {
     uint lw = u.meta.z;
@@ -79,165 +76,250 @@ vec4 sampleLscQuad(float nx, float ny) {
     vec4 g10 = vec4(lsc_gains[i10], lsc_gains[i10 + 1u], lsc_gains[i10 + 2u], lsc_gains[i10 + 3u]);
     vec4 g01 = vec4(lsc_gains[i01], lsc_gains[i01 + 1u], lsc_gains[i01 + 2u], lsc_gains[i01 + 3u]);
     vec4 g11 = vec4(lsc_gains[i11], lsc_gains[i11 + 1u], lsc_gains[i11 + 2u], lsc_gains[i11 + 3u]);
-    vec4 top = mix(g00, g10, tx);
-    vec4 bot = mix(g01, g11, tx);
-    return clamp(mix(top, bot, ty), vec4(1.0), vec4(u.lsc_white.y));
+    return clamp(mix(mix(g00, g10, tx), mix(g01, g11, tx), ty), vec4(1.0), vec4(u.lsc_white.y));
 }
 
-vec3 sampleQuadRgb(uint qx, uint qy, vec4 lsc_g) {
-    uint in_w = u.dims.x;
-    uint in_h = u.dims.y;
-    float p00;
-    float p10;
-    float p01;
-    float p11;
-    if (u.flags.y != 0u) {
-        uint bx = min(qx * 4u, (in_w - 4u) & ~3u);
-        uint by = min(qy * 4u, (in_h - 4u) & ~3u);
-        p00 = readRawPixel(bx, by);
-        p10 = readRawPixel(bx + 2u, by);
-        p01 = readRawPixel(bx, by + 2u);
-        p11 = readRawPixel(bx + 2u, by + 2u);
-    } else {
-        uint bx = min(qx * 2u, (in_w - 2u) & ~1u);
-        uint by = min(qy * 2u, (in_h - 2u) & ~1u);
-        if ((in_w & 1u) == 0u) {
-            uint idx0 = (by * in_w + bx) >> 1u;
-            uint idx1 = ((by + 1u) * in_w + bx) >> 1u;
-            uint w0 = raw_packed[idx0];
-            uint w1 = raw_packed[idx1];
-            p00 = float(w0 & 0xFFFFu);
-            p10 = float(w0 >> 16u);
-            p01 = float(w1 & 0xFFFFu);
-            p11 = float(w1 >> 16u);
-        } else {
-            p00 = readRawPixel(bx, by);
-            p10 = readRawPixel(bx + 1u, by);
-            p01 = readRawPixel(bx, by + 1u);
-            p11 = readRawPixel(bx + 1u, by + 1u);
-        }
-    }
-
-    uint cfa = g_cfa;
-    float r_raw;
-    float g0_raw;
-    float g1_raw;
-    float b_raw;
-    if (cfa == 1u) {
-        r_raw = p10;
-        g0_raw = p00;
-        g1_raw = p11;
-        b_raw = p01;
-    } else if (cfa == 2u) {
-        r_raw = p01;
-        g0_raw = p11;
-        g1_raw = p00;
-        b_raw = p10;
-    } else if (cfa == 3u) {
-        r_raw = p11;
-        g0_raw = p01;
-        g1_raw = p10;
-        b_raw = p00;
-    } else {
-        r_raw = p00;
-        g0_raw = p10;
-        g1_raw = p01;
-        b_raw = p11;
-    }
-
-    float r = max(r_raw - u.black_level.x, 0.0) * g_inv_bl_span.x;
-    float g0 = max(g0_raw - u.black_level.y, 0.0) * g_inv_bl_span.y;
-    float g1 = max(g1_raw - u.black_level.z, 0.0) * g_inv_bl_span.z;
-    float b = max(b_raw - u.black_level.w, 0.0) * g_inv_bl_span.w;
-
-    r *= lsc_g.x;
-    float g = 0.5 * (g0 * lsc_g.y + g1 * lsc_g.z);
-    b *= lsc_g.w;
-
-    return min(vec3(r, g, b) * g_wb_scaled, vec3(3.0));
-}
-
-vec3 sampleBayerBilinear(float fx, float fy, vec4 lsc_g) {
-    float qfx = clamp((fx - g_off) * g_inv_step, 0.0, float(g_max_qx));
-    float qfy = clamp((fy - g_off) * g_inv_step, 0.0, float(g_max_qy));
-    uint qx0 = uint(qfx);
-    uint qy0 = uint(qfy);
-    uint qx1 = min(qx0 + 1u, g_max_qx);
-    uint qy1 = min(qy0 + 1u, g_max_qy);
-    float tx = qfx - float(qx0);
-    float ty = qfy - float(qy0);
-    vec3 c00 = sampleQuadRgb(qx0, qy0, lsc_g);
-    vec3 c10 = sampleQuadRgb(qx1, qy0, lsc_g);
-    vec3 c01 = sampleQuadRgb(qx0, qy1, lsc_g);
-    vec3 c11 = sampleQuadRgb(qx1, qy1, lsc_g);
-    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
-}
-
-vec3 srgbOetf(vec3 lin) {
-    vec3 c = clamp(lin, 0.0, 1.0);
-    vec3 lo = 12.92 * c;
-    vec3 hi = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - vec3(0.055);
+mediump vec3 srgbOetfFast(mediump vec3 lin) {
+    mediump vec3 c = clamp(lin, 0.0, 1.0);
+    mediump vec3 lo = 12.92 * c;
+    mediump vec3 sq = sqrt(sqrt(max(c, vec3(0.0031308))));
+    mediump vec3 p = vec3(-0.06061478);
+    p = fma(p, sq, vec3(0.26088987));
+    p = fma(p, sq, vec3(-0.52976633));
+    p = fma(p, sq, vec3(1.17910564));
+    p = fma(p, sq, vec3(0.15672608));
+    p = fma(p, sq, vec3(-0.00635094));
+    mediump vec3 hi = clamp(1.055 * p - vec3(0.055), 0.0, 1.0);
     return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
 }
 
-vec3 evalVideoSrgb(float fx, float fy, vec4 h0, vec4 h1, vec4 h2, float scale_x, float scale_y,
-                   vec4 lsc_g) {
-    float den = h2.x * fx + h2.y * fy + h2.z;
-    float inv_den = (abs(den) > 1e-6) ? (1.0 / den) : 1.0;
-    float sx = (h0.x * fx + h0.y * fy + h0.z) * inv_den;
-    float sy = (h1.x * fx + h1.y * fy + h1.z) * inv_den;
+float srgbOetfScalarFast(float lin) {
+    float c = clamp(lin, 0.0, 1.0);
+    if (c <= 0.0031308) {
+        return 12.92 * c;
+    }
+    float sq = sqrt(sqrt(c));
+    float p = -0.06061478;
+    p = fma(p, sq, 0.26088987);
+    p = fma(p, sq, -0.52976633);
+    p = fma(p, sq, 1.17910564);
+    p = fma(p, sq, 0.15672608);
+    p = fma(p, sq, -0.00635094);
+    return clamp(1.055 * p - 0.055, 0.0, 1.0);
+}
 
-    vec3 cam = sampleBayerBilinear(sx * scale_x, sy * scale_y, lsc_g);
-    vec3 c = max(vec3(dot(u.ccm_row0.rgb, cam), dot(u.ccm_row1.rgb, cam), dot(u.ccm_row2.rgb, cam)),
-                 vec3(0.0));
-    float y_lin = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    vec3 sat_c = max(vec3(y_lin) + (c - vec3(y_lin)) * u.lsc_white.z, vec3(0.0));
+mediump vec4 loadQuadRaw(uint qx, uint qy) {
+    uint in_w = u.dims.x;
+    uint in_h = u.dims.y;
+    uint w0;
+    uint w1;
+    if (u.flags.y != 0u) {
+        uint bx = min(qx * 4u, (in_w - 4u) & ~3u);
+        uint by = min(qy * 4u, (in_h - 4u) & ~3u);
+        uint r0 = by * in_w + bx;
+        uint r1 = (by + 2u) * in_w + bx;
+        return vec4(float(raw_packed[r0 >> 1u] & 0xFFFFu),
+                    float(raw_packed[(r0 + 2u) >> 1u] & 0xFFFFu),
+                    float(raw_packed[r1 >> 1u] & 0xFFFFu),
+                    float(raw_packed[(r1 + 2u) >> 1u] & 0xFFFFu));
+    }
+    uint bx = min(qx * 2u, (in_w - 2u) & ~1u);
+    uint by = min(qy * 2u, (in_h - 2u) & ~1u);
+    w0 = raw_packed[(by * in_w + bx) >> 1u];
+    w1 = raw_packed[((by + 1u) * in_w + bx) >> 1u];
+    return vec4(float(w0 & 0xFFFFu), float(w0 >> 16u), float(w1 & 0xFFFFu), float(w1 >> 16u));
+}
 
-    float c_max = max(sat_c.r, max(sat_c.g, sat_c.b));
-    float c_min = min(sat_c.r, min(sat_c.g, sat_c.b));
-    float hi_sh = smoothstep(0.92, 1.38, c_max) * smoothstep(0.45, 0.85, c_min);
+mediump vec3 quadRawToRgb(mediump vec4 pv, mediump vec4 lsc_g) {
+    uint cfa = u.meta.y;
+    mediump vec4 ch = (cfa == 1u) ? pv.yxwz : ((cfa == 2u) ? pv.zwxy : ((cfa == 3u) ? pv.wzyx : pv));
+    mediump vec4 n = max(ch - u.black_level, vec4(0.0)) * u.inv_bl_span * lsc_g;
+    return min(vec3(n.x, 0.5 * (n.y + n.z), n.w) * (u.wb_ev.rgb * u.wb_ev.w), vec3(3.0));
+}
+
+mediump vec3 sampleQuadRgb(uint qx, uint qy, mediump vec4 lsc_g) {
+    return quadRawToRgb(loadQuadRaw(qx, qy), lsc_g);
+}
+
+mediump vec3 shadeVideoRgb(mediump vec3 cam, float ae_gain, float backlit_k) {
+    mediump vec3 c = max(
+        vec3(dot(u.ccm_row0.rgb, cam), dot(u.ccm_row1.rgb, cam), dot(u.ccm_row2.rgb, cam)),
+        vec3(0.0));
+    mediump float y_lin = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    mediump vec3 sat_c = max(vec3(y_lin) + (c - vec3(y_lin)) * u.lsc_white.z, vec3(0.0));
+    mediump float c_max = max(sat_c.r, max(sat_c.g, sat_c.b));
+    mediump float c_min = min(sat_c.r, min(sat_c.g, sat_c.b));
+    mediump float hi_sh = smoothstep(0.92, 1.38, c_max) * smoothstep(0.45, 0.85, c_min);
     if (hi_sh > 0.0) {
-        float neu = max(y_lin, max(sat_c.g, c_min));
+        mediump float neu = max(y_lin, max(sat_c.g, c_min));
         sat_c = mix(sat_c, vec3(neu), hi_sh);
     }
-
-    float hdr_y = max(dot(sat_c, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
-    float knee = 0.62;
-    float w_span = g_w_span;
-    float alpha = g_alpha;
-    float ys = hdr_y * g_ae_gain;
+    float hdr_y = max(dot(vec3(sat_c), vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+    float ys = hdr_y * ae_gain;
     float sh_boost = 1.0 + u.lsc_white.w * 0.85 * exp(-ys * 7.5);
-    if (u.tone_extra.z > 0.0) {
-        sh_boost += u.tone_extra.z * smoothstep(0.008, 0.032, ys) * exp(-ys * 4.0);
+    if (backlit_k > 0.0) {
+        sh_boost += backlit_k * smoothstep(0.008, 0.032, ys) * exp(-ys * 4.0);
     }
     float x = ys * sh_boost;
     float mapped = x;
-    if (x > knee) {
-        float t = (x - knee) / w_span;
-        mapped = knee + (1.0 - knee) * (t / (t + alpha));
+    if (x > 0.62) {
+        float t = (x - 0.62) * u.precomp0.w;
+        mapped = 0.62 + 0.38 * (t / (t + u.precomp0.x));
     }
     float out_l = clamp(mapped, 0.0, 1.0);
-    vec3 scaled = sat_c * (out_l / hdr_y);
-    float mn = min(scaled.r, min(scaled.g, scaled.b));
-    float hi_w = smoothstep(0.76, 0.92, out_l) * smoothstep(0.48, 0.72, mn);
+    float scale = out_l / hdr_y;
+    mediump vec3 scaled = sat_c * scale;
+    mediump float mn = min(scaled.r, min(scaled.g, scaled.b));
+    mediump float hi_w = smoothstep(0.76, 0.92, out_l) * smoothstep(0.48, 0.72, mn);
     if (hi_w > 0.0) {
         scaled = mix(scaled, vec3(out_l), hi_w);
     }
-    return srgbOetf(clamp(scaled, 0.0, 1.0)) * 255.0;
+    return srgbOetfFast(clamp(scaled, 0.0, 1.0)) * 255.0;
 }
 
-uint rgbToYByte(vec3 rgb255, vec3 y_coeff, float y_off, float y_lo, float y_hi) {
-    float yv = clamp(dot(rgb255, y_coeff) + y_off, y_lo, y_hi);
+uint rgbToYByte(mediump vec3 rgb255) {
+    float yv = clamp(dot(rgb255, u.y_coeff_hi.rgb) + u.precomp1.z, u.precomp1.w, u.y_coeff_hi.w);
     return uint(yv + 0.5);
 }
 
-uvec2 rgbToUvBytes(vec3 rgb255, vec3 u_coeff, vec3 v_coeff, float uv_lo, float uv_hi) {
-    float uv = clamp(dot(rgb255, u_coeff) + 128.0, uv_lo, uv_hi);
-    float vv = clamp(dot(rgb255, v_coeff) + 128.0, uv_lo, uv_hi);
+uvec2 rgbToUvBytes(mediump vec3 rgb255) {
+    float uv = clamp(dot(rgb255, u.u_coeff_lo.rgb) + 128.0, u.u_coeff_lo.w, u.v_coeff_hi.w);
+    float vv = clamp(dot(rgb255, u.v_coeff_hi.rgb) + 128.0, u.u_coeff_lo.w, u.v_coeff_hi.w);
     return uvec2(uint(uv + 0.5), uint(vv + 0.5));
 }
 
 void main() {
+    if (kMode == 1u) {
+        uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+        s_hist[tid] = 0u;
+        s_hist[tid + 256u] = 0u;
+        barrier();
+
+        uint ci = gl_GlobalInvocationID.x;
+        uint ri = gl_GlobalInvocationID.y;
+        uint step = u.ae_grid.x;
+        uint ncols = u.ae_grid.y;
+        uint nrows = u.ae_grid.z;
+        if (ci < ncols && ri < nrows) {
+            uint x = ci * step;
+            uint y = ri * step;
+            float nx = clamp(float(u.crop_full.z + x) * u.precomp1.x, 0.0, 1.0);
+            float ny = clamp(float(u.crop_full.w + y) * u.precomp1.y, 0.0, 1.0);
+            vec4 lg = sampleLscQuad(nx, ny);
+            uint qshift = (u.flags.y != 0u) ? 2u : 1u;
+            vec4 pv = loadQuadRaw(x >> qshift, y >> qshift);
+            float max_q = max(max(pv.x, pv.y), max(pv.z, pv.w));
+            uint cfa = u.meta.y;
+            vec4 ch = (cfa == 1u) ? pv.yxwz : ((cfa == 2u) ? pv.zwxy : ((cfa == 3u) ? pv.wzyx : pv));
+            vec4 nv = max(ch - u.black_level, vec4(0.0)) * u.inv_bl_span * lg;
+            float ev = u.wb_ev.w;
+            vec3 cam = vec3(min(nv.x * u.wb_ev.x * ev, 3.0),
+                            0.5 * (min(nv.y * u.wb_ev.y * ev, 3.0) + min(nv.z * u.wb_ev.y * ev, 3.0)),
+                            min(nv.w * u.wb_ev.z * ev, 3.0));
+            vec3 c = max(vec3(dot(u.ccm_row0.rgb, cam), dot(u.ccm_row1.rgb, cam),
+                              dot(u.ccm_row2.rgb, cam)),
+                         vec3(0.0));
+            float y_lin = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            vec3 sat_c = max(vec3(y_lin) + (c - vec3(y_lin)) * u.lsc_white.z, vec3(0.0));
+            float c_max = max(sat_c.r, max(sat_c.g, sat_c.b));
+            float c_min = min(sat_c.r, min(sat_c.g, sat_c.b));
+            float hi_sh = smoothstep(0.92, 1.38, c_max) * smoothstep(0.45, 0.85, c_min);
+            float sm_raw = smoothstep(u.ae_params.x, u.ae_params.y, max_q / max(u.lsc_white.x, 1.0));
+            float sm = max(sm_raw, hi_sh);
+            if (sm > 0.0) {
+                float neu = max(y_lin, max(sat_c.g, c_min));
+                sat_c = mix(sat_c, vec3(neu), sm);
+            }
+            if ((u.ae_grid.w & 1u) != 0u) {
+                float y_post = dot(sat_c, vec3(0.2126, 0.7152, 0.0722));
+                float mag_excess = min(sat_c.r, sat_c.b) - sat_c.g;
+                if (mag_excess > 0.0 && y_post > u.ae_params.w) {
+                    float srgb_l = srgbOetfScalarFast(y_post);
+                    if (srgb_l > u.ae_params.z) {
+                        vec3 sc = vec3(srgbOetfScalarFast(sat_c.r), srgbOetfScalarFast(sat_c.g),
+                                       srgbOetfScalarFast(sat_c.b));
+                        float smax = max(sc.r, max(sc.g, max(sc.b, 1e-4)));
+                        float smin = min(sc.r, min(sc.g, sc.b));
+                        float chroma = (smax - smin) / smax;
+                        float luma_hi = max(0.83, u.ae_params.z + 0.02);
+                        float w = smoothstep(u.ae_params.z, luma_hi, srgb_l) *
+                                  (1.0 - smoothstep(0.22, 0.38, chroma)) * 0.92;
+                        sat_c = mix(sat_c, vec3(y_post), w);
+                    }
+                }
+            }
+            float l = max(1e-6, dot(sat_c, vec3(0.2126, 0.7152, 0.0722)));
+            uint bin = uint(clamp(l * (511.0 / 2.5), 0.0, 511.0));
+            atomicAdd(s_hist[bin], 1u);
+        }
+        barrier();
+
+        uint v0 = s_hist[tid];
+        if (v0 > 0u) {
+            atomicAdd(ae_data[4u + tid], v0);
+        }
+        uint v1 = s_hist[tid + 256u];
+        if (v1 > 0u) {
+            atomicAdd(ae_data[4u + tid + 256u], v1);
+        }
+        return;
+    }
+
+    if (kMode == 2u) {
+        if (gl_LocalInvocationID.x == 0u) {
+            uint total = 0u;
+            for (uint b = 0u; b < 512u; ++b) {
+                uint c = ae_data[4u + b];
+                s_hist[b] = c;
+                ae_data[4u + b] = 0u;
+                total += c;
+            }
+            float ae_gain = 1.0;
+            float backlit_k = 0.0;
+            if (total > 0u) {
+                uint t50 = max(1u, uint(0.50 * float(total)));
+                uint t95 = max(1u, uint(0.95 * float(total)));
+                uint t98 = max(1u, uint(0.98 * float(total)));
+                float p50 = 2.5;
+                float p95 = 2.5;
+                float p98 = 2.5;
+                bool f50 = false;
+                bool f95 = false;
+                bool f98 = false;
+                uint acc = 0u;
+                for (uint b = 0u; b < 512u; ++b) {
+                    acc += s_hist[b];
+                    float val = (float(b) + 0.5) * (2.5 / 511.0);
+                    if (!f50 && acc >= t50) {
+                        p50 = val;
+                        f50 = true;
+                    }
+                    if (!f95 && acc >= t95) {
+                        p95 = val;
+                        f95 = true;
+                    }
+                    if (!f98 && acc >= t98) {
+                        p98 = val;
+                        f98 = true;
+                    }
+                }
+                if (p50 > 0.005) {
+                    float gain_mid = 0.175 / max(p50, 0.025);
+                    float gain_hi = 1.25 / max(p98, 0.25);
+                    ae_gain = clamp(min(gain_mid, max(gain_hi, 1.0)), 0.85, 1.95);
+                    float eff_p50 = p50 * ae_gain;
+                    float eff_p95 = p95 * ae_gain;
+                    float b_hi = smoothstep(0.60, 0.92, eff_p95);
+                    float b_lo = 1.0 - smoothstep(0.055, 0.115, eff_p50);
+                    backlit_k = b_hi * b_lo * 0.88;
+                }
+            }
+            ae_data[0u] = floatBitsToUint(ae_gain);
+            ae_data[1u] = floatBitsToUint(backlit_k);
+        }
+        return;
+    }
+
     uint bx = gl_GlobalInvocationID.x;
     uint by = gl_GlobalInvocationID.y;
     uint out_w = u.dims.z;
@@ -248,84 +330,98 @@ void main() {
         return;
     }
 
-    g_wl = max(u.lsc_white.x, 1.0);
-    g_inv_bl_span = 1.0 / max(vec4(g_wl) - u.black_level, vec4(1.0));
-    g_wb_scaled = u.wb_ev.rgb * u.wb_ev.w;
-    g_cfa = u.meta.y;
-    g_shift = (u.flags.y != 0u) ? 2u : 1u;
-    g_inv_step = (u.flags.y != 0u) ? 0.25 : 0.5;
-    g_off = (u.flags.y != 0u) ? 1.5 : 0.5;
-    g_max_qx = max((u.dims.x >> g_shift) - 1u, 1u);
-    g_max_qy = max((u.dims.y >> g_shift) - 1u, 1u);
-    g_ae_gain = (u.tone_extra.y > 0.1) ? u.tone_extra.y : 1.0;
-    g_w_span = max(u.tone_extra.x * 2.2 - 0.62, 0.45);
-    g_alpha = (1.0 - 0.62) / g_w_span;
+    float ae_gain = ((u.flags.w & 4u) != 0u) ? uintBitsToFloat(ae_data[0u])
+                                             : ((u.tone_extra.y > 0.1) ? u.tone_extra.y : 1.0);
+    float backlit_k = ((u.flags.w & 4u) != 0u) ? uintBitsToFloat(ae_data[1u]) : u.tone_extra.z;
 
     uint num_slices = max(u.meta.x, 1u);
     uint s0 = min((oy0 * num_slices) / max(out_h, 1u), num_slices - 1u);
     uint oy1 = min(oy0 + 1u, out_h - 1u);
     uint s1 = min((oy1 * num_slices) / max(out_h, 1u), num_slices - 1u);
-    vec4 h00 = slice_h[s0 * 3u + 0u];
-    vec4 h01 = slice_h[s0 * 3u + 1u];
-    vec4 h02 = slice_h[s0 * 3u + 2u];
-    vec4 h10 = slice_h[s1 * 3u + 0u];
-    vec4 h11 = slice_h[s1 * 3u + 1u];
-    vec4 h12 = slice_h[s1 * 3u + 2u];
-
-    float scale_x = float(u.dims.x) / float(max(out_w, 1u));
-    float scale_y = float(u.dims.y) / float(max(out_h, 1u));
+    vec4 h0 = slice_h[s0 * 3u + 0u];
+    vec4 h1 = slice_h[s0 * 3u + 1u];
+    vec4 h2 = slice_h[s0 * 3u + 2u];
 
     float cx_mid = float(min(ox0 + 1u, out_w - 1u));
     float cy_mid = float(oy0) + 0.5;
-    float den_m = h02.x * cx_mid + h02.y * cy_mid + h02.z;
+    float den_m = h2.x * cx_mid + h2.y * cy_mid + h2.z;
     float inv_dm = (abs(den_m) > 1e-6) ? (1.0 / den_m) : 1.0;
-    float sx_m = (h00.x * cx_mid + h00.y * cy_mid + h00.z) * inv_dm * scale_x;
-    float sy_m = (h01.x * cx_mid + h01.y * cy_mid + h01.z) * inv_dm * scale_y;
-    float nx = (u.crop_full.x > 1u) ? (float(u.crop_full.z) + sx_m) / float(u.crop_full.x - 1u) : 0.0;
-    float ny = (u.crop_full.y > 1u) ? (float(u.crop_full.w) + sy_m) / float(u.crop_full.y - 1u) : 0.0;
-    vec4 lsc_g = sampleLscQuad(nx, ny);
+    float sx_m = (h0.x * cx_mid + h0.y * cy_mid + h0.z) * inv_dm * u.precomp0.y;
+    float sy_m = (h1.x * cx_mid + h1.y * cy_mid + h1.z) * inv_dm * u.precomp0.z;
+    float nx = (float(u.crop_full.z) + sx_m) * u.precomp1.x;
+    float ny = (float(u.crop_full.w) + sy_m) * u.precomp1.y;
+    mediump vec4 lsc_g = sampleLscQuad(nx, ny);
 
-    bool bt709 = (u.flags.w & 1u) != 0u;
-    bool full_range = (u.flags.w & 2u) != 0u;
-    float kr = bt709 ? 0.2126 : 0.2990;
-    float kb = bt709 ? 0.0722 : 0.1140;
-    float kg = 1.0 - kr - kb;
-    float y_sc = full_range ? 1.0 : (219.0 / 255.0);
-    float uv_sc = full_range ? 1.0 : (224.0 / 255.0);
-    float y_off = full_range ? 0.0 : 16.0;
-    float y_lo = full_range ? 0.0 : 16.0;
-    float y_hi = full_range ? 255.0 : 235.0;
-    float uv_lo = full_range ? 0.0 : 16.0;
-    float uv_hi = full_range ? 255.0 : 240.0;
-
-    vec3 y_coeff = vec3(kr, kg, kb) * y_sc;
-    float u_den = 2.0 * (1.0 - kb);
-    float v_den = 2.0 * (1.0 - kr);
-    vec3 u_coeff = vec3(-kr / u_den, -kg / u_den, 0.5) * uv_sc;
-    vec3 v_coeff = vec3(0.5, -kg / v_den, -kb / v_den) * uv_sc;
+    float g_off = (u.flags.y != 0u) ? 1.5 : 0.5;
+    float g_inv_step = (u.flags.y != 0u) ? 0.25 : 0.5;
+    uint g_shift = (u.flags.y != 0u) ? 2u : 1u;
+    uint max_qx = max((u.dims.x >> g_shift) - 1u, 1u);
+    uint max_qy = max((u.dims.y >> g_shift) - 1u, 1u);
 
     uint y_word0 = 0u;
     uint y_word1 = 0u;
-    vec3 uv_acc0 = vec3(0.0);
-    vec3 uv_acc1 = vec3(0.0);
+    mediump vec3 uv_acc0 = vec3(0.0);
+    mediump vec3 uv_acc1 = vec3(0.0);
 
-    for (uint rx = 0u; rx < 4u; ++rx) {
-        float fx = float(min(ox0 + rx, out_w - 1u));
-        vec3 c0 = evalVideoSrgb(fx, float(oy0), h00, h01, h02, scale_x, scale_y, lsc_g);
-        vec3 c1 = evalVideoSrgb(fx, float(oy1), h10, h11, h12, scale_x, scale_y, lsc_g);
-        uint y0 = rgbToYByte(c0, y_coeff, y_off, y_lo, y_hi);
-        uint y1 = rgbToYByte(c1, y_coeff, y_off, y_lo, y_hi);
-        y_word0 |= (y0 << (rx * 8u));
-        y_word1 |= (y1 << (rx * 8u));
-        if (rx < 2u) {
-            uv_acc0 += c0 + c1;
+    for (uint row = 0u; row < 2u; ++row) {
+        if (row == 1u && s1 != s0) {
+            h0 = slice_h[s1 * 3u + 0u];
+            h1 = slice_h[s1 * 3u + 1u];
+            h2 = slice_h[s1 * 3u + 2u];
+        }
+        float fy = float(row == 0u ? oy0 : oy1);
+        uint pqx = 0xFFFFFFFFu;
+        uint pqy = 0xFFFFFFFFu;
+        mediump vec3 pc10 = vec3(0.0);
+        mediump vec3 pc11 = vec3(0.0);
+        uint yw = 0u;
+        for (uint rx = 0u; rx < 4u; ++rx) {
+            float fx = float(min(ox0 + rx, out_w - 1u));
+            float den = h2.x * fx + h2.y * fy + h2.z;
+            float inv_den = (abs(den) > 1e-6) ? (1.0 / den) : 1.0;
+            float sx = (h0.x * fx + h0.y * fy + h0.z) * inv_den * u.precomp0.y;
+            float sy = (h1.x * fx + h1.y * fy + h1.z) * inv_den * u.precomp0.z;
+            float qfx = clamp((sx - g_off) * g_inv_step, 0.0, float(max_qx));
+            float qfy = clamp((sy - g_off) * g_inv_step, 0.0, float(max_qy));
+            uint qx0 = uint(qfx);
+            uint qy0 = uint(qfy);
+            uint qx1 = min(qx0 + 1u, max_qx);
+            uint qy1 = min(qy0 + 1u, max_qy);
+            mediump float tx = qfx - float(qx0);
+            mediump float ty = qfy - float(qy0);
+            mediump vec3 c00;
+            mediump vec3 c01;
+            if (qx0 == pqx && qy0 == pqy) {
+                c00 = pc10;
+                c01 = pc11;
+            } else {
+                c00 = sampleQuadRgb(qx0, qy0, lsc_g);
+                c01 = sampleQuadRgb(qx0, qy1, lsc_g);
+            }
+            mediump vec3 c10 = sampleQuadRgb(qx1, qy0, lsc_g);
+            mediump vec3 c11 = sampleQuadRgb(qx1, qy1, lsc_g);
+            pqx = qx1;
+            pqy = qy0;
+            pc10 = c10;
+            pc11 = c11;
+            mediump vec3 rgb =
+                shadeVideoRgb(mix(mix(c00, c10, tx), mix(c01, c11, tx), ty), ae_gain, backlit_k);
+            yw |= (rgbToYByte(rgb) << (rx * 8u));
+            if (rx < 2u) {
+                uv_acc0 += rgb;
+            } else {
+                uv_acc1 += rgb;
+            }
+        }
+        if (row == 0u) {
+            y_word0 = yw;
         } else {
-            uv_acc1 += c0 + c1;
+            y_word1 = yw;
         }
     }
 
-    uvec2 uv0 = rgbToUvBytes(0.25 * uv_acc0, u_coeff, v_coeff, uv_lo, uv_hi);
-    uvec2 uv1 = rgbToUvBytes(0.25 * uv_acc1, u_coeff, v_coeff, uv_lo, uv_hi);
+    uvec2 uv0 = rgbToUvBytes(0.25 * uv_acc0);
+    uvec2 uv1 = rgbToUvBytes(0.25 * uv_acc1);
 
     uint stride_u32 = u.flags.z;
     y_packed[oy0 * stride_u32 + bx] = y_word0;

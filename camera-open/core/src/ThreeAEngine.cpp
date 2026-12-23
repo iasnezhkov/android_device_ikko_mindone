@@ -105,7 +105,8 @@ float distanceToPlanckian(const SensorProfile& profile, float rg, float bg) {
 
 }
 
-StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t rows) {
+StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t rows,
+                                  const LscTable* lsc) {
     StatsGrid g;
     uint32_t cell = raw.is_quad_bayer ? 4U : 2U;
     if (!raw.valid() || cols == 0U || rows == 0U || raw.width < cell || raw.height < cell) {
@@ -126,31 +127,67 @@ StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t r
     uint64_t sampled = 0;
     uint32_t half = cell / 2U;
     uint32_t align_mask = ~(cell - 1U);
+    const bool use_lsc = (lsc != nullptr && lsc->valid());
+    const uint32_t full_w =
+        raw.sensor_full_width >= raw.width ? raw.sensor_full_width : raw.width;
+    const uint32_t full_h =
+        raw.sensor_full_height >= raw.height ? raw.sensor_full_height : raw.height;
+    const float full_w_inv = 1.0f / static_cast<float>(std::max<uint32_t>(full_w - 1U, 1U));
+    const float full_h_inv = 1.0f / static_cast<float>(std::max<uint32_t>(full_h - 1U, 1U));
+    const uint32_t sub_n = (step_x >= cell * 4U && step_y >= cell * 4U)
+                               ? 4U
+                               : ((step_x >= cell * 2U && step_y >= cell * 2U) ? 2U : 1U);
+    const uint32_t sub_sx = std::max(cell, (step_x / sub_n) & align_mask);
+    const uint32_t sub_sy = std::max(cell, (step_y / sub_n) & align_mask);
 
     for (uint32_t cy = 0; cy < g.rows; ++cy) {
         uint32_t y = std::min(cy * step_y, raw.height - cell) & align_mask;
         for (uint32_t cx = 0; cx < g.cols; ++cx) {
             uint32_t x = std::min(cx * step_x, raw.width - cell) & align_mask;
-            float ch_val[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            for (uint32_t dy = 0; dy < 2U; ++dy) {
-                for (uint32_t dx = 0; dx < 2U; ++dx) {
-                    uint32_t px = x + dx * half;
-                    uint32_t py = y + dy * half;
-                    uint8_t ch = cfaChannelAt(raw.cfa, dx, dy);
-                    float bl = raw.black_level[ch];
-                    float denom = std::max(raw.white_level - bl, 1.0f);
-                    ch_val[ch] = std::max(
-                                     static_cast<float>(
-                                         raw.pixels[static_cast<size_t>(py) * raw.width + px]) -
-                                         bl,
-                                     0.0f) /
-                                 denom;
+            double ch_sum[4] = {0.0, 0.0, 0.0, 0.0};
+            uint32_t qcnt = 0U;
+            for (uint32_t sy_i = 0U; sy_i < sub_n; ++sy_i) {
+                uint32_t qy = std::min(y + sy_i * sub_sy, raw.height - cell) & align_mask;
+                for (uint32_t sx_i = 0U; sx_i < sub_n; ++sx_i) {
+                    uint32_t qx = std::min(x + sx_i * sub_sx, raw.width - cell) & align_mask;
+                    for (uint32_t dy = 0; dy < 2U; ++dy) {
+                        for (uint32_t dx = 0; dx < 2U; ++dx) {
+                            uint32_t px = qx + dx * half;
+                            uint32_t py = qy + dy * half;
+                            uint8_t ch = cfaChannelAt(raw.cfa, dx, dy);
+                            float bl = raw.black_level[ch];
+                            float denom = std::max(raw.white_level - bl, 1.0f);
+                            ch_sum[ch] += static_cast<double>(
+                                              std::max(static_cast<float>(
+                                                           raw.pixels[static_cast<size_t>(py) *
+                                                                          raw.width +
+                                                                      px]) -
+                                                           bl,
+                                                       0.0f)) /
+                                          static_cast<double>(denom);
+                        }
+                    }
+                    ++qcnt;
                 }
             }
-            float r = ch_val[0];
-            float g1 = ch_val[1];
-            float g2 = ch_val[2];
-            float b = ch_val[3];
+            const float inv_q = 1.0f / static_cast<float>(std::max(qcnt, 1U));
+            float r = static_cast<float>(ch_sum[0]) * inv_q;
+            float g1 = static_cast<float>(ch_sum[1]) * inv_q;
+            float g2 = static_cast<float>(ch_sum[2]) * inv_q;
+            float b = static_cast<float>(ch_sum[3]) * inv_q;
+            const bool raw_clipped = (r >= 0.98f || g1 >= 0.98f || g2 >= 0.98f || b >= 0.98f);
+            if (use_lsc) {
+                const float nx = std::clamp(
+                    static_cast<float>(raw.sensor_crop_x + x + step_x / 2U) * full_w_inv, 0.0f,
+                    1.0f);
+                const float ny = std::clamp(
+                    static_cast<float>(raw.sensor_crop_y + y + step_y / 2U) * full_h_inv, 0.0f,
+                    1.0f);
+                r = std::min(r * lsc->sample(nx, ny, 0U), 1.0f);
+                g1 = std::min(g1 * lsc->sample(nx, ny, 1U), 1.0f);
+                g2 = std::min(g2 * lsc->sample(nx, ny, 2U), 1.0f);
+                b = std::min(b * lsc->sample(nx, ny, 3U), 1.0f);
+            }
             float gr = 0.5f * (g1 + g2);
             size_t idx = static_cast<size_t>(cy) * g.cols + cx;
             g.linear_rgb[idx] = {r, gr, b};
@@ -208,7 +245,7 @@ StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t r
             } else {
                 g.sharpness[idx] = std::abs(g1 - g2);
             }
-            if (r >= 0.98f || gr >= 0.98f || b >= 0.98f) {
+            if (raw_clipped) {
                 clipped++;
             }
             sampled++;
@@ -573,19 +610,17 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
         }
         out.exposure_ev_compensation = ettr_shift_ev;
 
-        float err_ev = std::clamp(std::log2(target_y / std::max(median_y, 1e-5f)), -3.0f, 3.0f);
-        if (!ae_initialized_) {
-            smooth_ev_ = err_ev;
-            ae_initialized_ = true;
-        } else {
-            smooth_ev_ = 0.65f * smooth_ev_ + 0.35f * err_ev;
-        }
+        float err_ev = std::clamp(std::log2(target_y / std::max(median_y, 1e-5f)), -4.0f, 4.0f);
+        float step_gain = (!ae_initialized_ || std::abs(err_ev) > 1.5f) ? 0.85f : 0.45f;
+        float step_ev = std::clamp(err_ev * step_gain, -3.5f, 3.5f);
+        ae_initialized_ = true;
+        smooth_ev_ = step_ev;
 
         float safe_gain =
             std::isfinite(input.current_analog_gain) ? std::max(input.current_analog_gain, 1.0f) : 1.0f;
         double cur_total = static_cast<double>(std::max<uint64_t>(input.current_exposure_ns, 50000ULL)) *
                            static_cast<double>(safe_gain);
-        double target_total = cur_total * std::pow(2.0, static_cast<double>(smooth_ev_));
+        double target_total = cur_total * std::pow(2.0, static_cast<double>(step_ev));
         if (!std::isfinite(target_total)) {
             target_total = cur_total;
         }
@@ -595,7 +630,8 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
             max_shutter_ns = 4000000ULL;
         } else if (omega > 0.15f) {
             max_shutter_ns = 8333333ULL;
-        } else if (out.ois_mode == OisRequestMode::StabilizeStill) {
+        } else if (out.ois_mode == OisRequestMode::StabilizeStill ||
+                   out.ois_mode == OisRequestMode::Center) {
             max_shutter_ns = 50000000ULL;
         }
 
@@ -627,58 +663,67 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
         out.wb_gains = {std::exp(smooth_log_rg_), 1.0f, std::exp(smooth_log_bg_)};
         out.estimated_cct = estimateCctFromWb(profile_, 1.0f / out.wb_gains[0], 1.0f / out.wb_gains[2]);
     } else if (input.stats.valid()) {
-        double sum_rg = 0.0;
-        double sum_bg = 0.0;
-        double w_sum = 0.0;
-        double gw_rg = 0.0;
-        double gw_bg = 0.0;
-        double gw_w = 0.0;
+        double sum_r = 0.0;
+        double sum_g = 0.0;
+        double sum_b = 0.0;
+        double gw_r = 0.0;
+        double gw_g = 0.0;
+        double gw_b = 0.0;
+        double luma_acc_awb = 0.0;
+        size_t luma_cnt_awb = 0U;
         for (const auto& c : input.stats.linear_rgb) {
             if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z)) {
                 continue;
             }
+            luma_acc_awb += static_cast<double>(std::max(c.y, 0.0f));
+            ++luma_cnt_awb;
             float mx = std::max({c.x, c.y, c.z});
-            float mn = std::min({c.x, c.y, c.z});
-            if (mx > 0.92f || mn < 0.004f || c.y < 0.006f) {
+            if (mx > 0.92f || c.y < 0.012f) {
                 continue;
             }
-            float rg = c.x / c.y;
-            float bg = c.z / c.y;
+            float rx = std::max(c.x, 1e-4f);
+            float bz = std::max(c.z, 1e-4f);
+            float rg = rx / c.y;
+            float bg = bz / c.y;
             if (rg < 0.18f || rg > 1.60f || bg < 0.12f || bg > 1.60f) {
                 continue;
             }
             float luma_w = std::clamp(c.y * 4.0f, 0.1f, 1.0f);
-            gw_rg += static_cast<double>(rg) * luma_w;
-            gw_bg += static_cast<double>(bg) * luma_w;
-            gw_w += luma_w;
+            gw_r += static_cast<double>(rx) * luma_w;
+            gw_g += static_cast<double>(c.y) * luma_w;
+            gw_b += static_cast<double>(bz) * luma_w;
             float dist_planck = distanceToPlanckian(profile_, rg, bg);
             float w = std::exp(-(dist_planck * dist_planck) / (2.0f * 0.15f * 0.15f)) * luma_w;
-            sum_rg += static_cast<double>(rg) * w;
-            sum_bg += static_cast<double>(bg) * w;
-            w_sum += w;
+            sum_r += static_cast<double>(rx) * w;
+            sum_g += static_cast<double>(c.y) * w;
+            sum_b += static_cast<double>(bz) * w;
         }
         bool have_est = false;
-        float avg_rg = 0.54f;
-        float avg_bg = 0.59f;
-        if (w_sum > 1e-4) {
-            avg_rg = static_cast<float>(sum_rg / w_sum);
-            avg_bg = static_cast<float>(sum_bg / w_sum);
+        float avg_rg = 0.4406f;
+        float avg_bg = 0.4672f;
+        if (sum_g > 1e-5) {
+            avg_rg = static_cast<float>(sum_r / sum_g);
+            avg_bg = static_cast<float>(sum_b / sum_g);
             have_est = true;
-        } else if (gw_w > 1e-4) {
-            avg_rg = static_cast<float>(gw_rg / gw_w);
-            avg_bg = static_cast<float>(gw_bg / gw_w);
+        } else if (gw_g > 1e-5) {
+            avg_rg = static_cast<float>(gw_r / gw_g);
+            avg_bg = static_cast<float>(gw_b / gw_g);
             have_est = true;
         }
+        const float mean_y_awb =
+            luma_cnt_awb > 0U ? static_cast<float>(luma_acc_awb / static_cast<double>(luma_cnt_awb))
+                              : 0.0f;
         if (have_est) {
             float log_gain_r = std::log(std::clamp(1.0f / std::max(avg_rg, 0.15f), 0.85f, 4.8f));
             float log_gain_b = std::log(std::clamp(1.0f / std::max(avg_bg, 0.12f), 0.85f, 4.8f));
             if (!awb_initialized_) {
                 smooth_log_rg_ = log_gain_r;
                 smooth_log_bg_ = log_gain_b;
-                awb_initialized_ = true;
+                awb_initialized_ = (mean_y_awb >= 0.02f);
             } else {
-                smooth_log_rg_ = 0.80f * smooth_log_rg_ + 0.20f * log_gain_r;
-                smooth_log_bg_ = 0.80f * smooth_log_bg_ + 0.20f * log_gain_b;
+                const float alpha = (mean_y_awb < 0.02f) ? 0.65f : 0.25f;
+                smooth_log_rg_ = (1.0f - alpha) * smooth_log_rg_ + alpha * log_gain_r;
+                smooth_log_bg_ = (1.0f - alpha) * smooth_log_bg_ + alpha * log_gain_b;
             }
             float delta = std::hypot(log_gain_r - smooth_log_rg_, log_gain_b - smooth_log_bg_);
             out.awb_state = delta < 0.05f ? AwbState::Converged : AwbState::Searching;

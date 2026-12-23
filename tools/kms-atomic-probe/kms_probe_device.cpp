@@ -2152,9 +2152,9 @@ bool runCtmCheck(const std::string& path, ProbeReport* out_report,
     runWithCtm("ctm-identity-test-only", kIdentity);
 
     if (p_rot != nullptr) {
-        for (const auto& tc :
-             std::vector<std::pair<const char*, uint64_t>>{{"plane-rotation-180", kRotate180},
-                                                           {"plane-rotation-reflect-x", kReflectX}}) {
+        for (const auto& tc : std::vector<std::pair<const char*, uint64_t>>{
+                     {"plane-rotation-180", kRotate180},
+                     {"plane-rotation-reflect-x", kRotate0 | kReflectX}}) {
             std::vector<AtomicItem> items;
             items.push_back({crtc.id, crtc_active->id, 1ULL});
             items.push_back({crtc.id, crtc_mode_id->id, mode_blob});

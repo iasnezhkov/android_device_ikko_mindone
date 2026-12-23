@@ -44,12 +44,6 @@ layout(push_constant) uniform PushParams {
 
 shared vec4 s_h[96];
 
-float loadEstClamped(int x, int y) {
-    int cx = clamp(x, 0, int(pc.width) - 1);
-    int cy = clamp(y, 0, int(pc.height) - 1);
-    return est_in[uint(cy) * pc.width + uint(cx)];
-}
-
 float loadObsClamped(int x, int y) {
     int cx = clamp(x, 0, int(pc.width) - 1);
     int cy = clamp(y, 0, int(pc.height) - 1);
@@ -103,6 +97,23 @@ void applyCasPixel(uint idx, float ytl, float yt, float ytr, float yl, float cen
     rgb_out[idx] = packUnorm4x8(vec4(clamp(c + vec3(delta), 0.0, 1.0), 1.0));
 }
 
+void emitConvPixel(uint idx, float cv, float lim, float damp2) {
+    if (kPassMode == 0u) {
+        float obs = obs_y_in[idx];
+        float est_blur = max(cv, 1e-4);
+        float diff = obs - est_blur;
+        float d2 = diff * diff;
+        float gate = d2 / (d2 + damp2);
+        float ratio = 1.0 + gate * ((obs + 1e-4) / (est_blur + 1e-4) - 1.0);
+        est_out[idx] = clamp(ratio, 0.72, 1.38);
+    } else if (kPassMode == 1u) {
+        est_out[idx] = clamp(prev_est[idx] * cv, 0.0, 1.0);
+    } else {
+        float rl_y = clamp(prev_est[idx] * cv, 0.0, 1.0);
+        writeSharpened(idx, rl_y, obs_y_in[idx], pc.strength, lim, kPassMode == 4u);
+    }
+}
+
 void main() {
     uint lx = gl_LocalInvocationID.x;
     uint ly = gl_LocalInvocationID.y;
@@ -115,13 +126,21 @@ void main() {
         }
         float lim = clamp(pc.overshoot_limit, 0.01, 0.08);
         uint row_base = y * pc.width;
-        for (uint k = 0u; k < 4u; ++k) {
-            uint x = x0 + k;
-            if (x >= pc.width) {
-                break;
-            }
-            uint idx = row_base + x;
-            writeSharpened(idx, est_in[idx], obs_y_in[idx], pc.strength, lim, false);
+        if (x0 < pc.width) {
+            writeSharpened(row_base + x0, est_in[row_base + x0], obs_y_in[row_base + x0],
+                           pc.strength, lim, false);
+        }
+        if (x0 + 1u < pc.width) {
+            writeSharpened(row_base + x0 + 1u, est_in[row_base + x0 + 1u],
+                           obs_y_in[row_base + x0 + 1u], pc.strength, lim, false);
+        }
+        if (x0 + 2u < pc.width) {
+            writeSharpened(row_base + x0 + 2u, est_in[row_base + x0 + 2u],
+                           obs_y_in[row_base + x0 + 2u], pc.strength, lim, false);
+        }
+        if (x0 + 3u < pc.width) {
+            writeSharpened(row_base + x0 + 3u, est_in[row_base + x0 + 3u],
+                           obs_y_in[row_base + x0 + 3u], pc.strength, lim, false);
         }
         return;
     }
@@ -133,7 +152,7 @@ void main() {
                         (base_y >= 0) && (base_y + 10 <= int(pc.height));
         uint tid = ly * 8u + lx;
         for (uint i = tid; i < 90u; i += 64u) {
-            uint sy = i / 9u;
+            uint sy = (i * 7282u) >> 16u;
             uint vx = (i - sy * 9u) * 4u;
             if (interior) {
                 uint rb = uint(base_y + int(sy)) * pc.width + uint(base_x) + vx;
@@ -232,27 +251,19 @@ void main() {
                 pc.w2 * (s_h[ly * 8u + lx] + s_h[(ly + 4u) * 8u + lx]);
 
     float lim = clamp(pc.overshoot_limit, 0.01, 0.08);
+    float damp = max(pc.damping, 1e-4);
+    float damp2 = damp * damp;
     uint row_base = y * pc.width;
-    for (uint k = 0u; k < 4u; ++k) {
-        uint x = x0 + k;
-        if (x >= pc.width) {
-            break;
-        }
-        uint idx = row_base + x;
-        float cv = conv[k];
-        if (kPassMode == 0u) {
-            float obs = obs_y_in[idx];
-            float est_blur = max(cv, 1e-4);
-            float diff = obs - est_blur;
-            float damp = max(pc.damping, 1e-4);
-            float gate = (diff * diff) / (diff * diff + damp * damp);
-            float ratio = 1.0 + gate * ((obs + 1e-4) / (est_blur + 1e-4) - 1.0);
-            est_out[idx] = clamp(ratio, 0.72, 1.38);
-        } else if (kPassMode == 1u) {
-            est_out[idx] = clamp(prev_est[idx] * cv, 0.0, 1.0);
-        } else {
-            float rl_y = clamp(prev_est[idx] * cv, 0.0, 1.0);
-            writeSharpened(idx, rl_y, obs_y_in[idx], pc.strength, lim, kPassMode == 4u);
-        }
+    if (x0 < pc.width) {
+        emitConvPixel(row_base + x0, conv.x, lim, damp2);
+    }
+    if (x0 + 1u < pc.width) {
+        emitConvPixel(row_base + x0 + 1u, conv.y, lim, damp2);
+    }
+    if (x0 + 2u < pc.width) {
+        emitConvPixel(row_base + x0 + 2u, conv.z, lim, damp2);
+    }
+    if (x0 + 3u < pc.width) {
+        emitConvPixel(row_base + x0 + 3u, conv.w, lim, damp2);
     }
 }

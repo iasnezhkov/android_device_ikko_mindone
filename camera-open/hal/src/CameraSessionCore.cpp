@@ -343,7 +343,7 @@ Status CameraSessionCore::open() {
             if (legacy->readEeprom(0U, 8192U, &ee_blob).ok() && !ee_blob.empty()) {
                 Imx766EepromData ee{};
                 if (parseImx766Eeprom(ee_blob, &ee).ok()) {
-                    applyImx766EepromToProfile(ee, &profile_, true);
+                    applyImx766EepromToProfile(ee, &profile_, false);
                     eeprom_loaded_ = true;
                 }
             }
@@ -583,7 +583,7 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
     in_3a.accel_mps2 = frame.accel_mps2;
     in_3a.gyro_rps = frame.gyro_rps;
     in_3a.pdaf = frame.pdaf;
-    in_3a.stats = extractStatsGridFromRaw(frame.raw, 32, 24);
+    in_3a.stats = extractStatsGridFromRaw(frame.raw, 32, 24, &profile_.default_lsc);
 
     ThreeAOutput out_3a = three_a_.process(in_3a);
 
@@ -692,6 +692,7 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
 
     if (eff_nr_mode == 0U) {
         isp_cfg.enable_chroma_nr = false;
+        isp_cfg.enable_luma_nr = false;
     }
     if (eff_edge_mode == 0U) {
         isp_cfg.enable_rl_deconv = false;
@@ -732,20 +733,32 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
                     out_3a.wb_gains[c] * (1.0f - wb_b) + c5_cached_wb_[c] * wb_b;
             }
             isp_cfg.cct_kelvin = out_3a.estimated_cct * (1.0f - wb_b) + c5_cached_cct_ * wb_b;
+            out_3a.wb_gains = isp_cfg.wb_gains;
+            out_3a.estimated_cct = isp_cfg.cct_kelvin;
         }
     }
+
+    const uint64_t reported_exp_ns =
+        (request.ae_off && request.manual_exposure_ns > 0ULL)
+            ? eff_exp_ns
+            : (frame.exposure_ns > 0ULL ? frame.exposure_ns : eff_exp_ns);
+    const float reported_gain =
+        (request.ae_off && request.manual_analog_gain > 0.0f)
+            ? eff_gain
+            : (frame.analog_gain > 0.0f ? frame.analog_gain : eff_gain);
+    const uint64_t reported_frame_dur_ns = std::max(min_frame_dur_ns, reported_exp_ns);
 
     *out_result = {};
     out_result->frame_number = request.frame_number;
     out_result->sensor_timestamp_ns = frame.sof_boottime_ns;
     out_result->three_a = out_3a;
     out_result->reported_ois_mode = OisController::toAndroidOisMode(eff_ois_mode);
-    out_result->applied_exposure_ns = eff_exp_ns;
-    out_result->applied_frame_duration_ns = applied_frame_dur_ns;
+    out_result->applied_exposure_ns = reported_exp_ns;
+    out_result->applied_frame_duration_ns = reported_frame_dur_ns;
     const uint64_t readout_ns =
         active_mode_.readout_time_ns > 0ULL ? active_mode_.readout_time_ns : 11500000ULL;
-    out_result->rolling_shutter_skew_ns = std::min(readout_ns, applied_frame_dur_ns);
-    out_result->applied_analog_gain = eff_gain;
+    out_result->rolling_shutter_skew_ns = std::min(readout_ns, reported_frame_dur_ns);
+    out_result->applied_analog_gain = reported_gain;
     out_result->applied_vcm_code = out_3a.target_vcm_code;
     out_result->lens_moving =
         (out_3a.af_state == AfState::PassiveScan || out_3a.af_state == AfState::ActiveScan ||

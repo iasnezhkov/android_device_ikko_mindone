@@ -1067,6 +1067,7 @@ int cmdDevelop(int argc, char** argv) {
             }
             out_raw = raws[0];
         } else if (mode == "hdrplus" || (!mode_explicit && raws.size() > 1U)) {
+            mode = "hdrplus";
             applyAiLutToCfg(raws[0], &cfg);
             BurstAlignConfig bcfg;
             bcfg.analog_gain = cfg.analog_gain;
@@ -2697,7 +2698,7 @@ int cmdProviderSmoke(int argc, char** argv) {
     std::string out_jpg;
     std::string shader_dir;
     std::string eeprom_path;
-    uint32_t frames = 5U;
+    uint32_t frames = 6U;
     bool hdrplus = false;
     bool synthetic = false;
     for (int i = 2; i < argc; ++i) {

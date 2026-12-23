@@ -88,7 +88,8 @@ struct StatsGrid {
     }
 };
 
-StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols = 32U, uint32_t rows = 24U);
+StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols = 32U, uint32_t rows = 24U,
+                                  const LscTable* lsc = nullptr);
 
 struct ThreeAInput {
     uint64_t frame_number = 0;

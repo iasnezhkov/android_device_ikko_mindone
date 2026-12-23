@@ -16,17 +16,18 @@ LscTable buildDefaultImx766Lsc() {
     LscTable tbl;
     tbl.grid_w = 17;
     tbl.grid_h = 17;
-    tbl.max_gain_clamp = 4.0f;
+    tbl.max_gain_clamp = 4.5f;
     tbl.gains.resize(static_cast<size_t>(tbl.grid_w) * tbl.grid_h * 4);
 
-    static constexpr float kCenter[4] = {1.020f, 1.019f, 1.019f, 1.018f};
-    static constexpr float kCorner[4] = {3.663f, 3.217f, 3.217f, 2.974f};
+    static constexpr float kCenter[4] = {1.019f, 1.019f, 1.019f, 1.018f};
+    static constexpr float kCorner[4] = {3.900f, 3.580f, 3.580f, 3.380f};
     for (uint32_t y = 0; y < tbl.grid_h; ++y) {
         float ny = (static_cast<float>(y) / static_cast<float>(tbl.grid_h - 1)) * 2.0f - 1.0f;
+        float ry = ny * 0.75f;
         for (uint32_t x = 0; x < tbl.grid_w; ++x) {
             float nx = (static_cast<float>(x) / static_cast<float>(tbl.grid_w - 1)) * 2.0f - 1.0f;
-            float r2 = std::min((nx * nx + ny * ny) * 0.5f, 1.0f);
-            float radial = 0.55f * r2 + 0.45f * r2 * r2;
+            float r2 = std::min((nx * nx + ry * ry) / 1.5625f, 1.0f);
+            float radial = 1.25f * r2 - 0.25f * r2 * r2;
             size_t idx = (static_cast<size_t>(y) * tbl.grid_w + x) * 4;
             for (uint32_t c = 0; c < 4; ++c) {
                 float gain = kCenter[c] + (kCorner[c] - kCenter[c]) * radial;
@@ -163,29 +164,29 @@ SensorProfile createImx766MindOneProfile() {
         {
             "StdA",
             2856.0f,
-            0.71f,
-            0.44f,
+            0.5620f,
+            0.2739f,
             {{1.380f, -0.340f, -0.040f, -0.480f, 1.490f, -0.010f, 0.020f, -0.920f, 1.900f}},
         },
         {
             "TL84",
             4000.0f,
-            0.59f,
-            0.52f,
+            0.4650f,
+            0.3509f,
             {{1.540f, -0.490f, -0.050f, -0.510f, 1.560f, -0.050f, 0.060f, -0.720f, 1.660f}},
         },
         {
             "D50",
             5000.0f,
-            0.54f,
-            0.59f,
+            0.4406f,
+            0.4672f,
             {{1.600f, -0.575f, -0.025f, -0.470f, 1.540f, -0.070f, 0.055f, -0.635f, 1.580f}},
         },
         {
             "D65",
             6500.0f,
-            0.51f,
-            0.64f,
+            0.3920f,
+            0.5209f,
             {{1.595f, -0.595f, 0.000f, -0.435f, 1.500f, -0.065f, 0.060f, -0.555f, 1.495f}},
         },
     };

@@ -693,6 +693,14 @@ class LinuxLegacyMtkTransport : public ILegacyMtkTransport {
         }
         current_exposure_ns_ = lines * line_time;
         current_analog_gain_ = static_cast<float>(gain_q6) / 64.0f;
+        pending_exposure_ns_ = current_exposure_ns_;
+        pending_analog_gain_ = current_analog_gain_;
+        if (!streaming_) {
+            exp_pipe_ns_[0] = pending_exposure_ns_;
+            exp_pipe_ns_[1] = pending_exposure_ns_;
+            exp_pipe_gain_[0] = pending_analog_gain_;
+            exp_pipe_gain_[1] = pending_analog_gain_;
+        }
         return Status::Ok();
     }
 
@@ -898,8 +906,12 @@ class LinuxLegacyMtkTransport : public ILegacyMtkTransport {
         out_frame->sof_boottime_ns = frame_ts;
         out_frame->mode_id = mode.id;
         out_frame->vcm_code = vcm_code;
-        out_frame->exposure_ns = current_exposure_ns_;
-        out_frame->analog_gain = current_analog_gain_;
+        out_frame->exposure_ns = exp_pipe_ns_[0];
+        out_frame->analog_gain = exp_pipe_gain_[0];
+        exp_pipe_ns_[0] = exp_pipe_ns_[1];
+        exp_pipe_ns_[1] = pending_exposure_ns_;
+        exp_pipe_gain_[0] = exp_pipe_gain_[1];
+        exp_pipe_gain_[1] = pending_analog_gain_;
         out_frame->accel_mps2 = {0.0f, 9.81f, 0.0f};
         out_frame->gyro_rps = {0.0f, 0.0f, 0.0f};
         out_frame->pdaf = {};
@@ -1857,6 +1869,12 @@ class LinuxLegacyMtkTransport : public ILegacyMtkTransport {
             clearIspIrq(kIspIrqTypeCamsv1, kIspStSignalInt, 0xFFFFFFFFU);
         }
 
+        (void)applyExposure(pending_exposure_ns_, pending_analog_gain_);
+        exp_pipe_ns_[0] = pending_exposure_ns_;
+        exp_pipe_ns_[1] = pending_exposure_ns_;
+        exp_pipe_gain_[0] = pending_analog_gain_;
+        exp_pipe_gain_[1] = pending_analog_gain_;
+
         uint64_t resume_shutter = 0ULL;
         Status rst =
             sensorFeatureControl(kSensorFeatureSetStreamingResume, &resume_shutter, sizeof(resume_shutter));
@@ -1986,8 +2004,12 @@ class LinuxLegacyMtkTransport : public ILegacyMtkTransport {
     uint32_t pdaf_active_buf_ = 0U;
     uint32_t pdaf_shadow_buf_ = 1U;
     uint64_t last_sof_ns_ = 0ULL;
-    uint64_t current_exposure_ns_ = 10000000ULL;
-    float current_analog_gain_ = 1.0f;
+    uint64_t current_exposure_ns_ = 20000000ULL;
+    float current_analog_gain_ = 4.0f;
+    uint64_t pending_exposure_ns_ = 20000000ULL;
+    float pending_analog_gain_ = 4.0f;
+    uint64_t exp_pipe_ns_[2] = {20000000ULL, 20000000ULL};
+    float exp_pipe_gain_[2] = {4.0f, 4.0f};
     bool mclk_enabled_ = false;
     bool sensor_opened_ = false;
     bool cam_mem_powered_ = false;

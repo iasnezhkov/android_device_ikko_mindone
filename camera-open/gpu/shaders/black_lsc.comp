@@ -46,9 +46,14 @@ float quadRowFpnAt(uint py) {
     }
     uint ph = (pc.crop_y + py) & 7u;
     if (ph < 4u) {
-        return pc.row_fpn_lo[ph];
+        return (ph == 0u) ? pc.row_fpn_lo.x
+                          : ((ph == 1u) ? pc.row_fpn_lo.y
+                                        : ((ph == 2u) ? pc.row_fpn_lo.z : pc.row_fpn_lo.w));
     }
-    return pc.row_fpn_hi[ph - 4u];
+    uint qh = ph - 4u;
+    return (qh == 0u) ? pc.row_fpn_hi.x
+                      : ((qh == 1u) ? pc.row_fpn_hi.y
+                                    : ((qh == 2u) ? pc.row_fpn_hi.z : pc.row_fpn_hi.w));
 }
 
 float readRawPixel(uint x, uint y) {
@@ -58,60 +63,8 @@ float readRawPixel(uint x, uint y) {
     return float(val);
 }
 
-uint cfaChannelAt(uint pat, uint x, uint y) {
-    uint q = ((y & 1u) << 1u) | (x & 1u);
-    if (pat == 0u) return q;
-    if (pat == 1u) return q ^ 1u;
-    if (pat == 2u) return q ^ 2u;
-    return q ^ 3u;
-}
-
-uint cfaColorFromChannel(uint ch) {
-    if (ch == 0u) return 0u;
-    if (ch == 3u) return 2u;
-    return 1u;
-}
-
-float sampleLscCell(float nx, float ny, uint ch, inout ivec2 cell, inout vec4 corners) {
-    if (pc.lsc_w < 2u || pc.lsc_h < 2u) {
-        return 1.0;
-    }
-    float fx = clamp(nx, 0.0, 1.0) * float(pc.lsc_w - 1u);
-    float fy = clamp(ny, 0.0, 1.0) * float(pc.lsc_h - 1u);
-    uint x0 = uint(fx);
-    uint y0 = uint(fy);
-    if (cell.x != int(x0) || cell.y != int(y0)) {
-        uint x1 = min(x0 + 1u, pc.lsc_w - 1u);
-        uint y1 = min(y0 + 1u, pc.lsc_h - 1u);
-        corners = vec4(lsc_gains[(y0 * pc.lsc_w + x0) * 4u + ch],
-                       lsc_gains[(y0 * pc.lsc_w + x1) * 4u + ch],
-                       lsc_gains[(y1 * pc.lsc_w + x0) * 4u + ch],
-                       lsc_gains[(y1 * pc.lsc_w + x1) * 4u + ch]);
-        cell = ivec2(int(x0), int(y0));
-    }
-    float tx = fx - float(x0);
-    float ty = fy - float(y0);
-    float top = mix(corners.x, corners.y, tx);
-    float bot = mix(corners.z, corners.w, tx);
-    return clamp(mix(top, bot, ty), 1.0, pc.white_sat.w);
-}
-
-float lscGainAt(uint px, uint py, uint ch, inout ivec2 cell, inout vec4 corners) {
-    if (pc.enable_lsc == 0u) {
-        return 1.0;
-    }
-    float nx = (pc.full_w > 1u) ? float(pc.crop_x + px) / float(pc.full_w - 1u) : 0.0;
-    float ny = (pc.full_h > 1u) ? float(pc.crop_y + py) / float(pc.full_h - 1u) : 0.0;
-    return sampleLscCell(nx, ny, ch, cell, corners);
-}
-
-float normalizeRawVal(float raw_val, float bl, float inv_denom, float wb, float gain) {
-    float v = max(raw_val - bl, 0.0) * inv_denom * gain;
-    return min(v * wb * pc.wb_ev.w, 3.0);
-}
-
-float normalizedWith(uint px, uint py, float bl, float inv_denom, float wb, float gain) {
-    return normalizeRawVal(readRawPixel(px, py) - quadRowFpnAt(py), bl, inv_denom, wb, gain);
+float selectVec4(vec4 v, uint idx) {
+    return (idx == 0u) ? v.x : ((idx == 1u) ? v.y : ((idx == 2u) ? v.z : v.w));
 }
 
 void main() {
@@ -151,28 +104,44 @@ void main() {
 
     uint cx = (pc.is_quad_bayer != 0u) ? (x >> 1u) : x;
     uint cy = (pc.is_quad_bayer != 0u) ? (y >> 1u) : y;
-    uint ch = cfaChannelAt(pc.cfa_pattern, cx, cy);
-    float bl = pc.black_level[ch];
+    uint ch = (((cy & 1u) << 1u) | (cx & 1u)) ^ (pc.cfa_pattern & 3u);
+    float bl = selectVec4(pc.black_level, ch);
     float inv_denom = 1.0 / max(wl - bl, 1.0);
+    float wb = (ch == 0u) ? pc.wb_ev.x : ((ch == 3u) ? pc.wb_ev.z : pc.wb_ev.y);
 
-    uint color = cfaColorFromChannel(ch);
-    float wb = (color == 0u) ? pc.wb_ev.x : ((color == 2u) ? pc.wb_ev.z : pc.wb_ev.y);
+    float gain = 1.0;
+    if (pc.enable_lsc != 0u && pc.lsc_w >= 2u && pc.lsc_h >= 2u) {
+        float inv_fw = (pc.full_w > 1u) ? (1.0 / float(pc.full_w - 1u)) : 0.0;
+        float inv_fh = (pc.full_h > 1u) ? (1.0 / float(pc.full_h - 1u)) : 0.0;
+        float fx = clamp(float(pc.crop_x + x) * inv_fw, 0.0, 1.0) * float(pc.lsc_w - 1u);
+        float fy = clamp(float(pc.crop_y + y) * inv_fh, 0.0, 1.0) * float(pc.lsc_h - 1u);
+        uint x0 = uint(fx);
+        uint y0 = uint(fy);
+        uint x1 = min(x0 + 1u, pc.lsc_w - 1u);
+        uint y1 = min(y0 + 1u, pc.lsc_h - 1u);
+        float tx = fx - float(x0);
+        float ty = fy - float(y0);
+        float g00 = lsc_gains[(y0 * pc.lsc_w + x0) * 4u + ch];
+        float g10 = lsc_gains[(y0 * pc.lsc_w + x1) * 4u + ch];
+        float g01 = lsc_gains[(y1 * pc.lsc_w + x0) * 4u + ch];
+        float g11 = lsc_gains[(y1 * pc.lsc_w + x1) * 4u + ch];
+        gain = clamp(mix(mix(g00, g10, tx), mix(g01, g11, tx), ty), 1.0, pc.white_sat.w);
+    }
 
-    ivec2 lsc_cell = ivec2(-1, -1);
-    vec4 lsc_corners = vec4(1.0);
-    float v = normalizeRawVal(center_raw - quadRowFpnAt(y), bl, inv_denom, wb,
-                              lscGainAt(x, y, ch, lsc_cell, lsc_corners));
+    float scale = inv_denom * gain * wb * pc.wb_ev.w;
+    float fpn_c = quadRowFpnAt(y);
+    float v = min(max(center_raw - fpn_c - bl, 0.0) * scale, 3.0);
     if (pc.enable_dpc != 0u) {
         uint step_px = (pc.is_quad_bayer != 0u) ? 4u : 2u;
         if (x >= step_px && x + step_px < pc.width && y >= step_px && y + step_px < pc.height) {
-            float n0 = normalizedWith(x - step_px, y, bl, inv_denom, wb,
-                                      lscGainAt(x - step_px, y, ch, lsc_cell, lsc_corners));
-            float n1 = normalizedWith(x + step_px, y, bl, inv_denom, wb,
-                                      lscGainAt(x + step_px, y, ch, lsc_cell, lsc_corners));
-            float n2 = normalizedWith(x, y - step_px, bl, inv_denom, wb,
-                                      lscGainAt(x, y - step_px, ch, lsc_cell, lsc_corners));
-            float n3 = normalizedWith(x, y + step_px, bl, inv_denom, wb,
-                                      lscGainAt(x, y + step_px, ch, lsc_cell, lsc_corners));
+            float n0 = min(max(readRawPixel(x - step_px, y) - fpn_c - bl, 0.0) * scale, 3.0);
+            float n1 = min(max(readRawPixel(x + step_px, y) - fpn_c - bl, 0.0) * scale, 3.0);
+            float n2 = min(max(readRawPixel(x, y - step_px) - quadRowFpnAt(y - step_px) - bl, 0.0) *
+                               scale,
+                           3.0);
+            float n3 = min(max(readRawPixel(x, y + step_px) - quadRowFpnAt(y + step_px) - bl, 0.0) *
+                               scale,
+                           3.0);
             float nmin = min(min(n0, n1), min(n2, n3));
             float nmax = max(max(n0, n1), max(n2, n3));
             float span = max(nmax - nmin, 0.08);

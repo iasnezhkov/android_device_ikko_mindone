@@ -22,8 +22,8 @@ layout(std430, set = 0, binding = 3) writeonly buffer PlaneOut {
     float plane_out[];
 };
 
-layout(std430, set = 0, binding = 4) buffer SatRgbDs {
-    vec4 sat_rgb_ds[];
+layout(std430, set = 0, binding = 4) writeonly buffer HalfOut {
+    float half_out[];
 };
 
 layout(std140, set = 0, binding = 5) uniform ToneParams {
@@ -52,8 +52,30 @@ shared float s_buf[768];
 vec3 srgbOetfVec3(vec3 lin) {
     vec3 c = clamp(lin, 0.0, 1.0);
     vec3 lo = 12.92 * c;
-    vec3 hi = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - vec3(0.055);
+    vec3 sq = sqrt(sqrt(max(c, vec3(0.0031308))));
+    vec3 p = vec3(-0.06061478);
+    p = fma(p, sq, vec3(0.26088987));
+    p = fma(p, sq, vec3(-0.52976633));
+    p = fma(p, sq, vec3(1.17910564));
+    p = fma(p, sq, vec3(0.15672608));
+    p = fma(p, sq, vec3(-0.00635094));
+    vec3 hi = clamp(1.055 * p - vec3(0.055), 0.0, 1.0);
     return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
+}
+
+float srgbOetfScalar(float lin) {
+    float c = clamp(lin, 0.0, 1.0);
+    if (c <= 0.0031308) {
+        return 12.92 * c;
+    }
+    float sq = sqrt(sqrt(c));
+    float p = -0.06061478;
+    p = fma(p, sq, 0.26088987);
+    p = fma(p, sq, -0.52976633);
+    p = fma(p, sq, 1.17910564);
+    p = fma(p, sq, 0.15672608);
+    p = fma(p, sq, -0.00635094);
+    return clamp(1.055 * p - 0.055, 0.0, 1.0);
 }
 
 vec4 ccmSatDespillAt(uint idx) {
@@ -80,10 +102,7 @@ vec4 ccmSatDespillAt(uint idx) {
     float despill_gate =
         (u.color_params.w > 0.0) ? u.color_params.w : (despill_thresh * despill_thresh * 0.78);
     if (mag_excess > 0.0 && despill_thresh < 1.0 && y_post > despill_gate) {
-        float y_clamped = clamp(y_post, 0.0, 1.0);
-        float srgb_l = (y_clamped <= 0.0031308)
-                           ? (12.92 * y_clamped)
-                           : (1.055 * pow(max(y_clamped, 1e-6), 1.0 / 2.4) - 0.055);
+        float srgb_l = srgbOetfScalar(y_post);
         if (srgb_l > despill_thresh) {
             vec3 srgb_c = srgbOetfVec3(sat_c);
             float smax = max(srgb_c.r, max(srgb_c.g, max(srgb_c.b, 1e-4)));
@@ -166,13 +185,27 @@ void main() {
             s_buf[(ly + 16u) * 16u + lx] = h1;
         }
         barrier();
-        if (dx >= pc.full_w || dy >= pc.full_h) {
-            return;
+        float fine_v = (s_buf[ly * 16u + lx] + s_buf[(ly + 1u) * 16u + lx] +
+                        s_buf[(ly + 2u) * 16u + lx] + s_buf[(ly + 3u) * 16u + lx] +
+                        s_buf[(ly + 4u) * 16u + lx]) *
+                       (1.0 / 25.0);
+        if (dx < pc.full_w && dy < pc.full_h) {
+            plane_out[dy * pc.full_w + dx] = fine_v;
         }
-        float acc = s_buf[ly * 16u + lx] + s_buf[(ly + 1u) * 16u + lx] +
-                    s_buf[(ly + 2u) * 16u + lx] + s_buf[(ly + 3u) * 16u + lx] +
-                    s_buf[(ly + 4u) * 16u + lx];
-        plane_out[dy * pc.full_w + dx] = acc * (1.0 / 25.0);
+        barrier();
+        s_buf[ly * 16u + lx] = fine_v;
+        barrier();
+        if (((lx & 1u) == 0u) && ((ly & 1u) == 0u)) {
+            uint hx = dx >> 1u;
+            uint hy = dy >> 1u;
+            if (hx < pc.ds_w && hy < pc.ds_h) {
+                uint lx1 = (dx + 1u < pc.full_w) ? (lx + 1u) : lx;
+                uint ly1 = (dy + 1u < pc.full_h) ? (ly + 1u) : ly;
+                half_out[hy * pc.ds_w + hx] =
+                    0.25 * (s_buf[ly * 16u + lx] + s_buf[ly * 16u + lx1] +
+                            s_buf[ly1 * 16u + lx] + s_buf[ly1 * 16u + lx1]);
+            }
+        }
         return;
     }
 

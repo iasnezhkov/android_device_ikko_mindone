@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <time.h>
 
 #include "sco_codec.h"
 
@@ -79,6 +80,7 @@ struct audio_config {
 struct pcm_config {
     unsigned int channels, rate, period_size, period_count;
     int format;
+    unsigned int start_threshold, stop_threshold, silence_threshold, silence_size, avail_min;
 };
 
 struct pcm {
@@ -93,8 +95,59 @@ struct audio_route {
     unsigned int updates;
 };
 
-struct mixer;
-struct mixer_ctl;
+struct mixer {
+    int tx_mute_val;
+    unsigned int tx_mute_writes;
+    char band_val[8];
+    unsigned int band_writes;
+};
+
+struct mixer_ctl {
+    struct mixer *mixer;
+    const char *name;
+};
+
+static struct mixer g_mixer;
+static struct mixer_ctl g_ctl_band = { &g_mixer, "BTCVSD Band" };
+static struct mixer_ctl g_ctl_tx_mute = { &g_mixer, "BTCVSD Tx Mute Switch" };
+
+static struct mixer_ctl *mixer_get_ctl_by_name(struct mixer *mixer, const char *name)
+{
+    if (!mixer || !name)
+        return NULL;
+    if (strcmp(name, "BTCVSD Band") == 0)
+        return &g_ctl_band;
+    if (strcmp(name, "BTCVSD Tx Mute Switch") == 0)
+        return &g_ctl_tx_mute;
+    return NULL;
+}
+
+static int mixer_ctl_get_value(struct mixer_ctl *ctl, unsigned int id)
+{
+    (void)id;
+    if (ctl == &g_ctl_tx_mute)
+        return ctl->mixer->tx_mute_val;
+    return 0;
+}
+
+static int mixer_ctl_set_value(struct mixer_ctl *ctl, unsigned int id, int value)
+{
+    (void)id;
+    if (ctl == &g_ctl_tx_mute) {
+        ctl->mixer->tx_mute_val = value;
+        ctl->mixer->tx_mute_writes++;
+    }
+    return 0;
+}
+
+static int mixer_ctl_set_enum_by_string(struct mixer_ctl *ctl, const char *str)
+{
+    if (ctl == &g_ctl_band && str) {
+        snprintf(ctl->mixer->band_val, sizeof(ctl->mixer->band_val), "%s", str);
+        ctl->mixer->band_writes++;
+    }
+    return 0;
+}
 
 PRODUCTION_ENUMS
 PRODUCTION_STRUCTS
@@ -107,7 +160,10 @@ static size_t g_fake_sco_rx_len;
 static size_t g_fake_sco_rx_pos;
 static unsigned int g_pcm_opens;
 static unsigned int g_pcm_closes;
-static unsigned int g_bt_sco_cfgs;
+static unsigned int g_pcm_prepares;
+static unsigned int g_pcm_readi_calls;
+static int g_inject_readi_err;
+static unsigned int g_inject_readi_count;
 
 static void audio_route_apply_path(struct audio_route *route, const char *path)
 {
@@ -122,25 +178,19 @@ static void audio_route_update_mixer(struct audio_route *route)
     route->updates++;
 }
 
-static unsigned int sco_rate(const struct mindone_audio_device *adev)
-{
-    return adev->bt_wb ? 16000 : 8000;
-}
-
-static void sco_pcm_config(const struct mindone_audio_device *adev, struct pcm_config *cfg)
-{
-    memset(cfg, 0, sizeof(*cfg));
-    cfg->channels = 1;
-    cfg->rate = sco_rate(adev);
-    cfg->period_size = 160;
-    cfg->period_count = 4;
-    cfg->format = PCM_FORMAT_S16_LE;
-}
-
-static void bt_sco_configure(struct mindone_audio_device *adev)
+static int speech_modem_mute(struct mindone_audio_device *adev, uint16_t msg, bool mute)
 {
     (void)adev;
-    g_bt_sco_cfgs++;
+    (void)msg;
+    (void)mute;
+    return 0;
+}
+
+static int voice_route_disable(struct mindone_audio_device *adev, bool force)
+{
+    (void)adev;
+    (void)force;
+    return 0;
 }
 
 static struct pcm *pcm_open(unsigned int card, unsigned int device, unsigned int flags,
@@ -178,11 +228,25 @@ static void pcm_close(struct pcm *pcm)
     g_pcm_closes++;
 }
 
-static int pcm_transfer_frames(struct pcm *pcm, void *buf, size_t frames,
-                               size_t frame_bytes, bool is_read)
+static int pcm_prepare(struct pcm *pcm)
 {
-    assert(pcm && pcm->alive && is_read);
-    size_t total_bytes = frames * frame_bytes;
+    assert(pcm && pcm->alive);
+    g_pcm_prepares++;
+    return 0;
+}
+
+static int pcm_readi(struct pcm *pcm, void *buf, unsigned int frames)
+{
+    assert(pcm && pcm->alive);
+    g_pcm_readi_calls++;
+    if (g_inject_readi_count > 0) {
+        g_inject_readi_count--;
+        return g_inject_readi_err;
+    }
+    size_t frame_bytes = (pcm->dev_id == PCM_DEVICE_BTCVSD || pcm->config.channels == 1)
+                             ? sizeof(int16_t)
+                             : pcm->config.channels * sizeof(int16_t);
+    size_t total_bytes = (size_t)frames * frame_bytes;
     if (pcm->dev_id == PCM_DEVICE_BTCVSD) {
         assert(total_bytes == MINDONE_SCO_RX_READ_BYTES);
         if (g_fake_sco_rx_pos + total_bytes <= g_fake_sco_rx_len) {
@@ -191,11 +255,18 @@ static int pcm_transfer_frames(struct pcm *pcm, void *buf, size_t frames,
         } else {
             memset(buf, 0, total_bytes);
         }
-        return 0;
+        return (int)frames;
     }
     assert(total_bytes <= g_fake_pcm_len * sizeof(int16_t));
     memcpy(buf, g_fake_pcm_samples, total_bytes);
-    return 0;
+    return (int)frames;
+}
+
+static int pcm_writei(struct pcm *pcm, const void *buf, unsigned int frames)
+{
+    (void)pcm;
+    (void)buf;
+    return (int)frames;
 }
 
 PRODUCTION_FUNCTIONS
@@ -204,11 +275,16 @@ static void reset_device(struct mindone_audio_device *adev, struct audio_route *
 {
     memset(adev, 0, sizeof(*adev));
     memset(route, 0, sizeof(*route));
+    memset(&g_mixer, 0, sizeof(g_mixer));
     adev->route = route;
+    adev->mixer = &g_mixer;
     pthread_mutex_init(&adev->lock, NULL);
     g_pcm_opens = 0;
     g_pcm_closes = 0;
-    g_bt_sco_cfgs = 0;
+    g_pcm_prepares = 0;
+    g_pcm_readi_calls = 0;
+    g_inject_readi_err = 0;
+    g_inject_readi_count = 0;
     g_fake_sco_rx_len = 0;
     g_fake_sco_rx_pos = 0;
 }
@@ -376,8 +452,99 @@ int main(void)
     assert(voice_stereo[0] == 777 && voice_stereo[1] == 777);
     assert(voice_stereo[2] == -888 && voice_stereo[3] == -888);
     assert(in->read_frames == 2);
+    assert(set_mic_mute(&adev, true) == 0);
+    assert(g_mixer.tx_mute_writes == 0 && g_mixer.tx_mute_val == 0);
+    assert(in_read(in, voice_stereo, sizeof(voice_stereo)) == (ssize_t)sizeof(voice_stereo));
+    assert(voice_stereo[0] == 777 && voice_stereo[2] == -888);
     close_input_stream(in);
 
-    puts("PASS audio-hf input_capture_check: mono/stereo open, mic-back DMIC2 isolation, stereo camcorder dual-DMIC, BT SCO & voice stereo expansion");
+    reset_device(&adev, &route);
+    adev.bt_wb = true;
+    struct pcm_config tx_cfg = {0};
+    struct pcm_config rx_cfg = {0};
+    sco_pcm_config(&adev, &tx_cfg, false);
+    sco_pcm_config(&adev, &rx_cfg, true);
+    assert(tx_cfg.period_size == 90 && tx_cfg.period_count == 6);
+    assert(tx_cfg.period_size * tx_cfg.period_count * sizeof(int16_t) == 1080);
+    assert(tx_cfg.start_threshold == 90 && tx_cfg.avail_min == 90);
+    assert(rx_cfg.period_size == 96 && rx_cfg.period_count == 8);
+    assert(rx_cfg.period_size * rx_cfg.period_count * sizeof(int16_t) <= 2048);
+    assert(rx_cfg.start_threshold == 1 && rx_cfg.avail_min == 96);
+
+    g_mixer.tx_mute_val = 1;
+    assert(set_mic_mute(&adev, true) == 0);
+    assert(adev.mic_mute && g_mixer.tx_mute_writes == 0);
+    prepare_sco_rx_sine(true, 16);
+    cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_MONO, .format = AUDIO_FORMAT_PCM_16_BIT };
+    assert(open_input_stream(&adev, 7, AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET, 0, &cfg, &in) == 0);
+    int16_t muted_sco[960];
+    memset(muted_sco, 0x55, sizeof(muted_sco));
+    assert(in_read(in, muted_sco, sizeof(muted_sco)) == (ssize_t)sizeof(muted_sco));
+    assert(g_mixer.tx_mute_val == 0 && g_mixer.tx_mute_writes == 1);
+    for (size_t i = 0; i < 960; i++)
+        assert(muted_sco[i] == 0);
+
+    assert(set_mic_mute(&adev, false) == 0);
+    assert(!adev.mic_mute && g_mixer.tx_mute_writes == 1);
+    int16_t unmuted_sco[960] = {0};
+    assert(in_read(in, unmuted_sco, sizeof(unmuted_sco)) == (ssize_t)sizeof(unmuted_sco));
+    int32_t unmuted_peak = 0;
+    for (size_t i = 0; i < 960; i++) {
+        int32_t a = abs((int)unmuted_sco[i]);
+        if (a > unmuted_peak)
+            unmuted_peak = a;
+    }
+    assert(unmuted_peak > 5000);
+
+    g_inject_readi_err = -EPIPE;
+    g_inject_readi_count = 1;
+    unsigned int opens_before = g_pcm_opens;
+    unsigned int closes_before = g_pcm_closes;
+    unsigned int prepares_before = g_pcm_prepares;
+    int16_t xrun_sco[360];
+    memset(xrun_sco, 0x22, sizeof(xrun_sco));
+    assert(in_read(in, xrun_sco, sizeof(xrun_sco)) == (ssize_t)sizeof(xrun_sco));
+    assert(in->standby && g_pcm_closes == closes_before + 1 && g_pcm_prepares == prepares_before);
+    for (size_t i = 240; i < 360; i++)
+        assert(xrun_sco[i] == 0);
+
+    g_inject_readi_err = -EIO;
+    g_inject_readi_count = 2;
+    unsigned int calls_before = g_pcm_readi_calls;
+    int16_t eio_full[960];
+    memset(eio_full, 0x33, sizeof(eio_full));
+    assert(in_read(in, eio_full, sizeof(eio_full)) == (ssize_t)sizeof(eio_full));
+    assert(in->standby && g_pcm_opens == opens_before + 1 && g_pcm_closes == closes_before + 2);
+    assert(g_pcm_readi_calls == calls_before + 1 && g_pcm_prepares == prepares_before);
+    for (size_t i = 0; i < 960; i++)
+        assert(eio_full[i] == 0);
+
+    int16_t eio_second[960];
+    memset(eio_second, 0x44, sizeof(eio_second));
+    assert(in_read(in, eio_second, sizeof(eio_second)) == (ssize_t)sizeof(eio_second));
+    assert(in->standby && g_pcm_opens == opens_before + 2 && g_pcm_closes == closes_before + 3);
+    assert(g_pcm_readi_calls == calls_before + 2);
+    for (size_t i = 0; i < 960; i++)
+        assert(eio_second[i] == 0);
+
+    prepare_sco_rx_sine(true, 8);
+    int16_t post_eio_sco[960] = {0};
+    assert(in_read(in, post_eio_sco, sizeof(post_eio_sco)) == (ssize_t)sizeof(post_eio_sco));
+    assert(!in->standby && g_pcm_opens == opens_before + 3);
+    int32_t post_peak = 0;
+    for (size_t i = 0; i < 960; i++) {
+        int32_t a = abs((int)post_eio_sco[i]);
+        if (a > post_peak)
+            post_peak = a;
+    }
+    assert(post_peak > 5000);
+
+    g_inject_readi_err = -ENODEV;
+    g_inject_readi_count = 1;
+    int16_t enodev_sco[360] = {0};
+    assert(in_read(in, enodev_sco, sizeof(enodev_sco)) == -ENODEV);
+    close_input_stream(in);
+
+    puts("PASS audio-hf input_capture_check: mono/stereo open, mic-back DMIC2 isolation, stereo camcorder dual-DMIC, BT SCO & voice stereo expansion, SCO config/mute/standby-reopen recovery");
     return 0;
 }

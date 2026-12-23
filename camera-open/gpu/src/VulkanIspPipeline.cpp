@@ -79,6 +79,7 @@ constexpr uint32_t kVkStructureTypeFenceCreateInfo = 8U;
 constexpr uint32_t kVkStructureTypeQueryPoolCreateInfo = 11U;
 constexpr uint32_t kVkStructureTypeBufferCreateInfo = 12U;
 constexpr uint32_t kVkStructureTypeShaderModuleCreateInfo = 16U;
+constexpr uint32_t kVkStructureTypePipelineCacheCreateInfo = 17U;
 constexpr uint32_t kVkStructureTypePipelineShaderStageCreateInfo = 18U;
 constexpr uint32_t kVkStructureTypeComputePipelineCreateInfo = 29U;
 constexpr uint32_t kVkStructureTypePipelineLayoutCreateInfo = 30U;
@@ -203,6 +204,14 @@ struct VkShaderModuleCreateInfoRaw {
     uint32_t flags;
     size_t codeSize;
     const uint32_t* pCode;
+};
+
+struct VkPipelineCacheCreateInfoRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    size_t initialDataSize;
+    const void* pInitialData;
 };
 
 struct VkExtent3DRaw {
@@ -544,6 +553,7 @@ static_assert(offsetof(AHardwareBufferDescRaw, usage) == 16U);
 static_assert(sizeof(VkSubmitInfoRaw) == 72U);
 static_assert(sizeof(VkFenceCreateInfoRaw) == 24U);
 static_assert(sizeof(VkQueryPoolCreateInfoRaw) == 32U);
+static_assert(sizeof(VkPipelineCacheCreateInfoRaw) == 40U);
 
 struct alignas(16) BlackLscPush {
     uint32_t width;
@@ -637,8 +647,17 @@ static_assert(offsetof(RlDeconvPush, overshoot_limit) == 32U);
 
 struct CcmTonemapPush {
     uint32_t pass_mode;
+    uint32_t full_h;
+    uint32_t strip_y_off;
+    float cnr_strength;
+    float ynr_strength;
+    float sig_cy;
+    float sig_cuv;
+    float sig_y;
+    float rad_gain;
+    float ynr_rad_gain;
 };
-static_assert(sizeof(CcmTonemapPush) == 4U);
+static_assert(sizeof(CcmTonemapPush) == 40U);
 
 struct alignas(16) VideoParamsUbo {
     float ccm_row0[4];
@@ -652,8 +671,16 @@ struct alignas(16) VideoParamsUbo {
     uint32_t crop_full[4];
     uint32_t meta[4];
     uint32_t flags[4];
+    float inv_bl_span[4];
+    float precomp0[4];
+    float precomp1[4];
+    float y_coeff_hi[4];
+    float u_coeff_lo[4];
+    float v_coeff_hi[4];
+    float ae_params[4];
+    uint32_t ae_grid[4];
 };
-static_assert(sizeof(VideoParamsUbo) == 176U);
+static_assert(sizeof(VideoParamsUbo) == 304U);
 static_assert(offsetof(VideoParamsUbo, black_level) == 48U);
 static_assert(offsetof(VideoParamsUbo, wb_ev) == 64U);
 static_assert(offsetof(VideoParamsUbo, lsc_white) == 80U);
@@ -662,6 +689,8 @@ static_assert(offsetof(VideoParamsUbo, dims) == 112U);
 static_assert(offsetof(VideoParamsUbo, crop_full) == 128U);
 static_assert(offsetof(VideoParamsUbo, meta) == 144U);
 static_assert(offsetof(VideoParamsUbo, flags) == 160U);
+static_assert(offsetof(VideoParamsUbo, inv_bl_span) == 176U);
+static_assert(offsetof(VideoParamsUbo, ae_grid) == 288U);
 
 struct HdrMergePush {
     uint32_t width;
@@ -698,13 +727,15 @@ static_assert(offsetof(HdrMergePush, level_count) == 84U);
 static_assert(offsetof(HdrMergePush, shift_src_base) == 88U);
 
 struct alignas(16) HdrDctBasisUbo {
-    float cos_basis[256];
-    float cos_basis_t[256];
     float hann_win[16];
+    float bl_arr[4];
+    float inv_span[4];
+    float span_arr[4];
+    float max_dn_pad[4];
 };
-static_assert(sizeof(HdrDctBasisUbo) == 2112U);
-static_assert(offsetof(HdrDctBasisUbo, cos_basis_t) == 1024U);
-static_assert(offsetof(HdrDctBasisUbo, hann_win) == 2048U);
+static_assert(sizeof(HdrDctBasisUbo) == 128U);
+static_assert(offsetof(HdrDctBasisUbo, bl_arr) == 64U);
+static_assert(offsetof(HdrDctBasisUbo, max_dn_pad) == 112U);
 
 using PfnVoid = void (*)();
 using PfnGetInstanceProcAddr = PfnVoid (*)(VkInstanceHandle, const char*);
@@ -733,6 +764,9 @@ using PfnDestroyDescriptorSetLayout =
 using PfnCreatePipelineLayout = int32_t (*)(VkDeviceHandle, const VkPipelineLayoutCreateInfoRaw*,
                                             const void*, VkPipelineLayoutHandle*);
 using PfnDestroyPipelineLayout = void (*)(VkDeviceHandle, VkPipelineLayoutHandle, const void*);
+using PfnCreatePipelineCache = int32_t (*)(VkDeviceHandle, const VkPipelineCacheCreateInfoRaw*,
+                                           const void*, VkPipelineCacheHandle*);
+using PfnDestroyPipelineCache = void (*)(VkDeviceHandle, VkPipelineCacheHandle, const void*);
 using PfnCreateComputePipelines = int32_t (*)(VkDeviceHandle, VkPipelineCacheHandle, uint32_t,
                                               const VkComputePipelineCreateInfoRaw*, const void*,
                                               VkPipelineHandle*);
@@ -843,7 +877,14 @@ struct AeStats {
     float backlit_k = 0.0f;
 };
 
+inline float finiteOr(float v, float fallback) {
+    return std::isfinite(v) ? v : fallback;
+}
+
 inline float smoothstepf(float edge0, float edge1, float x) {
+    if (!std::isfinite(x)) {
+        return 0.0f;
+    }
     if (edge1 <= edge0) {
         return x >= edge1 ? 1.0f : 0.0f;
     }
@@ -1189,82 +1230,37 @@ std::vector<float> buildScaledHomographies(const RollingShutterMesh& eis_mesh, u
     return buf;
 }
 
-void splitBayerSubplanesParallel(const RawImage& raw, std::array<std::vector<float>, 4>* planes,
-                                 std::vector<float>* luma, TileWorkerPool& pool) {
-    const uint32_t qw = raw.width / 2U;
-    const uint32_t qh = raw.height / 2U;
-    const size_t qn = static_cast<size_t>(qw) * qh;
-    for (uint32_t c = 0; c < 4U; ++c) {
-        (*planes)[c].resize(qn);
-    }
-    luma->resize(qn);
-    const std::array<uint8_t, 4> cfa_map = {
-        cfaChannelAt(raw.cfa, 0U, 0U),
-        cfaChannelAt(raw.cfa, 1U, 0U),
-        cfaChannelAt(raw.cfa, 0U, 1U),
-        cfaChannelAt(raw.cfa, 1U, 1U),
-    };
-    std::array<float, 4> bl{};
-    std::array<float, 4> inv_span{};
-    for (uint32_t c = 0; c < 4U; ++c) {
-        bl[c] = raw.black_level[cfa_map[c]];
-        inv_span[c] = 1.0f / std::max(raw.white_level - bl[c], 1.0f);
-    }
-    float* p0_out = (*planes)[0].data();
-    float* p1_out = (*planes)[1].data();
-    float* p2_out = (*planes)[2].data();
-    float* p3_out = (*planes)[3].data();
-    float* lum_out = luma->data();
-    const uint16_t* pix = raw.pixels.data();
-    const uint32_t w = raw.width;
-
-    pool.parallelFor(0U, qh, 32U, [&](uint32_t y0, uint32_t y1, uint32_t) {
-        for (uint32_t y = y0; y < y1; ++y) {
-            const uint16_t* r0 = pix + static_cast<size_t>(y * 2U) * w;
-            const uint16_t* r1 = pix + static_cast<size_t>(y * 2U + 1U) * w;
-            const size_t qo = static_cast<size_t>(y) * qw;
-            for (uint32_t x = 0; x < qw; ++x) {
-                const uint32_t bx = x * 2U;
-                const float v0 = std::max(static_cast<float>(r0[bx]) - bl[0], 0.0f) * inv_span[0];
-                const float v1 =
-                    std::max(static_cast<float>(r0[bx + 1U]) - bl[1], 0.0f) * inv_span[1];
-                const float v2 = std::max(static_cast<float>(r1[bx]) - bl[2], 0.0f) * inv_span[2];
-                const float v3 =
-                    std::max(static_cast<float>(r1[bx + 1U]) - bl[3], 0.0f) * inv_span[3];
-                p0_out[qo + x] = v0;
-                p1_out[qo + x] = v1;
-                p2_out[qo + x] = v2;
-                p3_out[qo + x] = v3;
-                lum_out[qo + x] = 0.25f * (v0 + v1 + v2 + v3);
-            }
-        }
-    });
-}
-
-float samplePlaneBilinearClamped(const std::vector<float>& plane, uint32_t w, uint32_t h, float fx,
-                                 float fy) {
-    float cx = std::clamp(fx, 0.0f, static_cast<float>(w - 1U));
-    float cy = std::clamp(fy, 0.0f, static_cast<float>(h - 1U));
+float sampleRawSubplaneBilinear(const RawImage& raw, uint32_t qw, uint32_t qh, float bl,
+                                float inv_span, float fx, float fy) {
+    float cx = std::clamp(fx, 0.0f, static_cast<float>(qw - 1U));
+    float cy = std::clamp(fy, 0.0f, static_cast<float>(qh - 1U));
     uint32_t x0 = static_cast<uint32_t>(cx);
     uint32_t y0 = static_cast<uint32_t>(cy);
-    uint32_t x1 = std::min(x0 + 1U, w - 1U);
-    uint32_t y1 = std::min(y0 + 1U, h - 1U);
+    uint32_t x1 = std::min(x0 + 1U, qw - 1U);
+    uint32_t y1 = std::min(y0 + 1U, qh - 1U);
     float tx = cx - static_cast<float>(x0);
     float ty = cy - static_cast<float>(y0);
-    float p00 = plane[static_cast<size_t>(y0) * w + x0];
-    float p10 = plane[static_cast<size_t>(y0) * w + x1];
-    float p01 = plane[static_cast<size_t>(y1) * w + x0];
-    float p11 = plane[static_cast<size_t>(y1) * w + x1];
+    const uint32_t w = raw.width;
+    const uint16_t* pix = raw.pixels.data();
+    auto loadCh1 = [&](uint32_t qx, uint32_t qy) -> float {
+        return std::max(static_cast<float>(pix[static_cast<size_t>(qy * 2U) * w + qx * 2U + 1U]) - bl,
+                        0.0f) *
+               inv_span;
+    };
+    float p00 = loadCh1(x0, y0);
+    float p10 = loadCh1(x1, y0);
+    float p01 = loadCh1(x0, y1);
+    float p11 = loadCh1(x1, y1);
     return (p00 * (1.0f - tx) + p10 * tx) * (1.0f - ty) +
            (p01 * (1.0f - tx) + p11 * tx) * ty;
 }
 
-void estimateHdrMergeMetricsSampled(const std::vector<std::array<std::vector<float>, 4>>& subplanes,
+void estimateHdrMergeMetricsSampled(const std::vector<RawImage>& burst,
                                     const std::vector<TileMotionField>& fields, uint32_t ref_idx,
                                     uint32_t qw, uint32_t qh, uint32_t grid_w, uint32_t grid_h,
                                     uint32_t stride, float read_noise_c, float shot_noise_c,
                                     float* out_snr_gain_db, float* out_ghost_frac) {
-    const size_t nframes = subplanes.size();
+    const size_t nframes = burst.size();
     if (nframes <= 1U || grid_w == 0U || grid_h == 0U) {
         *out_snr_gain_db = 0.0f;
         *out_ghost_frac = 0.0f;
@@ -1275,7 +1271,10 @@ void estimateHdrMergeMetricsSampled(const std::vector<std::array<std::vector<flo
     const uint32_t step_y = std::max(1U, grid_h / 8U);
     const uint32_t max_tx = qw > 16U ? (qw - 16U) : 0U;
     const uint32_t max_ty = qh > 16U ? (qh - 16U) : 0U;
-    const auto& rplane = subplanes[ref_idx][1];
+    const RawImage& rraw = burst[ref_idx];
+    const uint8_t ch1_cfa = cfaChannelAt(rraw.cfa, 1U, 0U);
+    const float rbl = rraw.black_level[ch1_cfa];
+    const float rinv = 1.0f / std::max(rraw.white_level - rbl, 1.0f);
 
     double eff_weight_sq_sum = 0.0;
     uint64_t eff_weight_cnt = 0;
@@ -1292,9 +1291,10 @@ void estimateHdrMergeMetricsSampled(const std::vector<std::array<std::vector<flo
             uint32_t pi = 0;
             for (uint32_t r = 0; r < 16U; r += 2U) {
                 const uint32_t sy = std::min(ty + r, qh - 1U);
+                const uint16_t* row = rraw.pixels.data() + static_cast<size_t>(sy * 2U) * rraw.width;
                 for (uint32_t c = 0; c < 16U; c += 2U) {
                     const uint32_t sx = std::min(tx + c, qw - 1U);
-                    float v = rplane[static_cast<size_t>(sy) * qw + sx];
+                    float v = std::max(static_cast<float>(row[sx * 2U + 1U]) - rbl, 0.0f) * rinv;
                     ref_patch[pi++] = v;
                     mean_sig += v;
                 }
@@ -1310,7 +1310,9 @@ void estimateHdrMergeMetricsSampled(const std::vector<std::array<std::vector<flo
                     continue;
                 }
                 const TileShift& sh = fields[i].shifts[tidx];
-                const auto& aplane = subplanes[i][1];
+                const RawImage& araw = burst[i];
+                const float abl = araw.black_level[cfaChannelAt(araw.cfa, 1U, 0U)];
+                const float ainv = 1.0f / std::max(araw.white_level - abl, 1.0f);
                 float alt_mean = 0.0f;
                 float diff_sq_sum = 0.0f;
                 uint32_t k = 0;
@@ -1318,7 +1320,7 @@ void estimateHdrMergeMetricsSampled(const std::vector<std::array<std::vector<flo
                     float fy = static_cast<float>(ty + r) + sh.dy;
                     for (uint32_t c = 0; c < 16U; c += 2U) {
                         float fx = static_cast<float>(tx + c) + sh.dx;
-                        float av = samplePlaneBilinearClamped(aplane, qw, qh, fx, fy);
+                        float av = sampleRawSubplaneBilinear(araw, qw, qh, abl, ainv, fx, fy);
                         alt_mean += av;
                         float d = av - ref_patch[k++];
                         diff_sq_sum += d * d;
@@ -1399,6 +1401,8 @@ struct VulkanIspPipeline::RuntimeHandles {
     PfnDestroyDescriptorSetLayout destroy_ds_layout = nullptr;
     PfnCreatePipelineLayout create_pipe_layout = nullptr;
     PfnDestroyPipelineLayout destroy_pipe_layout = nullptr;
+    PfnCreatePipelineCache create_pipe_cache = nullptr;
+    PfnDestroyPipelineCache destroy_pipe_cache = nullptr;
     PfnCreateComputePipelines create_compute_pipelines = nullptr;
     PfnDestroyPipeline destroy_pipeline = nullptr;
     PfnCreateBuffer create_buffer = nullptr;
@@ -1452,6 +1456,7 @@ struct VulkanIspPipeline::RuntimeHandles {
     VkCommandBufferHandle cmd_buf = nullptr;
     VkFenceHandle fence = 0;
     VkQueryPoolHandle query_pool = 0;
+    VkPipelineCacheHandle pipeline_cache = 0;
 
     std::array<VkShaderModuleHandle, 7> shader_modules{};
 
@@ -1475,11 +1480,10 @@ struct VulkanIspPipeline::RuntimeHandles {
     VkPipelineHandle pipe_black_lsc = 0;
     std::array<VkPipelineHandle, 2> pipe_demosaic{};
     std::array<VkPipelineHandle, 6> pipe_ltm_blur{};
-    std::array<VkPipelineHandle, 3> pipe_ccm_tonemap{};
+    std::array<VkPipelineHandle, 4> pipe_ccm_tonemap{};
     std::array<VkPipelineHandle, 6> pipe_rl_deconv{};
     std::array<VkPipelineHandle, 8> pipe_hdr_merge{};
-    VkPipelineHandle pipe_video_eis = 0;
-    bool hdr_basis_uploaded = false;
+    std::array<VkPipelineHandle, 3> pipe_video_eis{};
 
     VkDescriptorSetHandle ds_black_lsc = 0;
     VkDescriptorSetHandle ds_demosaic = 0;
@@ -1527,12 +1531,14 @@ struct VulkanIspPipeline::RuntimeHandles {
     GpuBuffer buf_vid_y;
     GpuBuffer buf_vid_uv;
     GpuBuffer buf_vid_ubo;
+    GpuBuffer buf_vid_ae;
 
     GpuBuffer buf_hdr_ref;
     GpuBuffer buf_hdr_alt;
     GpuBuffer buf_hdr_shifts;
     GpuBuffer buf_hdr_acc;
-    GpuBuffer buf_hdr_wgt;
+    GpuBuffer buf_hdr_raw_in;
+    GpuBuffer buf_hdr_raw_out;
     GpuBuffer buf_hdr_pyr_ref;
     GpuBuffer buf_hdr_pyr_alt;
     GpuBuffer buf_hdr_basis;
@@ -2074,6 +2080,7 @@ struct VulkanIspPipeline::RuntimeHandles {
         destroyBuffer(buf_vid_y);
         destroyBuffer(buf_vid_uv);
         destroyBuffer(buf_vid_ubo);
+        destroyBuffer(buf_vid_ae);
         cached_vid_lsc.clear();
         cached_vid_lsc.shrink_to_fit();
         cached_vid_lsc_grid_w = 0U;
@@ -2088,11 +2095,11 @@ struct VulkanIspPipeline::RuntimeHandles {
         destroyBuffer(buf_hdr_alt);
         destroyBuffer(buf_hdr_shifts);
         destroyBuffer(buf_hdr_acc);
-        destroyBuffer(buf_hdr_wgt);
+        destroyBuffer(buf_hdr_raw_in);
+        destroyBuffer(buf_hdr_raw_out);
         destroyBuffer(buf_hdr_pyr_ref);
         destroyBuffer(buf_hdr_pyr_alt);
         destroyBuffer(buf_hdr_basis);
-        hdr_basis_uploaded = false;
         hdr_descriptors_dirty = true;
     }
 
@@ -2116,7 +2123,7 @@ struct VulkanIspPipeline::RuntimeHandles {
             for (auto& p : pipe_ccm_tonemap) destroyPipe(p);
             for (auto& p : pipe_rl_deconv) destroyPipe(p);
             for (auto& p : pipe_hdr_merge) destroyPipe(p);
-            destroyPipe(pipe_video_eis);
+            for (auto& p : pipe_video_eis) destroyPipe(p);
 
             if (pl_black_lsc && destroy_pipe_layout) {
                 destroy_pipe_layout(device, pl_black_lsc, nullptr);
@@ -2170,7 +2177,7 @@ struct VulkanIspPipeline::RuntimeHandles {
         pipe_ccm_tonemap.fill(0);
         pipe_rl_deconv.fill(0);
         pipe_hdr_merge.fill(0);
-        pipe_video_eis = 0;
+        pipe_video_eis.fill(0);
         pl_black_lsc = 0;
         pl_demosaic = 0;
         pl_ltm_blur = 0;
@@ -2291,7 +2298,7 @@ struct VulkanIspPipeline::RuntimeHandles {
             cpci.layout = pl;
             cpci.basePipelineHandle = 0;
             cpci.basePipelineIndex = -1;
-            return create_compute_pipelines(device, 0, 1U, &cpci, nullptr, out_pipe) == 0 &&
+            return create_compute_pipelines(device, pipeline_cache, 1U, &cpci, nullptr, out_pipe) == 0 &&
                    *out_pipe != 0;
         };
 
@@ -2365,6 +2372,7 @@ struct VulkanIspPipeline::RuntimeHandles {
                 makeSpecializedU32(pl_ccm_tonemap, shader_modules[3], 0U, &pipe_ccm_tonemap[0]) &&
                 makeSpecializedU32(pl_ccm_tonemap, shader_modules[3], 1U, &pipe_ccm_tonemap[1]) &&
                 makeSpecializedU32(pl_ccm_tonemap, shader_modules[3], 2U, &pipe_ccm_tonemap[2]) &&
+                makeSpecializedU32(pl_ccm_tonemap, shader_modules[3], 3U, &pipe_ccm_tonemap[3]) &&
                 makeLayout({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ssbo(5)},
                            sizeof(RlDeconvPush), &dsl_rl_deconv, &pl_rl_deconv) &&
                 makeSpecializedU32(pl_rl_deconv, shader_modules[4], 0U, &pipe_rl_deconv[0]) &&
@@ -2431,10 +2439,11 @@ struct VulkanIspPipeline::RuntimeHandles {
                 return makeSpecialized(pl_hdr_merge, shader_modules[5], &info, out_p);
             };
             bool hdr_ok =
-                makeLayout({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ssbo(5), ssbo(6), ubo(7)},
+                makeLayout({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ssbo(5), ssbo(6), ubo(7),
+                            ssbo(8)},
                            sizeof(HdrMergePush), &dsl_hdr_merge, &pl_hdr_merge) &&
                 makeHdrSpec(0U, 32U, 1U, &pipe_hdr_merge[0]) &&
-                makeHdrSpec(1U, 16U, 4U, &pipe_hdr_merge[1]) &&
+                makeHdrSpec(1U, 16U, 2U, &pipe_hdr_merge[1]) &&
                 makeHdrSpec(2U, 16U, 16U, &pipe_hdr_merge[2]) &&
                 makeHdrSpec(3U, 16U, 16U, &pipe_hdr_merge[3]) &&
                 makeHdrSpec(4U, 16U, 16U, &pipe_hdr_merge[4]) &&
@@ -2471,8 +2480,24 @@ struct VulkanIspPipeline::RuntimeHandles {
         }
 
         if (has_video) {
-            if (makePipeline({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ubo(5)}, 0U,
-                             shader_modules[6], &dsl_video_eis, &pl_video_eis, &pipe_video_eis)) {
+            auto makeVidSpec = [&](uint32_t mode_val, uint32_t lsz_x, uint32_t lsz_y,
+                                   VkPipelineHandle* out_p) -> bool {
+                uint32_t vals[3] = {mode_val, lsz_x, lsz_y};
+                VkSpecializationMapEntryRaw entries[3] = {
+                    {0U, 0U, sizeof(uint32_t)},
+                    {1U, sizeof(uint32_t), sizeof(uint32_t)},
+                    {2U, 2U * sizeof(uint32_t), sizeof(uint32_t)},
+                };
+                VkSpecializationInfoRaw info{3U, entries, sizeof(vals), vals};
+                return makeSpecialized(pl_video_eis, shader_modules[6], &info, out_p);
+            };
+            bool vid_ok =
+                makeLayout({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ubo(5), ssbo(6)}, 0U,
+                           &dsl_video_eis, &pl_video_eis) &&
+                makeVidSpec(0U, 16U, 16U, &pipe_video_eis[0]) &&
+                makeVidSpec(1U, 16U, 16U, &pipe_video_eis[1]) &&
+                makeVidSpec(2U, 1U, 1U, &pipe_video_eis[2]);
+            if (vid_ok) {
                 VkDescriptorSetAllocateInfoRaw dsai{};
                 dsai.sType = kVkStructureTypeDescriptorSetAllocateInfo;
                 dsai.descriptorPool = ds_pool;
@@ -2482,13 +2507,22 @@ struct VulkanIspPipeline::RuntimeHandles {
                     video_ready = true;
                     video_descriptors_dirty = true;
                 } else {
-                    if (pipe_video_eis && destroy_pipeline) destroy_pipeline(device, pipe_video_eis, nullptr);
-                    if (pl_video_eis && destroy_pipe_layout) destroy_pipe_layout(device, pl_video_eis, nullptr);
-                    if (dsl_video_eis && destroy_ds_layout) destroy_ds_layout(device, dsl_video_eis, nullptr);
-                    pipe_video_eis = 0;
-                    pl_video_eis = 0;
-                    dsl_video_eis = 0;
+                    vid_ok = false;
                 }
+            }
+            if (!vid_ok) {
+                for (auto& p : pipe_video_eis) {
+                    if (p && destroy_pipeline) destroy_pipeline(device, p, nullptr);
+                    p = 0;
+                }
+                if (pl_video_eis && destroy_pipe_layout) {
+                    destroy_pipe_layout(device, pl_video_eis, nullptr);
+                }
+                if (dsl_video_eis && destroy_ds_layout) {
+                    destroy_ds_layout(device, dsl_video_eis, nullptr);
+                }
+                pl_video_eis = 0;
+                dsl_video_eis = 0;
             }
         }
 
@@ -2522,12 +2556,13 @@ struct VulkanIspPipeline::RuntimeHandles {
             n++;
         };
 
-        auto bindLtm = [&](VkDescriptorSetHandle set, const GpuBuffer& pin, const GpuBuffer& pout) {
+        auto bindLtm = [&](VkDescriptorSetHandle set, const GpuBuffer& pin, const GpuBuffer& pout,
+                           const GpuBuffer& phalf) {
             bind(set, 0U, buf_cam_rgb, kVkDescriptorTypeStorageBuffer);
             bind(set, 1U, buf_sat, kVkDescriptorTypeStorageBuffer);
             bind(set, 2U, pin, kVkDescriptorTypeStorageBuffer);
             bind(set, 3U, pout, kVkDescriptorTypeStorageBuffer);
-            bind(set, 4U, buf_ds_sat_rgb, kVkDescriptorTypeStorageBuffer);
+            bind(set, 4U, phalf, kVkDescriptorTypeStorageBuffer);
             bind(set, 5U, buf_tone_ubo, kVkDescriptorTypeUniformBuffer);
         };
 
@@ -2549,16 +2584,16 @@ struct VulkanIspPipeline::RuntimeHandles {
         bind(ds_demosaic, 0U, buf_plane, kVkDescriptorTypeStorageBuffer);
         bind(ds_demosaic, 1U, buf_cam_rgb, kVkDescriptorTypeStorageBuffer);
 
-        bindLtm(ds_ltm_b2t, buf_ds_base, buf_ds_tmp);
-        bindLtm(ds_ltm_t2m, buf_ds_tmp, buf_ds_mid);
-        bindLtm(ds_ltm_m2b, buf_ds_mid, buf_ds_base);
-        bindLtm(ds_ltm_b2f, buf_ds_base, buf_ds_fine);
-        bindLtm(ds_ltm_m2f, buf_ds_mid, buf_ds_fine);
-        bindLtm(ds_ltm_f2t, buf_ds_fine, buf_ds_tmp);
-        bindLtm(ds_ltm_o2p, buf_rl_obs, buf_plane);
-        bindLtm(ds_ltm_p2t, buf_plane, buf_ds_tmp);
-        bindLtm(ds_ltm_t2f, buf_ds_tmp, buf_ds_fine);
-        bindLtm(ds_ltm_f2m, buf_ds_fine, buf_ds_mid);
+        bindLtm(ds_ltm_b2t, buf_ds_base, buf_ds_tmp, buf_ds_sat_rgb);
+        bindLtm(ds_ltm_t2m, buf_ds_tmp, buf_ds_mid, buf_ds_sat_rgb);
+        bindLtm(ds_ltm_m2b, buf_ds_mid, buf_ds_base, buf_ds_sat_rgb);
+        bindLtm(ds_ltm_b2f, buf_ds_base, buf_ds_fine, buf_ds_sat_rgb);
+        bindLtm(ds_ltm_m2f, buf_ds_mid, buf_ds_fine, buf_ds_sat_rgb);
+        bindLtm(ds_ltm_f2t, buf_ds_fine, buf_ds_tmp, buf_ds_sat_rgb);
+        bindLtm(ds_ltm_o2p, buf_rl_obs, buf_plane, buf_ds_tmp);
+        bindLtm(ds_ltm_p2t, buf_plane, buf_ds_tmp, buf_ds_sat_rgb);
+        bindLtm(ds_ltm_t2f, buf_ds_tmp, buf_ds_fine, buf_ds_sat_rgb);
+        bindLtm(ds_ltm_f2m, buf_ds_fine, buf_ds_mid, buf_ds_sat_rgb);
 
         bind(ds_ccm_tonemap, 0U, buf_cam_rgb, kVkDescriptorTypeStorageBuffer);
         bind(ds_ccm_tonemap, 1U, buf_sat, kVkDescriptorTypeStorageBuffer);
@@ -2593,8 +2628,8 @@ struct VulkanIspPipeline::RuntimeHandles {
         if (!video_descriptors_dirty && bound_vid_input == input_buf) {
             return;
         }
-        std::array<VkDescriptorBufferInfoRaw, 6> infos{};
-        std::array<VkWriteDescriptorSetRaw, 6> writes{};
+        std::array<VkDescriptorBufferInfoRaw, 7> infos{};
+        std::array<VkWriteDescriptorSetRaw, 7> writes{};
         auto bindRaw = [&](uint32_t idx, uint32_t binding, VkBufferHandle handle, uint32_t type) {
             infos[idx] = {handle, 0ULL, kVkWholeSize};
             VkWriteDescriptorSetRaw& w = writes[idx];
@@ -2612,7 +2647,8 @@ struct VulkanIspPipeline::RuntimeHandles {
         bindRaw(3U, 3U, buf_vid_y.buffer, kVkDescriptorTypeStorageBuffer);
         bindRaw(4U, 4U, buf_vid_uv.buffer, kVkDescriptorTypeStorageBuffer);
         bindRaw(5U, 5U, buf_vid_ubo.buffer, kVkDescriptorTypeUniformBuffer);
-        update_ds(device, 6U, writes.data(), 0U, nullptr);
+        bindRaw(6U, 6U, buf_vid_ae.buffer, kVkDescriptorTypeStorageBuffer);
+        update_ds(device, 7U, writes.data(), 0U, nullptr);
         bound_vid_input = input_buf;
         video_descriptors_dirty = false;
     }
@@ -2621,8 +2657,8 @@ struct VulkanIspPipeline::RuntimeHandles {
         if (!hdr_descriptors_dirty) {
             return;
         }
-        std::array<VkDescriptorBufferInfoRaw, 8> infos{};
-        std::array<VkWriteDescriptorSetRaw, 8> writes{};
+        std::array<VkDescriptorBufferInfoRaw, 9> infos{};
+        std::array<VkWriteDescriptorSetRaw, 9> writes{};
         auto bind = [&](uint32_t idx, uint32_t binding, const GpuBuffer& gb, uint32_t type) {
             infos[idx] = {gb.buffer, 0ULL, kVkWholeSize};
             VkWriteDescriptorSetRaw& w = writes[idx];
@@ -2638,11 +2674,12 @@ struct VulkanIspPipeline::RuntimeHandles {
         bind(1U, 1U, buf_hdr_alt, kVkDescriptorTypeStorageBuffer);
         bind(2U, 2U, buf_hdr_shifts, kVkDescriptorTypeStorageBuffer);
         bind(3U, 3U, buf_hdr_acc, kVkDescriptorTypeStorageBuffer);
-        bind(4U, 4U, buf_hdr_wgt, kVkDescriptorTypeStorageBuffer);
+        bind(4U, 4U, buf_hdr_raw_in, kVkDescriptorTypeStorageBuffer);
         bind(5U, 5U, buf_hdr_pyr_ref, kVkDescriptorTypeStorageBuffer);
         bind(6U, 6U, buf_hdr_pyr_alt, kVkDescriptorTypeStorageBuffer);
         bind(7U, 7U, buf_hdr_basis, kVkDescriptorTypeUniformBuffer);
-        update_ds(device, 8U, writes.data(), 0U, nullptr);
+        bind(8U, 8U, buf_hdr_raw_out, kVkDescriptorTypeStorageBuffer);
+        update_ds(device, 9U, writes.data(), 0U, nullptr);
         hdr_descriptors_dirty = false;
     }
 
@@ -2756,6 +2793,9 @@ struct VulkanIspPipeline::RuntimeHandles {
         releasePipelines();
         releaseShaders();
         if (device) {
+            if (pipeline_cache && destroy_pipe_cache) {
+                destroy_pipe_cache(device, pipeline_cache, nullptr);
+            }
             if (query_pool && destroy_query_pool) {
                 destroy_query_pool(device, query_pool, nullptr);
             }
@@ -2773,6 +2813,7 @@ struct VulkanIspPipeline::RuntimeHandles {
             }
         }
         query_pool = 0;
+        pipeline_cache = 0;
         fence = 0;
         cmd_buf = nullptr;
         cmd_pool = 0;
@@ -3149,6 +3190,10 @@ Status VulkanIspPipeline::probeVulkanDevice() {
             reinterpret_cast<PfnCreatePipelineLayout>(loadDevFn("vkCreatePipelineLayout"));
         rt_->destroy_pipe_layout =
             reinterpret_cast<PfnDestroyPipelineLayout>(loadDevFn("vkDestroyPipelineLayout"));
+        rt_->create_pipe_cache =
+            reinterpret_cast<PfnCreatePipelineCache>(loadDevFn("vkCreatePipelineCache"));
+        rt_->destroy_pipe_cache =
+            reinterpret_cast<PfnDestroyPipelineCache>(loadDevFn("vkDestroyPipelineCache"));
         rt_->create_compute_pipelines =
             reinterpret_cast<PfnCreateComputePipelines>(loadDevFn("vkCreateComputePipelines"));
         rt_->destroy_pipeline =
@@ -3278,6 +3323,14 @@ Status VulkanIspPipeline::probeVulkanDevice() {
         if (rt_->create_fence(rt_->device, &fci, nullptr, &rt_->fence) != 0 || rt_->fence == 0) {
             rt_->releaseAll();
             return Status::Ok();
+        }
+
+        if (rt_->create_pipe_cache && rt_->destroy_pipe_cache) {
+            VkPipelineCacheCreateInfoRaw pcci{};
+            pcci.sType = kVkStructureTypePipelineCacheCreateInfo;
+            if (rt_->create_pipe_cache(rt_->device, &pcci, nullptr, &rt_->pipeline_cache) != 0) {
+                rt_->pipeline_cache = 0;
+            }
         }
 
         if (rt_->create_query_pool && rt_->destroy_query_pool && rt_->cmd_reset_query_pool &&
@@ -3470,23 +3523,56 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
     const uint32_t full_h = raw.sensor_full_height >= h ? raw.sensor_full_height : h;
 
     const LscTable& lsc = cfg.custom_lsc.valid() ? cfg.custom_lsc : profile.default_lsc;
+    const float safe_cct = finiteOr(cfg.cct_kelvin, 5200.0f);
+    const float safe_gain = std::max(finiteOr(cfg.analog_gain, 1.0f), 1.0f);
+    const float safe_temp = finiteOr(cfg.sensor_temp_c, 35.0f);
+    const float safe_sat = finiteOr(cfg.saturation, 1.10f);
+    const float safe_cnr = finiteOr(cfg.chroma_nr_strength, 0.45f);
+    const float safe_ynr = finiteOr(cfg.luma_nr_strength, 0.80f);
+    const float safe_rl_str = finiteOr(cfg.rl_strength, 0.30f);
+    const float safe_rl_sigma = finiteOr(cfg.rl_psf_sigma, 0.65f);
+    const float safe_rl_damp = finiteOr(cfg.rl_damping, 0.04f);
+    const float safe_sharp = finiteOr(cfg.sharpen_amount, 0.16f);
+    const float safe_over = finiteOr(cfg.sharpen_overshoot_limit, 0.052f);
+    const float safe_cas = finiteOr(cfg.cas_strength, 0.65f);
+    const float safe_cor = finiteOr(cfg.cas_coring, 0.005f);
+    const float safe_detail = finiteOr(cfg.detail_boost, 0.22f);
+    const float safe_lc_fine = finiteOr(cfg.local_contrast_fine, 0.14f);
+    const float safe_lc_mid = finiteOr(cfg.local_contrast_mid, 0.10f);
+    const float safe_shadow_lift = std::clamp(finiteOr(cfg.shadow_lift, 0.42f), 0.0f, 2.0f);
+    const float safe_hi_rolloff = std::clamp(finiteOr(cfg.highlight_rolloff, 0.88f), 0.20f, 4.0f);
+    const float safe_despill_luma =
+        std::clamp(finiteOr(cfg.highlight_despill_luma, 190.0f / 255.0f), 0.10f, 0.99f);
+    const float safe_sat_thresh = finiteOr(cfg.highlight_sat_threshold, 0.88f);
+    const float hi_iso_t = smoothstepf(0.85f, 4.0f, std::log2(safe_gain));
+    const float eff_lc_fine = std::max(safe_lc_fine, 0.0f) * (1.0f - 0.68f * hi_iso_t);
+    const float eff_lc_mid = std::max(safe_lc_mid, 0.0f);
     const bool do_lsc = cfg.enable_lsc && lsc.valid();
     const bool do_ltm = cfg.enable_ltm;
-    const bool do_lc =
-        cfg.enable_local_contrast && (cfg.local_contrast_fine > 0.0f || cfg.local_contrast_mid > 0.0f);
+    const bool do_lc = cfg.enable_local_contrast && (eff_lc_fine > 0.0f || eff_lc_mid > 0.0f);
     const bool do_lut = cfg.enable_lut && cfg.lut.valid();
-    const bool do_rl = cfg.enable_rl_deconv && cfg.rl_strength > 0.0f && cfg.rl_iterations > 0U;
-    const bool do_cnr = cfg.enable_chroma_nr && cfg.chroma_nr_strength > 0.0f;
+    const bool do_rl = cfg.enable_rl_deconv && safe_rl_str > 0.0f && cfg.rl_iterations > 0U;
+    const bool do_cnr = cfg.enable_chroma_nr && safe_cnr > 0.0f;
+    const float eff_cnr =
+        std::clamp(safe_cnr + (0.96f - safe_cnr) * hi_iso_t, 0.0f, 0.97f);
+    const float eff_wide_cnr =
+        do_cnr ? std::clamp(0.96f * smoothstepf(0.05f, 0.60f, hi_iso_t), 0.0f, 0.96f) : 0.0f;
+    const float eff_ynr = (cfg.enable_luma_nr && safe_ynr > 0.0f)
+                              ? std::clamp(safe_ynr * hi_iso_t, 0.0f, 0.85f)
+                              : 0.0f;
+    const bool do_wide_cnr = do_cnr && eff_wide_cnr > 0.01f;
+    const bool do_ynr = cfg.enable_luma_nr && eff_ynr > 0.005f;
+    const bool do_nr_fine = do_cnr || do_ynr;
     const bool do_sharp =
-        cfg.enable_sharpen &&
-        (cfg.sharpen_amount > 0.0f || cfg.cas_strength > 0.0f || cfg.detail_boost > 0.0f);
+        cfg.enable_sharpen && (safe_sharp > 0.0f || safe_cas > 0.0f || safe_detail > 0.0f);
     const uint32_t rl_iters = do_rl ? std::clamp(cfg.rl_iterations, 1U, 8U) : 0U;
 
     const int32_t blur_r = std::clamp(static_cast<int32_t>(std::min(w, h) / 64U), 2, 16);
     const int32_t mid_r = std::clamp(static_cast<int32_t>(std::min(w, h) / 48U), 4, 12);
     const uint32_t raw_halo =
-        12U + std::max<uint32_t>(static_cast<uint32_t>(blur_r), 2U + static_cast<uint32_t>(mid_r)) +
-        4U * rl_iters;
+        12U + (do_wide_cnr ? 8U : 0U) +
+        (do_ltm ? static_cast<uint32_t>(blur_r) + 3U : 0U) +
+        (do_lc ? static_cast<uint32_t>(mid_r) + 4U : 0U) + 4U * rl_iters;
     const uint32_t halo = (raw_halo + 3U) & ~3U;
 
     const uint64_t ssbo_limit = static_cast<uint64_t>(rt_->max_storage_buffer_range);
@@ -3536,7 +3622,7 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
     const BufferAccess sat_access = out_linear ? BufferAccess::Readback : BufferAccess::DeviceOnly;
     const BufferAccess cam_access = out_linear ? BufferAccess::Readback : BufferAccess::DeviceOnly;
     const bool final_in_rgba8 = (do_rl != do_sharp);
-    const bool need_final_rgba8 = do_rl || do_sharp || do_cnr;
+    const bool need_final_rgba8 = do_rl || do_sharp || do_nr_fine;
     const BufferAccess sdr_access =
         (!final_in_rgba8 && out_srgb) ? BufferAccess::Readback : BufferAccess::DeviceOnly;
     const BufferAccess final_rgba8_access =
@@ -3595,44 +3681,46 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
         rt_->flushBuffer(rt_->buf_lut, lut_entries * 4ULL * sizeof(float));
     }
 
-    const Matrix3x3 ccm = profile.interpolateCcm(cfg.cct_kelvin);
-    const float sat_clamped = std::clamp(cfg.saturation, 0.0f, 2.0f);
-    const float iso_desat = 1.0f - 0.14f * smoothstepf(16.0f, 64.0f, cfg.analog_gain);
+    const Matrix3x3 ccm = profile.interpolateCcm(safe_cct);
+    const float sat_clamped = std::clamp(safe_sat, 0.0f, 2.0f);
+    const float iso_desat = 1.0f - 0.14f * smoothstepf(16.0f, 64.0f, safe_gain);
     const float eff_sat = sat_clamped * iso_desat;
     const float ev_scale =
         std::isfinite(cfg.exposure_ev_offset)
             ? std::pow(2.0f, std::clamp(cfg.exposure_ev_offset, -12.0f, 12.0f))
             : 1.0f;
-    const float wl = std::max(raw.white_level, 1.0f);
-    const float sat_lo = std::clamp(cfg.highlight_sat_threshold, 0.70f, 0.94f);
+    const float wl = std::max(finiteOr(raw.white_level, 1023.0f), 1.0f);
+    const float sat_lo = std::clamp(safe_sat_thresh, 0.70f, 0.94f);
     const float sat_hi = std::min(sat_lo + 0.08f, 0.97f);
-    const float despill_thresh = std::max(cfg.highlight_despill_luma, 0.101f);
+    const float despill_thresh = std::max(safe_despill_luma, 0.101f);
     const float despill_gate = despillLinearGate(despill_thresh);
-    const float g_clamped = std::max(cfg.analog_gain, 1.0f);
+    const float g_clamped = safe_gain;
     const float temp_scale = std::exp(profile.noise_model.temp_dark_current_k *
-                                      std::max(cfg.sensor_temp_c - 25.0f, 0.0f));
+                                      std::max(safe_temp - 25.0f, 0.0f));
     const float read_var_base = profile.noise_model.read_noise_var_base * temp_scale;
     const float read_var = read_var_base * g_clamped * g_clamped;
     const float shot_k = profile.noise_model.shot_noise_slope * g_clamped;
     const float lc_mid_var = std::max(read_var + shot_k * 0.2025f, 1e-9f);
     const float lc_noise_floor = std::max(std::sqrt(lc_mid_var) * 2.5f, 0.012f);
-    const float lc_lim = std::clamp(cfg.sharpen_overshoot_limit * 0.9f, 0.01f, 0.06f);
-    const float hi_iso_t = smoothstepf(4.0f, 32.0f, cfg.analog_gain);
-    const float eff_cnr = std::clamp(
-        cfg.chroma_nr_strength + (0.90f - cfg.chroma_nr_strength) * hi_iso_t, 0.0f, 0.94f);
-    const float sharp_iso_scale = 1.0f - 0.72f * hi_iso_t;
+    const float lc_lim = std::clamp(safe_over * 0.9f, 0.01f, 0.06f);
+    const float sharp_iso_scale = 1.0f - 0.78f * hi_iso_t;
     const float rl_eff_damp =
-        cfg.rl_damping * (1.0f + 0.18f * std::max(cfg.analog_gain - 1.0f, 0.0f));
-    const float rl_lim = std::clamp(cfg.sharpen_overshoot_limit, 0.01f, 0.08f);
-    const float rl_strength = std::clamp(cfg.rl_strength * sharp_iso_scale, 0.0f, 1.0f);
-    const float eff_sharpen = cfg.sharpen_amount * sharp_iso_scale;
+        std::max(safe_rl_damp, 0.0f) * (1.0f + 0.18f * std::max(safe_gain - 1.0f, 0.0f));
+    const float rl_lim = std::clamp(safe_over, 0.01f, 0.08f);
+    const float rl_strength = std::clamp(safe_rl_str * (1.0f - 0.85f * hi_iso_t), 0.0f, 1.0f);
+    const float eff_sharpen = std::max(safe_sharp, 0.0f) * sharp_iso_scale;
     const float eff_cas_strength =
-        std::clamp(cfg.cas_strength * (1.0f - 0.55f * hi_iso_t), 0.0f, 1.0f);
-    const float eff_cas_coring = std::max(cfg.cas_coring, 0.0f) + 0.014f * hi_iso_t;
-    const float eff_detail = std::max(cfg.detail_boost, 0.0f) * sharp_iso_scale;
-    const float eff_lc_fine = cfg.local_contrast_fine * (1.0f - 0.55f * hi_iso_t);
-    const float sharp_lim = std::clamp(cfg.sharpen_overshoot_limit, 0.01f, 0.08f);
-    const float rl_inv_2s2 = 0.5f / std::max(cfg.rl_psf_sigma * cfg.rl_psf_sigma, 0.0625f);
+        std::clamp(safe_cas * (1.0f - 0.62f * hi_iso_t), 0.0f, 1.0f);
+    const float eff_cas_coring = std::max(safe_cor, 0.0f) + 0.022f * hi_iso_t;
+    const float eff_detail = std::max(safe_detail, 0.0f) * sharp_iso_scale;
+    const float sig_cy = 0.075f + 0.065f * hi_iso_t;
+    const float sig_cuv_wide = 0.22f + 0.12f * hi_iso_t;
+    const float sig_cuv_fine = 0.18f + 0.10f * hi_iso_t;
+    const float sig_y_nr = 0.011f + 0.028f * hi_iso_t;
+    const float nr_rad_gain = do_lsc ? 0.65f : 0.0f;
+    const float nr_ynr_rad_gain = do_lsc ? 0.30f : 0.0f;
+    const float sharp_lim = std::clamp(safe_over, 0.01f, 0.08f);
+    const float rl_inv_2s2 = 0.5f / std::max(safe_rl_sigma * safe_rl_sigma, 0.0625f);
     const float rl_k1 = std::exp(-rl_inv_2s2);
     const float rl_k4 = (rl_k1 * rl_k1) * (rl_k1 * rl_k1);
     const float rl_inv_sum = 1.0f / (1.0f + 2.0f * (rl_k1 + rl_k4));
@@ -3730,15 +3818,23 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
         };
 
         dispatchLtm(rt_->ds_ltm_o2p, 4U, 2, gx, gy);
-        dispatchLtm(rt_->ds_ltm_p2t, 5U, 1, mgx, mgy);
         dispatchLtm(rt_->ds_ltm_t2f, 1U, mr_ds, mgx, mgy);
         dispatchLtm(rt_->ds_ltm_f2m, 2U, mr_ds, mgx, mgy);
     };
 
     auto recordTonemapPass = [&](VkCommandBufferHandle cb, uint32_t gx, uint32_t gy,
-                                 uint32_t pass_mode) {
+                                 uint32_t pass_mode, uint32_t strip_y_off) {
         CcmTonemapPush tp{};
         tp.pass_mode = pass_mode;
+        tp.full_h = h;
+        tp.strip_y_off = strip_y_off;
+        tp.cnr_strength = (pass_mode == 3U) ? eff_wide_cnr : (do_cnr ? eff_cnr : 0.0f);
+        tp.ynr_strength = (pass_mode == 2U && do_ynr) ? eff_ynr : 0.0f;
+        tp.sig_cy = sig_cy;
+        tp.sig_cuv = (pass_mode == 3U) ? sig_cuv_wide : sig_cuv_fine;
+        tp.sig_y = sig_y_nr;
+        tp.rad_gain = nr_rad_gain;
+        tp.ynr_rad_gain = nr_ynr_rad_gain;
         rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_ccm_tonemap[pass_mode]);
         rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_ccm_tonemap, 0U, 1U,
                          &rt_->ds_ccm_tonemap, 0U, nullptr);
@@ -3901,7 +3997,7 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
         dm_pc.height = ext_h;
         dm_pc.cfa_pattern = static_cast<uint32_t>(raw.cfa);
         dm_pc.is_quad_bayer = raw.is_quad_bayer ? 1U : 0U;
-        dm_pc.analog_gain = cfg.analog_gain;
+        dm_pc.analog_gain = safe_gain;
         dm_pc.read_noise_var = read_var_base;
         dm_pc.shot_noise_slope = profile.noise_model.shot_noise_slope;
         dm_pc.quad_snr_low = cfg.quad_snr_low;
@@ -3925,13 +4021,13 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
         ubo.color_params[3] = despill_gate;
         ubo.ccm_row0[3] = read_var;
         ubo.ccm_row1[3] = profile.noise_model.shot_noise_slope * g_clamped;
-        ubo.ccm_row2[3] = do_cnr ? eff_cnr : 0.0f;
-        ubo.tone_params[0] = cfg.shadow_lift;
-        ubo.tone_params[1] = cfg.highlight_rolloff;
+        ubo.ccm_row2[3] = 0.0f;
+        ubo.tone_params[0] = safe_shadow_lift;
+        ubo.tone_params[1] = safe_hi_rolloff;
         ubo.tone_params[2] = ae.ae_gain;
         ubo.tone_params[3] = ae.backlit_k;
         ubo.contrast_params[0] = do_lc ? eff_lc_fine : 0.0f;
-        ubo.contrast_params[1] = do_lc ? cfg.local_contrast_mid : 0.0f;
+        ubo.contrast_params[1] = do_lc ? eff_lc_mid : 0.0f;
         ubo.contrast_params[2] = lc_noise_floor;
         ubo.contrast_params[3] = do_lc ? lc_lim : 0.0f;
         ubo.dims[0] = w;
@@ -3941,7 +4037,8 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
         ubo.blur_dims[0] = dw;
         ubo.blur_dims[1] = dh;
         ubo.blur_dims[2] = ds;
-        ubo.blur_dims[3] = (do_lc ? 1U : 0U) | (do_cnr ? 2U : 0U);
+        ubo.blur_dims[3] =
+            (do_lc ? 1U : 0U) | (do_nr_fine ? 2U : 0U) | (do_wide_cnr ? 16U : 0U);
         std::memcpy(rt_->buf_tone_ubo.mapped, &ubo, sizeof(ToneParamsUbo));
         rt_->flushBuffer(rt_->buf_tone_ubo, sizeof(ToneParamsUbo));
 
@@ -4027,19 +4124,23 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
                 auto ts2 = std::chrono::steady_clock::now();
                 if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
                         recordLtmBasePasses(cb, ext_h, ds, dw, dh);
-                        recordTonemapPass(cb, gx, gy, 0U);
-                        if (do_lc || do_cnr || do_rl || do_sharp) {
+                        recordTonemapPass(cb, gx, gy, 0U, ext_y0);
+                        if (do_lc || do_nr_fine || do_rl || do_sharp) {
                             rt_->recordComputeBarrier(cb);
                         }
                         if (do_lc) {
                             recordLtmLocalContrastPasses(cb, ext_h, gx, gy);
-                            recordTonemapPass(cb, gx, gy, 1U);
-                            if (do_cnr || do_rl || do_sharp) {
+                            recordTonemapPass(cb, gx, gy, 1U, ext_y0);
+                            if (do_nr_fine || do_rl || do_sharp) {
                                 rt_->recordComputeBarrier(cb);
                             }
                         }
-                        if (do_cnr) {
-                            recordTonemapPass(cb, gx, gy, 2U);
+                        if (do_wide_cnr) {
+                            recordTonemapPass(cb, gx, gy, 3U, ext_y0);
+                            rt_->recordComputeBarrier(cb);
+                        }
+                        if (do_nr_fine) {
+                            recordTonemapPass(cb, gx, gy, 2U, ext_y0);
                             if (do_rl || do_sharp) {
                                 rt_->recordComputeBarrier(cb);
                             }
@@ -4083,19 +4184,23 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
                     recordLtmBasePasses(cb, ext_h, ds, dw, dh);
                     rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 3U);
 
-                    recordTonemapPass(cb, gx, gy, 0U);
-                    if (do_lc || do_cnr || do_rl || do_sharp) {
+                    recordTonemapPass(cb, gx, gy, 0U, ext_y0);
+                    if (do_lc || do_nr_fine || do_rl || do_sharp) {
                         rt_->recordComputeBarrier(cb);
                     }
                     if (do_lc) {
                         recordLtmLocalContrastPasses(cb, ext_h, gx, gy);
-                        recordTonemapPass(cb, gx, gy, 1U);
-                        if (do_cnr || do_rl || do_sharp) {
+                        recordTonemapPass(cb, gx, gy, 1U, ext_y0);
+                        if (do_nr_fine || do_rl || do_sharp) {
                             rt_->recordComputeBarrier(cb);
                         }
                     }
-                    if (do_cnr) {
-                        recordTonemapPass(cb, gx, gy, 2U);
+                    if (do_wide_cnr) {
+                        recordTonemapPass(cb, gx, gy, 3U, ext_y0);
+                        rt_->recordComputeBarrier(cb);
+                    }
+                    if (do_nr_fine) {
+                        recordTonemapPass(cb, gx, gy, 2U, ext_y0);
                         if (do_rl || do_sharp) {
                             rt_->recordComputeBarrier(cb);
                         }
@@ -4255,7 +4360,6 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     const uint64_t homog_bytes = static_cast<uint64_t>(homog_vec4.size()) * sizeof(float);
 
     ImportedAhbSlot* ahb_slot = nullptr;
-    const uint16_t* ae_pixels = host_pixels;
     if (zero_copy) {
         bool newly_imported = false;
         ahb_slot = rt_->importAhb(raw_ahb, raw_packed_bytes, &newly_imported);
@@ -4263,20 +4367,10 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
             return fail(ErrorCode::UnsupportedFormat,
                         "AHardwareBuffer import into a Vulkan storage buffer failed");
         }
-        if (cfg.enable_ltm && cfg.enable_auto_exposure) {
-            ae_pixels = rt_->mapAhbSlotForHostRead(*ahb_slot);
-            if (!ae_pixels) {
-                if (newly_imported) {
-                    rt_->dropAhbSlot(raw_ahb);
-                }
-                return fail(ErrorCode::UnsupportedFormat,
-                            "imported AHardwareBuffer memory is not host mappable; disable "
-                            "auto exposure to run fully without host reads");
-            }
-        }
     }
 
     const VkBufferHandle prev_lsc_buf = rt_->buf_vid_lsc.buffer;
+    constexpr uint64_t kVideoAeBufBytes = 516ULL * sizeof(uint32_t);
     if ((!zero_copy &&
          !rt_->ensureBuffer(rt_->buf_vid_raw, raw_packed_bytes, kVkBufferUsageStorageBufferBit,
                             BufferAccess::Upload, &rt_->video_descriptors_dirty)) ||
@@ -4289,6 +4383,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
         !rt_->ensureBuffer(rt_->buf_vid_uv, uv_bytes, kVkBufferUsageStorageBufferBit,
                            BufferAccess::Readback, &rt_->video_descriptors_dirty) ||
         !rt_->ensureBuffer(rt_->buf_vid_ubo, sizeof(VideoParamsUbo), kVkBufferUsageUniformBufferBit,
+                           BufferAccess::Upload, &rt_->video_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_vid_ae, kVideoAeBufBytes, kVkBufferUsageStorageBufferBit,
                            BufferAccess::Upload, &rt_->video_descriptors_dirty)) {
         rt_->releaseVideoBuffers();
         return fail(ErrorCode::UnsupportedFormat,
@@ -4346,12 +4442,43 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     const uint32_t full_w = raw.sensor_full_width >= raw.width ? raw.sensor_full_width : raw.width;
     const uint32_t full_h =
         raw.sensor_full_height >= raw.height ? raw.sensor_full_height : raw.height;
+    const float inv_full_w = full_w > 1U ? 1.0f / static_cast<float>(full_w - 1U) : 0.0f;
+    const float inv_full_h = full_h > 1U ? 1.0f / static_cast<float>(full_h - 1U) : 0.0f;
+    const float w_span = std::max(cfg.highlight_rolloff * 2.2f - 0.62f, 0.45f);
+    const float alpha = (1.0f - 0.62f) / w_span;
+    const float scale_x = static_cast<float>(raw.width) / static_cast<float>(std::max(out_w, 1U));
+    const float scale_y = static_cast<float>(raw.height) / static_cast<float>(std::max(out_h, 1U));
+    const bool bt709 = (standard == YuvColorStandard::Bt709);
+    const bool full_range = (range == YuvRange::Full);
+    const float kr = bt709 ? 0.2126f : 0.2990f;
+    const float kb = bt709 ? 0.0722f : 0.1140f;
+    const float kg = 1.0f - kr - kb;
+    const float y_sc = full_range ? 1.0f : (219.0f / 255.0f);
+    const float uv_sc = full_range ? 1.0f : (224.0f / 255.0f);
+    const float y_off = full_range ? 0.0f : 16.0f;
+    const float y_lo = full_range ? 0.0f : 16.0f;
+    const float y_hi = full_range ? 255.0f : 235.0f;
+    const float uv_lo = full_range ? 0.0f : 16.0f;
+    const float uv_hi = full_range ? 255.0f : 240.0f;
+    const float u_den = 2.0f * (1.0f - kb);
+    const float v_den = 2.0f * (1.0f - kr);
 
-    const AeStats ae = computeGlobalAeStatsFromRaw(raw, cfg, ccm, eff_sat, lsc, do_lsc,
-                                                   &rt_->workerPool(), true, ae_pixels);
+    const uint32_t ae_unit = raw.is_quad_bayer ? 4U : 2U;
+    uint32_t ae_step = ae_unit;
+    if (raw_npix > 512ULL * 512ULL) {
+        ae_step = std::max(32U, ae_unit);
+    }
+    const uint32_t ae_ncols = (raw.width >= ae_unit) ? ((raw.width - ae_unit) / ae_step + 1U) : 0U;
+    const uint32_t ae_nrows =
+        (raw.height >= ae_unit) ? ((raw.height - ae_unit) / ae_step + 1U) : 0U;
+    const bool do_gpu_ae =
+        cfg.enable_ltm && cfg.enable_auto_exposure && ae_ncols > 0U && ae_nrows > 0U;
+    const float sat_lo = std::clamp(cfg.highlight_sat_threshold, 0.70f, 0.94f);
+    const float sat_hi = std::min(sat_lo + 0.08f, 0.97f);
+    const float despill_thresh = std::max(cfg.highlight_despill_luma, 0.101f);
+    const float despill_gate = despillLinearGate(despill_thresh);
 
-    const uint32_t yuv_flags = ((standard == YuvColorStandard::Bt709) ? 1U : 0U) |
-                               ((range == YuvRange::Full) ? 2U : 0U);
+    const uint32_t yuv_flags = (bt709 ? 1U : 0U) | (full_range ? 2U : 0U) | (do_gpu_ae ? 4U : 0U);
     VideoParamsUbo ubo{};
     ubo.ccm_row0[0] = ccm.m[0];
     ubo.ccm_row0[1] = ccm.m[1];
@@ -4375,8 +4502,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     ubo.lsc_white[2] = eff_sat;
     ubo.lsc_white[3] = cfg.shadow_lift;
     ubo.tone_extra[0] = cfg.highlight_rolloff;
-    ubo.tone_extra[1] = ae.ae_gain;
-    ubo.tone_extra[2] = ae.backlit_k;
+    ubo.tone_extra[1] = 1.0f;
+    ubo.tone_extra[2] = 0.0f;
     ubo.tone_extra[3] = 0.0f;
     ubo.dims[0] = raw.width;
     ubo.dims[1] = raw.height;
@@ -4394,21 +4521,67 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     ubo.flags[1] = raw.is_quad_bayer ? 1U : 0U;
     ubo.flags[2] = stride_u32;
     ubo.flags[3] = yuv_flags;
+    ubo.inv_bl_span[0] = 1.0f / std::max(wl - raw.black_level[0], 1.0f);
+    ubo.inv_bl_span[1] = 1.0f / std::max(wl - raw.black_level[1], 1.0f);
+    ubo.inv_bl_span[2] = 1.0f / std::max(wl - raw.black_level[2], 1.0f);
+    ubo.inv_bl_span[3] = 1.0f / std::max(wl - raw.black_level[3], 1.0f);
+    ubo.precomp0[0] = alpha;
+    ubo.precomp0[1] = scale_x;
+    ubo.precomp0[2] = scale_y;
+    ubo.precomp0[3] = 1.0f / w_span;
+    ubo.precomp1[0] = inv_full_w;
+    ubo.precomp1[1] = inv_full_h;
+    ubo.precomp1[2] = y_off;
+    ubo.precomp1[3] = y_lo;
+    ubo.y_coeff_hi[0] = kr * y_sc;
+    ubo.y_coeff_hi[1] = kg * y_sc;
+    ubo.y_coeff_hi[2] = kb * y_sc;
+    ubo.y_coeff_hi[3] = y_hi;
+    ubo.u_coeff_lo[0] = (-kr / u_den) * uv_sc;
+    ubo.u_coeff_lo[1] = (-kg / u_den) * uv_sc;
+    ubo.u_coeff_lo[2] = 0.5f * uv_sc;
+    ubo.u_coeff_lo[3] = uv_lo;
+    ubo.v_coeff_hi[0] = 0.5f * uv_sc;
+    ubo.v_coeff_hi[1] = (-kg / v_den) * uv_sc;
+    ubo.v_coeff_hi[2] = (-kb / v_den) * uv_sc;
+    ubo.v_coeff_hi[3] = uv_hi;
+    ubo.ae_params[0] = sat_lo;
+    ubo.ae_params[1] = sat_hi;
+    ubo.ae_params[2] = despill_thresh;
+    ubo.ae_params[3] = despill_gate;
+    ubo.ae_grid[0] = ae_step;
+    ubo.ae_grid[1] = ae_ncols;
+    ubo.ae_grid[2] = ae_nrows;
+    ubo.ae_grid[3] = cfg.enable_highlight_magenta_despill ? 1U : 0U;
     std::memcpy(rt_->buf_vid_ubo.mapped, &ubo, sizeof(VideoParamsUbo));
     rt_->flushBuffer(rt_->buf_vid_ubo, sizeof(VideoParamsUbo));
     auto tu1 = std::chrono::steady_clock::now();
 
     const uint32_t gx = (stride_u32 + 15U) / 16U;
     const uint32_t gy = ((out_h / 2U) + 15U) / 16U;
+    const uint32_t ae_gx = (ae_ncols + 15U) / 16U;
+    const uint32_t ae_gy = (ae_nrows + 15U) / 16U;
+    if (do_gpu_ae) {
+        std::memset(rt_->buf_vid_ae.mapped, 0, static_cast<size_t>(kVideoAeBufBytes));
+        rt_->flushBuffer(rt_->buf_vid_ae, kVideoAeBufBytes);
+    }
     auto tg0 = std::chrono::steady_clock::now();
     if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
             if (rt_->query_pool != 0 && rt_->cmd_reset_query_pool) {
                 rt_->cmd_reset_query_pool(cb, rt_->query_pool, 0U, 2U);
             }
             rt_->recordTimestamp(cb, kVkPipelineStageTopOfPipeBit, 0U);
-            rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_video_eis);
             rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_video_eis, 0U, 1U,
                              &rt_->ds_video_eis, 0U, nullptr);
+            if (do_gpu_ae) {
+                rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_video_eis[1]);
+                rt_->cmd_dispatch(cb, ae_gx, ae_gy, 1U);
+                rt_->recordComputeBarrier(cb);
+                rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_video_eis[2]);
+                rt_->cmd_dispatch(cb, 1U, 1U, 1U);
+                rt_->recordComputeBarrier(cb);
+            }
+            rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_video_eis[0]);
             rt_->cmd_dispatch(cb, gx, gy, 1U);
             rt_->recordHostReadBarrier(cb);
             rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 1U);
@@ -4823,7 +4996,9 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst,
     }
     for (size_t i = 1; i < burst.size(); ++i) {
         if (!burst[i].valid() || burst[i].width != first.width || burst[i].height != first.height ||
-            burst[i].is_quad_bayer) {
+            burst[i].is_quad_bayer || burst[i].cfa != first.cfa ||
+            burst[i].black_level != first.black_level ||
+            burst[i].white_level != first.white_level) {
             return false;
         }
     }
@@ -4854,7 +5029,8 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst,
     const uint64_t qn = static_cast<uint64_t>(qw) * qh;
     const uint64_t plane_bytes = qn * sizeof(float);
     const uint64_t ssbo_limit = static_cast<uint64_t>(rt_->max_storage_buffer_range);
-    if (plane_bytes > ssbo_limit / 2ULL) {
+    const uint64_t raw_frame_bytes = static_cast<uint64_t>(w) * h * sizeof(uint16_t);
+    if (plane_bytes > ssbo_limit / 2ULL || raw_frame_bytes * 2ULL > ssbo_limit) {
         return false;
     }
 
@@ -4895,6 +5071,12 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst,
         chunk_alts = static_cast<uint32_t>(std::max<uint64_t>(alt_budget / plane_bytes, 1ULL));
         chunk_alts = std::min(chunk_alts, num_alts_total);
     }
+    if (raw_frame_bytes > 0ULL) {
+        const uint64_t raw_alts_cap =
+            std::max<uint64_t>((ssbo_limit - raw_frame_bytes) / raw_frame_bytes, 1ULL);
+        chunk_alts = static_cast<uint32_t>(
+            std::min<uint64_t>(static_cast<uint64_t>(chunk_alts), raw_alts_cap));
+    }
     if (chunk_alts == 0U) {
         chunk_alts = 1U;
     }
@@ -4908,20 +5090,23 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst,
     }
     const uint64_t alt_batch_bytes = plane_bytes * chunk_alts;
     const uint64_t pyr_batch_bytes = pyr_bytes * chunk_alts;
+    const uint64_t raw_in_batch_bytes = raw_frame_bytes * (1ULL + chunk_alts);
     const uint64_t shift_slot_elems = ntiles * static_cast<uint64_t>(std::max(chunk_alts, 1U));
     const uint64_t shift_total_elems = (level_count > 1U) ? (shift_slot_elems * 2ULL) : shift_slot_elems;
     const uint64_t shift_bytes = shift_total_elems * 2ULL * sizeof(float);
 
     if (!rt_->ensureBuffer(rt_->buf_hdr_ref, plane_bytes, kVkBufferUsageStorageBufferBit,
-                           BufferAccess::Upload, &rt_->hdr_descriptors_dirty) ||
+                           BufferAccess::DeviceOnly, &rt_->hdr_descriptors_dirty) ||
         !rt_->ensureBuffer(rt_->buf_hdr_alt, alt_batch_bytes, kVkBufferUsageStorageBufferBit,
-                           BufferAccess::Upload, &rt_->hdr_descriptors_dirty) ||
+                           BufferAccess::DeviceOnly, &rt_->hdr_descriptors_dirty) ||
         !rt_->ensureBuffer(rt_->buf_hdr_shifts, shift_bytes, kVkBufferUsageStorageBufferBit,
                            BufferAccess::Readback, &rt_->hdr_descriptors_dirty) ||
         !rt_->ensureBuffer(rt_->buf_hdr_acc, plane_bytes, kVkBufferUsageStorageBufferBit,
-                           BufferAccess::Readback, &rt_->hdr_descriptors_dirty) ||
-        !rt_->ensureBuffer(rt_->buf_hdr_wgt, plane_bytes, kVkBufferUsageStorageBufferBit,
                            BufferAccess::DeviceOnly, &rt_->hdr_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_hdr_raw_in, raw_in_batch_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::Upload, &rt_->hdr_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_hdr_raw_out, raw_frame_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::Readback, &rt_->hdr_descriptors_dirty) ||
         !rt_->ensureBuffer(rt_->buf_hdr_pyr_ref, pyr_bytes, kVkBufferUsageStorageBufferBit,
                            BufferAccess::DeviceOnly, &rt_->hdr_descriptors_dirty) ||
         !rt_->ensureBuffer(rt_->buf_hdr_pyr_alt, pyr_batch_bytes, kVkBufferUsageStorageBufferBit,
@@ -4934,28 +5119,6 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst,
     }
     rt_->updateHdrDescriptors();
 
-    if (!rt_->hdr_basis_uploaded) {
-        HdrDctBasisUbo basis{};
-        constexpr double kPi = 3.14159265358979323846;
-        for (uint32_t k = 0; k < 16U; ++k) {
-            const double alpha = (k == 0U) ? 0.25 : 0.35355339;
-            for (uint32_t n = 0; n < 16U; ++n) {
-                float v = static_cast<float>(
-                    alpha * std::cos(kPi * (static_cast<double>(n) + 0.5) *
-                                     static_cast<double>(k) / 16.0));
-                basis.cos_basis[k * 16U + n] = v;
-                basis.cos_basis_t[n * 16U + k] = v;
-            }
-        }
-        for (uint32_t i = 0; i < 16U; ++i) {
-            basis.hann_win[i] = static_cast<float>(
-                0.5 - 0.5 * std::cos(2.0 * kPi * (static_cast<double>(i) + 0.5) / 16.0));
-        }
-        std::memcpy(rt_->buf_hdr_basis.mapped, &basis, sizeof(HdrDctBasisUbo));
-        rt_->flushBuffer(rt_->buf_hdr_basis, sizeof(HdrDctBasisUbo));
-        rt_->hdr_basis_uploaded = true;
-    }
-
     uint32_t ref_idx = 0U;
     if (cfg.ref_frame_index >= 0 && static_cast<size_t>(cfg.ref_frame_index) < burst.size()) {
         ref_idx = static_cast<uint32_t>(cfg.ref_frame_index);
@@ -4963,14 +5126,35 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst,
         ref_idx = selectSharpestReferenceFrame(burst);
     }
 
-    const size_t nframes = burst.size();
-    TileWorkerPool& pool = rt_->workerPool();
-    std::vector<std::array<std::vector<float>, 4>> subplanes(nframes);
-    std::vector<std::vector<float>> lumas(nframes);
-    for (size_t i = 0; i < nframes; ++i) {
-        splitBayerSubplanesParallel(burst[i], &subplanes[i], &lumas[i], pool);
+    const RawImage& ref_raw = burst[ref_idx];
+    const std::array<uint8_t, 4> cfa_map = {
+        cfaChannelAt(ref_raw.cfa, 0U, 0U),
+        cfaChannelAt(ref_raw.cfa, 1U, 0U),
+        cfaChannelAt(ref_raw.cfa, 0U, 1U),
+        cfaChannelAt(ref_raw.cfa, 1U, 1U),
+    };
+    const float max_dn_f =
+        static_cast<float>(std::clamp(static_cast<long>(std::lround(ref_raw.white_level)), 1L, 65535L));
+    {
+        HdrDctBasisUbo basis{};
+        constexpr double kPi = 3.14159265358979323846;
+        for (uint32_t i = 0; i < 16U; ++i) {
+            basis.hann_win[i] = static_cast<float>(
+                0.5 - 0.5 * std::cos(2.0 * kPi * (static_cast<double>(i) + 0.5) / 16.0));
+        }
+        for (uint32_t c = 0; c < 4U; ++c) {
+            const float bl = ref_raw.black_level[cfa_map[c]];
+            const float sp = std::max(ref_raw.white_level - bl, 1.0f);
+            basis.bl_arr[c] = bl;
+            basis.span_arr[c] = sp;
+            basis.inv_span[c] = 1.0f / sp;
+        }
+        basis.max_dn_pad[0] = max_dn_f;
+        std::memcpy(rt_->buf_hdr_basis.mapped, &basis, sizeof(HdrDctBasisUbo));
+        rt_->flushBuffer(rt_->buf_hdr_basis, sizeof(HdrDctBasisUbo));
     }
 
+    const size_t nframes = burst.size();
     const float wiener_c = std::max(cfg.wiener_c, 0.5f);
     const float v0 = profile.noise_model.variance(0.0f, cfg.analog_gain, cfg.sensor_temp_c);
     const float v1 = profile.noise_model.variance(1.0f, cfg.analog_gain, cfg.sensor_temp_c);
@@ -5034,6 +5218,29 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst,
         return (grid > cls) ? ((grid - cls + 1U) / 2U) : 0U;
     };
 
+    auto recordUnpack = [&](VkCommandBufferHandle cb, uint32_t alts, uint32_t ch_or_luma) {
+        HdrMergePush p = pc;
+        p.mode = 3U;
+        p.level = ch_or_luma;
+        p.num_alts = alts;
+        rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_hdr_merge[3]);
+        rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
+                                sizeof(HdrMergePush), &p);
+        rt_->cmd_dispatch(cb, pix_gx, pix_gy, 1U + alts);
+        rt_->recordComputeBarrier(cb);
+    };
+
+    auto recordRepack = [&](VkCommandBufferHandle cb, uint32_t ch) {
+        HdrMergePush p = pc;
+        p.mode = 4U;
+        p.level = ch;
+        rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_hdr_merge[4]);
+        rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
+                                sizeof(HdrMergePush), &p);
+        rt_->cmd_dispatch(cb, pix_gx, pix_gy, 1U);
+        rt_->recordComputeBarrier(cb);
+    };
+
     auto recordAlign = [&](VkCommandBufferHandle cb, uint32_t alts) {
         HdrMergePush p = pc;
         p.num_alts = alts;
@@ -5047,18 +5254,9 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst,
             const uint32_t lgy = (lvl_h[lv] + 15U) / 16U;
             p.mode = 5U;
             p.level = lv;
-            p.is_ref_frame = 1U;
             rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
                                     sizeof(HdrMergePush), &p);
-            rt_->cmd_dispatch(cb, lgx, lgy, 1U);
-            p.is_ref_frame = 0U;
-            for (uint32_t a = 0; a < alts; ++a) {
-                p.alt_base = a;
-                rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
-                                        sizeof(HdrMergePush), &p);
-                rt_->cmd_dispatch(cb, lgx, lgy, 1U);
-            }
-            p.alt_base = 0U;
+            rt_->cmd_dispatch(cb, lgx, lgy, 1U + alts);
             rt_->recordComputeBarrier(cb);
         }
 
@@ -5093,12 +5291,11 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst,
     };
 
     auto recordMergeChunk = [&](VkCommandBufferHandle cb, uint32_t alts, bool include_ref,
-                                bool write_weight, bool do_spatial) {
+                                bool do_spatial) {
         HdrMergePush p = pc;
         p.num_alts = alts;
         p.alt_base = 0U;
-        p.is_ref_frame =
-            (include_ref ? 1U : 0U) | (write_weight ? 2U : 0U) | (do_spatial ? 4U : 0U);
+        p.is_ref_frame = (include_ref ? 1U : 0U) | (do_spatial ? 4U : 0U);
         p.shift_src_base = 0U;
         p.shift_dst_base = 0U;
         p.mode = 1U;
@@ -5135,32 +5332,128 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst,
     }
 
     std::vector<float> all_shifts(static_cast<size_t>(ntiles) * 2U * num_alts_total, 0.0f);
-    rt_->parallelMemcpy(rt_->buf_hdr_ref.mapped, lumas[ref_idx].data(),
-                        static_cast<size_t>(plane_bytes));
-    rt_->flushBuffer(rt_->buf_hdr_ref, plane_bytes);
+    rt_->parallelMemcpy(rt_->buf_hdr_raw_in.mapped, ref_raw.pixels.data(),
+                        static_cast<size_t>(raw_frame_bytes));
 
     const bool single_chunk = (num_alts_total <= chunk_alts);
-    for (uint32_t base = 0; base < num_alts_total; base += chunk_alts) {
-        const uint32_t alts = std::min(chunk_alts, num_alts_total - base);
-        for (uint32_t a = 0; a < alts; ++a) {
-            rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_alt.mapped) +
-                                    static_cast<size_t>(a) * plane_bytes,
-                                lumas[alt_order[base + a]].data(),
-                                static_cast<size_t>(plane_bytes));
+    if (single_chunk) {
+        for (uint32_t a = 0; a < num_alts_total; ++a) {
+            rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
+                                    static_cast<size_t>(a + 1U) * raw_frame_bytes,
+                                burst[alt_order[a]].pixels.data(),
+                                static_cast<size_t>(raw_frame_bytes));
         }
-        rt_->flushBuffer(rt_->buf_hdr_alt, plane_bytes * alts);
+        rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_bytes * (1ULL + num_alts_total));
+
         if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
                 rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_hdr_merge, 0U, 1U,
                                  &rt_->ds_hdr_merge, 0U, nullptr);
-                recordAlign(cb, alts);
+                recordUnpack(cb, num_alts_total, 4U);
+                recordAlign(cb, num_alts_total);
+                for (uint32_t ch = 0; ch < 4U; ++ch) {
+                    recordUnpack(cb, num_alts_total, ch);
+                    HdrMergePush p = pc;
+                    p.mode = 2U;
+                    p.num_alts = num_alts_total;
+                    rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_hdr_merge[2]);
+                    rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
+                                            sizeof(HdrMergePush), &p);
+                    rt_->cmd_dispatch(cb, pix_gx, pix_gy, 1U);
+                    rt_->recordComputeBarrier(cb);
+                    recordMergeChunk(cb, num_alts_total, true, cfg.enable_spatial_wiener);
+                    recordRepack(cb, ch);
+                }
                 rt_->recordHostReadBarrier(cb);
             })) {
             return false;
         }
         rt_->invalidateBuffer(rt_->buf_hdr_shifts);
-        std::memcpy(all_shifts.data() + static_cast<size_t>(base) * ntiles * 2U,
-                    rt_->buf_hdr_shifts.mapped,
-                    static_cast<size_t>(ntiles) * 2U * alts * sizeof(float));
+        std::memcpy(all_shifts.data(), rt_->buf_hdr_shifts.mapped,
+                    static_cast<size_t>(ntiles) * 2U * num_alts_total * sizeof(float));
+    } else {
+        rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_bytes);
+        for (uint32_t base = 0; base < num_alts_total; base += chunk_alts) {
+            const uint32_t alts = std::min(chunk_alts, num_alts_total - base);
+            for (uint32_t a = 0; a < alts; ++a) {
+                rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
+                                        static_cast<size_t>(a + 1U) * raw_frame_bytes,
+                                    burst[alt_order[base + a]].pixels.data(),
+                                    static_cast<size_t>(raw_frame_bytes));
+            }
+            rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_bytes * (1ULL + alts));
+            if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
+                    rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_hdr_merge, 0U, 1U,
+                                     &rt_->ds_hdr_merge, 0U, nullptr);
+                    recordUnpack(cb, alts, 4U);
+                    recordAlign(cb, alts);
+                    rt_->recordHostReadBarrier(cb);
+                })) {
+                return false;
+            }
+            rt_->invalidateBuffer(rt_->buf_hdr_shifts);
+            std::memcpy(all_shifts.data() + static_cast<size_t>(base) * ntiles * 2U,
+                        rt_->buf_hdr_shifts.mapped,
+                        static_cast<size_t>(ntiles) * 2U * alts * sizeof(float));
+        }
+
+        for (uint32_t ch = 0; ch < 4U; ++ch) {
+            bool first_chunk = true;
+            for (uint32_t base = 0; base < num_alts_total; base += chunk_alts) {
+                const uint32_t alts = std::min(chunk_alts, num_alts_total - base);
+                for (uint32_t a = 0; a < alts; ++a) {
+                    rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
+                                            static_cast<size_t>(a + 1U) * raw_frame_bytes,
+                                        burst[alt_order[base + a]].pixels.data(),
+                                        static_cast<size_t>(raw_frame_bytes));
+                }
+                rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_bytes * (1ULL + alts));
+                std::memcpy(rt_->buf_hdr_shifts.mapped,
+                            all_shifts.data() + static_cast<size_t>(base) * ntiles * 2U,
+                            static_cast<size_t>(ntiles) * 2U * alts * sizeof(float));
+                rt_->flushBuffer(rt_->buf_hdr_shifts,
+                                 static_cast<uint64_t>(ntiles) * 2ULL * alts * sizeof(float));
+                const bool last_chunk = (base + alts >= num_alts_total);
+                const bool clear_first = first_chunk;
+                if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
+                        rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_hdr_merge, 0U, 1U,
+                                         &rt_->ds_hdr_merge, 0U, nullptr);
+                        recordUnpack(cb, alts, ch);
+                        if (clear_first) {
+                            HdrMergePush p = pc;
+                            p.mode = 2U;
+                            p.num_alts = alts;
+                            rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute,
+                                                   rt_->pipe_hdr_merge[2]);
+                            rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit,
+                                                    0U, sizeof(HdrMergePush), &p);
+                            rt_->cmd_dispatch(cb, pix_gx, pix_gy, 1U);
+                            rt_->recordComputeBarrier(cb);
+                        }
+                        recordMergeChunk(cb, alts, clear_first, false);
+                        if (last_chunk) {
+                            if (cfg.enable_spatial_wiener) {
+                                HdrMergePush p = pc;
+                                p.mode = 6U;
+                                rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute,
+                                                       rt_->pipe_hdr_merge[6]);
+                                rt_->cmd_push_constants(cb, rt_->pl_hdr_merge,
+                                                        kVkShaderStageComputeBit, 0U,
+                                                        sizeof(HdrMergePush), &p);
+                                rt_->cmd_dispatch(cb, pix_gx, pix_gy, 1U);
+                                rt_->recordComputeBarrier(cb);
+                                recordMergeChunk(cb, 0U, true, true);
+                            }
+                            recordRepack(cb, ch);
+                            if (ch == 3U) {
+                                rt_->recordHostReadBarrier(cb);
+                            }
+                        }
+                    })) {
+                    return false;
+                }
+                first_chunk = false;
+            }
+        }
     }
 
     std::vector<TileMotionField> fields(nframes_all);
@@ -5185,134 +5478,15 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst,
         }
     }
 
-    std::array<std::vector<float>, 4> merged_planes;
-    for (uint32_t ch = 0; ch < 4U; ++ch) {
-        merged_planes[ch].resize(static_cast<size_t>(qn));
-    }
-
-    for (uint32_t ch = 0; ch < 4U; ++ch) {
-        const bool write_weight = (ch == 0U);
-        rt_->parallelMemcpy(rt_->buf_hdr_ref.mapped, subplanes[ref_idx][ch].data(),
-                            static_cast<size_t>(plane_bytes));
-        rt_->flushBuffer(rt_->buf_hdr_ref, plane_bytes);
-
-        bool first_chunk = true;
-        for (uint32_t base = 0; base < num_alts_total; base += chunk_alts) {
-            const uint32_t alts = std::min(chunk_alts, num_alts_total - base);
-            for (uint32_t a = 0; a < alts; ++a) {
-                rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_alt.mapped) +
-                                        static_cast<size_t>(a) * plane_bytes,
-                                    subplanes[alt_order[base + a]][ch].data(),
-                                    static_cast<size_t>(plane_bytes));
-            }
-            rt_->flushBuffer(rt_->buf_hdr_alt, plane_bytes * alts);
-            if (!single_chunk) {
-                std::memcpy(rt_->buf_hdr_shifts.mapped,
-                            all_shifts.data() + static_cast<size_t>(base) * ntiles * 2U,
-                            static_cast<size_t>(ntiles) * 2U * alts * sizeof(float));
-                rt_->flushBuffer(rt_->buf_hdr_shifts,
-                                 static_cast<uint64_t>(ntiles) * 2ULL * alts * sizeof(float));
-            }
-
-            const bool last_chunk = (base + alts >= num_alts_total);
-            const bool clear_first = first_chunk;
-            if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
-                    rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_hdr_merge, 0U, 1U,
-                                     &rt_->ds_hdr_merge, 0U, nullptr);
-                    if (clear_first) {
-                        HdrMergePush p = pc;
-                        p.mode = 2U;
-                        p.num_alts = alts;
-                        p.is_ref_frame = write_weight ? 2U : 0U;
-                        rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute,
-                                               rt_->pipe_hdr_merge[2]);
-                        rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
-                                                sizeof(HdrMergePush), &p);
-                        rt_->cmd_dispatch(cb, pix_gx, pix_gy, 1U);
-                        rt_->recordComputeBarrier(cb);
-                    }
-                    recordMergeChunk(cb, alts, clear_first, write_weight,
-                                     cfg.enable_spatial_wiener && single_chunk);
-                    if (last_chunk) {
-                        HdrMergePush p = pc;
-                        p.mode = 3U;
-                        p.num_alts = alts;
-                        rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute,
-                                               rt_->pipe_hdr_merge[3]);
-                        rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
-                                                sizeof(HdrMergePush), &p);
-                        rt_->cmd_dispatch(cb, pix_gx, pix_gy, 1U);
-                        if (cfg.enable_spatial_wiener && !single_chunk) {
-                            rt_->recordComputeBarrier(cb);
-                            p.mode = 6U;
-                            p.is_ref_frame = write_weight ? 2U : 0U;
-                            rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute,
-                                                   rt_->pipe_hdr_merge[6]);
-                            rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit,
-                                                    0U, sizeof(HdrMergePush), &p);
-                            rt_->cmd_dispatch(cb, pix_gx, pix_gy, 1U);
-                            rt_->recordComputeBarrier(cb);
-                            recordMergeChunk(cb, 0U, true, write_weight, true);
-                            p.mode = 3U;
-                            p.num_alts = 0U;
-                            p.is_ref_frame = 0U;
-                            rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute,
-                                                   rt_->pipe_hdr_merge[3]);
-                            rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit,
-                                                    0U, sizeof(HdrMergePush), &p);
-                            rt_->cmd_dispatch(cb, pix_gx, pix_gy, 1U);
-                        }
-                        rt_->recordHostReadBarrier(cb);
-                    }
-                })) {
-                return false;
-            }
-            first_chunk = false;
-        }
-
-        rt_->invalidateBuffer(rt_->buf_hdr_acc);
-        rt_->parallelMemcpy(merged_planes[ch].data(), rt_->buf_hdr_acc.mapped,
-                            static_cast<size_t>(plane_bytes));
-    }
-
     RawImage merged = burst[ref_idx];
     merged.pixels.resize(static_cast<size_t>(w) * h);
-    const std::array<uint8_t, 4> cfa_map = {
-        cfaChannelAt(merged.cfa, 0U, 0U),
-        cfaChannelAt(merged.cfa, 1U, 0U),
-        cfaChannelAt(merged.cfa, 0U, 1U),
-        cfaChannelAt(merged.cfa, 1U, 1U),
-    };
-    std::array<float, 4> bl{};
-    std::array<float, 4> span{};
-    for (uint32_t c = 0; c < 4U; ++c) {
-        bl[c] = merged.black_level[cfa_map[c]];
-        span[c] = std::max(merged.white_level - bl[c], 1.0f);
-    }
-    const long max_dn = std::clamp(static_cast<long>(std::lround(merged.white_level)), 1L, 65535L);
-    uint16_t* dst_pix = merged.pixels.data();
-    pool.parallelFor(0U, qh, 32U, [&](uint32_t y0, uint32_t y1, uint32_t) {
-        for (uint32_t y = y0; y < y1; ++y) {
-            uint16_t* r0 = dst_pix + static_cast<size_t>(y * 2U) * w;
-            uint16_t* r1 = dst_pix + static_cast<size_t>(y * 2U + 1U) * w;
-            const size_t qo = static_cast<size_t>(y) * qw;
-            for (uint32_t x = 0; x < qw; ++x) {
-                const uint32_t bx = x * 2U;
-                r0[bx] = static_cast<uint16_t>(std::clamp(
-                    std::lround(merged_planes[0][qo + x] * span[0] + bl[0]), 0L, max_dn));
-                r0[bx + 1U] = static_cast<uint16_t>(std::clamp(
-                    std::lround(merged_planes[1][qo + x] * span[1] + bl[1]), 0L, max_dn));
-                r1[bx] = static_cast<uint16_t>(std::clamp(
-                    std::lround(merged_planes[2][qo + x] * span[2] + bl[2]), 0L, max_dn));
-                r1[bx + 1U] = static_cast<uint16_t>(std::clamp(
-                    std::lround(merged_planes[3][qo + x] * span[3] + bl[3]), 0L, max_dn));
-            }
-        }
-    });
+    rt_->invalidateBuffer(rt_->buf_hdr_raw_out);
+    rt_->parallelMemcpy(merged.pixels.data(), rt_->buf_hdr_raw_out.mapped,
+                        static_cast<size_t>(raw_frame_bytes));
 
     float snr_gain_db = 0.0f;
     float ghost_frac = 0.0f;
-    estimateHdrMergeMetricsSampled(subplanes, fields, ref_idx, qw, qh, grid_w, grid_h, kStride,
+    estimateHdrMergeMetricsSampled(burst, fields, ref_idx, qw, qh, grid_w, grid_h, kStride,
                                    read_noise_c, shot_noise_c, &snr_gain_db, &ghost_frac);
 
     out_result->merged_raw = std::move(merged);
@@ -5396,12 +5570,15 @@ Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<RawImage>& burst
     }
     LinearIspConfig post_cfg = isp_cfg;
     if (burst.size() > 1U && merged.estimated_snr_gain_db > 0.5f) {
-        const float orig_hi_iso = smoothstepf(4.0f, 32.0f, isp_cfg.analog_gain);
-        post_cfg.chroma_nr_strength = std::clamp(
-            isp_cfg.chroma_nr_strength + (0.88f - isp_cfg.chroma_nr_strength) * orig_hi_iso, 0.0f,
-            0.92f);
+        const float orig_safe_gain = std::max(finiteOr(isp_cfg.analog_gain, 1.0f), 1.0f);
+        const float orig_hi_iso = smoothstepf(0.85f, 4.0f, std::log2(orig_safe_gain));
+        const float orig_cnr = finiteOr(isp_cfg.chroma_nr_strength, 0.45f);
+        if (isp_cfg.enable_chroma_nr && orig_cnr > 0.0f) {
+            post_cfg.chroma_nr_strength =
+                std::clamp(orig_cnr + (0.88f - orig_cnr) * orig_hi_iso, 0.0f, 0.92f);
+        }
         const float snr_lin = std::pow(10.0f, merged.estimated_snr_gain_db / 20.0f);
-        post_cfg.analog_gain = std::max(1.0f, isp_cfg.analog_gain / (snr_lin * 1.8f));
+        post_cfg.analog_gain = std::max(1.0f, orig_safe_gain / (snr_lin * 1.8f));
     }
     Status st = process(merged.merged_raw, profile, post_cfg, out_linear, out_srgb);
     auto t1 = std::chrono::steady_clock::now();

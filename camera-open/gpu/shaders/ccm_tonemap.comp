@@ -59,9 +59,19 @@ layout(std140, set = 0, binding = 7) uniform ToneParams {
 
 layout(push_constant) uniform PushParams {
     uint pass_mode;
+    uint full_h;
+    uint strip_y_off;
+    float cnr_strength;
+    float ynr_strength;
+    float sig_cy;
+    float sig_cuv;
+    float sig_y;
+    float rad_gain;
+    float ynr_rad_gain;
 } pc;
 
-shared uint s_cbcr[400];
+shared uint s_cbcr[1024];
+shared float s_y[1024];
 
 const vec3 kBt709 = vec3(0.2126, 0.7152, 0.0722);
 const vec3 kBt601 = vec3(0.299, 0.587, 0.114);
@@ -196,9 +206,19 @@ void tonemapPass(uint x, uint y) {
         (u.color_params.w > 0.0) ? u.color_params.w : (despill_thresh * despill_thresh * 0.78);
     if (mag_excess > 0.0 && despill_thresh < 1.0 && y_post > despill_gate) {
         float y_clamped = clamp(y_post, 0.0, 1.0);
-        float srgb_l = (y_clamped <= 0.0031308)
-                           ? (12.92 * y_clamped)
-                           : (1.055 * pow(max(y_clamped, 1e-6), 1.0 / 2.4) - 0.055);
+        float srgb_l;
+        if (y_clamped <= 0.0031308) {
+            srgb_l = 12.92 * y_clamped;
+        } else {
+            float sq = sqrt(sqrt(y_clamped));
+            float p = -0.06061478;
+            p = fma(p, sq, 0.26088987);
+            p = fma(p, sq, -0.52976633);
+            p = fma(p, sq, 1.17910564);
+            p = fma(p, sq, 0.15672608);
+            p = fma(p, sq, -0.00635094);
+            srgb_l = clamp(1.055 * p - 0.055, 0.0, 1.0);
+        }
         if (srgb_l > despill_thresh) {
             vec3 srgb_c = srgbOetfVec3(sat_c);
             float smax = max(srgb_c.r, max(srgb_c.g, max(srgb_c.b, 1e-4)));
@@ -271,7 +291,7 @@ void tonemapPass(uint x, uint y) {
     }
     out_rgb = clamp(out_rgb, 0.0, 1.0);
     uint packed = packUnorm4x8(vec4(out_rgb, 1.0));
-    if ((u.blur_dims.w & 2u) != 0u && (u.blur_dims.w & 1u) == 0u) {
+    if ((u.blur_dims.w & 19u) == 2u) {
         final_rgba8[idx] = packed;
     } else {
         sdr_out[idx] = packed;
@@ -314,7 +334,7 @@ void localContrastPass(uint x, uint y) {
     }
 
     uint packed = packUnorm4x8(vec4(out_rgb, 1.0));
-    if (u.ccm_row2.w > 0.0) {
+    if ((u.blur_dims.w & 18u) == 2u) {
         final_rgba8[idx] = packed;
     } else {
         sdr_out[idx] = packed;
@@ -322,10 +342,113 @@ void localContrastPass(uint x, uint y) {
     }
 }
 
-vec3 chromaSourceRgb(int px, int py) {
+vec3 loadFinalClamped(int px, int py) {
     int cx = clamp(px, 0, int(u.dims.x) - 1);
     int cy = clamp(py, 0, int(u.dims.y) - 1);
     return unpackUnorm4x8(final_rgba8[uint(cy) * u.dims.x + uint(cx)]).rgb;
+}
+
+vec3 loadSdrClamped(int px, int py) {
+    int cx = clamp(px, 0, int(u.dims.x) - 1);
+    int cy = clamp(py, 0, int(u.dims.y) - 1);
+    return unpackUnorm4x8(sdr_out[uint(cy) * u.dims.x + uint(cx)]).rgb;
+}
+
+float radialR2(int px, int py) {
+    int cx = clamp(px, 0, int(u.dims.x) - 1);
+    int cy = clamp(py, 0, int(u.dims.y) - 1);
+    float inv_hw = 2.0 / float(max(u.dims.x, 1u));
+    float inv_hh = 2.0 / float(max(pc.full_h, 1u));
+    float nx = float(cx) * inv_hw - 1.0;
+    float ny = float(uint(cy) + pc.strip_y_off) * inv_hh - 1.0;
+    return clamp(nx * nx + ny * ny, 0.0, 1.6);
+}
+
+void accumChromaTap(float yn, vec2 cn, float yc, vec2 cc, float sw, float inv2y, float inv2uv,
+                    inout vec2 acc, inout float wsum) {
+    float dy = yn - yc;
+    vec2 dc = cn - cc;
+    float wt = sw * exp(-(dy * dy) * inv2y - dot(dc, dc) * inv2uv);
+    acc += cn * wt;
+    wsum += wt;
+}
+
+void accumLumaTap(float yn, float yc, float sw, float inv2, inout float acc, inout float wsum) {
+    float dy = yn - yc;
+    float wt = sw * exp(-(dy * dy) * inv2);
+    acc += yn * wt;
+    wsum += wt;
+}
+
+vec2 filterChromaWideH(uint sy, uint sx, int gx, int gy, float inv2uv) {
+    uint row = sy * 32u;
+    float yc = s_y[row + sx];
+    vec2 cc = unpackHalf2x16(s_cbcr[row + sx]);
+    float r2 = radialR2(gx, gy);
+    float sig_yc = pc.sig_cy * sqrt(1.0 + pc.rad_gain * r2);
+    float inv2y = 0.5 / (sig_yc * sig_yc);
+    vec2 acc = vec2(0.0);
+    float wsum = 0.0;
+    accumChromaTap(s_y[row + sx - 8u], unpackHalf2x16(s_cbcr[row + sx - 8u]), yc, cc, 0.50, inv2y,
+                   inv2uv, acc, wsum);
+    accumChromaTap(s_y[row + sx - 6u], unpackHalf2x16(s_cbcr[row + sx - 6u]), yc, cc, 0.72, inv2y,
+                   inv2uv, acc, wsum);
+    accumChromaTap(s_y[row + sx - 4u], unpackHalf2x16(s_cbcr[row + sx - 4u]), yc, cc, 0.88, inv2y,
+                   inv2uv, acc, wsum);
+    accumChromaTap(s_y[row + sx - 2u], unpackHalf2x16(s_cbcr[row + sx - 2u]), yc, cc, 0.96, inv2y,
+                   inv2uv, acc, wsum);
+    accumChromaTap(yc, cc, yc, cc, 1.00, inv2y, inv2uv, acc, wsum);
+    accumChromaTap(s_y[row + sx + 2u], unpackHalf2x16(s_cbcr[row + sx + 2u]), yc, cc, 0.96, inv2y,
+                   inv2uv, acc, wsum);
+    accumChromaTap(s_y[row + sx + 4u], unpackHalf2x16(s_cbcr[row + sx + 4u]), yc, cc, 0.88, inv2y,
+                   inv2uv, acc, wsum);
+    accumChromaTap(s_y[row + sx + 6u], unpackHalf2x16(s_cbcr[row + sx + 6u]), yc, cc, 0.72, inv2y,
+                   inv2uv, acc, wsum);
+    accumChromaTap(s_y[row + sx + 8u], unpackHalf2x16(s_cbcr[row + sx + 8u]), yc, cc, 0.50, inv2y,
+                   inv2uv, acc, wsum);
+    return acc / max(wsum, 1e-6);
+}
+
+vec2 filterChromaFineH(uint sy, uint sx, int gx, int gy, float inv2uv) {
+    uint row = sy * 20u;
+    float yc = s_y[row + sx];
+    vec2 cc = unpackHalf2x16(s_cbcr[row + sx]);
+    if (pc.cnr_strength <= 0.0) {
+        return cc;
+    }
+    float r2 = radialR2(gx, gy);
+    float sig_yc = pc.sig_cy * sqrt(1.0 + pc.rad_gain * r2);
+    float inv2y = 0.5 / (sig_yc * sig_yc);
+    vec2 acc = vec2(0.0);
+    float wsum = 0.0;
+    accumChromaTap(s_y[row + sx - 2u], unpackHalf2x16(s_cbcr[row + sx - 2u]), yc, cc, 0.65, inv2y,
+                   inv2uv, acc, wsum);
+    accumChromaTap(s_y[row + sx - 1u], unpackHalf2x16(s_cbcr[row + sx - 1u]), yc, cc, 0.88, inv2y,
+                   inv2uv, acc, wsum);
+    accumChromaTap(yc, cc, yc, cc, 1.00, inv2y, inv2uv, acc, wsum);
+    accumChromaTap(s_y[row + sx + 1u], unpackHalf2x16(s_cbcr[row + sx + 1u]), yc, cc, 0.88, inv2y,
+                   inv2uv, acc, wsum);
+    accumChromaTap(s_y[row + sx + 2u], unpackHalf2x16(s_cbcr[row + sx + 2u]), yc, cc, 0.65, inv2y,
+                   inv2uv, acc, wsum);
+    return acc / max(wsum, 1e-6);
+}
+
+float filterLumaFineH(uint sy, uint sx, int gx, int gy) {
+    uint row = sy * 20u;
+    float yc = s_y[row + sx];
+    if (pc.ynr_strength <= 0.0) {
+        return yc;
+    }
+    float r2 = radialR2(gx, gy);
+    float sh_b = 1.0 + 0.30 * (1.0 - smoothstep(0.15, 0.70, yc));
+    float sy_px = pc.sig_y * (1.0 + pc.rad_gain * r2) * sh_b;
+    float inv2 = 0.5 / (sy_px * sy_px);
+    float acc = 0.0;
+    float wsum = 0.0;
+    accumLumaTap(s_y[row + sx - 1u], yc, 0.72, inv2, acc, wsum);
+    accumLumaTap(yc, yc, 1.00, inv2, acc, wsum);
+    accumLumaTap(s_y[row + sx + 1u], yc, 0.72, inv2, acc, wsum);
+    return acc / max(wsum, 1e-6);
 }
 
 void main() {
@@ -334,69 +457,188 @@ void main() {
     uint lx = gl_LocalInvocationID.x;
     uint ly = gl_LocalInvocationID.y;
 
+    if (kPassMode == 3u) {
+        int base_x = int(gl_WorkGroupID.x * 16u) - 8;
+        int base_y = int(gl_WorkGroupID.y * 16u) - 8;
+        bool interior = (base_x >= 0) && (base_x + 32 <= int(u.dims.x)) && (base_y >= 0) &&
+                        (base_y + 32 <= int(u.dims.y));
+        if (interior) {
+            for (uint sy = ly; sy < 32u; sy += 16u) {
+                uint row_base = uint(base_y + int(sy)) * u.dims.x + uint(base_x);
+                for (uint sx = lx; sx < 32u; sx += 16u) {
+                    vec3 rgb = unpackUnorm4x8(sdr_out[row_base + sx]).rgb;
+                    float yv_t = dot(rgb, kBt601);
+                    uint si = sy * 32u + sx;
+                    s_y[si] = yv_t;
+                    s_cbcr[si] =
+                        packHalf2x16(vec2((rgb.b - yv_t) * 0.564, (rgb.r - yv_t) * 0.713));
+                }
+            }
+        } else {
+            for (uint sy = ly; sy < 32u; sy += 16u) {
+                for (uint sx = lx; sx < 32u; sx += 16u) {
+                    vec3 rgb = loadSdrClamped(base_x + int(sx), base_y + int(sy));
+                    float yv_t = dot(rgb, kBt601);
+                    uint si = sy * 32u + sx;
+                    s_y[si] = yv_t;
+                    s_cbcr[si] =
+                        packHalf2x16(vec2((rgb.b - yv_t) * 0.564, (rgb.r - yv_t) * 0.713));
+                }
+            }
+        }
+        barrier();
+
+        float inv2uv = 0.5 / (pc.sig_cuv * pc.sig_cuv);
+        uint sx_c = lx + 8u;
+        uint sy_c = ly + 8u;
+        float y_orig = s_y[sy_c * 32u + sx_c];
+        vec2 cbcr_orig = unpackHalf2x16(s_cbcr[sy_c * 32u + sx_c]);
+
+        int gx_c = base_x + int(sx_c);
+        vec2 h0 = filterChromaWideH(ly, sx_c, gx_c, base_y + int(ly), inv2uv);
+        vec2 h1 = filterChromaWideH(ly + 16u, sx_c, gx_c, base_y + int(ly + 16u), inv2uv);
+        barrier();
+
+        s_cbcr[ly * 16u + lx] = packHalf2x16(h0);
+        s_cbcr[(ly + 16u) * 16u + lx] = packHalf2x16(h1);
+        barrier();
+
+        if (x >= u.dims.x || y >= u.dims.y) {
+            return;
+        }
+
+        float r2 = radialR2(int(x), int(y));
+        float sig_yc = pc.sig_cy * sqrt(1.0 + pc.rad_gain * r2);
+        float inv2y = 0.5 / (sig_yc * sig_yc);
+        vec2 cc = unpackHalf2x16(s_cbcr[sy_c * 16u + lx]);
+        vec2 acc = vec2(0.0);
+        float wsum = 0.0;
+        accumChromaTap(s_y[(sy_c - 8u) * 32u + sx_c], unpackHalf2x16(s_cbcr[(sy_c - 8u) * 16u + lx]),
+                       y_orig, cc, 0.50, inv2y, inv2uv, acc, wsum);
+        accumChromaTap(s_y[(sy_c - 6u) * 32u + sx_c], unpackHalf2x16(s_cbcr[(sy_c - 6u) * 16u + lx]),
+                       y_orig, cc, 0.72, inv2y, inv2uv, acc, wsum);
+        accumChromaTap(s_y[(sy_c - 4u) * 32u + sx_c], unpackHalf2x16(s_cbcr[(sy_c - 4u) * 16u + lx]),
+                       y_orig, cc, 0.88, inv2y, inv2uv, acc, wsum);
+        accumChromaTap(s_y[(sy_c - 2u) * 32u + sx_c], unpackHalf2x16(s_cbcr[(sy_c - 2u) * 16u + lx]),
+                       y_orig, cc, 0.96, inv2y, inv2uv, acc, wsum);
+        accumChromaTap(y_orig, cc, y_orig, cc, 1.00, inv2y, inv2uv, acc, wsum);
+        accumChromaTap(s_y[(sy_c + 2u) * 32u + sx_c], unpackHalf2x16(s_cbcr[(sy_c + 2u) * 16u + lx]),
+                       y_orig, cc, 0.96, inv2y, inv2uv, acc, wsum);
+        accumChromaTap(s_y[(sy_c + 4u) * 32u + sx_c], unpackHalf2x16(s_cbcr[(sy_c + 4u) * 16u + lx]),
+                       y_orig, cc, 0.88, inv2y, inv2uv, acc, wsum);
+        accumChromaTap(s_y[(sy_c + 6u) * 32u + sx_c], unpackHalf2x16(s_cbcr[(sy_c + 6u) * 16u + lx]),
+                       y_orig, cc, 0.72, inv2y, inv2uv, acc, wsum);
+        accumChromaTap(s_y[(sy_c + 8u) * 32u + sx_c], unpackHalf2x16(s_cbcr[(sy_c + 8u) * 16u + lx]),
+                       y_orig, cc, 0.50, inv2y, inv2uv, acc, wsum);
+
+        vec2 cbcr_v = acc / max(wsum, 1e-6);
+        vec2 cbcr_out = mix(cbcr_orig, cbcr_v, clamp(pc.cnr_strength, 0.0, 1.0));
+        vec3 out_rgb = clamp(vec3(y_orig + 1.402 * cbcr_out.y,
+                                  y_orig - 0.344136 * cbcr_out.x - 0.714136 * cbcr_out.y,
+                                  y_orig + 1.772 * cbcr_out.x),
+                             0.0, 1.0);
+        final_rgba8[y * u.dims.x + x] = packUnorm4x8(vec4(out_rgb, 1.0));
+        return;
+    }
+
     if (kPassMode == 2u) {
         int base_x = int(gl_WorkGroupID.x * 16u) - 2;
         int base_y = int(gl_WorkGroupID.y * 16u) - 2;
-        bool interior = (base_x >= 0) && (base_x + 20 <= int(u.dims.x)) &&
-                        (base_y >= 0) && (base_y + 20 <= int(u.dims.y));
+        bool interior = (base_x >= 0) && (base_x + 20 <= int(u.dims.x)) && (base_y >= 0) &&
+                        (base_y + 20 <= int(u.dims.y));
         if (interior) {
             for (uint sy = ly; sy < 20u; sy += 16u) {
                 uint row_base = uint(base_y + int(sy)) * u.dims.x + uint(base_x);
                 for (uint sx = lx; sx < 20u; sx += 16u) {
                     vec3 rgb = unpackUnorm4x8(final_rgba8[row_base + sx]).rgb;
                     float yv_t = dot(rgb, kBt601);
-                    s_cbcr[sy * 20u + sx] =
+                    uint si = sy * 20u + sx;
+                    s_y[si] = yv_t;
+                    s_cbcr[si] =
                         packHalf2x16(vec2((rgb.b - yv_t) * 0.564, (rgb.r - yv_t) * 0.713));
                 }
             }
         } else {
             for (uint sy = ly; sy < 20u; sy += 16u) {
                 for (uint sx = lx; sx < 20u; sx += 16u) {
-                    vec3 rgb = chromaSourceRgb(base_x + int(sx), base_y + int(sy));
+                    vec3 rgb = loadFinalClamped(base_x + int(sx), base_y + int(sy));
                     float yv_t = dot(rgb, kBt601);
-                    s_cbcr[sy * 20u + sx] =
+                    uint si = sy * 20u + sx;
+                    s_y[si] = yv_t;
+                    s_cbcr[si] =
                         packHalf2x16(vec2((rgb.b - yv_t) * 0.564, (rgb.r - yv_t) * 0.713));
                 }
             }
         }
         barrier();
-        vec2 cbcr_c = unpackHalf2x16(s_cbcr[(ly + 2u) * 20u + lx + 2u]);
-        uint r0 = ly * 20u + lx;
-        vec2 h0 = (unpackHalf2x16(s_cbcr[r0]) + unpackHalf2x16(s_cbcr[r0 + 1u]) +
-                   unpackHalf2x16(s_cbcr[r0 + 2u]) + unpackHalf2x16(s_cbcr[r0 + 3u]) +
-                   unpackHalf2x16(s_cbcr[r0 + 4u])) *
-                  0.2;
-        vec2 h1 = vec2(0.0);
+
+        float inv2uv = 0.5 / (pc.sig_cuv * pc.sig_cuv);
+        uint sx_c = lx + 2u;
+        int gx_c = base_x + int(sx_c);
+        s_cbcr[512u + ly * 16u + lx] =
+            packHalf2x16(filterChromaFineH(ly, sx_c, gx_c, base_y + int(ly), inv2uv));
+        s_y[512u + ly * 16u + lx] = filterLumaFineH(ly, sx_c, gx_c, base_y + int(ly));
         if (ly < 4u) {
-            uint r1 = (ly + 16u) * 20u + lx;
-            h1 = (unpackHalf2x16(s_cbcr[r1]) + unpackHalf2x16(s_cbcr[r1 + 1u]) +
-                  unpackHalf2x16(s_cbcr[r1 + 2u]) + unpackHalf2x16(s_cbcr[r1 + 3u]) +
-                  unpackHalf2x16(s_cbcr[r1 + 4u])) *
-                 0.2;
+            uint sy1 = ly + 16u;
+            s_cbcr[512u + sy1 * 16u + lx] =
+                packHalf2x16(filterChromaFineH(sy1, sx_c, gx_c, base_y + int(sy1), inv2uv));
+            s_y[512u + sy1 * 16u + lx] = filterLumaFineH(sy1, sx_c, gx_c, base_y + int(sy1));
         }
         barrier();
-        s_cbcr[ly * 16u + lx] = packHalf2x16(h0);
-        if (ly < 4u) {
-            s_cbcr[(ly + 16u) * 16u + lx] = packHalf2x16(h1);
-        }
-        barrier();
+
         if (x >= u.dims.x || y >= u.dims.y) {
             return;
         }
-        vec2 cbcr_b = (unpackHalf2x16(s_cbcr[ly * 16u + lx]) +
-                       unpackHalf2x16(s_cbcr[(ly + 1u) * 16u + lx]) +
-                       unpackHalf2x16(s_cbcr[(ly + 2u) * 16u + lx]) +
-                       unpackHalf2x16(s_cbcr[(ly + 3u) * 16u + lx]) +
-                       unpackHalf2x16(s_cbcr[(ly + 4u) * 16u + lx])) *
-                      0.2;
+
+        uint sy_c = ly + 2u;
+        float y_orig = s_y[sy_c * 20u + sx_c];
+        vec2 cbcr_orig = unpackHalf2x16(s_cbcr[sy_c * 20u + sx_c]);
+        float r2 = radialR2(int(x), int(y));
+
+        vec2 cbcr_out = cbcr_orig;
+        if (pc.cnr_strength > 0.0) {
+            float sig_yc = pc.sig_cy * sqrt(1.0 + pc.rad_gain * r2);
+            float inv2y = 0.5 / (sig_yc * sig_yc);
+            vec2 cc = unpackHalf2x16(s_cbcr[512u + sy_c * 16u + lx]);
+            vec2 acc = vec2(0.0);
+            float wsum = 0.0;
+            accumChromaTap(s_y[(sy_c - 2u) * 20u + sx_c],
+                           unpackHalf2x16(s_cbcr[512u + (sy_c - 2u) * 16u + lx]), y_orig, cc, 0.65,
+                           inv2y, inv2uv, acc, wsum);
+            accumChromaTap(s_y[(sy_c - 1u) * 20u + sx_c],
+                           unpackHalf2x16(s_cbcr[512u + (sy_c - 1u) * 16u + lx]), y_orig, cc, 0.88,
+                           inv2y, inv2uv, acc, wsum);
+            accumChromaTap(y_orig, cc, y_orig, cc, 1.00, inv2y, inv2uv, acc, wsum);
+            accumChromaTap(s_y[(sy_c + 1u) * 20u + sx_c],
+                           unpackHalf2x16(s_cbcr[512u + (sy_c + 1u) * 16u + lx]), y_orig, cc, 0.88,
+                           inv2y, inv2uv, acc, wsum);
+            accumChromaTap(s_y[(sy_c + 2u) * 20u + sx_c],
+                           unpackHalf2x16(s_cbcr[512u + (sy_c + 2u) * 16u + lx]), y_orig, cc, 0.65,
+                           inv2y, inv2uv, acc, wsum);
+            vec2 cbcr_v = acc / max(wsum, 1e-6);
+            cbcr_out = mix(cbcr_orig, cbcr_v, clamp(pc.cnr_strength, 0.0, 1.0));
+        }
+
+        float y_out = y_orig;
+        if (pc.ynr_strength > 0.0) {
+            float y_hc = s_y[512u + sy_c * 16u + lx];
+            float sh_b = 1.0 + 0.30 * (1.0 - smoothstep(0.15, 0.70, y_hc));
+            float sy_px = pc.sig_y * (1.0 + pc.rad_gain * r2) * sh_b;
+            float inv2 = 0.5 / (sy_px * sy_px);
+            float acc = 0.0;
+            float wsum = 0.0;
+            accumLumaTap(s_y[512u + (sy_c - 1u) * 16u + lx], y_hc, 0.72, inv2, acc, wsum);
+            accumLumaTap(y_hc, y_hc, 1.00, inv2, acc, wsum);
+            accumLumaTap(s_y[512u + (sy_c + 1u) * 16u + lx], y_hc, 0.72, inv2, acc, wsum);
+            float yv = acc / max(wsum, 1e-6);
+            float k_px = clamp(pc.ynr_strength * (1.0 + pc.ynr_rad_gain * r2), 0.0, 0.90);
+            y_out = mix(y_orig, yv, k_px);
+        }
+
         uint idx = y * u.dims.x + x;
-        float yv = dot(unpackUnorm4x8(final_rgba8[idx]).rgb, kBt601);
-        float k = clamp(u.ccm_row2.w, 0.0, 1.0);
-        vec2 cbcr = mix(cbcr_c, cbcr_b, k);
-        float cb = cbcr.x;
-        float cr = cbcr.y;
-        vec3 out_rgb = clamp(vec3(yv + 1.402 * cr, yv - 0.344136 * cb - 0.714136 * cr,
-                                  yv + 1.772 * cb),
+        vec3 out_rgb = clamp(vec3(y_out + 1.402 * cbcr_out.y,
+                                  y_out - 0.344136 * cbcr_out.x - 0.714136 * cbcr_out.y,
+                                  y_out + 1.772 * cbcr_out.x),
                              0.0, 1.0);
         sdr_out[idx] = packUnorm4x8(vec4(out_rgb, 1.0));
         obs_y_out[idx] = max(dot(out_rgb, kBt709), 0.0);

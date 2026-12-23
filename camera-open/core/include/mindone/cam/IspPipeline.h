@@ -37,6 +37,7 @@ struct LinearIspConfig {
     bool enable_auto_exposure = true;
     bool enable_local_contrast = true;
     bool enable_chroma_nr = true;
+    bool enable_luma_nr = true;
     bool enable_rl_deconv = true;
     bool enable_sharpen = true;
     bool enable_highlight_magenta_despill = true;
@@ -62,6 +63,7 @@ struct LinearIspConfig {
     float cas_coring = 0.005f;
     float detail_boost = 0.22f;
     float chroma_nr_strength = 0.45f;
+    float luma_nr_strength = 0.80f;
     float highlight_sat_threshold = 0.88f;
     float quad_snr_low = 6.0f;
     float quad_snr_high = 18.0f;

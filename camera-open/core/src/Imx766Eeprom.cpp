@@ -94,6 +94,7 @@ Status parseImx766Eeprom(const std::vector<uint8_t>& blob, Imx766EepromData* out
                 LscTable tbl;
                 tbl.grid_w = kGrid;
                 tbl.grid_h = kGrid;
+                tbl.max_gain_clamp = 4.5f;
                 tbl.gains.resize(static_cast<size_t>(kGrid) * kGrid * 4U);
                 bool ok_vals = true;
                 for (size_t i = 0; i < tbl.gains.size(); ++i) {
@@ -141,23 +142,32 @@ void applyImx766EepromToProfile(const Imx766EepromData& eeprom, SensorProfile* p
         profile->vcm_gravity.infinity_code_horiz = eeprom.af_infinity;
         profile->vcm_gravity.macro_code_horiz = eeprom.af_macro;
     }
-    if (eeprom.awb_valid && !profile->illuminants.empty()) {
-        float d50_rg = 0.0f;
-        float d50_bg = 0.0f;
-        for (const auto& ill : profile->illuminants) {
-            if (std::abs(ill.cct - 5000.0f) < 600.0f) {
-                d50_rg = ill.wb_rg;
-                d50_bg = ill.wb_bg;
-                break;
+    if (eeprom.awb_valid && !profile->illuminants.empty() &&
+        std::isfinite(eeprom.awb_unit_rg) && std::isfinite(eeprom.awb_unit_bg)) {
+        float sr = 1.0f;
+        float sb = 1.0f;
+        if (std::isfinite(eeprom.awb_golden_rg) && std::isfinite(eeprom.awb_golden_bg) &&
+            eeprom.awb_golden_rg > 0.1f && eeprom.awb_golden_bg > 0.1f) {
+            sr = std::clamp(eeprom.awb_unit_rg / eeprom.awb_golden_rg, 0.70f, 1.40f);
+            sb = std::clamp(eeprom.awb_unit_bg / eeprom.awb_golden_bg, 0.70f, 1.40f);
+        } else {
+            float d50_rg = 0.0f;
+            float d50_bg = 0.0f;
+            for (const auto& ill : profile->illuminants) {
+                if (std::abs(ill.cct - 5000.0f) < 600.0f) {
+                    d50_rg = ill.wb_rg;
+                    d50_bg = ill.wb_bg;
+                    break;
+                }
+            }
+            if (d50_rg > 0.1f && d50_bg > 0.1f) {
+                sr = std::clamp(eeprom.awb_unit_rg / d50_rg, 0.55f, 1.50f);
+                sb = std::clamp(eeprom.awb_unit_bg / d50_bg, 0.55f, 1.50f);
             }
         }
-        if (d50_rg > 0.1f && d50_bg > 0.1f) {
-            const float sr = std::clamp(eeprom.awb_unit_rg / d50_rg, 0.55f, 1.50f);
-            const float sb = std::clamp(eeprom.awb_unit_bg / d50_bg, 0.55f, 1.50f);
-            for (auto& ill : profile->illuminants) {
-                ill.wb_rg *= sr;
-                ill.wb_bg *= sb;
-            }
+        for (auto& ill : profile->illuminants) {
+            ill.wb_rg *= sr;
+            ill.wb_bg *= sb;
         }
     }
     if (apply_lsc && eeprom.lsc_valid && eeprom.lsc.valid()) {

@@ -370,6 +370,19 @@ int main(void)
     assert(adev.voice_out_device == OUT_DEVICE_BT_SCO);
     assert(g_voice_change_sco_calls == 1);
 
+    assert(output_device_from_mask(AUDIO_DEVICE_OUT_SPEAKER | AUDIO_DEVICE_OUT_BLUETOOTH_SCO) == OUT_DEVICE_BT_SCO);
+    assert(output_device_from_mask(AUDIO_DEVICE_OUT_SPEAKER | AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET) == OUT_DEVICE_BT_SCO);
+    assert(output_device_from_mask(AUDIO_DEVICE_OUT_SPEAKER | AUDIO_DEVICE_OUT_BLUETOOTH_SCO_CARKIT) == OUT_DEVICE_BT_SCO);
+    assert(output_device_from_mask(AUDIO_DEVICE_OUT_SPEAKER | AUDIO_DEVICE_OUT_WIRED_HEADSET) == OUT_DEVICE_SPEAKER);
+
+    primary_out.standby = false;
+    primary_out.routed_device = OUT_DEVICE_BT_SCO;
+    primary_out.device = AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET;
+    unsigned int standbys_before_dual = g_out_standby_calls;
+    assert(out_set_route(&primary_out, AUDIO_DEVICE_OUT_SPEAKER | AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET) == 0);
+    assert(!primary_out.standby && g_out_standby_calls == standbys_before_dual);
+    assert(primary_out.routed_device == OUT_DEVICE_BT_SCO);
+
     struct audio_port_config psrc = { .type = AUDIO_PORT_TYPE_MIX, .ext.mix.handle = 13 };
     struct audio_port_config psnk = { .type = AUDIO_PORT_TYPE_DEVICE, .ext.device.type = AUDIO_DEVICE_OUT_SPEAKER };
     audio_patch_handle_t ph = AUDIO_PATCH_HANDLE_NONE;

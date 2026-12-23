@@ -50,7 +50,7 @@ struct NoiseModel {
 struct LscTable {
     uint32_t grid_w = 17;
     uint32_t grid_h = 13;
-    float max_gain_clamp = 2.4f;
+    float max_gain_clamp = 4.5f;
     std::vector<float> gains;
 
     bool valid() const {
@@ -64,8 +64,8 @@ struct LscTable {
 struct IlluminantCalibration {
     std::string name;
     float cct = 5000.0f;
-    float wb_rg = 0.54f;
-    float wb_bg = 0.59f;
+    float wb_rg = 0.4406f;
+    float wb_bg = 0.4672f;
     Matrix3x3 ccm_srgb;
 };
 

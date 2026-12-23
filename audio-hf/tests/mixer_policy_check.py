@@ -85,6 +85,13 @@ REQUIRED_POLICY_INPUTS = {
 ALLOWED_IMPLICIT_POLICY_DEVICES = set()
 
 PLAYBACK_SOURCES = {"primary output", "deep_buffer", "fast", "Voice Call In"}
+SCO_PLAYBACK_SOURCES = {"primary output", "Voice Call In"}
+SCO_FORBIDDEN_OUTPUT_SOURCES = {"deep_buffer", "fast"}
+SCO_OUTPUT_DEVICES = {
+    "AUDIO_DEVICE_OUT_BLUETOOTH_SCO",
+    "AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET",
+    "AUDIO_DEVICE_OUT_BLUETOOTH_SCO_CARKIT",
+}
 
 VENDORED_POLICY_INCLUDES = {
     "audio_policy_volumes.xml",
@@ -410,11 +417,24 @@ def check_policy_consistency(device_root, errors):
         if role != "sink":
             errors.append(f"audio_policy: output devicePort {tag!r} ({req}) has role={role!r}")
         if req != "AUDIO_DEVICE_OUT_TELEPHONY_TX":
-            missing_src = PLAYBACK_SOURCES - routes_by_sink.get(tag, set())
-            if missing_src:
-                errors.append(
-                    f"audio_policy: route to {tag!r} ({req}) missing sources {sorted(missing_src)}"
-                )
+            actual_src = routes_by_sink.get(tag, set())
+            if req in SCO_OUTPUT_DEVICES:
+                missing_src = SCO_PLAYBACK_SOURCES - actual_src
+                if missing_src:
+                    errors.append(
+                        f"audio_policy: route to {tag!r} ({req}) missing sources {sorted(missing_src)}"
+                    )
+                forbidden_src = SCO_FORBIDDEN_OUTPUT_SOURCES & actual_src
+                if forbidden_src:
+                    errors.append(
+                        f"audio_policy: route to {tag!r} ({req}) must not include {sorted(forbidden_src)}"
+                    )
+            else:
+                missing_src = PLAYBACK_SOURCES - actual_src
+                if missing_src:
+                    errors.append(
+                        f"audio_policy: route to {tag!r} ({req}) missing sources {sorted(missing_src)}"
+                    )
 
     for req in sorted(REQUIRED_POLICY_INPUTS):
         if req not in hal_devices:
@@ -428,6 +448,16 @@ def check_policy_consistency(device_root, errors):
         if req == "AUDIO_DEVICE_IN_VOICE_CALL":
             if tag not in routes_by_sink.get("voice tx", set()):
                 errors.append(f"audio_policy: voice tx route missing source {tag!r}")
+        elif req == "AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET":
+            for sink_name in ("primary input", "Telephony Tx"):
+                if tag not in routes_by_sink.get(sink_name, set()):
+                    errors.append(
+                        f"audio_policy: route to {sink_name!r} missing input source {tag!r} ({req})"
+                    )
+            if tag in routes_by_sink.get("fast input", set()):
+                errors.append(
+                    f"audio_policy: route to 'fast input' must not include {tag!r} ({req})"
+                )
         else:
             for sink_name in ("primary input", "fast input", "Telephony Tx"):
                 if tag not in routes_by_sink.get(sink_name, set()):

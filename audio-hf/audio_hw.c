@@ -209,6 +209,10 @@ struct mindone_stream_in {
 
 static enum output_device output_device_from_mask(audio_devices_t device)
 {
+    if (device & (AUDIO_DEVICE_OUT_BLUETOOTH_SCO |
+                  AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET |
+                  AUDIO_DEVICE_OUT_BLUETOOTH_SCO_CARKIT))
+        return OUT_DEVICE_BT_SCO;
     if (device & AUDIO_DEVICE_OUT_SPEAKER)
         return OUT_DEVICE_SPEAKER;
     if (device & AUDIO_DEVICE_OUT_WIRED_HEADSET)
@@ -217,10 +221,6 @@ static enum output_device output_device_from_mask(audio_devices_t device)
         return OUT_DEVICE_WIRED_HEADPHONE;
     if (device & AUDIO_DEVICE_OUT_EARPIECE)
         return OUT_DEVICE_EARPIECE;
-    if (device & (AUDIO_DEVICE_OUT_BLUETOOTH_SCO |
-                  AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET |
-                  AUDIO_DEVICE_OUT_BLUETOOTH_SCO_CARKIT))
-        return OUT_DEVICE_BT_SCO;
     return OUT_DEVICE_SPEAKER;
 }
 
@@ -664,23 +664,27 @@ static void set_hw_output_volume(struct mindone_audio_device *adev,
 
 #define SCO_PCM_PACKET_BYTES    MINDONE_SCO_TX_PACKET_BYTES
 #define SCO_PCM_PACKET_FRAMES   MINDONE_SCO_TX_PACKET_ALSA_FRAMES
-#define SCO_PERIOD_FRAMES       240
-#define SCO_PERIOD_COUNT        4
+#define SCO_TX_PERIOD_FRAMES    90u
+#define SCO_TX_PERIOD_COUNT     6u
+#define SCO_RX_PERIOD_FRAMES    96u
+#define SCO_RX_PERIOD_COUNT     8u
 
 static uint32_t sco_rate(const struct mindone_audio_device *adev)
 {
     return adev->bt_wb ? SCO_RATE_WB : SCO_RATE_NB;
 }
 
-static void sco_pcm_config(const struct mindone_audio_device *adev, struct pcm_config *c)
+static void sco_pcm_config(const struct mindone_audio_device *adev, struct pcm_config *c,
+                           bool input)
 {
     memset(c, 0, sizeof(*c));
     c->channels = 1;
     c->rate = sco_rate(adev);
     c->format = PCM_FORMAT_S16_LE;
-    c->period_size = SCO_PERIOD_FRAMES;
-    c->period_count = SCO_PERIOD_COUNT;
-    c->start_threshold = 1;
+    c->period_size = input ? SCO_RX_PERIOD_FRAMES : SCO_TX_PERIOD_FRAMES;
+    c->period_count = input ? SCO_RX_PERIOD_COUNT : SCO_TX_PERIOD_COUNT;
+    c->start_threshold = input ? 1 : SCO_TX_PERIOD_FRAMES;
+    c->avail_min = c->period_size;
 }
 
 static void bt_sco_configure(struct mindone_audio_device *adev)
@@ -698,7 +702,7 @@ static void bt_sco_configure(struct mindone_audio_device *adev)
 
     ctl = mixer_get_ctl_by_name(adev->mixer, "BTCVSD Tx Mute Switch");
     if (ctl)
-        mixer_ctl_set_value(ctl, 0, adev->mic_mute ? 1 : 0);
+        mixer_ctl_set_value(ctl, 0, 0);
 }
 
 static int output_pcm_device(const struct mindone_stream_out *out, enum output_device dev)
@@ -1824,7 +1828,7 @@ static int start_output_stream(struct mindone_stream_out *out)
     new_dev = output_device_from_mask(out->device);
     pcm_dev = output_pcm_device(out, new_dev);
     if (new_dev == OUT_DEVICE_BT_SCO)
-        sco_pcm_config(adev, &hw_config);
+        sco_pcm_config(adev, &hw_config, false);
     else
         hw_config = out->config;
     if (new_dev != OUT_DEVICE_BT_SCO)
@@ -1971,14 +1975,16 @@ static int pcm_transfer_frames(struct pcm *pcm, const void *buffer, size_t frame
     bool recovered = false;
     while (frames) {
         unsigned int count = frames > INT_MAX ? INT_MAX : (unsigned int)frames;
+        errno = 0;
         int rc = input ? pcm_readi(pcm, data, count) : pcm_writei(pcm, data, count);
         if (rc < 0) {
+            int err = (rc == -1 && errno > 0) ? -errno : rc;
             if (!input && !recovered) {
                 recovered = true;
                 if (pcm_prepare(pcm) == 0)
                     continue;
             }
-            return rc;
+            return err;
         }
         if (!rc || (unsigned int)rc > count)
             return -EIO;
@@ -2099,7 +2105,9 @@ static int out_aidl_run(struct mindone_stream_out *out)
     sw.tstamp_mode = SNDRV_PCM_TSTAMP_ENABLE;
     sw.period_step = 1;
     sw.avail_min = out->hw_config.period_size;
-    sw.start_threshold = 1;
+    sw.start_threshold = out->routed_device == OUT_DEVICE_BT_SCO
+                             ? SCO_TX_PERIOD_FRAMES
+                             : 1;
     sw.stop_threshold = ULONG_MAX;
     sw.silence_size = out->routed_device == OUT_DEVICE_BT_SCO ? 0 : ULONG_MAX;
     sw.proto = SNDRV_PROTOCOL_VERSION(2, 0, 12);
@@ -2107,6 +2115,47 @@ static int out_aidl_run(struct mindone_stream_out *out)
     rc = aidl_pcm_ioctl(out->pcm, SNDRV_PCM_IOCTL_SW_PARAMS, &sw);
     if (rc)
         return rc;
+    if (out->routed_device == OUT_DEVICE_BT_SCO) {
+        const bool wb = out->hw_config.rate == SCO_RATE_WB;
+        const size_t prime_pkts = SCO_TX_PERIOD_FRAMES / MINDONE_SCO_TX_PACKET_ALSA_FRAMES;
+        uint8_t pkts[(SCO_TX_PERIOD_FRAMES / MINDONE_SCO_TX_PACKET_ALSA_FRAMES) *
+                     MINDONE_SCO_TX_PACKET_BYTES];
+        int16_t silence[MINDONE_SCO_PACKET_CLIENT_FRAMES_48K] = {0};
+        struct mindone_sco_tx *prime_tx = NULL;
+        struct mindone_sco_tx *enc = NULL;
+        if (out->sco_staged == 0) {
+            if (!out->sco_tx) {
+                out->sco_tx = mindone_sco_tx_create(wb);
+                if (!out->sco_tx)
+                    return -ENOMEM;
+            }
+            enc = out->sco_tx;
+        } else {
+            prime_tx = mindone_sco_tx_create(wb);
+            if (!prime_tx)
+                return -ENOMEM;
+            enc = prime_tx;
+        }
+        size_t total_bytes = 0;
+        for (size_t i = 0; i < prime_pkts; i++) {
+            size_t out_bytes = 0;
+            rc = mindone_sco_tx_push(enc, silence, MINDONE_SCO_PACKET_CLIENT_FRAMES_48K,
+                                     1, pkts + total_bytes, sizeof(pkts) - total_bytes,
+                                     &out_bytes);
+            if (rc) {
+                mindone_sco_tx_destroy(prime_tx);
+                return rc;
+            }
+            total_bytes += out_bytes;
+        }
+        mindone_sco_tx_destroy(prime_tx);
+        rc = pcm_transfer_frames(out->pcm, pkts, total_bytes / sizeof(int16_t),
+                                 sizeof(int16_t), false);
+        if (rc)
+            return rc;
+        if (aidl_pcm_state(out->pcm) == PCM_STATE_RUNNING)
+            return 0;
+    }
     return pcm_start(out->pcm);
 }
 
@@ -2486,7 +2535,7 @@ static int start_input_stream(struct mindone_stream_in *in)
         new_dev = IN_DEVICE_MAIN_MIC;
     pcm_dev = input_pcm_device(new_dev);
     if (new_dev == IN_DEVICE_BT_SCO) {
-        sco_pcm_config(adev, &in->hw_config);
+        sco_pcm_config(adev, &in->hw_config, true);
     } else {
         in->hw_config = in->config;
         if (new_dev == IN_DEVICE_VOICE_CALL)
@@ -2596,7 +2645,7 @@ static ssize_t in_read(struct mindone_stream_in *in, void *buffer, size_t bytes)
 {
     ssize_t result = (ssize_t)bytes;
     int ret;
-    enum input_device routed_device;
+    enum input_device routed_device = IN_DEVICE_NONE;
 
     pthread_mutex_lock(&in->lock);
     const size_t frame_size = in->frame_size;
@@ -2668,10 +2717,45 @@ static ssize_t in_read(struct mindone_stream_in *in, void *buffer, size_t bytes)
                 goto done;
             }
             uint8_t raw[MINDONE_SCO_RX_READ_BYTES];
+            struct timespec t0 = {0}, t1 = {0};
+            bool have_t0 = clock_gettime(CLOCK_MONOTONIC, &t0) == 0;
             memset(raw, 0, sizeof(raw));
             ret = pcm_transfer_frames(in->pcm, raw, MINDONE_SCO_RX_READ_ALSA_FRAMES,
                                       sizeof(int16_t), true);
             if (ret != 0) {
+                bool transient = ret == -EIO || ret == -ETIME || ret == -ETIMEDOUT ||
+                                 ret == -EPIPE;
+#ifdef ESTRPIPE
+                transient = transient || ret == -ESTRPIPE;
+#endif
+                if (transient) {
+                    do_in_standby(in);
+                    memset(dst + done_frames * client_ch, 0,
+                           (frames - done_frames) * client_ch * sizeof(int16_t));
+                    uint32_t rate = in->config.rate ? in->config.rate : IN_SAMPLING_RATE;
+                    uint64_t target_ns =
+                        ((uint64_t)(frames - done_frames) * 1000000000ULL) / rate;
+                    if (target_ns > 50000000ULL)
+                        target_ns = 50000000ULL;
+                    uint64_t elapsed_ns = 0;
+                    if (have_t0 && clock_gettime(CLOCK_MONOTONIC, &t1) == 0) {
+                        int64_t ds = (int64_t)t1.tv_sec - (int64_t)t0.tv_sec;
+                        int64_t dns = (int64_t)t1.tv_nsec - (int64_t)t0.tv_nsec;
+                        int64_t total = ds * 1000000000LL + dns;
+                        if (total > 0)
+                            elapsed_ns = (uint64_t)total;
+                    }
+                    if (target_ns > elapsed_ns) {
+                        uint64_t rem_ns = target_ns - elapsed_ns;
+                        struct timespec ts = {
+                            .tv_sec = (time_t)(rem_ns / 1000000000ULL),
+                            .tv_nsec = (long)(rem_ns % 1000000000ULL),
+                        };
+                        nanosleep(&ts, NULL);
+                    }
+                    done_frames = frames;
+                    break;
+                }
                 result = ret < 0 ? ret : -EIO;
                 goto done;
             }
@@ -2779,6 +2863,13 @@ static ssize_t in_read(struct mindone_stream_in *in, void *buffer, size_t bytes)
     }
 
 done:
+    if (result > 0 && routed_device != IN_DEVICE_VOICE_CALL) {
+        pthread_mutex_lock(&in->dev->lock);
+        bool muted = in->dev->mic_mute;
+        pthread_mutex_unlock(&in->dev->lock);
+        if (muted)
+            memset(buffer, 0, (size_t)result);
+    }
     pthread_mutex_unlock(&in->lock);
     return result;
 }
@@ -3051,8 +3142,8 @@ static int set_mode(struct mindone_audio_device *adev, audio_mode_t mode)
 
 static int set_mic_mute(struct mindone_audio_device *adev, bool state)
 {
-    struct mixer_ctl *controls[3];
-    int previous[3];
+    struct mixer_ctl *controls[2];
+    int previous[2];
     size_t count = 0;
     int ret = 0;
 
@@ -3067,39 +3158,34 @@ static int set_mic_mute(struct mindone_audio_device *adev, bool state)
             adev->mic_mute = state;
         goto done;
     }
-    if (!adev->mixer) {
-        ret = -ENODEV;
-        goto done;
-    }
     if (adev->in_call) {
+        if (!adev->mixer) {
+            ret = -ENODEV;
+            goto done;
+        }
         controls[count++] = mixer_get_ctl_by_name(adev->mixer, "PCM_2_PB_CH1 ADDA_UL_CH1");
         controls[count++] = mixer_get_ctl_by_name(adev->mixer, "PCM_2_PB_CH2 ADDA_UL_CH2");
-    }
-    struct mixer_ctl *sco_mute = mixer_get_ctl_by_name(adev->mixer, "BTCVSD Tx Mute Switch");
-    if (sco_mute)
-        controls[count++] = sco_mute;
-    for (size_t i = 0; i < count; ++i) {
-        if (!controls[i]) {
-            ret = -ENOSYS;
-            goto done;
+        for (size_t i = 0; i < count; ++i) {
+            if (!controls[i]) {
+                ret = -ENOSYS;
+                goto done;
+            }
+            previous[i] = mixer_ctl_get_value(controls[i], 0);
+            if (previous[i] < 0) {
+                ret = previous[i];
+                goto done;
+            }
         }
-        previous[i] = mixer_ctl_get_value(controls[i], 0);
-        if (previous[i] < 0) {
-            ret = previous[i];
-            goto done;
+        for (size_t i = 0; i < count; ++i) {
+            ret = mixer_ctl_set_value(controls[i], 0, !state);
+            if (ret) {
+                for (size_t j = 0; j <= i; ++j)
+                    mixer_ctl_set_value(controls[j], 0, previous[j]);
+                goto done;
+            }
         }
-    }
-    for (size_t i = 0; i < count; ++i) {
-        ret = mixer_ctl_set_value(controls[i], 0,
-                                 controls[i] == sco_mute ? state : !state);
-        if (ret) {
-            for (size_t j = 0; j <= i; ++j)
-                mixer_ctl_set_value(controls[j], 0, previous[j]);
-            goto done;
-        }
-    }
-    if (adev->in_call)
         audio_route_apply_path(adev->route, state ? "voice-uplink-off" : "voice-uplink");
+    }
     adev->mic_mute = state;
 done:
     pthread_mutex_unlock(&adev->lock);
