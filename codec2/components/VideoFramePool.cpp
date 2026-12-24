@@ -107,7 +107,7 @@ void VideoFramePool::getVideoFrameTask() {
 
     constexpr size_t kFetchRetryDelayInit = 256;
     constexpr size_t kFetchRetryDelayMax = 16384;
-    constexpr size_t kFenceWaitTimeoutNs = 16000000;
+    constexpr int64_t kFenceWaitTimeoutNs = 16000000;
 
     C2Fence fence;
     std::shared_ptr<C2GraphicBlock> block;
@@ -125,6 +125,13 @@ void VideoFramePool::getVideoFrameTask() {
             return;
         }
         ALOGV("%s(): fence wait unsucessful err=%d", __func__, err);
+    } else if (err == C2_OK && block && !fence.ready()) {
+        const c2_status_t waitErr = fence.wait(kFenceWaitTimeoutNs);
+        if (waitErr != C2_OK) {
+            ALOGW("%s(): block release fence wait failed err=%d", __func__, waitErr);
+            block.reset();
+            err = waitErr;
+        }
     } else if (err == C2_OMITTED) {
 
         err = mBlockPool->fetchGraphicBlock(mSize.width, mSize.height,

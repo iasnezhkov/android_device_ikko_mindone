@@ -57,6 +57,9 @@ StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& pr
     c.exposure_min_ns = 50000LL;
     c.exposure_max_ns = 2000000000LL;
     c.max_frame_duration_ns = c.exposure_max_ns;
+    c.max_regions_ae = 0;
+    c.max_regions_awb = 0;
+    c.max_regions_af = 1;
     c.tonemap_max_curve_points = 64U;
     c.timestamp_source = 1U;
     c.lsc_map_width = profile.default_lsc.grid_w;

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 #if defined(MINDONE_ANDROID_SOONG_BUILD)
 #include <aidl/android/hardware/camera/common/CameraDeviceStatus.h>
@@ -389,6 +390,58 @@ bool OpenCameraProviderService::computeBlobTrailerLayout(size_t jpeg_size,
         return false;
     }
     *out_trailer_offset = logical_size - kCameraJpegBlobTrailerSize;
+    return true;
+}
+
+int32_t OpenCameraProviderService::clampAeCompensation(int32_t steps) {
+    return std::clamp(steps, kAeCompensationMin, kAeCompensationMax);
+}
+
+float OpenCameraProviderService::aeCompensationStepsToEv(int32_t steps) {
+    return static_cast<float>(clampAeCompensation(steps)) *
+           (static_cast<float>(kAeCompensationStepNum) /
+            static_cast<float>(kAeCompensationStepDen));
+}
+
+bool OpenCameraProviderService::normalizeAfRegion(const std::array<int32_t, 5>& region,
+                                                  bool request_max_resolution, uint32_t active_w,
+                                                  uint32_t active_h, uint32_t max_res_active_w,
+                                                  uint32_t max_res_active_h,
+                                                  std::array<float, 4>* out_roi_norm,
+                                                  std::array<int32_t, 5>* out_clamped_region) {
+    if (out_clamped_region) {
+        *out_clamped_region = {0, 0, 0, 0, 0};
+    }
+    if (!out_roi_norm || region[4] <= 0) {
+        return false;
+    }
+    const bool use_max_res =
+        request_max_resolution && max_res_active_w > 0U && max_res_active_h > 0U;
+    const uint32_t coord_w = std::clamp<uint32_t>(
+        use_max_res ? max_res_active_w : active_w, 1U,
+        static_cast<uint32_t>(std::numeric_limits<int32_t>::max()));
+    const uint32_t coord_h = std::clamp<uint32_t>(
+        use_max_res ? max_res_active_h : active_h, 1U,
+        static_cast<uint32_t>(std::numeric_limits<int32_t>::max()));
+    const int32_t max_x = static_cast<int32_t>(coord_w);
+    const int32_t max_y = static_cast<int32_t>(coord_h);
+    const int32_t cx0 = std::clamp(region[0], 0, max_x);
+    const int32_t cy0 = std::clamp(region[1], 0, max_y);
+    const int32_t cx1 = std::clamp(region[2], cx0, max_x);
+    const int32_t cy1 = std::clamp(region[3], cy0, max_y);
+    const float aw = static_cast<float>(coord_w);
+    const float ah = static_cast<float>(coord_h);
+    const float x0 = static_cast<float>(cx0) / aw;
+    const float y0 = static_cast<float>(cy0) / ah;
+    const float x1 = static_cast<float>(cx1) / aw;
+    const float y1 = static_cast<float>(cy1) / ah;
+    if (x1 <= x0 + 0.01f || y1 <= y0 + 0.01f) {
+        return false;
+    }
+    *out_roi_norm = {x0, y0, x1, y1};
+    if (out_clamped_region) {
+        *out_clamped_region = {cx0, cy0, cx1, cy1, std::clamp(region[4], 1, 1000)};
+    }
     return true;
 }
 
@@ -916,7 +969,9 @@ void serializeDefaultTemplate(const CaptureRequest& defaults, ad::RequestTemplat
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, &ae_comp, 1);
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_LOCK, &ae_lock, 1);
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, fps_range, 2);
+    int32_t af_region[5] = {0, 0, 0, 0, 0};
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AF_MODE, &af_mode, 1);
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_AF_REGIONS, af_region, 5);
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AWB_MODE, &awb_mode, 1);
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AWB_LOCK, &awb_lock, 1);
     add_camera_metadata_entry(meta, ANDROID_CONTROL_ZOOM_RATIO, &zoom_ratio, 1);
@@ -1079,10 +1134,15 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
     };
     putEntry(ANDROID_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES, antibanding_modes, 4);
 
-    int32_t ae_comp_range[2] = {-12, 12};
+    int32_t ae_comp_range[2] = {OpenCameraProviderService::kAeCompensationMin,
+                                OpenCameraProviderService::kAeCompensationMax};
     putEntry(ANDROID_CONTROL_AE_COMPENSATION_RANGE, ae_comp_range, 2);
-    camera_metadata_rational_t ae_comp_step = {1, 3};
+    camera_metadata_rational_t ae_comp_step = {OpenCameraProviderService::kAeCompensationStepNum,
+                                               OpenCameraProviderService::kAeCompensationStepDen};
     putEntry(ANDROID_CONTROL_AE_COMPENSATION_STEP, &ae_comp_step, 1);
+
+    int32_t max_regions[3] = {chars.max_regions_ae, chars.max_regions_awb, chars.max_regions_af};
+    putEntry(ANDROID_CONTROL_MAX_REGIONS, max_regions, 3);
 
     uint8_t ae_lock_avail = ANDROID_CONTROL_AE_LOCK_AVAILABLE_TRUE;
     uint8_t awb_lock_avail = ANDROID_CONTROL_AWB_LOCK_AVAILABLE_TRUE;
@@ -1266,6 +1326,7 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
         ANDROID_CONTROL_AE_LOCK,
         ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
         ANDROID_CONTROL_AF_MODE,
+        ANDROID_CONTROL_AF_REGIONS,
         ANDROID_CONTROL_AF_TRIGGER,
         ANDROID_CONTROL_AWB_MODE,
         ANDROID_CONTROL_AWB_LOCK,
@@ -1290,8 +1351,10 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
         ANDROID_SENSOR_NEUTRAL_COLOR_POINT,
         ANDROID_CONTROL_MODE,
         ANDROID_CONTROL_AE_MODE,
+        ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
         ANDROID_CONTROL_AE_STATE,
         ANDROID_CONTROL_AF_MODE,
+        ANDROID_CONTROL_AF_REGIONS,
         ANDROID_CONTROL_AF_STATE,
         ANDROID_CONTROL_AWB_MODE,
         ANDROID_CONTROL_AWB_STATE,
@@ -1324,7 +1387,8 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
 }
 
 void applyRequestMetadata(const std::vector<uint8_t>& raw_bytes, int32_t iso_base,
-                          uint32_t active_w, uint32_t active_h, CaptureRequest* req) {
+                          uint32_t active_w, uint32_t active_h, uint32_t max_res_active_w,
+                          uint32_t max_res_active_h, CaptureRequest* req) {
     if (!req || raw_bytes.size() < 16U) {
         return;
     }
@@ -1334,6 +1398,11 @@ void applyRequestMetadata(const std::vector<uint8_t>& raw_bytes, int32_t iso_bas
         return;
     }
     camera_metadata_ro_entry_t entry{};
+    if (find_camera_metadata_ro_entry(meta, ANDROID_SENSOR_PIXEL_MODE, &entry) == 0 &&
+        entry.type == TYPE_BYTE && entry.count >= 1) {
+        req->request_max_resolution =
+            (entry.data.u8[0] == ANDROID_SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
+    }
     if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_MODE, &entry) == 0 &&
         entry.type == TYPE_BYTE && entry.count >= 1 && entry.data.u8[0] < 128U) {
         req->android_control_mode = static_cast<int8_t>(entry.data.u8[0]);
@@ -1372,22 +1441,33 @@ void applyRequestMetadata(const std::vector<uint8_t>& raw_bytes, int32_t iso_bas
         req->af_trigger_cancel = (entry.data.u8[0] == ANDROID_CONTROL_AF_TRIGGER_CANCEL);
     }
     if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AF_REGIONS, &entry) == 0 &&
-        entry.type == TYPE_INT32 && entry.count >= 5 && entry.data.i32[4] > 0) {
-        const float aw = static_cast<float>(std::max<uint32_t>(active_w, 1U));
-        const float ah = static_cast<float>(std::max<uint32_t>(active_h, 1U));
-        const float x0 = std::clamp(static_cast<float>(entry.data.i32[0]) / aw, 0.0f, 1.0f);
-        const float y0 = std::clamp(static_cast<float>(entry.data.i32[1]) / ah, 0.0f, 1.0f);
-        const float x1 = std::clamp(static_cast<float>(entry.data.i32[2]) / aw, x0, 1.0f);
-        const float y1 = std::clamp(static_cast<float>(entry.data.i32[3]) / ah, y0, 1.0f);
-        if (x1 > x0 + 0.01f && y1 > y0 + 0.01f) {
+        entry.type == TYPE_INT32 && entry.count >= 5) {
+        const std::array<int32_t, 5> region = {
+            entry.data.i32[0], entry.data.i32[1], entry.data.i32[2],
+            entry.data.i32[3], entry.data.i32[4],
+        };
+        std::array<float, 4> roi_norm{};
+        std::array<int32_t, 5> clamped_region{};
+        if (OpenCameraProviderService::normalizeAfRegion(
+                region, req->request_max_resolution, active_w, active_h, max_res_active_w,
+                max_res_active_h, &roi_norm, &clamped_region)) {
             req->has_af_roi = true;
-            req->af_roi_norm = {x0, y0, x1, y1};
+            req->af_roi_norm = roi_norm;
+            req->android_af_region = clamped_region;
+        } else {
+            req->has_af_roi = false;
+            req->android_af_region = {0, 0, 0, 0, 0};
         }
     }
     if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AE_MODE, &entry) == 0 &&
         entry.type == TYPE_BYTE && entry.count >= 1 && entry.data.u8[0] < 128U) {
         req->android_ae_mode = static_cast<int8_t>(entry.data.u8[0]);
         req->ae_off = (entry.data.u8[0] == ANDROID_CONTROL_AE_MODE_OFF);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, &entry) == 0 &&
+        entry.type == TYPE_INT32 && entry.count >= 1) {
+        req->ae_exposure_compensation =
+            OpenCameraProviderService::clampAeCompensation(entry.data.i32[0]);
     }
     if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AWB_MODE, &entry) == 0 &&
         entry.type == TYPE_BYTE && entry.count >= 1 && entry.data.u8[0] < 128U) {
@@ -1434,11 +1514,6 @@ void applyRequestMetadata(const std::vector<uint8_t>& raw_bytes, int32_t iso_bas
         entry.type == TYPE_FLOAT && entry.count >= 1 && std::isfinite(entry.data.f[0]) &&
         entry.data.f[0] >= 1.0f) {
         req->zoom_ratio = std::clamp(entry.data.f[0], 1.0f, 16.0f);
-    }
-    if (find_camera_metadata_ro_entry(meta, ANDROID_SENSOR_PIXEL_MODE, &entry) == 0 &&
-        entry.type == TYPE_BYTE && entry.count >= 1) {
-        req->request_max_resolution =
-            (entry.data.u8[0] == ANDROID_SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
     }
 }
 
@@ -1826,9 +1901,18 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                 job.frame_number = req.frameNumber;
                 job.iso_base = iso_base;
                 job.internal.frame_number = static_cast<uint32_t>(req.frameNumber);
+                for (const auto& ob : req.outputBuffers) {
+                    auto sit = stream_configs_.find(ob.streamId);
+                    if (sit != stream_configs_.end() && sit->second.config.max_resolution) {
+                        job.internal.request_max_resolution = true;
+                        break;
+                    }
+                }
                 if (!last_settings_.empty()) {
                     applyRequestMetadata(last_settings_, iso_base, chars_.active_array_width,
-                                         chars_.active_array_height, &job.internal);
+                                         chars_.active_array_height,
+                                         chars_.max_res_active_array_width,
+                                         chars_.max_res_active_array_height, &job.internal);
                 }
                 job.output_buffers.reserve(req.outputBuffers.size());
                 for (const auto& ob : req.outputBuffers) {
@@ -2179,8 +2263,12 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         add_camera_metadata_entry(rmeta, ANDROID_SENSOR_NEUTRAL_COLOR_POINT, neutral_pt, 3);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_MODE, &ctrl_mode, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_MODE, &ae_mode, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
+                                  &res.applied_ae_exposure_compensation, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_STATE, &ae_st, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AF_MODE, &af_mode, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AF_REGIONS,
+                                  res.applied_af_region.data(), 5);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AF_STATE, &af_st, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AWB_MODE, &awb_mode, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AWB_STATE, &awb_st, 1);

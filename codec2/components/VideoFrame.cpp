@@ -6,8 +6,11 @@
 #include <v4l2_codec2/components/VideoFrame.h>
 
 #include <algorithm>
+#include <errno.h>
 #include <limits>
+#include <poll.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <mutex>
 #include <vector>
 
@@ -73,9 +76,53 @@ bool isSupportedDetileLayout(const C2GraphicView& view, int width, int height) {
     if (chromaStep == 1) {
         return !overlaps(C2PlanarLayout::PLANE_U, C2PlanarLayout::PLANE_V);
     }
-    return starts[C2PlanarLayout::PLANE_U] + 1 == starts[C2PlanarLayout::PLANE_V] &&
+    const bool isSemiPlanar =
+            starts[C2PlanarLayout::PLANE_U] + 1 == starts[C2PlanarLayout::PLANE_V] ||
+            starts[C2PlanarLayout::PLANE_V] + 1 == starts[C2PlanarLayout::PLANE_U];
+    return isSemiPlanar &&
            layout.planes[C2PlanarLayout::PLANE_U].rowInc ==
                    layout.planes[C2PlanarLayout::PLANE_V].rowInc;
+}
+
+void swapChromaPairs(uint8_t* uv, size_t stride, int width, int height) {
+    const size_t pairCount = (static_cast<size_t>(width) + 1) / 2;
+    const size_t chromaRows = (static_cast<size_t>(height) + 1) / 2;
+    for (size_t row = 0; row < chromaRows; ++row) {
+        uint8_t* line = uv + row * stride;
+        for (size_t i = 0; i < pairCount; ++i) {
+            std::swap(line[i * 2], line[i * 2 + 1]);
+        }
+    }
+}
+
+bool waitDmaBufWriteReady(int dmaBufFd, int timeoutMs) {
+    struct timespec start {};
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int remainingMs = timeoutMs;
+    while (true) {
+        struct pollfd pfd {};
+        pfd.fd = dmaBufFd;
+        pfd.events = POLLOUT;
+        const int rc = poll(&pfd, 1, remainingMs);
+        if (rc > 0) {
+            return (pfd.revents & POLLOUT) != 0 &&
+                   (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0;
+        }
+        if (rc == 0) {
+            return false;
+        }
+        if (errno != EINTR) {
+            return false;
+        }
+        struct timespec now {};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const int64_t elapsedMs = (static_cast<int64_t>(now.tv_sec) - start.tv_sec) * 1000 +
+                                  (static_cast<int64_t>(now.tv_nsec) - start.tv_nsec) / 1000000;
+        if (elapsedMs >= timeoutMs) {
+            return false;
+        }
+        remainingMs = static_cast<int>(timeoutMs - elapsedMs);
+    }
 }
 
 constexpr int kNV12PlaneGeometryCacheSlots = 32;
@@ -238,7 +285,7 @@ bool VideoFrame::detileFrom(ImageConverter* primaryConverter, ImageConverter* fa
             mGraphicBlock->crop().left == 0 && mGraphicBlock->crop().top == 0 &&
             static_cast<uint32_t>(width) <= mGraphicBlock->crop().width &&
             static_cast<uint32_t>(height) <= mGraphicBlock->crop().height &&
-            selectSingleBackingDmaBufFd(handle->data, handle->numFds, &dmaBuf)) {
+            selectSingleBackingDmaBufFd(handle->data, handle->numFds, handle->numInts, &dmaBuf)) {
             const struct stat& info = dmaBuf.info;
             NV12PlaneGeometry geometry;
             NV12PlaneGeometryKey key;
@@ -259,6 +306,10 @@ bool VideoFrame::detileFrom(ImageConverter* primaryConverter, ImageConverter* fa
                 }
             }
             if (geometry.valid) {
+                if (!waitDmaBufWriteReady(dmaBuf.fd, 100)) {
+                    ALOGW("DMA-BUF not write-ready before zero-copy detile");
+                    return false;
+                }
                 NV12WritableImage dst = geometry;
                 dst.dmaBufFd = dmaBuf.fd;
                 queried = true;
@@ -303,13 +354,22 @@ bool VideoFrame::detileFrom(ImageConverter* primaryConverter, ImageConverter* fa
                 static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_V].rowInc),
                 width, height);
     }
+    const bool isNV21 = reinterpret_cast<uintptr_t>(data[C2PlanarLayout::PLANE_V]) + 1 ==
+                        reinterpret_cast<uintptr_t>(data[C2PlanarLayout::PLANE_U]);
     NV12WritableImage dst;
     dst.y = data[C2PlanarLayout::PLANE_Y];
-    dst.uv = data[C2PlanarLayout::PLANE_U];
+    dst.uv = isNV21 ? data[C2PlanarLayout::PLANE_V] : data[C2PlanarLayout::PLANE_U];
     dst.strideY = static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_Y].rowInc);
-    dst.strideUV = static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_U].rowInc);
+    dst.strideUV = static_cast<size_t>(
+            layout.planes[isNV21 ? C2PlanarLayout::PLANE_V : C2PlanarLayout::PLANE_U].rowInc);
 
-    return fallbackConverter->convertMM21ToNV12(src, dst, width, height);
+    if (!fallbackConverter->convertMM21ToNV12(src, dst, width, height)) {
+        return false;
+    }
+    if (isNV21) {
+        swapChromaPairs(dst.uv, dst.strideUV, width, height);
+    }
+    return true;
 }
 
 bool VideoFrame::detileFrom10(ImageConverter* converter, const TiledMT10Image& src, int width,
@@ -361,25 +421,29 @@ bool VideoFrame::detileFrom10To8(ImageConverter* converter, const TiledMT10Image
     }
 
     const C2PlanarLayout layout = view.layout();
-    if (layout.numPlanes < 2) {
-        ALOGE("Graphic block has %u planes, cannot detile 10-to-8-bit into it", layout.numPlanes);
-        return false;
-    }
-    if (layout.planes[C2PlanarLayout::PLANE_U].colInc != 2) {
-        ALOGE("Graphic block chroma colInc=%d is not interleaved 8-bit, cannot detile "
-              "10-to-8-bit into it",
-              layout.planes[C2PlanarLayout::PLANE_U].colInc);
+    if (!isSupportedDetileLayout(view, width, height) ||
+        layout.planes[C2PlanarLayout::PLANE_U].colInc != 2) {
+        ALOGE("Graphic block layout is not interleaved 8-bit NV12/NV21 for 10-to-8-bit detile");
         return false;
     }
 
     uint8_t* const* data = view.data();
+    const bool isNV21 = reinterpret_cast<uintptr_t>(data[C2PlanarLayout::PLANE_V]) + 1 ==
+                        reinterpret_cast<uintptr_t>(data[C2PlanarLayout::PLANE_U]);
     NV12WritableImage dst;
     dst.y = data[C2PlanarLayout::PLANE_Y];
-    dst.uv = data[C2PlanarLayout::PLANE_U];
+    dst.uv = isNV21 ? data[C2PlanarLayout::PLANE_V] : data[C2PlanarLayout::PLANE_U];
     dst.strideY = static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_Y].rowInc);
-    dst.strideUV = static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_U].rowInc);
+    dst.strideUV = static_cast<size_t>(
+            layout.planes[isNV21 ? C2PlanarLayout::PLANE_V : C2PlanarLayout::PLANE_U].rowInc);
 
-    return converter->convertMT10ToNV12(src, dst, width, height);
+    if (!converter->convertMT10ToNV12(src, dst, width, height)) {
+        return false;
+    }
+    if (isNV21) {
+        swapChromaPairs(dst.uv, dst.strideUV, width, height);
+    }
+    return true;
 }
 
 }

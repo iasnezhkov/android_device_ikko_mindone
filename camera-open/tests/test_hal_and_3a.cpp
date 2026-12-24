@@ -8,6 +8,7 @@
 #include "mindone/cam/Imx766Profile.h"
 #include "mindone/cam/ThreeAEngine.h"
 #include "mindone/cam/gpu/VulkanIspPipeline.h"
+#include "mindone/cam/hal/CameraProviderAidl.h"
 #include "mindone/cam/hal/CameraSessionCore.h"
 #include "mindone/cam/hal/MtkIsp6sLegacyBackend.h"
 #include "mindone/cam/hal/OisController.h"
@@ -602,6 +603,136 @@ void testRound2ThreeAAndSessionRegressions() {
     CHECK(bres.mean_abs_shift_px > 2.0f && bres.mean_abs_shift_px < 6.5f);
 }
 
+void testAfRegionAndAeCompensation() {
+    auto profile = createImx766MindOneProfile();
+    LogicalCameraInfo rear{"0", profile.sensor_id, false, 90, true};
+    StaticCameraCharacteristics c0 = StaticMetadataBuilder::build(profile, rear);
+    CHECK(c0.max_regions_ae == 0);
+    CHECK(c0.max_regions_awb == 0);
+    CHECK(c0.max_regions_af == 1);
+
+    std::array<float, 4> roi{};
+    std::array<int32_t, 5> clamped{};
+    CHECK(OpenCameraProviderService::normalizeAfRegion(
+        {1024, 768, 2048, 1536, 1000}, false, c0.active_array_width, c0.active_array_height,
+        c0.max_res_active_array_width, c0.max_res_active_array_height, &roi, &clamped));
+    CHECK(std::fabs(roi[0] - 0.25f) < 1e-4f && std::fabs(roi[1] - 0.25f) < 1e-4f);
+    CHECK(std::fabs(roi[2] - 0.50f) < 1e-4f && std::fabs(roi[3] - 0.50f) < 1e-4f);
+    CHECK(clamped == (std::array<int32_t, 5>{1024, 768, 2048, 1536, 1000}));
+
+    CHECK(OpenCameraProviderService::normalizeAfRegion(
+        {6144, 4608, 7168, 5376, 1000}, true, c0.active_array_width, c0.active_array_height,
+        c0.max_res_active_array_width, c0.max_res_active_array_height, &roi, &clamped));
+    CHECK(std::fabs(roi[0] - 0.75f) < 1e-4f && std::fabs(roi[1] - 0.75f) < 1e-4f);
+    CHECK(std::fabs(roi[2] - 0.875f) < 1e-4f && std::fabs(roi[3] - 0.875f) < 1e-4f);
+    CHECK(clamped == (std::array<int32_t, 5>{6144, 4608, 7168, 5376, 1000}));
+
+    CHECK(!OpenCameraProviderService::normalizeAfRegion(
+        {6144, 4608, 7168, 5376, 0}, true, c0.active_array_width, c0.active_array_height,
+        c0.max_res_active_array_width, c0.max_res_active_array_height, &roi, &clamped));
+    CHECK(clamped == (std::array<int32_t, 5>{0, 0, 0, 0, 0}));
+
+    CHECK(OpenCameraProviderService::clampAeCompensation(25) == 12);
+    CHECK(OpenCameraProviderService::clampAeCompensation(-25) == -12);
+    CHECK(std::fabs(OpenCameraProviderService::aeCompensationStepsToEv(6) - 2.0f) < 1e-4f);
+    CHECK(std::fabs(OpenCameraProviderService::aeCompensationStepsToEv(-6) + 2.0f) < 1e-4f);
+
+    auto runAe = [&](float user_ev, bool lock) {
+        OpenThreeAEngine eng(profile);
+        ThreeAInput in;
+        in.af_mode = AfMode::Off;
+        in.ae_lock = lock;
+        in.user_ev_compensation = user_ev;
+        in.current_exposure_ns = 10000000ULL;
+        in.current_analog_gain = 2.0f;
+        in.stats.cols = 16U;
+        in.stats.rows = 12U;
+        in.stats.linear_rgb.assign(192U, {0.18f, 0.18f, 0.18f});
+        in.stats.sharpness.assign(192U, 0.05f);
+        return eng.process(in);
+    };
+    const ThreeAOutput out0 = runAe(0.0f, false);
+    const ThreeAOutput out_plus = runAe(2.0f, false);
+    const ThreeAOutput out_minus = runAe(-2.0f, false);
+    const double tot0 = static_cast<double>(out0.target_exposure_ns) * out0.target_analog_gain;
+    const double tot_p =
+        static_cast<double>(out_plus.target_exposure_ns) * out_plus.target_analog_gain;
+    const double tot_m =
+        static_cast<double>(out_minus.target_exposure_ns) * out_minus.target_analog_gain;
+    CHECK(tot_p > tot0 * 2.5);
+    CHECK(tot_m < tot0 * 0.4);
+    CHECK(std::fabs(out_plus.exposure_ev_compensation - 2.0f) < 1e-4f);
+    CHECK(std::fabs(out_minus.exposure_ev_compensation + 2.0f) < 1e-4f);
+
+    OpenThreeAEngine lock_eng(profile);
+    ThreeAInput lock_in;
+    lock_in.af_mode = AfMode::Off;
+    lock_in.ae_lock = true;
+    lock_in.user_ev_compensation = 0.0f;
+    lock_in.current_exposure_ns = 10000000ULL;
+    lock_in.current_analog_gain = 2.0f;
+    lock_in.stats.cols = 16U;
+    lock_in.stats.rows = 12U;
+    lock_in.stats.linear_rgb.assign(192U, {0.18f, 0.18f, 0.18f});
+    lock_in.stats.sharpness.assign(192U, 0.05f);
+    const ThreeAOutput lk0 = lock_eng.process(lock_in);
+    CHECK(lk0.ae_state == AeState::Locked);
+    CHECK(lk0.target_exposure_ns == 10000000ULL);
+    CHECK(std::fabs(lk0.target_analog_gain - 2.0f) < 1e-4f);
+
+    lock_in.stats.linear_rgb.assign(192U, {0.60f, 0.60f, 0.60f});
+    const ThreeAOutput lk_bright = lock_eng.process(lock_in);
+    CHECK(lk_bright.ae_state == AeState::Locked);
+    CHECK(lk_bright.target_exposure_ns == 10000000ULL);
+    CHECK(std::fabs(lk_bright.target_analog_gain - 2.0f) < 1e-4f);
+
+    lock_in.user_ev_compensation = 2.0f;
+    const ThreeAOutput lk_plus2 = lock_eng.process(lock_in);
+    const double lk_base = 10000000.0 * 2.0;
+    const double lk_p2_tot =
+        static_cast<double>(lk_plus2.target_exposure_ns) * lk_plus2.target_analog_gain;
+    CHECK(lk_plus2.ae_state == AeState::Locked);
+    CHECK(std::fabs(lk_p2_tot / lk_base - 4.0) < 0.05);
+
+    lock_in.user_ev_compensation = -1.0f;
+    const ThreeAOutput lk_minus1 = lock_eng.process(lock_in);
+    const double lk_m1_tot =
+        static_cast<double>(lk_minus1.target_exposure_ns) * lk_minus1.target_analog_gain;
+    CHECK(lk_minus1.ae_state == AeState::Locked);
+    CHECK(std::fabs(lk_m1_tot / lk_base - 0.5) < 0.05);
+
+    lock_in.user_ev_compensation = 0.0f;
+    const ThreeAOutput lk_back0 = lock_eng.process(lock_in);
+    const double lk_b0_tot =
+        static_cast<double>(lk_back0.target_exposure_ns) * lk_back0.target_analog_gain;
+    CHECK(std::fabs(lk_b0_tot / lk_base - 1.0) < 0.05);
+
+    const ThreeAOutput lk_simultaneous = runAe(1.0f, true);
+    const double lk_sim_tot =
+        static_cast<double>(lk_simultaneous.target_exposure_ns) * lk_simultaneous.target_analog_gain;
+    CHECK(lk_simultaneous.ae_state == AeState::Locked);
+    CHECK(std::fabs(lk_sim_tot / lk_base - 2.0) < 0.05);
+
+    auto fake_t = std::make_shared<FakeV4l2Transport>();
+    auto fake_b = std::make_shared<V4l2CaptureBackend>(V4l2DevicePaths{}, fake_t);
+    CameraSessionCore sess(profile, rear, fake_b, nullptr);
+    CHECK(sess.open().ok());
+    StreamConfig psc{1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false};
+    CHECK(sess.configureStreams({psc}).ok());
+    CaptureRequest req;
+    req.frame_number = 1;
+    req.ae_exposure_compensation = 6;
+    req.has_af_roi = true;
+    req.af_roi_norm = {0.75f, 0.75f, 0.875f, 0.875f};
+    req.android_af_region = {6144, 4608, 7168, 5376, 1000};
+    req.output_stream_ids = {1};
+    CaptureResult res;
+    CHECK(sess.processCaptureRequest(req, &res).ok());
+    CHECK(res.applied_ae_exposure_compensation == 6);
+    CHECK(res.applied_af_region == (std::array<int32_t, 5>{6144, 4608, 7168, 5376, 1000}));
+    sess.close();
+}
+
 }
 
 int main() {
@@ -611,6 +742,7 @@ int main() {
     testLegacyTransportAndOisRing();
     testEepromAndWarmAwbAndSensorDriver();
     testRound2ThreeAAndSessionRegressions();
+    testAfRegionAndAeCompensation();
     std::cout << "test_hal_and_3a: ALL PASSED\n";
     return 0;
 }

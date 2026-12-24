@@ -54,6 +54,9 @@ struct StaticCameraCharacteristics {
     int64_t exposure_min_ns = 50000;
     int64_t exposure_max_ns = 2000000000LL;
     int64_t max_frame_duration_ns = 2000000000LL;
+    int32_t max_regions_ae = 0;
+    int32_t max_regions_awb = 0;
+    int32_t max_regions_af = 1;
     uint32_t tonemap_max_curve_points = 64;
     uint8_t timestamp_source = 1;
     uint32_t lsc_map_width = 17;

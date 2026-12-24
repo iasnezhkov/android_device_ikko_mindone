@@ -67,7 +67,9 @@ struct CaptureRequest {
     bool af_trigger_cancel = false;
     bool has_af_roi = false;
     std::array<float, 4> af_roi_norm = {0.30f, 0.30f, 0.70f, 0.70f};
+    std::array<int32_t, 5> android_af_region = {0, 0, 0, 0, 0};
     bool ae_lock = false;
+    int32_t ae_exposure_compensation = 0;
     bool awb_lock = false;
     AfMode af_mode = AfMode::ContinuousPicture;
     bool enable_hdr_plus = false;
@@ -119,7 +121,9 @@ struct CaptureResult {
     uint8_t applied_flash_mode = 0;
     uint8_t applied_control_mode = 1;
     uint8_t applied_ae_mode = 1;
+    int32_t applied_ae_exposure_compensation = 0;
     AfMode applied_af_mode = AfMode::ContinuousPicture;
+    std::array<int32_t, 5> applied_af_region = {0, 0, 0, 0, 0};
     uint8_t applied_awb_mode = 1;
     uint8_t applied_noise_reduction_mode = 2;
     uint8_t applied_edge_mode = 2;

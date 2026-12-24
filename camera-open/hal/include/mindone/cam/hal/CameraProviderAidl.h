@@ -7,6 +7,7 @@
 
 #include "CameraSessionCore.h"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -123,6 +124,10 @@ class OpenCameraProviderService {
     static constexpr uint8_t kSensorPixelModeDefault = 0;
     static constexpr uint8_t kSensorPixelModeMaxResolution = 1;
     static constexpr size_t kCameraJpegBlobTrailerSize = 8U;
+    static constexpr int32_t kAeCompensationMin = -12;
+    static constexpr int32_t kAeCompensationMax = 12;
+    static constexpr int32_t kAeCompensationStepNum = 1;
+    static constexpr int32_t kAeCompensationStepDen = 3;
 
     using StatusCallback = std::function<void(const std::string& aidl_name, bool present)>;
     using TorchStatusCallback =
@@ -144,6 +149,13 @@ class OpenCameraProviderService {
     static bool computeBlobTrailerLayout(size_t jpeg_size, size_t stream_buffer_size,
                                          size_t jpeg_max_size, size_t mapped_capacity_bytes,
                                          size_t* out_trailer_offset);
+    static int32_t clampAeCompensation(int32_t steps);
+    static float aeCompensationStepsToEv(int32_t steps);
+    static bool normalizeAfRegion(const std::array<int32_t, 5>& region,
+                                  bool request_max_resolution, uint32_t active_w, uint32_t active_h,
+                                  uint32_t max_res_active_w, uint32_t max_res_active_h,
+                                  std::array<float, 4>* out_roi_norm,
+                                  std::array<int32_t, 5>* out_clamped_region = nullptr);
 
     std::vector<std::string> getCameraIdList() const;
     void setStatusCallback(StatusCallback cb);

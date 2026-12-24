@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 The LineageOS Project
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include <cstddef>
 #include <base/bind.h>
 #include <base/bind_helpers.h>
 #include <base/bits.h>
@@ -439,6 +440,7 @@ public:
     }
 
     int fetchCalls() const { return fetchCalls_.load(); }
+    int fenceWaitCalls() const { return fenceWaitCalls_.load(); }
 
     c2_status_t fetchGraphicBlock(uint32_t width, uint32_t height, uint32_t format,
                                   C2MemoryUsage usage, std::shared_ptr<C2GraphicBlock>* block,
@@ -460,7 +462,10 @@ public:
         if (fence) {
             fence->isReady = step.fenceReady;
             c2_status_t waitRes = step.fenceWaitResult;
-            fence->waitFn = [waitRes](int64_t) { return waitRes; };
+            fence->waitFn = [this, waitRes](int64_t) {
+                fenceWaitCalls_.fetch_add(1);
+                return waitRes;
+            };
         }
         if (step.status == C2_OK && !step.returnNullBlock) {
             *block = std::make_shared<C2GraphicBlock>(step.fd);
@@ -497,6 +502,7 @@ private:
     c2_status_t defaultStatus_ = C2_TIMED_OUT;
     uint64_t lastUsage_ = 0;
     std::atomic<int> fetchCalls_{0};
+    std::atomic<int> fenceWaitCalls_{0};
 };
 
 void testVideoFramePoolSurfaceSwitch() {
@@ -518,6 +524,10 @@ void testVideoFramePoolSurfaceSwitch() {
     mockPool->push(MockFetchStep{C2_OK, 301, true, C2_OK, false});
     mockPool->push(MockFetchStep{C2_OMITTED, -1, true, C2_OK, false});
     mockPool->pushFallback(C2_OK, 302);
+    mockPool->push(MockFetchStep{C2_OK, 303, false, C2_OK, false});
+    mockPool->push(MockFetchStep{C2_OK, 304, false, C2_TIMED_OUT, false});
+    mockPool->push(MockFetchStep{C2_OK, 305, true, C2_OK, false});
+    mockPool->push(MockFetchStep{C2_OK, 306, false, C2_BAD_STATE, false});
     mockPool->push(MockFetchStep{C2_OK, -1, true, C2_OK, true});
     mockPool->push(MockFetchStep{C2_BAD_STATE, -1, true, C2_OK, false});
 
@@ -552,7 +562,7 @@ void testVideoFramePoolSurfaceSwitch() {
     };
 
     int expectedIds[] = {100, 101, 102, 103, 200, 201, 202, 203, 204, 205,
-                         206, 207, 208, 209, 210, 211, 300, 301, 302};
+                         206, 207, 208, 209, 210, 211, 300, 301, 302, 303, 305};
     for (int expected : expectedIds) {
         int fd = -1;
         bool nonNull = false;
@@ -574,7 +584,12 @@ void testVideoFramePoolSurfaceSwitch() {
     nonNull = true;
     fetchOne(&fd, &nonNull);
     assert(!nonNull);
-    assert(mockPool->fetchCalls() == 24);
+
+    nonNull = true;
+    fetchOne(&fd, &nonNull);
+    assert(!nonNull);
+    assert(mockPool->fetchCalls() == 28);
+    assert(mockPool->fenceWaitCalls() == 5);
 
     {
         base::WaitableEvent destroyDone;
@@ -1259,6 +1274,111 @@ void testSingleBackingDmaBufSelection() {
                     return false;
                 });
         assert(ok && sel.fd == 40 && sel.info.st_ino == 4004);
+    }
+
+    {
+        struct PackedCrosHandleMirror {
+            int32_t fds[5];
+            uint32_t strides[4];
+            uint32_t offsets[4];
+            uint32_t sizes[4];
+            uint32_t id;
+            uint32_t width;
+            uint32_t height;
+            uint32_t format;
+            uint32_t tiling;
+            uint64_t format_modifier;
+            uint64_t use_flags;
+            uint32_t magic;
+            uint32_t pixel_stride;
+            int32_t droid_format;
+            int64_t usage;
+            uint32_t num_planes;
+            uint64_t reserved_region_size;
+            uint64_t total_size;
+        } __attribute__((packed));
+        static_assert(sizeof(PackedCrosHandleMirror) == android::kCrosGrallocHandleWords * sizeof(int32_t));
+        static_assert(offsetof(PackedCrosHandleMirror, magic) == android::kCrosGrallocMagicWord * sizeof(int32_t));
+        static_assert(offsetof(PackedCrosHandleMirror, num_planes) ==
+                      android::kCrosGrallocNumPlanesWord * sizeof(int32_t));
+        static_assert(offsetof(PackedCrosHandleMirror, reserved_region_size) ==
+                      android::kCrosGrallocReservedSizeLoWord * sizeof(int32_t));
+        static_assert(offsetof(PackedCrosHandleMirror, total_size) ==
+                      android::kCrosGrallocTotalSizeLoWord * sizeof(int32_t));
+
+        PackedCrosHandleMirror raw = {};
+        raw.fds[0] = 80;
+        raw.fds[1] = 81;
+        raw.fds[2] = 82;
+        raw.fds[3] = -1;
+        raw.fds[4] = -1;
+        raw.magic = android::kCrosGrallocMagic;
+        raw.num_planes = 2;
+        raw.reserved_region_size = 4096;
+        raw.total_size = 3133440 + 4096;
+
+        int wrappedData[android::kCrosGrallocHandleWords + 11] = {};
+        std::memcpy(wrappedData, &raw, sizeof(raw));
+
+        assert(android::effectivePlaneFdCount(wrappedData, 3, 33) == 2);
+        assert(android::effectivePlaneFdCount(wrappedData, 3, 44) == 2);
+
+        android::DmaBufSelection sel;
+        bool ok = android::selectSingleBackingDmaBufFd(
+                wrappedData, 3, 44, &sel,
+                [](int fd) { return fd == 80 || fd == 81 || fd == 82; },
+                [&](int fd, struct stat* st) {
+                    if (fd == 80 || fd == 81) {
+                        *st = makeStat(9, 8001, 3133440);
+                        return true;
+                    }
+                    if (fd == 82) {
+                        *st = makeStat(9, 8002, 4096);
+                        return true;
+                    }
+                    return false;
+                });
+        assert(ok && sel.fd == 80 && sel.info.st_ino == 8001 && sel.info.st_size == 3133440);
+
+        bool splitPlanesOk = android::selectSingleBackingDmaBufFd(
+                wrappedData, 3, 44, &sel,
+                [](int fd) { return fd == 80 || fd == 81 || fd == 82; },
+                [&](int fd, struct stat* st) {
+                    if (fd == 80) {
+                        *st = makeStat(9, 8101, 2088960);
+                        return true;
+                    }
+                    if (fd == 81) {
+                        *st = makeStat(9, 8102, 1044480);
+                        return true;
+                    }
+                    if (fd == 82) {
+                        *st = makeStat(9, 8103, 4096);
+                        return true;
+                    }
+                    return false;
+                });
+        assert(!splitPlanesOk);
+
+        raw.fds[0] = 90;
+        raw.fds[1] = 91;
+        raw.fds[2] = -1;
+        raw.num_planes = 1;
+        raw.total_size = 4147200 + 4096;
+        std::memcpy(wrappedData, &raw, sizeof(raw));
+        assert(android::effectivePlaneFdCount(wrappedData, 2, 34) == 1);
+        ok = android::selectSingleBackingDmaBufFd(
+                wrappedData, 2, 45, &sel,
+                [](int fd) { return fd == 90 || fd == 91; },
+                [&](int fd, struct stat* st) {
+                    *st = makeStat(9, fd == 90 ? 9001 : 9002, fd == 90 ? 4147200 : 4096);
+                    return true;
+                });
+        assert(ok && sel.fd == 90 && sel.info.st_ino == 9001 && sel.info.st_size == 4147200);
+
+        raw.magic = 0x12345678u;
+        std::memcpy(wrappedData, &raw, sizeof(raw));
+        assert(android::effectivePlaneFdCount(wrappedData, 2, 45) == 2);
     }
 
     {

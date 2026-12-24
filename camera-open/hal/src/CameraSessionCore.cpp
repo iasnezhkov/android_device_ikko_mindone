@@ -575,6 +575,8 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
     in_3a.af_roi_norm = request.af_roi_norm;
     in_3a.vcm_pipeline_lag_frames = (frame.raw.width >= 1920U && !request.ae_off) ? 2U : 0U;
     in_3a.ae_lock = request.ae_lock;
+    in_3a.user_ev_compensation =
+        static_cast<float>(std::clamp(request.ae_exposure_compensation, -12, 12)) / 3.0f;
     in_3a.awb_lock = request.awb_lock;
     in_3a.flipped_front = flipped_front_;
     in_3a.current_vcm_code = frame.vcm_code;
@@ -771,7 +773,10 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
     out_result->applied_ae_mode = request.android_ae_mode >= 0
                                       ? static_cast<uint8_t>(request.android_ae_mode)
                                       : (request.ae_off ? 0U : 1U);
+    out_result->applied_ae_exposure_compensation =
+        std::clamp(request.ae_exposure_compensation, -12, 12);
     out_result->applied_af_mode = request.af_mode;
+    out_result->applied_af_region = request.android_af_region;
     out_result->applied_awb_mode = request.android_awb_mode >= 0
                                        ? static_cast<uint8_t>(request.android_awb_mode)
                                        : (request.ae_off ? 0U : 1U);

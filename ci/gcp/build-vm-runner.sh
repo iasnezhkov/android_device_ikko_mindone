@@ -1141,6 +1141,25 @@ if grep -qE 'add-radio-file|\b(dpm|gz|lk|mcupm|md1img|pi_img|scp|spmfw|sspm|tee)
   echo "FATAL: vendor makefiles reference forbidden stock firmware partitions" >&2
   exit 1
 fi
+HWC_COMMON_SO="$VENDOR_STAGE/donor-a075f/graphics/vendor/lib64/hw/hwcomposer.mtk_common.so"
+if [ -f "$HWC_COMMON_SO" ]; then
+  python3 - "$HWC_COMMON_SO" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+data = bytearray(p.read_bytes())
+offset = 0x118254
+expected = bytes.fromhex("48134bb9081942d31f450071c2040054e91d9c522900a0722925c81a49040036")
+replacement = bytes.fromhex("48134bb9081942d31f450071c2040054c91d9c522900a0722925c81a49040036")
+actual = bytes(data[offset:offset + len(expected)])
+if actual != replacement:
+    if data.count(expected) != 1 or actual != expected:
+        raise SystemExit(f"FATAL: hwcomposer.mtk_common.so CM bitmask mismatch at {hex(offset)}")
+    data[offset:offset + len(replacement)] = replacement
+    p.write_bytes(data)
+    print("Applied HWC untagged YCbCr_420_888 MM-layer fixup to staged hwcomposer.mtk_common.so")
+PY
+fi
 
 CAMERA_AI_STAGE="$BUILD_ROOT/camera-ai-stage"
 rm -rf "$CAMERA_AI_STAGE"

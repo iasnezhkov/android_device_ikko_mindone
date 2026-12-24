@@ -160,6 +160,23 @@ def fixup_hwc_disable_mdp_compress(ctx, file, file_path, *args, **kwargs):
     Path(file_path).write_bytes(data)
 
 
+def fixup_hwc_reject_untagged_ycbcr_420_888(ctx, file, file_path, *args, **kwargs):
+    data = bytearray(Path(file_path).read_bytes())
+    offset = 0x118254
+    expected = bytes.fromhex('48134bb9081942d31f450071c2040054e91d9c522900a0722925c81a49040036')
+    replacement = bytes.fromhex('48134bb9081942d31f450071c2040054c91d9c522900a0722925c81a49040036')
+    actual = bytes(data[offset:offset + len(expected)])
+    if actual == replacement:
+        return
+    count = data.count(expected)
+    if count != 1:
+        raise ValueError(f'hwcomposer.mtk_common.so unexpected CM bitmask count: {count}')
+    if actual != expected:
+        raise ValueError(f'hwcomposer.mtk_common.so CM bitmask mismatch at {hex(offset)}: {actual.hex()}')
+    data[offset:offset + len(replacement)] = replacement
+    Path(file_path).write_bytes(data)
+
+
 def fixup_ipsec_conf(ctx, file, file_path, *args, **kwargs):
     text = Path(file_path).read_text(encoding='utf-8')
     include_carrier = 'include /vendor/etc/ipsec/carrier_cacerts.conf'
@@ -575,6 +592,7 @@ for path in (
 DONOR_FIXUPS['vendor/lib64/hw/hwcomposer.mtk_common.so'] = (
     DONOR_FIXUPS['vendor/lib64/hw/hwcomposer.mtk_common.so']
     .call(fixup_hwc_disable_mdp_compress, need_tmp_dir=False)
+    .call(fixup_hwc_reject_untagged_ycbcr_420_888, need_tmp_dir=False)
 )
 DONOR_FIXUPS['vendor/lib64/mt6789/libmtkcam_grallocutils.so'] = (
     blob_fixup()

@@ -101,6 +101,7 @@ struct ThreeAInput {
     std::array<float, 4> af_roi_norm = {0.30f, 0.30f, 0.70f, 0.70f};
     uint8_t vcm_pipeline_lag_frames = 0;
     bool ae_lock = false;
+    float user_ev_compensation = 0.0f;
     bool awb_lock = false;
     bool flipped_front = false;
     uint32_t antiflicker_hz = 50;
@@ -163,6 +164,12 @@ class OpenThreeAEngine : public IThreeAEngine {
     bool awb_initialized_ = false;
     float smooth_ev_ = 0.0f;
     bool ae_initialized_ = false;
+    float last_user_ev_ = 0.0f;
+    bool ae_was_locked_ = false;
+    double ae_locked_base_total_ = 0.0;
+    float ae_locked_last_user_ev_ = 0.0f;
+    uint64_t ae_locked_exp_ns_ = 10000000ULL;
+    float ae_locked_gain_ = 1.0f;
 };
 
 }

@@ -932,7 +932,7 @@ new file mode 100644
 index 0000000..334094e
 --- /dev/null
 +++ b/backend/MediatekMdpBlitter.cpp
-@@ -0,0 +1,1523 @@
+@@ -0,0 +1,1552 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
@@ -1385,7 +1385,8 @@ index 0000000..334094e
 +    pfd.events = POLLIN;
 +    const int rc = poll(&pfd, 1, static_cast<int>(rem));
 +    if (rc > 0) {
-+      if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
++      if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 ||
++          (pfd.revents & POLLIN) == 0) {
 +        errno = EINVAL;
 +        return false;
 +      }
@@ -2372,11 +2373,39 @@ index 0000000..334094e
 +    return std::nullopt;
 +  }
 +
-+  if (src_layer.acquire_fence &&
-+      !WaitFenceWithTimeout(*src_layer.acquire_fence, kAcquireFenceTimeoutMs)) {
-+    ALOGE("MediatekMdpBlitter: acquire fence wait failed (fd=%d errno=%d)",
-+          *src_layer.acquire_fence, errno);
-+    return std::nullopt;
++  if (src_layer.acquire_fence && *src_layer.acquire_fence >= 0) {
++    if (!WaitFenceWithTimeout(*src_layer.acquire_fence,
++                              kAcquireFenceTimeoutMs)) {
++      ALOGE("MediatekMdpBlitter: acquire fence wait failed (fd=%d errno=%d)",
++            *src_layer.acquire_fence, errno);
++      return std::nullopt;
++    }
++  } else if (src_layer.bi) {
++    const int plane_count =
++        IsTriPlanarYuv420(src_layer.bi->format)
++            ? 3
++            : (IsSemiPlanarYuv420(src_layer.bi->format) ? 2 : 1);
++    for (int i = 0; i < plane_count; ++i) {
++      const int prime_fd = src_layer.bi->prime_fds[i];
++      if (prime_fd <= 0) {
++        continue;
++      }
++      bool dup_fd = false;
++      for (int j = 0; j < i; ++j) {
++        if (src_layer.bi->prime_fds[j] == prime_fd) {
++          dup_fd = true;
++          break;
++        }
++      }
++      if (dup_fd) {
++        continue;
++      }
++      if (!WaitFenceWithTimeout(prime_fd, kAcquireFenceTimeoutMs)) {
++        ALOGE("MediatekMdpBlitter: dma-buf read wait failed (fd=%d errno=%d)",
++              prime_fd, errno);
++        return std::nullopt;
++      }
++    }
 +  }
 +
 +  const PoolKey key{static_cast<uint32_t>(geom.dst_rect.Width()),
@@ -3100,7 +3129,7 @@ index 9ab3480..f25ae74 100644
    void AddLastPresentFence(SharedFd &fence);
  
 diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
-index 7f3b7ee..053b0be 100644
+index 7f3b7ee..8239d91 100644
 --- a/hwc/HwcDisplay.cpp
 +++ b/hwc/HwcDisplay.cpp
 @@ -31,6 +31,7 @@
@@ -3141,7 +3170,23 @@ index 7f3b7ee..053b0be 100644
    vsync_worker_->SetVsyncPeriodNs(new_config->mode.GetVSyncPeriodNs());
    // set new vsync period
    return ConfigError::kNone;
-@@ -326,6 +334,8 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
+@@ -298,15 +306,6 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
+     return {};
+   }
+ 
+-  /* In current drm_hwc design in case previous frame layer was not validated as
+-   * a CLIENT, it is used by display controller (Front buffer). We have to store
+-   * this state to provide the CLIENT with the release fences for such buffers.
+-   */
+-  for (auto &l : layers_) {
+-    l.second.SetPriorBufferScanOutFlag(l.second.GetValidatedType() !=
+-                                       CompositionType::kClient);
+-  }
+-
+   // Notify the flattening controller of a new frame.
+   if (layers_.size() <= 1) {
+     flatcon_->DisableFlattening();
+@@ -326,6 +325,8 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
      if (it != validated_composition_->composition_types.end()) {
        layer.SetValidatedType(it->second);
      }
@@ -3150,7 +3195,7 @@ index 7f3b7ee..053b0be 100644
      if (layer.IsTypeChanged()) {
        changed_layers.emplace_back(id, layer.GetValidatedType());
      }
-@@ -420,6 +430,10 @@ auto HwcDisplay::PresentStagedComposition(
+@@ -420,6 +421,10 @@ auto HwcDisplay::PresentStagedComposition(
      for (const auto &[id, layer] : layers_) {
        validated_composition_->composition_types
            .emplace(&layer, layer.GetValidatedType());
@@ -3161,12 +3206,45 @@ index 7f3b7ee..053b0be 100644
      }
    }
  
-@@ -638,6 +652,9 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
+@@ -466,16 +471,20 @@ auto HwcDisplay::PresentStagedComposition(
+ 
+   ++frame_no_;
+ 
+-  if (!out_present_fence) {
+-    return true;
+-  }
++  if (out_present_fence) {
++    vsync_worker_->AddLastPresentFence(out_present_fence);
+ 
+-  vsync_worker_->AddLastPresentFence(out_present_fence);
++    for (auto &l : layers_) {
++      if (l.second.GetPriorBufferScanOutFlag()) {
++        out_release_fences.emplace_back(l.first, out_present_fence);
++      }
++    }
++  }
+ 
+   for (auto &l : layers_) {
+-    if (l.second.GetPriorBufferScanOutFlag()) {
+-      out_release_fences.emplace_back(l.first, out_present_fence);
+-    }
++    const auto type = l.second.GetValidatedType();
++    l.second.SetPriorBufferScanOutFlag(type == CompositionType::kDevice ||
++                                       type == CompositionType::kCursor);
+   }
+ 
+   return true;
+@@ -638,6 +647,14 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
    if (!commit_success && !enabled) {
      return HwcDisplay::Error::kBadParameter;
    }
 +  if (!enabled && vsync_worker_) {
 +    vsync_worker_->SetVsyncTimestampTracking(false);
++  }
++  if (!enabled) {
++    for (auto &l : layers_) {
++      l.second.SetPriorBufferScanOutFlag(false);
++    }
 +  }
    return HwcDisplay::Error::kNone;
  }

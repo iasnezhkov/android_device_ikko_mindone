@@ -279,6 +279,12 @@ void OpenThreeAEngine::reset(const SensorProfile& profile) {
     awb_initialized_ = false;
     smooth_ev_ = 0.0f;
     ae_initialized_ = false;
+    last_user_ev_ = 0.0f;
+    ae_was_locked_ = false;
+    ae_locked_base_total_ = 0.0;
+    ae_locked_last_user_ev_ = 0.0f;
+    ae_locked_exp_ns_ = 10000000ULL;
+    ae_locked_gain_ = profile_.min_analog_gain;
 }
 
 PdafResult OpenThreeAEngine::solvePdafPhase(const PdafRoiSamples& samples, int32_t max_lag) {
@@ -587,11 +593,64 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
             ? horiz_vcm_code_
             : profile_.vcm_gravity.compensateCode(horiz_vcm_code_, grav_unit, input.flipped_front);
 
+    const float user_ev = std::isfinite(input.user_ev_compensation)
+                              ? std::clamp(input.user_ev_compensation, -4.0f, 4.0f)
+                              : 0.0f;
+    uint64_t max_shutter_ns = 33333333ULL;
+    if (omega > 0.35f) {
+        max_shutter_ns = 4000000ULL;
+    } else if (omega > 0.15f) {
+        max_shutter_ns = 8333333ULL;
+    } else if (out.ois_mode == OisRequestMode::StabilizeStill ||
+               out.ois_mode == OisRequestMode::Center) {
+        max_shutter_ns = 50000000ULL;
+    }
+    const uint64_t min_shutter_ns = 50000ULL;
+
     if (input.ae_lock) {
+        const uint64_t safe_cur_exp = std::max<uint64_t>(input.current_exposure_ns, min_shutter_ns);
+        const float safe_cur_gain =
+            std::isfinite(input.current_analog_gain)
+                ? std::clamp(input.current_analog_gain, profile_.min_analog_gain,
+                             profile_.max_analog_gain_binned)
+                : profile_.min_analog_gain;
+        if (!ae_was_locked_) {
+            ae_was_locked_ = true;
+            ae_locked_exp_ns_ = safe_cur_exp;
+            ae_locked_gain_ = safe_cur_gain;
+            ae_locked_last_user_ev_ = last_user_ev_;
+            ae_locked_base_total_ =
+                (static_cast<double>(safe_cur_exp) * static_cast<double>(safe_cur_gain)) /
+                std::pow(2.0, static_cast<double>(last_user_ev_));
+        }
+        if (std::fabs(user_ev - ae_locked_last_user_ev_) > 1e-4f) {
+            double target_total =
+                ae_locked_base_total_ * std::pow(2.0, static_cast<double>(user_ev));
+            if (!std::isfinite(target_total) || target_total <= 0.0) {
+                target_total =
+                    static_cast<double>(ae_locked_exp_ns_) * static_cast<double>(ae_locked_gain_);
+            }
+            const uint64_t locked_max_shutter_ns = std::max(max_shutter_ns, ae_locked_exp_ns_);
+            uint64_t desired_exp = static_cast<uint64_t>(
+                std::clamp(target_total, static_cast<double>(min_shutter_ns),
+                           static_cast<double>(locked_max_shutter_ns)));
+            desired_exp = quantizeAntiflicker(desired_exp, input.antiflicker_hz);
+            desired_exp = std::clamp(desired_exp, min_shutter_ns, locked_max_shutter_ns);
+            float desired_gain =
+                static_cast<float>(target_total / static_cast<double>(desired_exp));
+            desired_gain = std::clamp(desired_gain, profile_.min_analog_gain,
+                                      profile_.max_analog_gain_binned);
+            ae_locked_exp_ns_ = desired_exp;
+            ae_locked_gain_ = desired_gain;
+            ae_locked_last_user_ev_ = user_ev;
+        }
         out.ae_state = AeState::Locked;
-        out.target_exposure_ns = input.current_exposure_ns;
-        out.target_analog_gain = input.current_analog_gain;
+        out.exposure_ev_compensation = user_ev;
+        out.target_exposure_ns = ae_locked_exp_ns_;
+        out.target_analog_gain = ae_locked_gain_;
     } else if (input.stats.valid()) {
+        ae_was_locked_ = false;
+        last_user_ev_ = user_ev;
         std::vector<float> y_vals;
         y_vals.reserve(input.stats.linear_rgb.size());
         for (const auto& c : input.stats.linear_rgb) {
@@ -606,9 +665,10 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
         if (input.stats.highlight_clipped_fraction > 0.012f) {
             float excess = (input.stats.highlight_clipped_fraction - 0.012f) / 0.06f;
             ettr_shift_ev = -std::clamp(0.5f + excess * 1.3f, 0.5f, 1.8f);
-            target_y *= std::pow(2.0f, ettr_shift_ev);
         }
-        out.exposure_ev_compensation = ettr_shift_ev;
+        const float total_shift_ev = std::clamp(ettr_shift_ev + user_ev, -4.5f, 4.0f);
+        target_y *= std::pow(2.0f, total_shift_ev);
+        out.exposure_ev_compensation = total_shift_ev;
 
         float err_ev = std::clamp(std::log2(target_y / std::max(median_y, 1e-5f)), -4.0f, 4.0f);
         float step_gain = (!ae_initialized_ || std::abs(err_ev) > 1.5f) ? 0.85f : 0.45f;
@@ -625,17 +685,6 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
             target_total = cur_total;
         }
 
-        uint64_t max_shutter_ns = 33333333ULL;
-        if (omega > 0.35f) {
-            max_shutter_ns = 4000000ULL;
-        } else if (omega > 0.15f) {
-            max_shutter_ns = 8333333ULL;
-        } else if (out.ois_mode == OisRequestMode::StabilizeStill ||
-                   out.ois_mode == OisRequestMode::Center) {
-            max_shutter_ns = 50000000ULL;
-        }
-
-        uint64_t min_shutter_ns = 50000ULL;
         uint64_t desired_exp = static_cast<uint64_t>(
             std::clamp(target_total, static_cast<double>(min_shutter_ns),
                        static_cast<double>(max_shutter_ns)));
@@ -650,6 +699,8 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
         out.target_analog_gain = desired_gain;
         out.ae_state = std::abs(err_ev) < 0.15f ? AeState::Converged : AeState::Searching;
     } else {
+        ae_was_locked_ = false;
+        last_user_ev_ = user_ev;
         out.ae_state = AeState::Searching;
         out.target_exposure_ns = input.current_exposure_ns;
         out.target_analog_gain = std::isfinite(input.current_analog_gain)

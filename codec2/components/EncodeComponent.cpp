@@ -29,6 +29,7 @@
 #include <vndk/hardware_buffer.h>
 
 #include <v4l2_codec2/common/Common.h>
+#include <v4l2_codec2/common/DmaBufHandleSelect.h>
 #include <v4l2_codec2/common/EncodeHelpers.h>
 #include <v4l2_codec2/common/FormatConverter.h>
 #include <v4l2_codec2/common/H264.h>
@@ -40,14 +41,6 @@
 namespace android {
 
 namespace {
-
-bool isDmaBufFd(int fd) {
-    char path[32];
-    char link[64];
-    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(path, link, sizeof(link));
-    return n >= 7 && strncmp(link, "/dmabuf", 7) == 0;
-}
 
 std::vector<int> getInputBlockFds(const C2ConstGraphicBlock& block) {
     std::vector<int> fds;
@@ -67,13 +60,15 @@ std::vector<int> getInputBlockFds(const C2ConstGraphicBlock& block) {
         ALOGE("Input block has no native handle");
         return fds;
     }
-    for (int i = 0; i < handle->numFds; i++) {
-        if (isDmaBufFd(handle->data[i])) {
+    const int planeFds = effectivePlaneFdCount(handle->data, handle->numFds, handle->numInts);
+    for (int i = 0; i < planeFds; i++) {
+        if (isDmaBufFdProc(handle->data[i])) {
             fds.emplace_back(handle->data[i]);
         }
     }
     if (fds.empty()) {
-        ALOGE("Input block has no dma-buf among its %d fds", handle->numFds);
+        ALOGE("Input block has no dma-buf among its %d plane fds (total %d)", planeFds,
+              handle->numFds);
     }
     return fds;
 }
