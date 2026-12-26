@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+android.hardware.radio.modem.IRadioModem/imsSlot1                         u:object_r:hal_radio_service:s0
+android.hardware.radio.modem.IRadioModem/se1                              u:object_r:hal_radio_service:s0
+android.hardware.radio.network.IRadioNetwork/imsSlot1                     u:object_r:hal_radio_service:s0
+android.hardware.radio.sim.IRadioSim/imsSlot1                             u:object_r:hal_radio_service:s0
+android.hardware.radio.sim.IRadioSim/se1                                  u:object_r:hal_radio_service:s0
+android.hardware.radio.voice.IRadioVoice/imsSlot1                         u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.data.IMtkRadioExData/slot1            u:object_r:mtk_hal_rild_service:s0
+vendor.mediatek.hardware.mtkradioex.dch.IMtkRadioExDc/slot1               u:object_r:mtk_hal_rild_service:s0
+vendor.mediatek.hardware.mtkradioex.ims.IMtkRadioExIms/slot1              u:object_r:mtk_hal_rild_service:s0
+vendor.mediatek.hardware.mtkradioex.messaging.IMtkRadioExMessaging/slot1  u:object_r:mtk_hal_rild_service:s0
+vendor.mediatek.hardware.mtkradioex.modem.IMtkRadioExModem/slot1          u:object_r:mtk_hal_rild_service:s0
+vendor.mediatek.hardware.mtkradioex.network.IMtkRadioExNetwork/slot1      u:object_r:mtk_hal_rild_service:s0
+vendor.mediatek.hardware.mtkradioex.ntn.IMtkRadioExNtn/slot1              u:object_r:mtk_hal_rild_service:s0
+vendor.mediatek.hardware.mtkradioex.rcs.IMtkRadioExRcs/slot1              u:object_r:mtk_hal_rild_service:s0
+vendor.mediatek.hardware.mtkradioex.sim.IMtkRadioExSim/slot1              u:object_r:mtk_hal_rild_service:s0
+vendor.mediatek.hardware.mtkradioex.voice.IMtkRadioExVoice/slot1          u:object_r:mtk_hal_rild_service:s0

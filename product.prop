@@ -21,3 +21,7 @@ persist.device_config.runtime_native.usap_pool_enabled=true
 
 ro.config.media_vol_steps=25
 ro.config.media_vol_default=12
+
+ro.audio.usb.period_us=20000
+persist.sys.fuse.passthrough.enable=true
+ro.netflix.bsp_rev=MTK6789-35965-1

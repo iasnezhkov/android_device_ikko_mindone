@@ -5,3 +5,16 @@ service vendor.mtkpower-mindone /vendor/bin/hw/vendor.mediatek.hardware.mtkpower
     class hal
     user system
     group system
+    disabled
+
+on boot && property:init.svc.hwservicemanager=running
+    start vendor.mtkpower-mindone
+
+on property:hwservicemanager.ready=true
+    start vendor.mtkpower-mindone
+
+on property:hwservicemanager.ready=false
+    stop vendor.mtkpower-mindone
+
+on property:hwservicemanager.disabled=true
+    stop vendor.mtkpower-mindone

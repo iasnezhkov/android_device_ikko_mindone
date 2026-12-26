@@ -2,3 +2,4 @@
 # SPDX-License-Identifier: Apache-2.0
 
 allow hal_nfc_default nfc_data_vendor_file:dir create_dir_perms;
+set_prop(hal_nfc_default, vendor_mindone_nfc_prop)

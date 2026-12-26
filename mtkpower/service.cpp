@@ -628,6 +628,10 @@ class Power : public mtk::V1_2::IMtkPower {
 
 int main() {
     android::base::SetDefaultTag("mtkpower-mindone");
+    if (android::base::GetBoolProperty("hwservicemanager.disabled", false)) {
+        LOG(INFO) << "hwservicemanager disabled; skipping HIDL registration";
+        return EXIT_SUCCESS;
+    }
     if (!ABinderProcess_setThreadPoolMaxThreadCount(1)) return EXIT_FAILURE;
     ABinderProcess_startThreadPool();
     android::hardware::configureRpcThreadpool(2, true);

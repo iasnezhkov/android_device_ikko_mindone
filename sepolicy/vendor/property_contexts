@@ -30,3 +30,4 @@ persist.vendor.camera.zsl u:object_r:vendor_mindone_camera_prop:s0 exact bool
 ro.vendor.mindone.ged_kpi u:object_r:vendor_mindone_ged_kpi_prop:s0 exact bool
 persist.vendor.mindone.ged_kpi u:object_r:vendor_mindone_ged_kpi_prop:s0 exact bool
 vendor.mindone.codec2.mdp_mode u:object_r:vendor_mindone_codec2_prop:s0 exact string
+persist.vendor.nfc. u:object_r:vendor_mindone_nfc_prop:s0 prefix

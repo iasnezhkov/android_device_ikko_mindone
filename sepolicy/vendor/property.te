@@ -7,6 +7,7 @@ vendor_internal_prop(vendor_mindone_gauge_config_prop)
 vendor_internal_prop(vendor_dumpstate_prop)
 vendor_internal_prop(vendor_mindone_camera_prop)
 vendor_internal_prop(vendor_mindone_codec2_prop)
+vendor_internal_prop(vendor_mindone_nfc_prop)
 
 vendor_restricted_prop(vendor_mtk_hwc_boot_display_config_prop)
 vendor_restricted_prop(vendor_dp_prop)
