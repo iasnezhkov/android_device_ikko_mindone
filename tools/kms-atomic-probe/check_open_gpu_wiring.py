@@ -21,6 +21,7 @@ DONOR_GRAPHICS = DEVICE_DIR / 'proprietary-files-donor-a075f-graphics.txt'
 STOCK_LIST = DEVICE_DIR / 'proprietary-files.txt'
 VENDOR_PROP = DEVICE_DIR / 'vendor.prop'
 MALI_DDK_PROP = DEVICE_DIR / 'vendor-mali-ddk.prop'
+MTK_HWC_PROP = DEVICE_DIR / 'vendor-mtk-hwc.prop'
 OPEN_GPU_PROP = DEVICE_DIR / 'vendor-open-gpu.prop'
 OPEN_GPU_VULKAN_PROP = DEVICE_DIR / 'vendor-open-gpu-vulkan.prop'
 OPEN_HWC_PROP = DEVICE_DIR / 'vendor-open-hwc.prop'
@@ -41,10 +42,59 @@ CI_WORKFLOW = DEVICE_DIR / '.github/workflows/gcp-los24-build.yml'
 SHIPPING_GPU_PROPS = {
     'debug.renderengine.backend': 'skiaglthreaded',
     'ro.hardware.egl': 'mali',
-    'ro.vendor.arm.egl.configs.r8_g8_b8_a8_32bit_fixed.recordable': 'true',
     'ro.hardware.vulkan': 'mali',
     'ro.opengles.version': '196610',
     'ro.vendor.mindone.ged_kpi': 'true',
+    'ro.vendor.arm.egl.configs.r8_g8_b8_a8_32bit_fixed.hal_format': '0x1',
+    'ro.vendor.arm.egl.configs.r8_g8_b8_a8_32bit_fixed.recordable': 'true',
+    'ro.vendor.arm.egl.configs.r8_g8_b8_a8_32bit_fixed.framebuffer_target': 'true',
+    'ro.vendor.arm.egl.configs.r8_g8_b8_a0_32bit_fixed.hal_format': '0x2',
+    'ro.vendor.arm.egl.configs.r8_g8_b8_a0_32bit_fixed.recordable': 'false',
+    'ro.vendor.arm.egl.configs.r8_g8_b8_a0_32bit_fixed.framebuffer_target': 'false',
+    'ro.vendor.arm.egl.configs.r8_g8_b8_a0_24bit_fixed.hal_format': '0x3',
+    'ro.vendor.arm.egl.configs.r8_g8_b8_a0_24bit_fixed.recordable': 'false',
+    'ro.vendor.arm.egl.configs.r8_g8_b8_a0_24bit_fixed.framebuffer_target': 'false',
+    'ro.vendor.arm.egl.configs.r5_g6_b5_a0_16bit_fixed.hal_format': '0x4',
+    'ro.vendor.arm.egl.configs.r5_g6_b5_a0_16bit_fixed.recordable': 'false',
+    'ro.vendor.arm.egl.configs.r5_g6_b5_a0_16bit_fixed.framebuffer_target': 'false',
+    'ro.vendor.arm.egl.configs.r10_g10_b10_a2_32bit_fixed.hal_format': '0x2b',
+    'ro.vendor.arm.egl.configs.r10_g10_b10_a2_32bit_fixed.recordable': 'false',
+    'ro.vendor.arm.egl.configs.r10_g10_b10_a2_32bit_fixed.framebuffer_target': 'false',
+    'ro.vendor.arm.egl.configs.r16_g16_b16_a16_64bit_float.hal_format': '0x16',
+    'ro.vendor.arm.egl.configs.r16_g16_b16_a16_64bit_float.recordable': 'false',
+    'ro.vendor.arm.egl.configs.r16_g16_b16_a16_64bit_float.framebuffer_target': 'false',
+    'ro.vendor.arm.egl.configs.r8_g8_b8_a0_24bit_yuv_special.hal_format': '0x23',
+    'ro.vendor.arm.egl.configs.r8_g8_b8_a0_24bit_yuv_special.framebuffer_target': 'false',
+    'ro.vendor.arm.egl.configs.yuyv.hal_format': '0x202',
+    'ro.vendor.arm.egl.configs.yuyv.recordable': 'true',
+    'ro.vendor.arm.egl.configs.nv12.hal_format': '0x200',
+    'ro.vendor.arm.egl.configs.nv12.recordable': 'true',
+    'ro.vendor.arm.egl.configs.nv21.hal_format': '0x201',
+    'ro.vendor.arm.egl.configs.nv21.recordable': 'true',
+    'ro.vendor.arm.egl.configs.nv16.hal_format': '0x10',
+    'ro.vendor.arm.egl.configs.nv16.recordable': 'true',
+    'ro.vendor.arm.egl.configs.yuv420.hal_format': '0x208',
+    'ro.vendor.arm.egl.configs.yuv420.recordable': 'true',
+    'ro.vendor.arm.egl.configs.yvu420.hal_format': '0x20e',
+    'ro.vendor.arm.egl.configs.yvu420.recordable': 'true',
+    'ro.vendor.arm.egl.configs.y410.hal_format': '0x207',
+    'ro.vendor.arm.egl.configs.y410.recordable': 'true',
+    'ro.vendor.arm.egl.configs.y210.hal_format': '0x206',
+    'ro.vendor.arm.egl.configs.y210.recordable': 'true',
+    'ro.vendor.arm.egl.configs.y0l2.hal_format': '0x203',
+    'ro.vendor.arm.egl.configs.y0l2.recordable': 'true',
+    'ro.vendor.arm.egl.configs.p210.hal_format': '0x205',
+    'ro.vendor.arm.egl.configs.p210.recordable': 'true',
+    'ro.vendor.arm.egl.configs.p010.hal_format': '0x204',
+    'ro.vendor.arm.egl.configs.p010.recordable': 'true',
+    'ro.vendor.arm.egl.configs.q410.hal_format': '0x20a',
+    'ro.vendor.arm.egl.configs.q410.recordable': 'true',
+    'ro.vendor.arm.gralloc.no_afbc_usage_flags': '0x200000000000000',
+    'ro.vendor.arm.gralloc.no_afbc_usage_mask': '0x1200000000000000',
+    'ro.vendor.arm.gralloc.force_back_buffer_usage_flags': '0x40000000000000',
+    'ro.vendor.arm.gralloc.force_back_buffer_usage_mask': '0x40000000000000',
+    'ro.vendor.arm.gralloc.shared_access_usage_flags': '0x400000000000000',
+    'ro.vendor.arm.gralloc.shared_access_usage_mask': '0x1400000000000000',
 }
 
 REQUIRED_OPEN_GPU_PROPS = {
@@ -75,6 +125,14 @@ PANFROST_POWERHINT_HZ = [
     '700000000',
     '596000000',
     '390000000',
+]
+
+PANFROST_POWERHINT_MAX_HZ = [
+    '390000000',
+    '596000000',
+    '700000000',
+    '790000000',
+    '1003000000',
 ]
 
 
@@ -232,7 +290,8 @@ def check_files(errors):
     for path in (
         BOARD_CONFIG, DEVICE_MK, LINEAGE_MK, EXTRACT_FILES, APPLY_PATCHES,
         UEVENTD_RC, DONOR_GRAPHICS, STOCK_LIST, VENDOR_PROP, MALI_DDK_PROP,
-        OPEN_GPU_PROP, OPEN_GPU_VULKAN_PROP, OPEN_HWC_PROP, PUB_LIBS_DEFAULT,
+        MTK_HWC_PROP, OPEN_GPU_PROP, OPEN_GPU_VULKAN_PROP, OPEN_HWC_PROP,
+        PUB_LIBS_DEFAULT,
         PUB_LIBS_OPEN_GPU, POWERHINT_DEFAULT, POWERHINT_OPEN_GPU,
         INIT_OPEN_GPU_RC, ROOTDIR_BP, CI_RUNNER_TOOLS, CI_RUNNER_DEVICE,
         CI_PRUNE_TOOLS, CI_PRUNE_DEVICE, CI_WORKFLOW,
@@ -247,6 +306,7 @@ def check_files(errors):
 def check_props(errors):
     base, base_dup = read_props(VENDOR_PROP)
     mali, mali_dup = read_props(MALI_DDK_PROP)
+    mtk_hwc, _ = read_props(MTK_HWC_PROP)
     opn, open_dup = read_props(OPEN_GPU_PROP)
     vk, vk_dup = read_props(OPEN_GPU_VULKAN_PROP)
     hwc, _ = read_props(OPEN_HWC_PROP)
@@ -264,6 +324,16 @@ def check_props(errors):
     for key in SHIPPING_GPU_PROPS:
         if key in base:
             errors.append(f'vendor.prop still defines {key}; belongs in vendor-mali-ddk.prop')
+    if set(mali) & set(mtk_hwc):
+        errors.append(f'vendor-mali-ddk.prop collides with vendor-mtk-hwc.prop: {sorted(set(mali) & set(mtk_hwc))}')
+    if set(mali) & set(hwc):
+        errors.append(f'vendor-mali-ddk.prop collides with vendor-open-hwc.prop: {sorted(set(mali) & set(hwc))}')
+    afrc_keys = sorted(k for k in mali if k.startswith('ro.vendor.arm.gralloc.afrc_'))
+    if afrc_keys:
+        errors.append(f'vendor-mali-ddk.prop sets unsupported AFRC keys on Mali-G57: {afrc_keys}')
+    open_arm_keys = sorted(k for k in set(opn) | set(vk) if k.startswith('ro.vendor.arm.'))
+    if open_arm_keys:
+        errors.append(f'open GPU prop files leak Mali DDK keys: {open_arm_keys}')
     if set(base) & set(opn):
         errors.append(f'vendor-open-gpu.prop collides with vendor.prop: {sorted(set(base) & set(opn))}')
     if set(hwc) & set(opn):
@@ -437,6 +507,8 @@ def check_makefiles(errors):
         'on post-fs-data',
         'chown system system /sys/class/devfreq/13000000.mali/min_freq',
         'chmod 0664 /sys/class/devfreq/13000000.mali/min_freq',
+        'chown system system /sys/class/devfreq/13000000.mali/max_freq',
+        'chmod 0664 /sys/class/devfreq/13000000.mali/max_freq',
     ):
         if line not in rc:
             errors.append(f'init.mindone-open-gpu.rc missing {line}')
@@ -454,6 +526,16 @@ def check_makefiles(errors):
             errors.append(f'powerhint-open-gpu.json GPUMinFreqIndex values mismatch: {gpu_node.get("Values")}')
         if gpu_node.get('DefaultIndex') != 5 or gpu_node.get('ResetOnInit') is not True:
             errors.append('powerhint-open-gpu.json GPUMinFreqIndex must reset to 390000000 on init')
+    gpu_max_node = nodes_open.get('GPUMaxFreqIndex')
+    if not gpu_max_node:
+        errors.append('powerhint-open-gpu.json missing GPUMaxFreqIndex node')
+    else:
+        if gpu_max_node.get('Paths') != ['/sys/class/devfreq/13000000.mali/max_freq']:
+            errors.append(f'powerhint-open-gpu.json GPUMaxFreqIndex path mismatch: {gpu_max_node.get("Paths")}')
+        if gpu_max_node.get('Values') != PANFROST_POWERHINT_MAX_HZ:
+            errors.append(f'powerhint-open-gpu.json GPUMaxFreqIndex values mismatch: {gpu_max_node.get("Values")}')
+        if gpu_max_node.get('DefaultIndex') != 4 or gpu_max_node.get('ResetOnInit') is not True:
+            errors.append('powerhint-open-gpu.json GPUMaxFreqIndex must reset to 1003000000 on init')
     for act in ph_open['Actions']:
         if act['Node'] not in nodes_open:
             errors.append(f'powerhint-open-gpu.json action targets unknown node {act["Node"]}')
@@ -482,6 +564,7 @@ def check_sepolicy(errors):
     for needle in (
         'genfscon sysfs /devices/platform/soc/13000000.mali u:object_r:sysfs_mindone_gpu:s0',
         'genfscon sysfs /devices/platform/soc/13000000.mali/devfreq/13000000.mali/min_freq u:object_r:sysfs_mindone_gpu_devfreq:s0',
+        'genfscon sysfs /devices/platform/soc/13000000.mali/devfreq/13000000.mali/max_freq u:object_r:sysfs_mindone_gpu_devfreq:s0',
     ):
         if needle not in gc:
             errors.append(f'sepolicy/open-gpu/genfs_contexts missing {needle}')

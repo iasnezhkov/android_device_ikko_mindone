@@ -8,6 +8,10 @@ import re
 GPU_NODE = 'GPUMinFreqIndex'
 GPU_NODE_PATH = '/sys/kernel/ged/hal/custom_boost_gpu_freq'
 OPEN_GPU_NODE_PATH = '/sys/class/devfreq/13000000.mali/min_freq'
+GPU_MAX_NODE = 'GPUMaxFreqIndex'
+GPU_MAX_NODE_PATH = '/sys/kernel/ged/hal/custom_upbound_gpu_freq'
+OPEN_GPU_MAX_NODE_PATH = '/sys/class/devfreq/13000000.mali/max_freq'
+GPU_NODES = (GPU_NODE, GPU_MAX_NODE)
 GPU_HINT_PREFIX = 'MTK_GPU_MIN_'
 GPU_SEGMENT_UPBOUND = 7
 GPU_SIGNED_OPP_NUM = 45
@@ -213,6 +217,45 @@ def validate(config, resources_text, working_table, errors):
                     f'{GPU_NODE} value {index} is outside the {len(working_table)}-entry working table'
                 )
 
+    gpu_max = nodes.get(GPU_MAX_NODE)
+    if gpu_max is None:
+        errors.append(f'node {GPU_MAX_NODE!r} is missing')
+        return
+    if gpu_max['Paths'] != [GPU_MAX_NODE_PATH]:
+        errors.append(
+            f'node {GPU_MAX_NODE!r} path is {gpu_max["Paths"]}, expected [{GPU_MAX_NODE_PATH!r}]'
+        )
+    max_indices = []
+    for raw in gpu_max['Values']:
+        if not re.fullmatch(r'\d+', raw):
+            errors.append(f'{GPU_MAX_NODE} value {raw!r} is not a plain OPP index')
+            continue
+        index = int(raw)
+        max_indices.append(index)
+        if index > GPU_WORKING_MIN_INDEX:
+            errors.append(
+                f'{GPU_MAX_NODE} value {index} exceeds working OPP floor {GPU_WORKING_MIN_INDEX}'
+            )
+    if max_indices != sorted(max_indices, reverse=True) or len(max_indices) != len(set(max_indices)):
+        errors.append(
+            f'{GPU_MAX_NODE} values {gpu_max["Values"]} must be strictly descending OPP indices (strictest ceiling first)'
+        )
+    max_default = gpu_max.get('DefaultIndex')
+    if not isinstance(max_default, int) or isinstance(max_default, bool) or not 0 <= max_default < len(max_indices):
+        errors.append(f'{GPU_MAX_NODE} DefaultIndex {max_default!r} is out of range')
+    elif max_indices and max_indices[max_default] != 0:
+        errors.append(
+            f'{GPU_MAX_NODE} DefaultIndex selects {max_indices[max_default]}, expected unconstrained ceiling 0'
+        )
+    if gpu_max.get('ResetOnInit') is not True:
+        errors.append(f'{GPU_MAX_NODE} ResetOnInit must be true')
+    if working_table is not None:
+        for index in max_indices:
+            if index >= len(working_table):
+                errors.append(
+                    f'{GPU_MAX_NODE} value {index} is outside the {len(working_table)}-entry working table'
+                )
+
 
 def validate_open_gpu(open_config, base_config, resources_text, working_table, errors):
     nodes = validate_common_cpu_actions_adpf(open_config, 'powerhint-open-gpu.json', errors)
@@ -297,13 +340,76 @@ def validate_open_gpu(open_config, base_config, resources_text, working_table, e
                     f'expected {expected_hz} Hz (working OPP {clamped})'
                 )
 
-    base_non_gpu_nodes = [n for n in base_config['Nodes'] if n['Name'] != GPU_NODE]
-    open_non_gpu_nodes = [n for n in open_config['Nodes'] if n['Name'] != GPU_NODE]
+    gpu_max = nodes.get(GPU_MAX_NODE)
+    if gpu_max is None:
+        errors.append(f'powerhint-open-gpu.json: node {GPU_MAX_NODE!r} is missing')
+    else:
+        if gpu_max['Paths'] != [OPEN_GPU_MAX_NODE_PATH]:
+            errors.append(
+                f'powerhint-open-gpu.json: node {GPU_MAX_NODE!r} path is {gpu_max["Paths"]}, '
+                f'expected [{OPEN_GPU_MAX_NODE_PATH!r}]'
+            )
+        max_freqs = []
+        for raw in gpu_max['Values']:
+            if not re.fullmatch(r'\d+', raw):
+                errors.append(f'powerhint-open-gpu.json: {GPU_MAX_NODE} value {raw!r} is not Hz integer')
+                continue
+            hz = int(raw)
+            max_freqs.append(hz)
+            if not min_hz <= hz <= max_hz:
+                errors.append(
+                    f'powerhint-open-gpu.json: {GPU_MAX_NODE} freq {hz} Hz outside [{min_hz}, {max_hz}]'
+                )
+        if max_freqs != sorted(max_freqs) or len(max_freqs) != len(set(max_freqs)):
+            errors.append(
+                f'powerhint-open-gpu.json: {GPU_MAX_NODE} values {gpu_max["Values"]} must be strictly ascending Hz (strictest ceiling first)'
+            )
+        if max_freqs and (max_freqs[0] != min_hz or max_freqs[-1] != max_hz):
+            errors.append(
+                f'powerhint-open-gpu.json: {GPU_MAX_NODE} bounds {max_freqs[0]}..{max_freqs[-1]} Hz != {min_hz}..{max_hz} Hz'
+            )
+        max_default = gpu_max.get('DefaultIndex')
+        if (
+            isinstance(max_default, bool)
+            or not isinstance(max_default, int)
+            or not 0 <= max_default < len(max_freqs)
+        ):
+            errors.append(f'powerhint-open-gpu.json: {GPU_MAX_NODE} DefaultIndex {max_default!r} out of range')
+        elif max_freqs[max_default] != max_hz:
+            errors.append(
+                f'powerhint-open-gpu.json: {GPU_MAX_NODE} DefaultIndex selects {max_freqs[max_default]} Hz, '
+                f'expected unconstrained ceiling {max_hz} Hz'
+            )
+        if gpu_max.get('ResetOnInit') is not True:
+            errors.append(f'powerhint-open-gpu.json: {GPU_MAX_NODE} ResetOnInit must be true')
+        base_max_actions = [
+            (a['PowerHint'], int(a['Value']), a['Duration'])
+            for a in base_config['Actions']
+            if a['Node'] == GPU_MAX_NODE
+        ]
+        open_max_actions = [
+            (a['PowerHint'], int(a['Value']), a['Duration'])
+            for a in open_config['Actions']
+            if a['Node'] == GPU_MAX_NODE
+        ]
+        if len(base_max_actions) != len(open_max_actions):
+            errors.append('powerhint-open-gpu.json: GPUMaxFreqIndex action count diverged from powerhint.json')
+        else:
+            for (bh, bi, bd), (oh, ohz, od) in zip(base_max_actions, open_max_actions):
+                if bh != oh or bd != od or (
+                    working_table is not None and ohz != working_table[bi] * 1000
+                ):
+                    errors.append(
+                        f'powerhint-open-gpu.json: {GPU_MAX_NODE} action mismatch {(bh, bi, bd)} vs {(oh, ohz, od)}'
+                    )
+
+    base_non_gpu_nodes = [n for n in base_config['Nodes'] if n['Name'] not in GPU_NODES]
+    open_non_gpu_nodes = [n for n in open_config['Nodes'] if n['Name'] not in GPU_NODES]
     if base_non_gpu_nodes != open_non_gpu_nodes:
         errors.append('powerhint-open-gpu.json: non-GPU Nodes diverged from powerhint.json')
 
-    base_non_gpu_actions = [a for a in base_config['Actions'] if a['Node'] != GPU_NODE]
-    open_non_gpu_actions = [a for a in open_config['Actions'] if a['Node'] != GPU_NODE]
+    base_non_gpu_actions = [a for a in base_config['Actions'] if a['Node'] not in GPU_NODES]
+    open_non_gpu_actions = [a for a in open_config['Actions'] if a['Node'] not in GPU_NODES]
     if base_non_gpu_actions != open_non_gpu_actions:
         errors.append('powerhint-open-gpu.json: non-GPU Actions diverged from powerhint.json')
 
