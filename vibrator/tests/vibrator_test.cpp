@@ -21,8 +21,10 @@ namespace fs = std::filesystem;
 
 namespace {
 
+using ::mindone::vibrator::Aw862xxCompositeStep;
 using ::mindone::vibrator::Aw862xxController;
 using ::mindone::vibrator::Aw862xxEffect;
+using ::mindone::vibrator::Aw862xxPrimitive;
 using ::mindone::vibrator::Aw862xxStatus;
 using ::mindone::vibrator::Aw862xxStrength;
 
@@ -174,13 +176,109 @@ void testEffectsAndDoubleClick() {
     assert(readFile(sysfs.dir / "duration") == "60");
 }
 
+void testComposePrimitives() {
+    assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::Noop) == 0);
+    assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::Click) == 15);
+    assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::Thud) == 20);
+    assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::Spin) == 25);
+    assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::QuickRise) == 25);
+    assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::QuickFall) == 15);
+    assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::Tick) == 10);
+    assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::LowTick) == 10);
+
+    Aw862xxController missing("/nonexistent/mindone/vibrator/path");
+    assert(missing.compose({Aw862xxCompositeStep{Aw862xxPrimitive::Click, 1.0f, 0}}, nullptr) ==
+           Aw862xxStatus::Unavailable);
+
+    TempSysfs sysfs;
+    Aw862xxController ctrl(sysfs.dir.string(), 20, 10);
+
+    assert(ctrl.compose({}, nullptr) == Aw862xxStatus::InvalidArgument);
+    std::vector<Aw862xxCompositeStep> tooMany(Aw862xxController::kMaxCompositionSize + 1,
+                                              Aw862xxCompositeStep{Aw862xxPrimitive::Tick, 0.5f, 0});
+    assert(ctrl.compose(tooMany, nullptr) == Aw862xxStatus::InvalidArgument);
+    assert(ctrl.compose({Aw862xxCompositeStep{Aw862xxPrimitive::Click, -0.1f, 0}}, nullptr) ==
+           Aw862xxStatus::InvalidArgument);
+    assert(ctrl.compose({Aw862xxCompositeStep{Aw862xxPrimitive::Click, 1.1f, 0}}, nullptr) ==
+           Aw862xxStatus::InvalidArgument);
+    assert(ctrl.compose({Aw862xxCompositeStep{
+                                Aw862xxPrimitive::Click,
+                                std::numeric_limits<float>::quiet_NaN(), 0}},
+                        nullptr) == Aw862xxStatus::InvalidArgument);
+    assert(ctrl.compose({Aw862xxCompositeStep{Aw862xxPrimitive::Click, 0.5f, -1}}, nullptr) ==
+           Aw862xxStatus::InvalidArgument);
+    assert(ctrl.compose({Aw862xxCompositeStep{Aw862xxPrimitive::Click, 0.5f,
+                                              Aw862xxController::kMaxCompositionDelayMs + 1}},
+                        nullptr) == Aw862xxStatus::InvalidArgument);
+
+    assert(ctrl.on(200, nullptr) == Aw862xxStatus::Ok);
+    assert(readFile(sysfs.dir / "activate") == "1");
+    std::atomic<int> noopDone{0};
+    assert(ctrl.compose({Aw862xxCompositeStep{Aw862xxPrimitive::Noop, 0.0f, 15},
+                         Aw862xxCompositeStep{Aw862xxPrimitive::Click, 0.0f, 5}},
+                        [&] { ++noopDone; }) == Aw862xxStatus::Ok);
+    assert(readFile(sysfs.dir / "activate") == "0");
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    assert(noopDone.load() == 1);
+    assert(readFile(sysfs.dir / "activate") == "0");
+
+    std::atomic<int> seqDone{0};
+    assert(ctrl.compose({Aw862xxCompositeStep{Aw862xxPrimitive::Click, 0.5f, 0},
+                         Aw862xxCompositeStep{Aw862xxPrimitive::LowTick, 1.0f, 15}},
+                        [&] { ++seqDone; }) == Aw862xxStatus::Ok);
+    assert(readFile(sysfs.dir / "activate") == "1");
+    assert(readFile(sysfs.dir / "duration") == "35");
+    assert(readFile(sysfs.dir / "gain") == "0x40");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    assert(seqDone.load() == 1);
+    assert(readFile(sysfs.dir / "duration") == "10");
+    assert(readFile(sysfs.dir / "gain") == "0x48");
+
+    std::atomic<int> cancelled{0};
+    assert(ctrl.compose({Aw862xxCompositeStep{Aw862xxPrimitive::Noop, 0.0f, 120},
+                         Aw862xxCompositeStep{Aw862xxPrimitive::Thud, 1.0f, 0}},
+                        [&] { ++cancelled; }) == Aw862xxStatus::Ok);
+    assert(ctrl.off() == Aw862xxStatus::Ok);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    assert(cancelled.load() == 0);
+    assert(readFile(sysfs.dir / "activate") == "0");
+}
+
+void testLateSysfsAvailability() {
+    auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    fs::path dir = fs::temp_directory_path() / ("mindone_vib_late_" + std::to_string(stamp));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    Aw862xxController ctrl(dir.string(), 15, 10);
+    assert(!ctrl.isAvailable());
+    assert(ctrl.on(25, nullptr) == Aw862xxStatus::Unavailable);
+
+    fs::create_directories(dir);
+    writeSeedFile(dir / "activate", "0");
+    writeSeedFile(dir / "duration", "0");
+    writeSeedFile(dir / "gain", "0x80");
+
+    assert(ctrl.isAvailable());
+    assert(ctrl.on(25, nullptr) == Aw862xxStatus::Ok);
+    assert(readFile(dir / "duration") == "25");
+    assert(readFile(dir / "activate") == "1");
+    assert(ctrl.off() == Aw862xxStatus::Ok);
+    assert(readFile(dir / "activate") == "0");
+
+    fs::remove_all(dir, ec);
+}
+
 }
 
 int main() {
     testAmplitudeMapping();
     testUnavailableSysfs();
+    testLateSysfsAvailability();
     testOnOffAndAmplitude();
     testEffectsAndDoubleClick();
+    testComposePrimitives();
     std::cout << "PASS: AW862xx vibrator controller unit tests\n";
     return 0;
 }

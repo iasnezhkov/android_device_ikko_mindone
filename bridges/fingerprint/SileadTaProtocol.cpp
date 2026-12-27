@@ -522,6 +522,11 @@ uint64_t SileadTaProtocol::currentTimeMs() {
 
 uint64_t SileadTaProtocol::monotonicTimeMs() {
     timespec ts{};
+#ifdef CLOCK_BOOTTIME
+    if (::clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+        return static_cast<uint64_t>(ts.tv_sec) * 1000u + static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
+    }
+#endif
     if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
     return static_cast<uint64_t>(ts.tv_sec) * 1000u + static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
 }

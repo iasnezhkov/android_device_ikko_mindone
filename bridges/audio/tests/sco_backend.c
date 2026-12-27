@@ -28,7 +28,9 @@ struct mindone_stream_in {
 struct mindone_audio_device {
     pthread_mutex_t lock;
     bool bt_wb;
+    bool bt_nrec;
     bool in_call;
+    bool speech_on;
     enum output_device voice_out_device;
     struct mindone_stream_out *outs;
     struct mindone_stream_in *ins[4];
@@ -42,7 +44,9 @@ static struct mindone_stream_out g_spk_out;
 static struct mindone_stream_in g_sco_in;
 static struct mindone_stream_in g_sco_in_aux;
 static unsigned int g_voice_changes;
+static unsigned int g_nrec_mode_changes;
 static int g_change_error;
+static int g_nrec_error;
 static unsigned int g_opens;
 static unsigned int g_closes;
 static unsigned int g_patch_creates;
@@ -59,6 +63,12 @@ static int voice_route_change_sco(struct mindone_audio_device *adev, enum output
     if (!adev->in_call || out != OUT_DEVICE_BT_SCO) return -EINVAL;
     ++g_voice_changes;
     return g_change_error;
+}
+
+static int speech_ccci_set_mode(struct mindone_audio_device *adev, enum output_device out) {
+    if (!adev->in_call || !adev->speech_on || out != OUT_DEVICE_BT_SCO) return -EINVAL;
+    ++g_nrec_mode_changes;
+    return g_nrec_error;
 }
 
 PRODUCTION_SET_SCO
@@ -90,7 +100,9 @@ void sco_test_reset(void) {
     g_dev.n_ins = 2;
     g_dev.active_in = &g_sco_in;
     g_voice_changes = 0;
+    g_nrec_mode_changes = 0;
     g_change_error = 0;
+    g_nrec_error = 0;
     g_opens = 0;
     g_closes = 0;
     g_patch_creates = 0;
@@ -106,11 +118,15 @@ void sco_test_reset(void) {
 
 void sco_test_set_in_call(bool in_call, bool bt_sco_voice) {
     g_dev.in_call = in_call;
+    g_dev.speech_on = in_call;
     g_dev.voice_out_device = bt_sco_voice ? OUT_DEVICE_BT_SCO : OUT_DEVICE_EARPIECE;
 }
 
 void sco_test_set_change_error(int err) { g_change_error = err; }
+void sco_test_set_nrec_error(int err) { g_nrec_error = err; }
 bool sco_test_bt_wb(void) { return g_dev.bt_wb; }
+bool sco_test_bt_nrec(void) { return g_dev.bt_nrec; }
+unsigned int sco_test_nrec_mode_changes(void) { return g_nrec_mode_changes; }
 bool sco_test_out_reopen_pending(void) { return g_sco_out.reopen_pending; }
 bool sco_test_other_out_reopen_pending(void) { return g_spk_out.reopen_pending; }
 bool sco_test_in_reopen_pending(void) { return g_sco_in.reopen_pending && g_sco_in_aux.reopen_pending; }

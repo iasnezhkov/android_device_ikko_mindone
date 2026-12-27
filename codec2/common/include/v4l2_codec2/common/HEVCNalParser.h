@@ -13,7 +13,9 @@ namespace android {
 class HEVCNalParser : public NalParser {
 public:
 
+    static constexpr uint8_t kFirstIRAPType = 16;
     static constexpr uint8_t kIDRType = 19;
+    static constexpr uint8_t kLastIRAPType = 21;
     static constexpr uint8_t kVPSType = 32;
     static constexpr uint8_t kSPSType = 33;
     static constexpr uint8_t kPPSType = 34;

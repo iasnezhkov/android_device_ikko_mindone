@@ -563,5 +563,20 @@ int main() {
         }));
     }
 
+    {
+        auto owner = std::make_shared<mindone::camera::SensorOwner>();
+        assert(!owner->inUse());
+        bool absent = false;
+        auto hold0 = owner->acquire("device@1.1/internal/0", &absent);
+        assert(hold0 && !absent && owner->inUse());
+        auto hold0b = owner->acquire("device@1.1/internal/0", &absent);
+        assert(hold0b && !absent && owner->inUse());
+        assert(!owner->acquire("device@1.1/internal/1", &absent) && !absent);
+        hold0.reset();
+        assert(owner->inUse());
+        hold0b.reset();
+        assert(!owner->inUse());
+    }
+
     return 0;
 }

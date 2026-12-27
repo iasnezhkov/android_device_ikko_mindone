@@ -268,8 +268,9 @@ class SecureElement final : public se::BnSecureElement {
         if (!request([this, channel, &command](int s) {
             return channel ? backend->iccTransmitApduLogicalChannel(s, command)
                            : backend->iccTransmitApduBasicChannel(s, command);
-        }, &r)) return error(se::ISecureElement::CHANNEL_NOT_AVAILABLE);
-        if (!success(r) || !unhex(r.text, out)) return error(se::ISecureElement::CHANNEL_NOT_AVAILABLE);
+        }, &r)) return error(se::ISecureElement::IOERROR);
+        if (!success(r)) return mapped(r);
+        if (!unhex(r.text, out)) return error(se::ISecureElement::IOERROR);
         out->push_back(r.sw1);
         out->push_back(r.sw2);
         return Status::ok();

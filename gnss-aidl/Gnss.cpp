@@ -68,7 +68,8 @@ ndk::ScopedAStatus Gnss::setCallback(const std::shared_ptr<A::IGnssCallback>& ca
     int32_t capabilities = A::IGnssCallback::CAPABILITY_SCHEDULING |
                            A::IGnssCallback::CAPABILITY_SINGLE_SHOT |
                            A::IGnssCallback::CAPABILITY_ON_DEMAND_TIME |
-                           A::IGnssCallback::CAPABILITY_LOW_POWER_MODE;
+                           A::IGnssCallback::CAPABILITY_LOW_POWER_MODE |
+                           A::IGnssCallback::CAPABILITY_SATELLITE_BLOCKLIST;
     if (mAGnss->available() && mAGnssRil->available()) {
         capabilities |= A::IGnssCallback::CAPABILITY_MSB | A::IGnssCallback::CAPABILITY_MSA;
     }

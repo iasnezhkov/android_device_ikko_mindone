@@ -96,10 +96,11 @@ class RouteSocket {
         if (mFd.get() >= 0 && (bind(mFd.get(), reinterpret_cast<sockaddr*>(&local), sizeof(local)) < 0 ||
             setsockopt(mFd.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)) mFd.reset();
     }
-    bool transact(nlmsghdr* request, RouteReplies* replies = nullptr, int absent = 0) {
+    bool transact(nlmsghdr* request, RouteReplies* replies = nullptr, int absent = 0,
+                  bool dump = true) {
         if (mFd.get() < 0) return false;
         request->nlmsg_seq = ++mSequence;
-        request->nlmsg_flags = NLM_F_REQUEST | (replies ? NLM_F_DUMP : NLM_F_ACK);
+        request->nlmsg_flags = NLM_F_REQUEST | (replies ? (dump ? NLM_F_DUMP : 0) : NLM_F_ACK);
         sockaddr_nl kernel{};
         kernel.nl_family = AF_NETLINK;
         ssize_t sent;
@@ -144,6 +145,7 @@ class RouteSocket {
                 } else if (replies) {
                     auto* first = reinterpret_cast<uint8_t*>(h);
                     replies->emplace_back(first, first + h->nlmsg_len);
+                    if (!dump) return true;
                 }
             }
             if (remaining != 0) return false;
@@ -185,6 +187,60 @@ bool neighbor(const Flow& flow, const std::string& iface, std::array<uint8_t, 6>
         }
         if (!length && found && hardware && !((*mac)[0] & 1) &&
             *mac != std::array<uint8_t, 6>{}) return true;
+    }
+    return false;
+}
+bool hasActiveVpnInterface() {
+    RouteSocket route;
+    ifinfomsg info{};
+    info.ifi_family = AF_UNSPEC;
+    RouteMessage request(RTM_GETLINK, info);
+    RouteReplies replies;
+    if (!route.transact(&request.header, &replies)) return true;
+    for (const auto& reply : replies) {
+        auto* h = reinterpret_cast<const nlmsghdr*>(reply.data());
+        if (h->nlmsg_type != RTM_NEWLINK || h->nlmsg_len < NLMSG_LENGTH(sizeof(ifinfomsg))) continue;
+        auto* link = static_cast<const ifinfomsg*>(NLMSG_DATA(h));
+        if ((link->ifi_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) continue;
+        int length = h->nlmsg_len - NLMSG_LENGTH(sizeof(ifinfomsg));
+        for (auto* attr = reinterpret_cast<const rtattr*>(reinterpret_cast<const uint8_t*>(link) +
+             NLMSG_ALIGN(sizeof(ifinfomsg))); RTA_OK(attr, length); attr = RTA_NEXT(attr, length)) {
+            if (attr->rta_type != IFLA_IFNAME || RTA_PAYLOAD(attr) == 0) continue;
+            const auto* raw = static_cast<const char*>(RTA_DATA(attr));
+            size_t cap = RTA_PAYLOAD(attr);
+            std::string ifname(raw, strnlen(raw, cap));
+            if (isVpnInterfaceName(ifname.c_str())) return true;
+        }
+    }
+    return false;
+}
+bool v6RouteMatchesUpstream(const Flow& flow, const std::string& downstream,
+                            const std::string& upstream) {
+    uint32_t upstreamIndex = static_cast<uint32_t>(if_nametoindex(upstream.c_str()));
+    uint32_t downstreamIndex = static_cast<uint32_t>(if_nametoindex(downstream.c_str()));
+    if (!upstreamIndex || !downstreamIndex) return false;
+    RouteSocket route;
+    rtmsg query{};
+    query.rtm_family = AF_INET6;
+    query.rtm_dst_len = 128;
+    query.rtm_src_len = 128;
+    RouteMessage request(RTM_GETROUTE, query);
+    if (!request.attribute(RTA_DST, flow.dst.data(), 16) ||
+        !request.attribute(RTA_SRC, flow.src.data(), 16) ||
+        !request.attribute(RTA_IIF, &downstreamIndex, sizeof(downstreamIndex))) return false;
+    if (flow.mark != 0 && !request.attribute(RTA_MARK, &flow.mark, sizeof(flow.mark))) return false;
+    RouteReplies replies;
+    if (!route.transact(&request.header, &replies, 0, false) || replies.empty()) return false;
+    auto* h = reinterpret_cast<const nlmsghdr*>(replies.front().data());
+    if (h->nlmsg_type != RTM_NEWROUTE || h->nlmsg_len < NLMSG_LENGTH(sizeof(rtmsg))) return false;
+    auto* entry = static_cast<const rtmsg*>(NLMSG_DATA(h));
+    if (entry->rtm_family != AF_INET6 || entry->rtm_type != RTN_UNICAST) return false;
+    int length = h->nlmsg_len - NLMSG_LENGTH(sizeof(rtmsg));
+    for (auto* attr = reinterpret_cast<const rtattr*>(reinterpret_cast<const uint8_t*>(entry) +
+         NLMSG_ALIGN(sizeof(rtmsg))); RTA_OK(attr, length); attr = RTA_NEXT(attr, length)) {
+        if (attr->rta_type == RTA_OIF && RTA_PAYLOAD(attr) == sizeof(uint32_t)) {
+            return load<uint32_t>(static_cast<const uint8_t*>(RTA_DATA(attr))) == upstreamIndex;
+        }
     }
     return false;
 }
@@ -364,7 +420,9 @@ bool MddpBackend::reconcile() {
 }
 bool MddpBackend::admit(const Flow& f, std::string* downstream) const {
     if (!mActive || (f.family == AF_INET ? !mV4 : !mV6) || !f.timeout ||
-        !(f.status & (1u << 1)) || (f.proto == IPPROTO_TCP && !(f.status & (1u << 2))) ||
+        !(f.status & (1u << 1)) ||
+        (f.proto == IPPROTO_TCP &&
+         (!(f.status & (1u << 2)) || !f.hasTcpState || f.tcpState != kTcpConntrackEstablished)) ||
         f.replySrc != f.dst || f.replyPort != f.dport) return false;
     if (f.family == AF_INET) {
         std::array<uint8_t, 16> expected{};
@@ -374,6 +432,10 @@ bool MddpBackend::admit(const Flow& f, std::string* downstream) const {
         if (contains(p, f.family, f.src) || contains(p, f.family, f.dst)) return false;
     for (const auto& entry : mDownstreams)
         if (entry.first == mDownstream && contains(entry.second, f.family, f.src)) {
+            if (f.family == AF_INET6 &&
+                (hasActiveVpnInterface() || !v6RouteMatchesUpstream(f, entry.first, mUpstream))) {
+                return false;
+            }
             *downstream = entry.first;
             return true;
         }
@@ -531,8 +593,8 @@ Status MddpBackend::addDownstream(const std::string& iface, const std::string& p
     if (!mInitialized) return state();
     if (mReaderFailed) return result(false);
     if (!name(iface) || !prefix(p)) return bad();
-    if (iface.rfind("ap", 0) != 0)
-        return unsupported("UNSUPPORTED: USB has no MDDP backend; only Wi-Fi AP is supported");
+    if (!isApOffloadInterface(iface.c_str()))
+        return unsupported("UNSUPPORTED: only direct Wi-Fi AP (apN) downstream is supported by MDDP");
     for (const auto& entry : mDownstreams)
         if (entry.first != iface) return unsupported("UNSUPPORTED: only one Wi-Fi downstream is supported");
     auto entry = std::make_pair(iface, p);

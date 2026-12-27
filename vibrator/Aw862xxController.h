@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace mindone::vibrator {
 
@@ -30,6 +31,23 @@ enum class Aw862xxStrength {
     Light,
     Medium,
     Strong,
+};
+
+enum class Aw862xxPrimitive {
+    Noop,
+    Click,
+    Thud,
+    Spin,
+    QuickRise,
+    QuickFall,
+    Tick,
+    LowTick,
+};
+
+struct Aw862xxCompositeStep {
+    Aw862xxPrimitive primitive = Aw862xxPrimitive::Noop;
+    float scale = 0.0f;
+    int32_t delayMs = 0;
 };
 
 enum class Aw862xxStatus {
@@ -50,7 +68,11 @@ public:
     Aw862xxController(const Aw862xxController&) = delete;
     Aw862xxController& operator=(const Aw862xxController&) = delete;
 
+    static constexpr int32_t kMaxCompositionDelayMs = 1000;
+    static constexpr int32_t kMaxCompositionSize = 64;
+
     static std::optional<uint8_t> amplitudeToGain(float amplitude);
+    static std::optional<int32_t> primitiveDurationMs(Aw862xxPrimitive primitive);
 
     bool isAvailable() const;
     Aw862xxStatus setAmplitude(float amplitude);
@@ -60,16 +82,29 @@ public:
                           Aw862xxStrength strength,
                           std::function<void()> onComplete,
                           int32_t* outDurationMs);
+    Aw862xxStatus compose(const std::vector<Aw862xxCompositeStep>& steps,
+                          std::function<void()> onComplete);
 
 private:
+    struct ScheduledStep {
+        int32_t delayMs = 0;
+        bool play = false;
+        uint8_t gain = 0x80;
+        int32_t driverDurationMs = 0;
+        int32_t durationMs = 0;
+    };
+
     struct PendingTask {
         uint64_t generation = 0;
-        bool hasSecondPulse = false;
-        uint8_t secondPulseGain = 0x80;
-        int32_t secondPulseDriverMs = 0;
-        int32_t firstWaitMs = 0;
-        int32_t secondWaitMs = 0;
+        std::vector<ScheduledStep> steps;
         std::function<void()> onComplete;
+    };
+
+    struct PrimitiveSpec {
+        int32_t driverDurationMs;
+        int32_t reportDurationMs;
+        uint8_t maxGain;
+        bool isNoop;
     };
 
     struct EffectSpec {
@@ -82,16 +117,20 @@ private:
     };
 
     static std::optional<EffectSpec> lookupEffect(Aw862xxEffect effect);
+    static std::optional<PrimitiveSpec> lookupPrimitive(Aw862xxPrimitive primitive);
+    static std::optional<uint8_t> scaleToGain(float scale, uint8_t maxGain);
     static std::optional<uint8_t> selectStrengthGain(const EffectSpec& spec,
                                                      Aw862xxStrength strength);
     bool writeSysfsString(const std::string& filename, const std::string& value) const;
+    bool probeSysfsWritable() const;
+    bool ensureAvailableLocked() const;
     bool triggerWaveform(uint8_t gain, int32_t driverDurationMs) const;
     void workerLoop();
 
     std::string mSysfsDir;
     int32_t mDoubleClickGapMs;
     int32_t mDoubleClickTailMs;
-    bool mAvailable = false;
+    mutable bool mAvailable = false;
 
     mutable std::mutex mMutex;
     std::condition_variable mCv;

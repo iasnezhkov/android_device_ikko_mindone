@@ -311,7 +311,7 @@ std::vector<KmParam> buildBootConfigureParams() {
     const std::string boot_state = ::android::base::GetProperty("ro.boot.verifiedbootstate", "");
     const std::string vbmeta_digest = ::android::base::GetProperty("ro.boot.vbmeta.digest", "");
 
-    const uint32_t device_locked = (dev_state != "unlocked") ? 1u : 0u;
+    const uint32_t device_locked = (dev_state == "locked") ? 1u : 0u;
     uint32_t verified_boot = 3u;
     if (boot_state == "green") {
         verified_boot = 0u;

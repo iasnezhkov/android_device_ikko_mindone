@@ -17,6 +17,7 @@
 #include <v4l2_codec2/common/H264.h>
 #include <v4l2_codec2/components/BitstreamBuffer.h>
 #include <v4l2_codec2/components/EncodeInterface.h>
+#include <v4l2_codec2/v4l2/V4L2Device.h>
 #include <v4l2_codec2/v4l2/V4L2Encoder.h>
 
 namespace android {
@@ -68,9 +69,14 @@ bool V4L2EncodeComponent::initializeEncoder() {
     mExtractCSD = isH264Profile(outputProfile) ||
                   isValidProfileForCodec(VideoCodec::HEVC, outputProfile);
 
-    std::optional<uint8_t> h264Level;
+    std::optional<uint8_t> outputLevel;
     if (isH264Profile(outputProfile)) {
-        h264Level = c2LevelToV4L2Level(mInterface->getOutputLevel());
+        outputLevel = c2LevelToV4L2Level(mInterface->getOutputLevel());
+    } else if (isValidProfileForCodec(VideoCodec::HEVC, outputProfile)) {
+        const int32_t hevcLevel = V4L2Device::c2LevelToV4L2HevcLevel(mInterface->getOutputLevel());
+        if (hevcLevel >= 0) {
+            outputLevel = static_cast<uint8_t>(hevcLevel);
+        }
     }
 
     std::optional<uint32_t> stride =
@@ -91,7 +97,7 @@ bool V4L2EncodeComponent::initializeEncoder() {
     mBitrate = mInterface->getBitrate();
 
     mEncoder = V4L2Encoder::create(
-            outputProfile, h264Level, mInterface->getInputVisibleSize(), *stride,
+            outputProfile, outputLevel, mInterface->getInputVisibleSize(), *stride,
             mInterface->getKeyFramePeriod(), mBitrateMode, mBitrate,
             mBitrate * VideoEncoder::kPeakBitrateMultiplier,
             ::base::BindRepeating(&V4L2EncodeComponent::fetchOutputBlock, mWeakThis),

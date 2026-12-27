@@ -164,6 +164,18 @@ static unsigned int g_pcm_prepares;
 static unsigned int g_pcm_readi_calls;
 static int g_inject_readi_err;
 static unsigned int g_inject_readi_count;
+static uint64_t g_fake_pcm_delay_frames;
+static int g_fake_pcm_delay_err;
+
+static int in_pcm_delay_frames(struct pcm *pcm, uint64_t *queued)
+{
+    if (!pcm || !queued)
+        return -EINVAL;
+    if (g_fake_pcm_delay_err)
+        return g_fake_pcm_delay_err;
+    *queued = g_fake_pcm_delay_frames;
+    return 0;
+}
 
 static void audio_route_apply_path(struct audio_route *route, const char *path)
 {
@@ -414,7 +426,7 @@ int main(void)
     int16_t hs_out[1] = {0};
     assert(in_read(in, hs_out, sizeof(hs_out)) == (ssize_t)sizeof(hs_out));
     assert(in->routed_device == IN_DEVICE_HEADSET_MIC);
-    assert(hs_out[0] == 1800);
+    assert(hs_out[0] == 150);
     close_input_stream(in);
 
     for (int wb = 0; wb <= 1; wb++) {
@@ -507,6 +519,10 @@ int main(void)
     assert(in->standby && g_pcm_closes == closes_before + 1 && g_pcm_prepares == prepares_before);
     for (size_t i = 240; i < 360; i++)
         assert(xrun_sco[i] == 0);
+    int64_t sco_pos_frames = 0;
+    int64_t sco_pos_time = 0;
+    assert(in_get_capture_position(in, &sco_pos_frames, &sco_pos_time) == 0);
+    assert(sco_pos_frames == (int64_t)in->read_frames && sco_pos_time > 0);
 
     g_inject_readi_err = -EIO;
     g_inject_readi_count = 2;
@@ -545,6 +561,66 @@ int main(void)
     assert(in_read(in, enodev_sco, sizeof(enodev_sco)) == -ENODEV);
     close_input_stream(in);
 
-    puts("PASS audio-hf input_capture_check: mono/stereo open, mic-back DMIC2 isolation, stereo camcorder dual-DMIC, BT SCO & voice stereo expansion, SCO config/mute/standby-reopen recovery");
+    cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_MONO, .format = AUDIO_FORMAT_PCM_16_BIT };
+    assert(open_input_stream(&adev, 8, AUDIO_DEVICE_IN_BUILTIN_MIC, 0, &cfg, &in) == 0);
+    int64_t pos_frames = -1;
+    int64_t pos_time = -1;
+    assert(in_get_capture_position(NULL, &pos_frames, &pos_time) == -EINVAL);
+    assert(in_get_capture_position(in, NULL, &pos_time) == -EINVAL);
+    assert(in_get_capture_position(in, &pos_frames, NULL) == -EINVAL);
+    assert(in_get_capture_position(in, &pos_frames, &pos_time) == -ENODATA);
+    g_fake_pcm_len = 4096;
+    for (size_t i = 0; i < g_fake_pcm_len; i++)
+        g_fake_pcm_samples[i] = 100;
+    g_fake_pcm_delay_err = 0;
+    g_fake_pcm_delay_frames = 240;
+    int16_t pos_buf[960] = {0};
+    assert(in_read(in, pos_buf, sizeof(pos_buf)) == (ssize_t)sizeof(pos_buf));
+    assert(in_get_capture_position(in, &pos_frames, &pos_time) == 0);
+    assert(pos_frames == 960 + 240 && pos_time > 0);
+    g_fake_pcm_delay_err = -EIO;
+    int64_t pos_frames2 = 0;
+    int64_t pos_time2 = 0;
+    assert(in_get_capture_position(in, &pos_frames2, &pos_time2) == 0);
+    assert(pos_frames2 == pos_frames && pos_time2 >= pos_time);
+    g_fake_pcm_delay_err = 0;
+    g_fake_pcm_delay_frames = 120;
+    assert(in_read(in, pos_buf, sizeof(pos_buf)) == (ssize_t)sizeof(pos_buf));
+    assert(in_standby(in) == 0);
+    int64_t pos_frames_standby = 0;
+    int64_t pos_time_standby = 0;
+    assert(in_get_capture_position(in, &pos_frames_standby, &pos_time_standby) == 0);
+    assert(pos_frames_standby == 1920 + 120 && pos_time_standby >= pos_time2);
+    close_input_stream(in);
+
+    reset_device(&adev, &route);
+    cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_MONO, .format = AUDIO_FORMAT_PCM_16_BIT };
+    assert(open_input_stream(&adev, 9, AUDIO_DEVICE_IN_WIRED_HEADSET, 0, &cfg, &in) == 0);
+    g_fake_pcm_len = 4096;
+    for (size_t i = 0; i < g_fake_pcm_len; i++)
+        g_fake_pcm_samples[i] = 1000;
+    int16_t hs_mono[960] = {0};
+    assert(in_read(in, hs_mono, sizeof(hs_mono)) == (ssize_t)sizeof(hs_mono));
+    assert(hs_mono[0] == 1000 && hs_mono[959] == 1000);
+    close_input_stream(in);
+
+    reset_device(&adev, &route);
+    cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_STEREO, .format = AUDIO_FORMAT_PCM_16_BIT };
+    assert(open_input_stream(&adev, 10, AUDIO_DEVICE_IN_WIRED_HEADSET, 0, &cfg, &in) == 0);
+    int16_t hs_stereo[1920] = {0};
+    assert(in_read(in, hs_stereo, sizeof(hs_stereo)) == (ssize_t)sizeof(hs_stereo));
+    assert(hs_stereo[0] == 1000 && hs_stereo[1919] == 1000);
+    close_input_stream(in);
+
+    reset_device(&adev, &route);
+    cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_MONO, .format = AUDIO_FORMAT_PCM_16_BIT };
+    assert(open_input_stream(&adev, 11, AUDIO_DEVICE_IN_BUILTIN_MIC, 0, &cfg, &in) == 0);
+    int16_t dmic_mono[960] = {0};
+    for (int k = 0; k < 4; k++)
+        assert(in_read(in, dmic_mono, sizeof(dmic_mono)) == (ssize_t)sizeof(dmic_mono));
+    assert(dmic_mono[959] == 12000);
+    close_input_stream(in);
+
+    puts("PASS audio-hf input_capture_check: mono/stereo open, mic-back DMIC2 isolation, stereo camcorder dual-DMIC, headset unity gain vs DMIC boost, BT SCO & voice stereo expansion, SCO config/mute/standby-reopen recovery, capture position timestamps");
     return 0;
 }

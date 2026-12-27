@@ -58,6 +58,11 @@ int LegacyBackend::setSco(mindone_audio_sco_band band) {
     return mindone_audio_set_sco(mDevice, mindone_audio_sco{band});
 }
 
+int LegacyBackend::setBtNrec(bool enabled) {
+    std::lock_guard lock(mMutex);
+    return mindone_audio_set_bt_nrec(mDevice, enabled);
+}
+
 int LegacyBackend::createAudioPatch(const std::vector<audio_port_config>& sources,
                                     const std::vector<audio_port_config>& sinks,
                                     audio_patch_handle_t* handle) {

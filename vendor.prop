@@ -93,6 +93,7 @@ ro.vendor.pq.mtk_video_transition=0
 
 ro.hardware.gatekeeper=trustkernel
 ro.vendor.mindone.fp.type=side
+ro.vendor.mindone.fp.tee_hat_verify=true
 
 debug.hwui.use_hint_manager=true
 ro.vendor.mtk_backlight_hwc_support=0

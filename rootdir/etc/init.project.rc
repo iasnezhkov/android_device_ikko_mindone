@@ -8,6 +8,28 @@ on init
 
 on post-fs-data
     mkdir /data/vendor/silead 0770 system system
+    chown system system /sys/class/leds/vibrator/activate
+    chown system system /sys/class/leds/vibrator/duration
+    chown system system /sys/class/leds/vibrator/gain
+    chown system system /sys/class/leds/vibrator/index
+    chown system system /sys/class/leds/vibrator/state
+    chmod 0660 /sys/class/leds/vibrator/activate
+    chmod 0660 /sys/class/leds/vibrator/duration
+    chmod 0660 /sys/class/leds/vibrator/gain
+    chmod 0660 /sys/class/leds/vibrator/index
+    chmod 0660 /sys/class/leds/vibrator/state
+
+on property:vendor.all.modules.ready=1
+    chown system system /sys/class/leds/vibrator/activate
+    chown system system /sys/class/leds/vibrator/duration
+    chown system system /sys/class/leds/vibrator/gain
+    chown system system /sys/class/leds/vibrator/index
+    chown system system /sys/class/leds/vibrator/state
+    chmod 0660 /sys/class/leds/vibrator/activate
+    chmod 0660 /sys/class/leds/vibrator/duration
+    chmod 0660 /sys/class/leds/vibrator/gain
+    chmod 0660 /sys/class/leds/vibrator/index
+    chmod 0660 /sys/class/leds/vibrator/state
 
 on boot
     chown system system /sys/class/leds/vibrator/activate

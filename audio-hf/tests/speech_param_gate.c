@@ -38,6 +38,7 @@ enum output_device {
 
 struct mindone_audio_device {
     bool bt_wb;
+    bool bt_nrec;
 };
 
 static char g_prop[PROPERTY_VALUE_MAX];

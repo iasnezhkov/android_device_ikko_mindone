@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -19,6 +20,14 @@ namespace {
 
 thread_local MdpReplayEngine *g_activeEngine = nullptr;
 
+long ioctlRaw(int fd, unsigned int req, void *arg) {
+    long rc;
+    do {
+        rc = syscall(__NR_ioctl, fd, req, arg);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
 }
 
 MdpReplayEngine *ActiveRecordingEngine() {
@@ -27,7 +36,7 @@ MdpReplayEngine *ActiveRecordingEngine() {
 
 MdpReplayEngine::MdpReplayEngine() {
     for (int i = 0; i < kMaxTrackedFds; i++) {
-        trackedFds_[i] = -1;
+        trackedFds_[i] = TrackedIova{};
     }
 }
 
@@ -37,6 +46,7 @@ MdpReplayEngine::~MdpReplayEngine() {
 
 void MdpReplayEngine::BeginRecord(const Config &cfg, int srcFd, int dstFd) {
     (void)cfg;
+    clearTrackedFds();
     jobCount_ = 0;
     jobOverflow_ = false;
     waitSeen_ = 0;
@@ -199,15 +209,19 @@ bool MdpReplayEngine::ensureDevice(char *reason, size_t reasonLen) {
     }
     deviceOpened_ = true;
 
-    MdpIovaCacheCtl cacheReq;
-    cacheReq.enable = 1;
-    long rc = syscall(__NR_ioctl, mdpFd_, kCmdqIoctlIovaCache, &cacheReq);
-    cacheEnabled_ = (rc == 0);
-
     MdpIovaUnmap probe;
     probe.fd = -1;
-    long rc2 = syscall(__NR_ioctl, mdpFd_, kCmdqIoctlIovaUnmap, &probe);
+    long rc2 = ioctlRaw(mdpFd_, kCmdqIoctlIovaUnmap, &probe);
     iovaUnmapSupported_ = (rc2 == 0 || errno == EINVAL);
+
+    if (iovaUnmapSupported_) {
+        MdpIovaCacheCtl cacheReq;
+        cacheReq.enable = 1;
+        long rc = ioctlRaw(mdpFd_, kCmdqIoctlIovaCache, &cacheReq);
+        cacheEnabled_ = (rc == 0);
+    } else {
+        cacheEnabled_ = false;
+    }
 
     return true;
 }
@@ -281,7 +295,7 @@ bool MdpReplayEngine::Replay(int srcFd, int dstFd) {
         submit.read_count_v1 = job.hasHwSnapshot ? job.hwCount : 0;
         submit.readback_ext = 0;
 
-        long rc = syscall(__NR_ioctl, mdpFd_, kCmdqIoctlAsyncExec, &submit);
+        long rc = ioctlRaw(mdpFd_, kCmdqIoctlAsyncExec, &submit);
         if (rc < 0) {
             onReplayFailure("ASYNC_EXEC");
             return false;
@@ -293,7 +307,7 @@ bool MdpReplayEngine::Replay(int srcFd, int dstFd) {
         MdpWait wait;
         memset(&wait, 0, sizeof(wait));
         wait.job_id = jobIds[j];
-        long rc = syscall(__NR_ioctl, mdpFd_, kCmdqIoctlAsyncWait, &wait);
+        long rc = ioctlRaw(mdpFd_, kCmdqIoctlAsyncWait, &wait);
         if (rc < 0) {
             onReplayFailure("ASYNC_WAIT");
             return false;
@@ -301,32 +315,76 @@ bool MdpReplayEngine::Replay(int srcFd, int dstFd) {
     }
 
     consecutiveReplayFailures_ = 0;
-    trackFd(srcFd);
-    trackFd(dstFd);
+    if (cacheEnabled_) {
+        trackFd(srcFd);
+        trackFd(dstFd);
+    }
     return true;
 }
 
-void MdpReplayEngine::trackFd(int fd) {
+void MdpReplayEngine::unmapIovaFd(int fd) {
+    if (!deviceOpened_ || mdpFd_ < 0 || !cacheEnabled_ || fd < 0) {
+        return;
+    }
+    MdpIovaUnmap req{};
+    req.fd = fd;
+    (void)ioctlRaw(mdpFd_, kCmdqIoctlIovaUnmap, &req);
+}
+
+void MdpReplayEngine::clearTrackedFds() {
     for (int i = 0; i < trackedFdCount_; i++) {
-        if (trackedFds_[i] == fd) {
+        if (trackedFds_[i].dupFd >= 0) {
+            unmapIovaFd(trackedFds_[i].dupFd);
+            close(trackedFds_[i].dupFd);
+            trackedFds_[i] = TrackedIova{};
+        }
+    }
+    trackedFdCount_ = 0;
+}
+
+void MdpReplayEngine::trackFd(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0) {
+        unmapIovaFd(fd);
+        return;
+    }
+    for (int i = 0; i < trackedFdCount_; i++) {
+        if (trackedFds_[i].dev == st.st_dev && trackedFds_[i].ino == st.st_ino) {
+            TrackedIova hit = trackedFds_[i];
+            for (int j = i + 1; j < trackedFdCount_; j++) {
+                trackedFds_[j - 1] = trackedFds_[j];
+            }
+            trackedFds_[trackedFdCount_ - 1] = hit;
             return;
         }
     }
-    if (trackedFdCount_ < kMaxTrackedFds) {
-        trackedFds_[trackedFdCount_++] = fd;
+    const int dupFd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (dupFd < 0) {
+        unmapIovaFd(fd);
         return;
     }
-    for (int i = 1; i < kMaxTrackedFds; i++) {
-        trackedFds_[i - 1] = trackedFds_[i];
+    if (trackedFdCount_ >= kMaxTrackedFds) {
+        const int evictedFd = trackedFds_[0].dupFd;
+        for (int i = 1; i < kMaxTrackedFds; i++) {
+            trackedFds_[i - 1] = trackedFds_[i];
+        }
+        trackedFdCount_ = kMaxTrackedFds - 1;
+        if (evictedFd >= 0) {
+            unmapIovaFd(evictedFd);
+            close(evictedFd);
+        }
     }
-    trackedFds_[kMaxTrackedFds - 1] = fd;
+    trackedFds_[trackedFdCount_++] = TrackedIova{st.st_dev, st.st_ino, dupFd};
 }
 
 void MdpReplayEngine::onReplayFailure(const char *step) {
     consecutiveReplayFailures_++;
     if (consecutiveReplayFailures_ >= kMaxConsecutiveReplayFailures && !permanentlyDisabled_) {
         permanentlyDisabled_ = true;
-        ready_ = false;
+        teardown();
         ALOGW("MdpReplayEngine: %d consecutive %s failures, disabling replay for this shape "
               "(falling back to per-frame DpBlitStream)",
               consecutiveReplayFailures_, step);
@@ -335,13 +393,21 @@ void MdpReplayEngine::onReplayFailure(const char *step) {
 
 void MdpReplayEngine::teardown() {
     if (!deviceOpened_) {
+        clearTrackedFds();
         return;
+    }
+    clearTrackedFds();
+    if (cacheEnabled_ && mdpFd_ >= 0) {
+        MdpIovaCacheCtl cacheReq{};
+        cacheReq.enable = 0;
+        (void)ioctlRaw(mdpFd_, kCmdqIoctlIovaCache, &cacheReq);
     }
     close(mdpFd_);
     mdpFd_ = -1;
     deviceOpened_ = false;
+    cacheEnabled_ = false;
+    iovaUnmapSupported_ = false;
     ready_ = false;
-    trackedFdCount_ = 0;
 }
 
 }

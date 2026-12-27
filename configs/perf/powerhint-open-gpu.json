@@ -660,6 +660,18 @@
       "Duration": 0
     },
     {
+      "PowerHint": "FIXED_PERFORMANCE",
+      "Node": "GPUMinFreqIndex",
+      "Value": "700000000",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "FIXED_PERFORMANCE",
+      "Node": "GPUMaxFreqIndex",
+      "Value": "700000000",
+      "Duration": 0
+    },
+    {
       "PowerHint": "EXPENSIVE_RENDERING",
       "Node": "CPULittleClusterMinFreq",
       "Value": "1200000",
@@ -746,19 +758,19 @@
     {
       "PowerHint": "DISPLAY_INACTIVE",
       "Node": "CPULittleClusterMaxFreq",
-      "Value": "1200000",
+      "Value": "1500000",
       "Duration": 0
     },
     {
       "PowerHint": "DISPLAY_INACTIVE",
       "Node": "CPUBigClusterMaxFreq",
-      "Value": "1300000",
+      "Value": "1600000",
       "Duration": 0
     },
     {
       "PowerHint": "DISPLAY_INACTIVE",
       "Node": "GPUMaxFreqIndex",
-      "Value": "390000000",
+      "Value": "700000000",
       "Duration": 0
     },
     {
@@ -837,6 +849,90 @@
       "PowerHint": "AUTOMOTIVE_PROJECTION",
       "Node": "FGUClampBoost",
       "Value": "20",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "GAME",
+      "Node": "TAUClampBoost",
+      "Value": "25",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "GAME",
+      "Node": "FGUClampBoost",
+      "Value": "20",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "GAME",
+      "Node": "BGUClampMax",
+      "Value": "15",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "GAME",
+      "Node": "CPUSetBackground",
+      "Value": "0-1",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "GAME",
+      "Node": "CPUSetSystemBackground",
+      "Value": "0-2",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "GAME",
+      "Node": "GPUMinFreqIndex",
+      "Value": "700000000",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "GAME_LOADING",
+      "Node": "CPULittleClusterMinFreq",
+      "Value": "1700000",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "GAME_LOADING",
+      "Node": "CPUBigClusterMinFreq",
+      "Value": "1900000",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "GAME_LOADING",
+      "Node": "TAUClampBoost",
+      "Value": "50",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "GAME_LOADING",
+      "Node": "FGUClampBoost",
+      "Value": "45",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "GAME_LOADING",
+      "Node": "BGUClampMax",
+      "Value": "15",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "GAME_LOADING",
+      "Node": "CPUSetBackground",
+      "Value": "0-1",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "GAME_LOADING",
+      "Node": "CPUSetSystemBackground",
+      "Value": "0-2",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "GAME_LOADING",
+      "Node": "GPUMinFreqIndex",
+      "Value": "868000000",
       "Duration": 0
     }
   ],

@@ -5,8 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cmath>
 #include <functional>
 #include <optional>
+#include <vector>
 
 #include <log/log.h>
 
@@ -19,7 +21,10 @@ namespace vibrator {
 
 namespace {
 
+using ::mindone::vibrator::Aw862xxCompositeStep;
+using ::mindone::vibrator::Aw862xxController;
 using ::mindone::vibrator::Aw862xxEffect;
+using ::mindone::vibrator::Aw862xxPrimitive;
 using ::mindone::vibrator::Aw862xxStatus;
 using ::mindone::vibrator::Aw862xxStrength;
 
@@ -73,6 +78,29 @@ std::optional<Aw862xxStrength> mapStrength(EffectStrength strength) {
     }
 }
 
+std::optional<Aw862xxPrimitive> mapPrimitive(CompositePrimitive primitive) {
+    switch (primitive) {
+        case CompositePrimitive::NOOP:
+            return Aw862xxPrimitive::Noop;
+        case CompositePrimitive::CLICK:
+            return Aw862xxPrimitive::Click;
+        case CompositePrimitive::THUD:
+            return Aw862xxPrimitive::Thud;
+        case CompositePrimitive::SPIN:
+            return Aw862xxPrimitive::Spin;
+        case CompositePrimitive::QUICK_RISE:
+            return Aw862xxPrimitive::QuickRise;
+        case CompositePrimitive::QUICK_FALL:
+            return Aw862xxPrimitive::QuickFall;
+        case CompositePrimitive::TICK:
+            return Aw862xxPrimitive::Tick;
+        case CompositePrimitive::LOW_TICK:
+            return Aw862xxPrimitive::LowTick;
+        default:
+            return std::nullopt;
+    }
+}
+
 }
 
 Vibrator::Vibrator() : mController("/sys/class/leds/vibrator") {
@@ -84,7 +112,8 @@ Vibrator::Vibrator() : mController("/sys/class/leds/vibrator") {
 ndk::ScopedAStatus Vibrator::getCapabilities(int32_t* _aidl_return) {
     *_aidl_return = IVibrator::CAP_ON_CALLBACK |
                     IVibrator::CAP_PERFORM_CALLBACK |
-                    IVibrator::CAP_AMPLITUDE_CONTROL;
+                    IVibrator::CAP_AMPLITUDE_CONTROL |
+                    IVibrator::CAP_COMPOSE_EFFECTS;
     return ndk::ScopedAStatus::ok();
 }
 
@@ -157,25 +186,73 @@ ndk::ScopedAStatus Vibrator::setExternalControl(bool) {
     return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
 }
 
-ndk::ScopedAStatus Vibrator::getCompositionDelayMax(int32_t*) {
-    return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+ndk::ScopedAStatus Vibrator::getCompositionDelayMax(int32_t* _aidl_return) {
+    *_aidl_return = Aw862xxController::kMaxCompositionDelayMs;
+    return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Vibrator::getCompositionSizeMax(int32_t*) {
-    return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+ndk::ScopedAStatus Vibrator::getCompositionSizeMax(int32_t* _aidl_return) {
+    *_aidl_return = Aw862xxController::kMaxCompositionSize;
+    return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Vibrator::getSupportedPrimitives(std::vector<CompositePrimitive>*) {
-    return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+ndk::ScopedAStatus Vibrator::getSupportedPrimitives(
+        std::vector<CompositePrimitive>* _aidl_return) {
+    *_aidl_return = {
+        CompositePrimitive::NOOP,
+        CompositePrimitive::CLICK,
+        CompositePrimitive::THUD,
+        CompositePrimitive::SPIN,
+        CompositePrimitive::QUICK_RISE,
+        CompositePrimitive::QUICK_FALL,
+        CompositePrimitive::TICK,
+        CompositePrimitive::LOW_TICK,
+    };
+    return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Vibrator::getPrimitiveDuration(CompositePrimitive, int32_t*) {
-    return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+ndk::ScopedAStatus Vibrator::getPrimitiveDuration(CompositePrimitive primitive,
+                                                  int32_t* _aidl_return) {
+    const auto mapped = mapPrimitive(primitive);
+    if (!mapped.has_value()) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+    }
+    const auto duration = Aw862xxController::primitiveDurationMs(*mapped);
+    if (!duration.has_value()) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+    }
+    *_aidl_return = *duration;
+    return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Vibrator::compose(const std::vector<CompositeEffect>&,
-                                     const std::shared_ptr<IVibratorCallback>&) {
-    return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+ndk::ScopedAStatus Vibrator::compose(const std::vector<CompositeEffect>& composite,
+                                     const std::shared_ptr<IVibratorCallback>& callback) {
+    if (composite.empty() ||
+        composite.size() > static_cast<size_t>(Aw862xxController::kMaxCompositionSize)) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
+    std::vector<Aw862xxCompositeStep> steps;
+    steps.reserve(composite.size());
+    for (const auto& item : composite) {
+        if (item.delayMs < 0 || item.delayMs > Aw862xxController::kMaxCompositionDelayMs ||
+            std::isnan(item.scale) || item.scale < 0.0f || item.scale > 1.0f) {
+            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        }
+        const auto mapped = mapPrimitive(item.primitive);
+        if (!mapped.has_value()) {
+            return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+        }
+        steps.push_back(Aw862xxCompositeStep{*mapped, item.scale, item.delayMs});
+    }
+    std::function<void()> cb;
+    if (callback != nullptr) {
+        cb = [callback] { (void)callback->onComplete(); };
+    }
+    const auto status = mController.compose(steps, std::move(cb));
+    if (status != Aw862xxStatus::Ok) {
+        ALOGE("compose(%zu) failed: %d", composite.size(), static_cast<int>(status));
+    }
+    return toAidlStatus(status);
 }
 
 ndk::ScopedAStatus Vibrator::getSupportedAlwaysOnEffects(std::vector<Effect>*) {

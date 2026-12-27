@@ -27,10 +27,11 @@ def main():
     out_enum = re.search(r"enum output_device \{.*?\n\};", audio_hw, re.S).group()
     in_enum = re.search(r"enum input_device \{.*?\n\};", audio_hw, re.S).group()
     set_sco_fn = extract(audio_hw, "int mindone_audio_set_sco(")
+    set_bt_nrec_fn = extract(audio_hw, "int mindone_audio_set_bt_nrec(")
     backend_c = (
         template
         .replace("PRODUCTION_ENUMS", out_enum + "\n\n" + in_enum)
-        .replace("PRODUCTION_SET_SCO", set_sco_fn)
+        .replace("PRODUCTION_SET_SCO", set_sco_fn + "\n\n" + set_bt_nrec_fn)
     )
 
     cc = os.environ.get("CC", "clang")

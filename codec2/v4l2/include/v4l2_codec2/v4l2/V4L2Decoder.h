@@ -148,6 +148,7 @@ private:
     uint32_t mCaptureStrideY = 0;
     bool mCaptureIsMt10 = false;
     bool mCaptureMt10Raster = false;
+    bool mCaptureIsLinearP010 = false;
     uint32_t mRequestedPixelFormat = static_cast<uint32_t>(HalPixelFormat::YCBCR_420_888);
     bool mOutputIsDownconvertedTo8Bit = false;
 

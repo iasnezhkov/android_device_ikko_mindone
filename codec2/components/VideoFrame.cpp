@@ -264,7 +264,10 @@ int32_t VideoFrame::getBitstreamId() const {
 }
 
 C2ConstGraphicBlock VideoFrame::getGraphicBlock() {
-    return mGraphicBlock->share(C2Rect(mVisibleRect.width(), mVisibleRect.height()), C2Fence());
+    const uint32_t left = static_cast<uint32_t>(std::max(0, mVisibleRect.left));
+    const uint32_t top = static_cast<uint32_t>(std::max(0, mVisibleRect.top));
+    return mGraphicBlock->share(
+            C2Rect(mVisibleRect.width(), mVisibleRect.height()).at(left, top), C2Fence());
 }
 
 bool VideoFrame::detileFrom(ImageConverter* primaryConverter, ImageConverter* fallbackConverter,
@@ -421,13 +424,22 @@ bool VideoFrame::detileFrom10To8(ImageConverter* converter, const TiledMT10Image
     }
 
     const C2PlanarLayout layout = view.layout();
-    if (!isSupportedDetileLayout(view, width, height) ||
-        layout.planes[C2PlanarLayout::PLANE_U].colInc != 2) {
-        ALOGE("Graphic block layout is not interleaved 8-bit NV12/NV21 for 10-to-8-bit detile");
+    if (!isSupportedDetileLayout(view, width, height)) {
+        ALOGE("Unsupported graphic block layout for 10-to-8-bit detile");
         return false;
     }
 
     uint8_t* const* data = view.data();
+    if (layout.planes[C2PlanarLayout::PLANE_U].colInc == 1) {
+        return LibyuvImageConverter::convertMT10ToI420(
+                src, data[C2PlanarLayout::PLANE_Y],
+                static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_Y].rowInc),
+                data[C2PlanarLayout::PLANE_U],
+                static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_U].rowInc),
+                data[C2PlanarLayout::PLANE_V],
+                static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_V].rowInc),
+                width, height);
+    }
     const bool isNV21 = reinterpret_cast<uintptr_t>(data[C2PlanarLayout::PLANE_V]) + 1 ==
                         reinterpret_cast<uintptr_t>(data[C2PlanarLayout::PLANE_U]);
     NV12WritableImage dst;
@@ -444,6 +456,86 @@ bool VideoFrame::detileFrom10To8(ImageConverter* converter, const TiledMT10Image
         swapChromaPairs(dst.uv, dst.strideUV, width, height);
     }
     return true;
+}
+
+bool VideoFrame::copyFromP010(const LinearP010Image& src, int width, int height) {
+    if (!mGraphicBlock) {
+        return false;
+    }
+
+    C2Acquirable<C2GraphicView> writable = mGraphicBlock->map();
+    C2GraphicView view = writable.get();
+    if (view.error() != C2_OK || width <= 0 || height <= 0 ||
+        view.crop().left != 0 || view.crop().top != 0 ||
+        view.crop().width < static_cast<uint32_t>(width) ||
+        view.crop().height < static_cast<uint32_t>(height)) {
+        ALOGE("Failed to map graphic block for linear P010 copy, error=%d", view.error());
+        return false;
+    }
+
+    const C2PlanarLayout layout = view.layout();
+    if (layout.type != C2PlanarLayout::TYPE_YUV || layout.numPlanes < 2 ||
+        layout.planes[C2PlanarLayout::PLANE_Y].allocatedDepth != 16 ||
+        layout.planes[C2PlanarLayout::PLANE_Y].colInc != 2 ||
+        layout.planes[C2PlanarLayout::PLANE_Y].rowInc <= 0 ||
+        layout.planes[C2PlanarLayout::PLANE_U].allocatedDepth != 16 ||
+        layout.planes[C2PlanarLayout::PLANE_U].colInc != 4 ||
+        layout.planes[C2PlanarLayout::PLANE_U].rowInc <= 0) {
+        ALOGE("Graphic block layout is not P010 for linear P010 copy");
+        return false;
+    }
+
+    uint8_t* const* data = view.data();
+    P010WritableImage dst;
+    dst.y = data[C2PlanarLayout::PLANE_Y];
+    dst.uv = data[C2PlanarLayout::PLANE_U];
+    dst.strideY = static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_Y].rowInc);
+    dst.strideUV = static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_U].rowInc);
+
+    return copyLinearP010ToP010(src, dst, width, height);
+}
+
+bool VideoFrame::convertFromP010To8(const LinearP010Image& src, int width, int height) {
+    if (!mGraphicBlock) {
+        return false;
+    }
+
+    C2Acquirable<C2GraphicView> writable = mGraphicBlock->map();
+    C2GraphicView view = writable.get();
+    if (view.error() != C2_OK) {
+        ALOGE("Failed to map graphic block for linear P010-to-8-bit convert, error=%d",
+              view.error());
+        return false;
+    }
+
+    const C2PlanarLayout layout = view.layout();
+    if (!isSupportedDetileLayout(view, width, height)) {
+        ALOGE("Unsupported graphic block layout for linear P010-to-8-bit convert");
+        return false;
+    }
+
+    uint8_t* const* data = view.data();
+    if (layout.planes[C2PlanarLayout::PLANE_U].colInc == 1) {
+        return convertLinearP010ToI420(
+                src, data[C2PlanarLayout::PLANE_Y],
+                static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_Y].rowInc),
+                data[C2PlanarLayout::PLANE_U],
+                static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_U].rowInc),
+                data[C2PlanarLayout::PLANE_V],
+                static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_V].rowInc),
+                width, height);
+    }
+
+    const bool isNV21 = reinterpret_cast<uintptr_t>(data[C2PlanarLayout::PLANE_V]) + 1 ==
+                        reinterpret_cast<uintptr_t>(data[C2PlanarLayout::PLANE_U]);
+    NV12WritableImage dst;
+    dst.y = data[C2PlanarLayout::PLANE_Y];
+    dst.uv = isNV21 ? data[C2PlanarLayout::PLANE_V] : data[C2PlanarLayout::PLANE_U];
+    dst.strideY = static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_Y].rowInc);
+    dst.strideUV = static_cast<size_t>(
+            layout.planes[isNV21 ? C2PlanarLayout::PLANE_V : C2PlanarLayout::PLANE_U].rowInc);
+
+    return convertLinearP010ToNV12(src, dst, width, height, isNV21);
 }
 
 }

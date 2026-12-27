@@ -522,11 +522,16 @@ static int filter_bind_socket(int slot, const uint8_t *body)
         sid = socket_find_free(&local);
         if (sid < 0)
             return -1;
-        int fd = socket(local.ss_family, SOCK_DGRAM, IPPROTO_UDP);
+        int fd = socket(local.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
         if (fd < 0)
             return -1;
-        if (bind(fd, (struct sockaddr *)&local, local_len) < 0)
+        int reuse = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        if (bind(fd, (struct sockaddr *)&local, local_len) < 0) {
             LOGE("bind fail, error:%s", strerror(errno));
+            close(fd);
+            return -1;
+        }
         g_sockets[sid].in_use = 1;
         g_sockets[sid].fd = fd;
         g_sockets[sid].local = local;
@@ -588,17 +593,36 @@ static void handle_imsa_filter_update(const uint8_t *body, size_t len)
     memcpy(&id, body, sizeof(id));
     pthread_mutex_lock(&g_filters_lock);
     int slot = filter_find_by_id(id);
-    if (slot < 0 || filter_bind_socket(slot, body) < 0) {
+    if (slot < 0) {
         pthread_mutex_unlock(&g_filters_lock);
         LOGE("filter_allocate error");
         return;
+    }
+    int old_sid = g_filters[slot].socket_id;
+    if (filter_bind_socket(slot, body) < 0) {
+        pthread_mutex_unlock(&g_filters_lock);
+        LOGE("filter_allocate error");
+        return;
+    }
+    if (old_sid >= 0 && old_sid != g_filters[slot].socket_id) {
+        int remaining = -1;
+        for (int i = 0; i < MAX_FILTERS; i++) {
+            if (g_filters[i].in_use && g_filters[i].socket_id == old_sid) {
+                remaining = i;
+                break;
+            }
+        }
+        if (remaining < 0)
+            socket_release(old_sid);
+        else if (g_sockets[old_sid].filter_id == slot)
+            g_sockets[old_sid].filter_id = remaining;
     }
     filters_changed_locked();
     pthread_mutex_unlock(&g_filters_lock);
 
     LOGD("Update wfc downlink filter \n");
     ack[0] = id;
-    ack[1] = (uint32_t)(slot < 0 ? 0xFFFFFFFFu : (uint32_t)slot);
+    ack[1] = (uint32_t)slot;
     imsa_send(IMSA_MSG_FILTER_UPDATE_ACK, ack, sizeof(ack));
     LOGD("Update wfc downlink filter success, tid:%u, fid:%u\n", ack[0], ack[1]);
     (void)len;
@@ -684,32 +708,33 @@ static void handle_imsa_send(const uint8_t *body, size_t len)
 
     pthread_mutex_lock(&g_filters_lock);
     int slot = filter_find_by_id(id);
-    socket_slot_t local;
-    int have = 0;
+    int send_fd = -1;
     if (slot >= 0) {
         int sid = g_filters[slot].socket_id;
-        if (sid >= 0 && sid < MAX_FILTERS && g_sockets[sid].in_use) {
-            local = g_sockets[sid];
-            have = 1;
-        }
+        if (sid >= 0 && sid < MAX_FILTERS && g_sockets[sid].in_use && g_sockets[sid].fd >= 0)
+            send_fd = fcntl(g_sockets[sid].fd, F_DUPFD_CLOEXEC, 0);
     }
     pthread_mutex_unlock(&g_filters_lock);
 
-    if (!have) {
+    if (send_fd < 0) {
         LOGE("cannot find wfc filter");
         LOGE("[%s]: fail", "wfc_filter_send");
         return;
     }
     if (ip_ver != 1 && ip_ver != 2) {
+        close(send_fd);
         LOGE("IPver is wrong\n");
         return;
     }
     struct sockaddr_storage peer;
     socklen_t peer_len;
-    if (filter_addr(ip_ver, body + 26, body + 44, &peer, &peer_len) < 0)
+    if (filter_addr(ip_ver, body + 26, body + 44, &peer, &peer_len) < 0) {
+        close(send_fd);
         return;
-    sendto(local.fd, body + IMSA_BODY_SEND_HDR, payload_len, 0,
+    }
+    sendto(send_fd, body + IMSA_BODY_SEND_HDR, payload_len, 0,
            (struct sockaddr *)&peer, peer_len);
+    close(send_fd);
 }
 
 typedef struct {
@@ -1415,6 +1440,15 @@ static void *mdm_ctrl_listener_thread(void *arg)
     return NULL;
 }
 
+static int classify_rtp_rtcp(const uint8_t *buf, ssize_t n)
+{
+    if (n >= 8 && (buf[0] >> 6) == 2 && buf[1] >= 200 && buf[1] <= 207)
+        return IMSA_MSG_ERROR;
+    if (n >= 12 && (buf[0] >> 6) == 2)
+        return IMSA_MSG_UPLINK_DATA;
+    return -1;
+}
+
 static void *wfc_filter_poll_thread(void *arg)
 {
     struct pollfd pfds[MAX_FILTERS + 1];
@@ -1427,14 +1461,22 @@ static void *wfc_filter_poll_thread(void *arg)
             uint64_t value;
             ssize_t n;
 
+            for (int i = 0; i < nfds; i++) {
+                if (pfds[i].fd >= 0)
+                    close(pfds[i].fd);
+            }
+            nfds = 0;
+
             pthread_mutex_lock(&g_filters_lock);
             do {
                 n = read(g_filters_event_fd, &value, sizeof(value));
             } while (n >= 0 || errno == EINTR);
-            nfds = 0;
             for (int i = 0; i < MAX_FILTERS; i++) {
-                if (g_sockets[i].in_use && g_sockets[i].filter_id >= 0) {
-                    pfds[nfds].fd = g_sockets[i].fd;
+                if (g_sockets[i].in_use && g_sockets[i].filter_id >= 0 && g_sockets[i].fd >= 0) {
+                    int dup_fd = fcntl(g_sockets[i].fd, F_DUPFD_CLOEXEC, 0);
+                    if (dup_fd < 0)
+                        continue;
+                    pfds[nfds].fd = dup_fd;
                     pfds[nfds].events = POLLIN;
                     idx_map[nfds] = i;
                     nfds++;
@@ -1454,6 +1496,15 @@ static void *wfc_filter_poll_thread(void *arg)
         }
 
         for (int i = 0; i < nfds; i++) {
+            if (pfds[i].revents & (POLLHUP | POLLNVAL)) {
+                rebuild = 1;
+                continue;
+            }
+            if (pfds[i].revents & POLLERR) {
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                (void)getsockopt(pfds[i].fd, SOL_SOCKET, SO_ERROR, &so_err, &slen);
+            }
             if (!(pfds[i].revents & POLLIN))
                 continue;
             uint8_t buf[1500];
@@ -1474,16 +1525,13 @@ static void *wfc_filter_poll_thread(void *arg)
             id = g_filters[slot].req_id;
             pthread_mutex_unlock(&g_filters_lock);
 
-            uint8_t msg_type;
-            if (n >= 12 && (buf[0] >> 6) == 2 && buf[1] >= 200 && buf[1] <= 204)
-                msg_type = IMSA_MSG_ERROR;
-            else if (n >= 12 && (buf[0] >> 6) == 2)
-                msg_type = IMSA_MSG_UPLINK_DATA;
-            else {
+            int classified = classify_rtp_rtcp(buf, n);
+            if (classified < 0) {
                 LOGD("Non RTP/RTCP error !!\n");
                 relay_queue_push(&g_dl_queue, 0, buf, (size_t)n);
                 continue;
             }
+            uint8_t msg_type = (uint8_t)classified;
 
             uint8_t frame[8 + 1500];
             memcpy(frame, &id, sizeof(id));

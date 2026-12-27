@@ -443,6 +443,7 @@ def check_makefiles(errors):
         'android.hardware.vulkan.compute-0.xml',
         'android.hardware.vulkan.level-1.xml',
         'android.hardware.vulkan.version-1_3.xml',
+        'android.software.opengles.deqp.level-2025-03-01.xml',
         'android.software.vulkan.deqp.level-2025-03-01.xml',
     ):
         if xml not in d_mali:
@@ -459,6 +460,7 @@ def check_makefiles(errors):
     for xml in (
         'android.hardware.opengles.aep.xml',
         'android.hardware.vulkan.level-1.xml',
+        'android.software.opengles.deqp.level-2025-03-01.xml',
         'android.software.vulkan.deqp.level-2025-03-01.xml',
     ):
         if xml in d_p2:

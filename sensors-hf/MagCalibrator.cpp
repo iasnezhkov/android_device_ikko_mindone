@@ -51,7 +51,7 @@ constexpr double kKinMinDtSec = 0.04;
 constexpr double kKinMaxDtSec = 0.15;
 constexpr double kGyroFreshSec = 0.08;
 constexpr double kGyroRecentSec = 1.0;
-constexpr float kKinMinOmega = 0.6f;
+constexpr float kKinMinOmega = 0.25f;
 constexpr float kKinMaxOmega = 12.0f;
 constexpr float kMinPersistDeltaSq = 16.0f;
 

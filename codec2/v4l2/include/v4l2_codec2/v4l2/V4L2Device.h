@@ -240,6 +240,8 @@ public:
     static ui::Size allocatedSizeFromV4L2Format(const struct v4l2_format& format);
 
     static int32_t c2ProfileToV4L2H264Profile(C2Config::profile_t profile);
+    static int32_t c2ProfileToV4L2HevcProfile(C2Config::profile_t profile);
+    static int32_t c2LevelToV4L2HevcLevel(C2Config::level_t level);
     static int32_t h264LevelIdcToV4L2H264Level(uint8_t levelIdc);
     static v4l2_mpeg_video_bitrate_mode c2BitrateModeToV4L2BitrateMode(
             C2Config::bitrate_mode_t bitrateMode);

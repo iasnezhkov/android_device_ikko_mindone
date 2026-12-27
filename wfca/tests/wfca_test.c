@@ -155,5 +155,65 @@ int main(void) {
         assert(g_pdn_gc_deadline.tv_sec == 150);
     }
 
+    {
+        uint8_t rtcp_bye[8] = {0x80, 203, 0, 1, 0, 0, 0, 1};
+        uint8_t rtcp_fb[12] = {0x81, 205, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2};
+        uint8_t rtcp_xr[12] = {0x80, 207, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2};
+        uint8_t rtp[12] = {0x80, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1};
+        uint8_t stun[12] = {0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        assert(classify_rtp_rtcp(rtcp_bye, sizeof(rtcp_bye)) == IMSA_MSG_ERROR);
+        assert(classify_rtp_rtcp(rtcp_fb, sizeof(rtcp_fb)) == IMSA_MSG_ERROR);
+        assert(classify_rtp_rtcp(rtcp_xr, sizeof(rtcp_xr)) == IMSA_MSG_ERROR);
+        assert(classify_rtp_rtcp(rtp, sizeof(rtp)) == IMSA_MSG_UPLINK_DATA);
+        assert(classify_rtp_rtcp(stun, sizeof(stun)) == -1);
+    }
+
+    {
+        int pipes[2];
+        assert(pipe(pipes) == 0);
+        g_imsa.fd = pipes[1];
+        g_filters_event_fd = pipes[1];
+        memset(g_filters, 0, sizeof(g_filters));
+        memset(g_sockets, 0, sizeof(g_sockets));
+        for (int i = 0; i < MAX_FILTERS; i++) {
+            g_filters[i].socket_id = -1;
+            g_sockets[i].fd = -1;
+            g_sockets[i].filter_id = -1;
+        }
+
+        uint8_t body[IMSA_BODY_FILTER_REGISTER];
+        memset(body, 0, sizeof(body));
+        uint32_t req_id = 42;
+        memcpy(body, &req_id, sizeof(req_id));
+        body[9] = 1;
+        body[10] = 127;
+        body[13] = 1;
+        uint16_t port0 = 0;
+        memcpy(body + 42, &port0, sizeof(port0));
+        handle_imsa_filter_register(body, sizeof(body));
+        int slot = filter_find_by_id(req_id);
+        assert(slot >= 0);
+
+        for (uint16_t p = 0; p < 20; p++) {
+            uint16_t port = (uint16_t)(41000 + p);
+            memcpy(body + 42, &port, sizeof(port));
+            handle_imsa_filter_update(body, sizeof(body));
+            int active_sockets = 0;
+            for (int i = 0; i < MAX_FILTERS; i++)
+                active_sockets += g_sockets[i].in_use ? 1 : 0;
+            assert(active_sockets == 1);
+        }
+
+        handle_imsa_reset();
+        for (int i = 0; i < MAX_FILTERS; i++) {
+            assert(!g_sockets[i].in_use);
+            assert(!g_filters[i].in_use);
+        }
+        close(pipes[0]);
+        close(pipes[1]);
+        g_imsa.fd = -1;
+        g_filters_event_fd = -1;
+    }
+
     return 0;
 }

@@ -191,7 +191,8 @@ bool HEVCNalParser::locateSPS() {
 bool HEVCNalParser::locateIDR() {
     while (locateNextNal()) {
         if (length() == 0) continue;
-        if (type() != kIDRType) continue;
+        const uint8_t nalType = type();
+        if (nalType < kFirstIRAPType || nalType > kLastIRAPType) continue;
         return true;
     }
 

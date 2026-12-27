@@ -183,28 +183,33 @@ static std::shared_ptr<FlipWatcher> createFlip(
         const ::android::sp<hp::V2_6::ICameraProvider>& backend,
         const std::shared_ptr<NameMap>& names, const std::shared_ptr<SensorOwner>& sensor,
         const std::shared_ptr<FlipLinks>& links, const std::shared_ptr<CallbackQueue>& queue) {
-    if (!::android::base::GetBoolProperty(kFlipSwitch, false)) return nullptr;
+    const bool exclusive = ::android::base::GetBoolProperty(kFlipSwitch, false);
     FlipWatcher::Hooks hooks;
-    hooks.setAbsent = [sensor](const std::set<std::string>& absent) {
-        sensor->setAbsent(absent);
-    };
+    if (exclusive) {
+        hooks.setAbsent = [sensor](const std::set<std::string>& absent) {
+            sensor->setAbsent(absent);
+        };
+        hooks.report = [links, queue](const std::string& name, bool present) {
+            std::shared_ptr<ap::ICameraProviderCallback> callback;
+            {
+                std::lock_guard<std::mutex> lock(links->mutex);
+                callback = links->callback;
+            }
+            if (!callback) return false;
+            queue->post([callback, name, present] {
+                auto result = callback->cameraDeviceStatusChange(name, present
+                        ? ac::CameraDeviceStatus::PRESENT : ac::CameraDeviceStatus::NOT_PRESENT);
+                if (!result.isOk()) ALOGW("%s: presence report failed: %s", name.c_str(),
+                                         result.getDescription().c_str());
+            });
+            return true;
+        };
+    } else {
+        hooks.setAbsent = [](const std::set<std::string>&) {};
+        hooks.report = [](const std::string&, bool) { return true; };
+    }
     hooks.leave = [backend, names, links](const std::string& name) {
         torchOff(backend, names, links, name);
-    };
-    hooks.report = [links, queue](const std::string& name, bool present) {
-        std::shared_ptr<ap::ICameraProviderCallback> callback;
-        {
-            std::lock_guard<std::mutex> lock(links->mutex);
-            callback = links->callback;
-        }
-        if (!callback) return false;
-        queue->post([callback, name, present] {
-            auto result = callback->cameraDeviceStatusChange(name, present
-                    ? ac::CameraDeviceStatus::PRESENT : ac::CameraDeviceStatus::NOT_PRESENT);
-            if (!result.isOk()) ALOGW("%s: presence report failed: %s", name.c_str(),
-                                     result.getDescription().c_str());
-        });
-        return true;
     };
     return FlipWatcher::create(kHallPosition, std::move(hooks));
 }
@@ -340,23 +345,13 @@ ScopedAStatus CameraProvider::notifyDeviceStateChange(int64_t state) {
 ScopedAStatus CameraProvider::getConcurrentCameraIds(
         std::vector<ap::ConcurrentCameraIdCombination>* combinations) {
     combinations->clear();
-    hc::Status value = hc::Status::INTERNAL_ERROR;
-    auto result = mBackend->getConcurrentStreamingCameraIds(
-            [&](auto backendStatus, const auto& ids) {
-                value = backendStatus;
-                if (value != hc::Status::OK) return;
-                for (const auto& combination : ids) {
-                    ap::ConcurrentCameraIdCombination converted;
-                    for (const auto& id : combination) converted.combination.emplace_back(id.c_str());
-                    combinations->push_back(std::move(converted));
-                }
-            });
-    return status(result.isOk() ? value : hc::Status::INTERNAL_ERROR);
+    return ScopedAStatus::ok();
 }
 
 ScopedAStatus CameraProvider::isConcurrentStreamCombinationSupported(
         const std::vector<ap::CameraIdAndStreamCombination>& configs, bool* supported) {
     *supported = false;
+    if (configs.size() > 1) return ScopedAStatus::ok();
     constexpr int32_t kIllegalArg = static_cast<int32_t>(
             ::aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT);
     ::android::hardware::hidl_vec<hp::V2_6::CameraIdAndStreamCombination> converted;

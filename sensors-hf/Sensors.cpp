@@ -704,7 +704,9 @@ void Sensors::recordGyroSample(int64_t timestampNs, float wx, float wy, float wz
 
 void Sensors::postEvents(const std::vector<Event>& events) {
     constexpr int64_t kSpaceWaitNs = 5000LL * 1000 * 1000;
+    constexpr int kMaxWakeLockRetries = 5;
     size_t offset = 0;
+    int wakeLockRetries = 0;
     while (offset < events.size() && !stopReader_.load()) {
         bool retryDelay = false;
         {
@@ -722,16 +724,29 @@ void Sensors::postEvents(const std::vector<Event>& events) {
                 std::lock_guard<std::mutex> wakeLock(wakeLockLock_);
                 const int64_t previousDeadline = autoReleaseWakeLockTime_;
                 if (wakeUp > 0) updateWakeLockLocked(wakeUp, 0);
-                if ((wakeUp == 0 || hasWakeLock_) &&
+                const bool wakeLockReady = wakeUp == 0 || hasWakeLock_;
+                const bool allowWithoutWakeLock =
+                        !wakeLockReady && wakeLockRetries >= kMaxWakeLockRetries;
+                if (allowWithoutWakeLock) {
+                    ALOGE("hf_manager->AIDL: wake lock unavailable after %d retries, delivering %zu events",
+                          wakeLockRetries, count);
+                }
+                if ((wakeLockReady || allowWithoutWakeLock) &&
                         eventQueue_->write(events.data() + offset, count)) {
+                    if (allowWithoutWakeLock && wakeUp > 0) {
+                        autoReleaseWakeLockTime_ = previousDeadline;
+                        updateWakeLockLocked(0, wakeUp);
+                    }
                     eventQueueFlag_->wake(kEventQueueFlagBitsReadAndProcess);
                     offset += count;
+                    wakeLockRetries = 0;
                     continue;
                 }
                 if (wakeUp > 0) {
                     autoReleaseWakeLockTime_ = previousDeadline;
                     updateWakeLockLocked(0, wakeUp);
                 }
+                if (!wakeLockReady) ++wakeLockRetries;
                 retryDelay = true;
             }
         }

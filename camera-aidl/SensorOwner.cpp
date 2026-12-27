@@ -34,6 +34,11 @@ std::unique_ptr<SensorOwner::Hold> SensorOwner::acquire(const std::string& name,
     return std::make_unique<Hold>(shared_from_this(), name, std::move(previous), settled);
 }
 
+bool SensorOwner::inUse() {
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mHolds > 0;
+}
+
 bool SensorOwner::absent(const std::string& name) {
     std::lock_guard<std::mutex> lock(mMutex);
     return mAbsent.count(name) != 0;

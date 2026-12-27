@@ -17,6 +17,10 @@ public:
                                   uint8_t* u, size_t strideU, uint8_t* v, size_t strideV,
                                   int width, int height);
 
+    static bool convertMT10ToI420(const TiledMT10Image& src, uint8_t* y, size_t strideY,
+                                  uint8_t* u, size_t strideU, uint8_t* v, size_t strideV,
+                                  int width, int height);
+
     bool convertMM21ToNV12(const TiledMM21Image& src, const NV12WritableImage& dst, int width,
                            int height) override;
 

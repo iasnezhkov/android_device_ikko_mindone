@@ -95,10 +95,13 @@ private:
     bool configureOutputFormat(C2Config::profile_t outputProfile);
 
     bool configureDevice(C2Config::profile_t outputProfile,
-                         std::optional<const uint8_t> outputH264Level);
+                         std::optional<const uint8_t> outputLevel);
 
     bool configureH264(C2Config::profile_t outputProfile,
                        std::optional<const uint8_t> outputH264Level);
+
+    bool configureHEVC(C2Config::profile_t outputProfile,
+                       std::optional<const uint8_t> outputHevcLevel);
 
     bool configureBitrateMode(C2Config::bitrate_mode_t bitrateMode);
 

@@ -116,6 +116,7 @@ struct mindone_audio_device {
     unsigned int voice_gain_ctl_count;
 
     bool bt_wb;
+    bool bt_nrec;
 
     bool in_call;
     bool speech_on;
@@ -198,6 +199,8 @@ struct mindone_stream_in {
 
     bool standby;
     uint64_t read_frames;
+    int64_t aidl_captured;
+    int64_t aidl_time_ns;
     size_t capture_settle_done;
 
     struct mindone_sco_rx *sco_rx;
@@ -1066,6 +1069,12 @@ static int sph_param_fetch_open(struct mindone_audio_device *adev, enum output_d
     if (!param_buf)
         return -ENOMEM;
     sph_input_attr_for_route(out, &attr);
+    if (out == OUT_DEVICE_BT_SCO) {
+        if (adev->bt_nrec)
+            attr.speechFeatureOn |= MINDONE_SPH_FEATURE_BT_NREC;
+        if (adev->bt_wb)
+            attr.speechFeatureOn |= MINDONE_SPH_FEATURE_BT_WIDEBAND;
+    }
     sph_open_input_attr(&attr, &request);
     build = mindone_speech_param_build(SPH_OPEN_PARAM_DIR, md_version, &request, param_buf,
                                        SP_PARAM_BUF_CAPACITY, &size);
@@ -1137,6 +1146,12 @@ static int sph_param_fetch_real(struct mindone_audio_device *adev, enum output_d
         goto done;
     }
     sph_input_attr_for_route(out, &attr);
+    if (out == OUT_DEVICE_BT_SCO) {
+        if (adev->bt_nrec)
+            attr.speechFeatureOn |= MINDONE_SPH_FEATURE_BT_NREC;
+        if (adev->bt_wb)
+            attr.speechFeatureOn |= MINDONE_SPH_FEATURE_BT_WIDEBAND;
+    }
     memset(&out_buf, 0, sizeof(out_buf));
     out_buf.memorySize = SP_PARAM_BUF_CAPACITY;
     out_buf.bufferAddr = param_buf;
@@ -2428,6 +2443,57 @@ static size_t in_get_buffer_size(const struct mindone_stream_in *in)
            in->frame_size;
 }
 
+static int in_pcm_delay_frames(struct pcm *pcm, uint64_t *queued)
+{
+    snd_pcm_sframes_t delay = 0;
+    int rc = aidl_pcm_ioctl(pcm, SNDRV_PCM_IOCTL_DELAY, &delay);
+    if (rc)
+        return rc;
+    *queued = delay > 0 ? (uint64_t)delay : 0;
+    return 0;
+}
+
+static int in_capture_position_locked(struct mindone_stream_in *in,
+                                      int64_t *frames, int64_t *time_ns)
+{
+    if (in->standby || !in->pcm) {
+        if (in->aidl_time_ns <= 0)
+            return -ENODATA;
+        *frames = in->aidl_captured;
+        *time_ns = in->aidl_time_ns;
+        return 0;
+    }
+
+    struct timespec ts = {0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts))
+        return -errno;
+
+    uint64_t queued = 0;
+    if (in->routed_device == IN_DEVICE_BT_SCO) {
+        queued = in->sco_rx ? (uint64_t)mindone_sco_rx_available(in->sco_rx) : 0;
+    } else if (in->hw_config.rate > 0) {
+        uint64_t hw_queued = 0;
+        if (in_pcm_delay_frames(in->pcm, &hw_queued) == 0)
+            queued = (hw_queued * in->config.rate) / in->hw_config.rate;
+    }
+
+    uint64_t total = in->read_frames + queued;
+    int64_t captured = total > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)total;
+    if (captured > in->aidl_captured)
+        in->aidl_captured = captured;
+
+    int64_t now_ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+    if (now_ns <= 0)
+        now_ns = 1;
+    if (now_ns < in->aidl_time_ns)
+        now_ns = in->aidl_time_ns;
+    in->aidl_time_ns = now_ns;
+
+    *frames = in->aidl_captured;
+    *time_ns = in->aidl_time_ns;
+    return 0;
+}
+
 static int do_in_standby(struct mindone_stream_in *in)
 {
     struct mindone_audio_device *adev = in->dev;
@@ -2436,6 +2502,11 @@ static int do_in_standby(struct mindone_stream_in *in)
         return 0;
 
     if (in->pcm) {
+        if (in->read_frames > 0) {
+            int64_t snap_frames = 0;
+            int64_t snap_time_ns = 0;
+            (void)in_capture_position_locked(in, &snap_frames, &snap_time_ns);
+        }
         pcm_close(in->pcm);
         in->pcm = NULL;
     }
@@ -2767,6 +2838,21 @@ static ssize_t in_read(struct mindone_stream_in *in, void *buffer, size_t bytes)
             stall_reads++;
         }
         in->read_frames += frames;
+        if (in->standby) {
+            int64_t captured = in->read_frames > (uint64_t)INT64_MAX
+                                   ? INT64_MAX
+                                   : (int64_t)in->read_frames;
+            if (captured > in->aidl_captured)
+                in->aidl_captured = captured;
+            struct timespec ts = {0};
+            if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+                int64_t now_ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+                if (now_ns <= 0)
+                    now_ns = 1;
+                if (now_ns > in->aidl_time_ns)
+                    in->aidl_time_ns = now_ns;
+            }
+        }
         goto done;
     }
 
@@ -2804,6 +2890,9 @@ static ssize_t in_read(struct mindone_stream_in *in, void *buffer, size_t bytes)
         goto done;
     }
 
+    const bool apply_dmic_gain =
+        routed_device == IN_DEVICE_MAIN_MIC || routed_device == IN_DEVICE_BACK_MIC;
+
     if (client_ch == 2) {
         int16_t *dst = (int16_t *)buffer;
         ret = pcm_transfer_frames(in->pcm, dst, frames,
@@ -2812,13 +2901,15 @@ static ssize_t in_read(struct mindone_stream_in *in, void *buffer, size_t bytes)
             result = ret < 0 ? ret : -EIO;
             goto done;
         }
-        for (size_t i = 0; i < frames * 2; i++) {
-            int32_t v = ((int32_t)dst[i] * IN_DIGITAL_GAIN_Q8) >> 8;
-            if (v > 32767)
-                v = 32767;
-            else if (v < -32768)
-                v = -32768;
-            dst[i] = (int16_t)v;
+        if (apply_dmic_gain) {
+            for (size_t i = 0; i < frames * 2; i++) {
+                int32_t v = ((int32_t)dst[i] * IN_DIGITAL_GAIN_Q8) >> 8;
+                if (v > 32767)
+                    v = 32767;
+                else if (v < -32768)
+                    v = -32768;
+                dst[i] = (int16_t)v;
+            }
         }
         apply_dmic_anti_pop(in, routed_device, dst, frames, 2);
         in->read_frames += frames;
@@ -2850,7 +2941,9 @@ static ssize_t in_read(struct mindone_stream_in *in, void *buffer, size_t bytes)
         for (i = 0; i < frames; i++) {
             const int32_t l = in->downmix_buf[i * in->config.channels];
             const int32_t r = in->downmix_buf[i * in->config.channels + 1];
-            int32_t v = ((l + r) / 2) * IN_DIGITAL_GAIN_Q8 >> 8;
+            int32_t v = (l + r) / 2;
+            if (apply_dmic_gain)
+                v = (v * IN_DIGITAL_GAIN_Q8) >> 8;
 
             if (v > 32767)
                 v = 32767;
@@ -2874,12 +2967,15 @@ done:
     return result;
 }
 
-static int in_get_capture_position(const struct mindone_stream_in *stream,
+static int in_get_capture_position(struct mindone_stream_in *stream,
                                     int64_t *frames, int64_t *time)
 {
     if (!stream || !frames || !time)
         return -EINVAL;
-    return -ENOSYS;
+    pthread_mutex_lock(&stream->lock);
+    int rc = in_capture_position_locked(stream, frames, time);
+    pthread_mutex_unlock(&stream->lock);
+    return rc;
 }
 
 static int open_output_stream(struct mindone_audio_device *adev,
@@ -3543,6 +3639,25 @@ int mindone_audio_set_sco(struct mindone_audio_device *device, struct mindone_au
                     device->ins[i]->reopen_pending = true;
             if (device->active_in && device->active_in->routed_device == IN_DEVICE_BT_SCO)
                 device->active_in->reopen_pending = true;
+        }
+    }
+    pthread_mutex_unlock(&device->lock);
+    return rc;
+}
+
+int mindone_audio_set_bt_nrec(struct mindone_audio_device *device, bool enabled)
+{
+    if (!device)
+        return -EINVAL;
+    int rc = 0;
+    pthread_mutex_lock(&device->lock);
+    if (enabled != device->bt_nrec) {
+        bool prev_nrec = device->bt_nrec;
+        device->bt_nrec = enabled;
+        if (device->in_call && device->speech_on && device->voice_out_device == OUT_DEVICE_BT_SCO) {
+            rc = speech_ccci_set_mode(device, OUT_DEVICE_BT_SCO);
+            if (rc)
+                device->bt_nrec = prev_nrec;
         }
     }
     pthread_mutex_unlock(&device->lock);

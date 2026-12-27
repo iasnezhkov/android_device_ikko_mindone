@@ -34,6 +34,9 @@ constexpr size_t kNumExtraOutputBuffers = 4;
 
 bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
     C2ReadView view = input.map().get();
+    if (view.capacity() == 0) {
+        return false;
+    }
     const uint8_t* pos = view.data();
 
     const uint8_t kVP9FrameTypeMask = 0x4;
@@ -61,7 +64,7 @@ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec
         break;
     case VideoCodec::MPEG4:
     case VideoCodec::H263:
-        break;
+        return true;
     }
 
     return false;
@@ -339,13 +342,24 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
 
     ALOGV("Allocated %zu output buffers.", adjustedNumOutputBuffers);
 
+    const uint32_t capturePixfmt = adjustedFormat->fmt.pix_mp.pixelformat;
+    mCaptureIsMt10 = capturePixfmt == kMt21S10TFourcc || capturePixfmt == kMt21S10RFourcc;
+    mCaptureMt10Raster = capturePixfmt == kMt21S10RFourcc;
+    mCaptureIsLinearP010 = capturePixfmt == V4L2_PIX_FMT_P010;
+    if (mCaptureIsLinearP010 && adjustedFormat->fmt.pix_mp.num_planes != 1) {
+        ALOGE("Unsupported multi-plane P010 CAPTURE format (num_planes=%u)",
+              adjustedFormat->fmt.pix_mp.num_planes);
+        return false;
+    }
     mCaptureStrideY = adjustedFormat->fmt.pix_mp.plane_fmt[0].bytesperline;
-    if (mCaptureStrideY == 0) {
+    if (mCaptureIsLinearP010) {
+        const uint32_t minP010Stride = static_cast<uint32_t>(mCodedSize.width) * 2u;
+        if (mCaptureStrideY < minP010Stride) {
+            mCaptureStrideY = minP010Stride;
+        }
+    } else if (mCaptureStrideY == 0) {
         mCaptureStrideY = static_cast<uint32_t>(mCodedSize.width);
     }
-    mCaptureIsMt10 = adjustedFormat->fmt.pix_mp.pixelformat == kMt21S10TFourcc ||
-                    adjustedFormat->fmt.pix_mp.pixelformat == kMt21S10RFourcc;
-    mCaptureMt10Raster = adjustedFormat->fmt.pix_mp.pixelformat == kMt21S10RFourcc;
     const uint32_t captureBufferSize = adjustedFormat->fmt.pix_mp.plane_fmt[0].sizeimage;
     if (!mTiledCaptureBuffers.allocate(adjustedNumOutputBuffers, captureBufferSize)) {
         ALOGE("Failed to allocate %zu internal tiled CAPTURE buffers of %u bytes.",
@@ -704,6 +718,28 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
                                   : frame->detileFrom10(mImageConverter.get(), tiledImage,
                                                         mCodedSize.width, mCodedSize.height);
                 decodedTiled->syncEndRead();
+            } else if (mCaptureIsLinearP010) {
+                const size_t codedH = mCodedSize.height > 0 ? static_cast<size_t>(mCodedSize.height) : 0u;
+                const size_t strideY = static_cast<size_t>(mCaptureStrideY);
+                const size_t yPlaneBytes = strideY * codedH;
+                if (mCodedSize.width <= 0 || codedH == 0u ||
+                    yPlaneBytes / codedH != strideY || yPlaneBytes > decodedTiled->size()) {
+                    detiled = false;
+                } else {
+                    decodedTiled->syncStartRead();
+                    LinearP010Image linearImage;
+                    linearImage.y = decodedTiled->data();
+                    linearImage.uv = decodedTiled->data() + yPlaneBytes;
+                    linearImage.strideY = strideY;
+                    linearImage.strideUV = strideY;
+                    linearImage.bufferSize = decodedTiled->size();
+                    detiled = mOutputIsDownconvertedTo8Bit
+                                      ? frame->convertFromP010To8(linearImage, mCodedSize.width,
+                                                                  mCodedSize.height)
+                                      : frame->copyFromP010(linearImage, mCodedSize.width,
+                                                            mCodedSize.height);
+                    decodedTiled->syncEndRead();
+                }
             } else {
                 TiledMM21Image tiledImage;
                 tiledImage.y = decodedTiled->data();

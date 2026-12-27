@@ -202,6 +202,7 @@ class CameraDevice : public ad::BnCameraDevice {
     }
     ScopedAStatus setTorchMode(bool on) override {
         if (mSensor->absent(mName)) return status(hc::Status::CAMERA_DISCONNECTED);
+        if (mSensor->inUse()) return status(hc::Status::CAMERA_IN_USE);
         auto result = mBackend->setTorchMode(on ? hc::TorchMode::ON : hc::TorchMode::OFF);
         return status(result.isOk() ? static_cast<hc::Status>(result) : hc::Status::INTERNAL_ERROR);
     }

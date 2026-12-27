@@ -115,6 +115,55 @@ bool LibyuvImageConverter::convertMT10ToNV12(const TiledMT10Image& src, const NV
     return true;
 }
 
+bool LibyuvImageConverter::convertMT10ToI420(const TiledMT10Image& src, uint8_t* y, size_t strideY,
+                                             uint8_t* u, size_t strideU, uint8_t* v, size_t strideV,
+                                             int width, int height) {
+    if (!src.data || !y || !u || !v || width <= 0 || height <= 0 ||
+        src.strideY < static_cast<size_t>(width) || (src.strideY % kMt10TileW) != 0) {
+        ALOGE("convertMT10ToI420: invalid arguments, width=%d height=%d strideY=%zu", width, height,
+              src.strideY);
+        return false;
+    }
+    const size_t chromaWidth = (static_cast<size_t>(width) + 1u) / 2u;
+    if (strideY < static_cast<size_t>(width) || strideU < chromaWidth || strideV < chromaWidth) {
+        return false;
+    }
+
+    const int tilesPerRow = static_cast<int>(src.strideY) / kMt10TileW;
+    const int lumaTileRowCount = mt10RoundUp(height, kMt10LumaTileRows) / kMt10LumaTileRows;
+    const size_t yBytes = static_cast<size_t>(tilesPerRow) * lumaTileRowCount * kMt10LumaTileBytes;
+
+    mt10DecodePlane(src.data, kMt10LumaTileBytes, kMt10LumaTileRows, tilesPerRow, width, height,
+                    src.raster, y, strideY, 1);
+
+    const uint8_t* chromaSrc = src.data + yBytes;
+    const int chromaRows = (height + 1) / 2;
+    const int uvWidth = (width + 1) & ~1;
+    for (int row = 0; row < chromaRows; ++row) {
+        const int tileRow = row / kMt10ChromaTileRows;
+        const int rowInTile = row % kMt10ChromaTileRows;
+        uint8_t* uRow = u + static_cast<size_t>(row) * strideU;
+        uint8_t* vRow = v + static_cast<size_t>(row) * strideV;
+        for (int pair = 0; pair < static_cast<int>(chromaWidth); ++pair) {
+            const int xU = pair * 2;
+            const int xV = xU + 1;
+            const uint16_t sU = mt10DecodeSample(chromaSrc, tileRow, xU / kMt10TileW, rowInTile,
+                                                 xU % kMt10TileW, kMt10ChromaTileBytes,
+                                                 tilesPerRow, src.raster);
+            uRow[pair] = static_cast<uint8_t>(sU >> 8);
+            if (xV < uvWidth) {
+                const uint16_t sV = mt10DecodeSample(chromaSrc, tileRow, xV / kMt10TileW, rowInTile,
+                                                     xV % kMt10TileW, kMt10ChromaTileBytes,
+                                                     tilesPerRow, src.raster);
+                vRow[pair] = static_cast<uint8_t>(sV >> 8);
+            } else {
+                vRow[pair] = 128;
+            }
+        }
+    }
+    return true;
+}
+
 bool LibyuvImageConverter::convertMM21ToI420(const TiledMM21Image& src, uint8_t* y, size_t strideY,
                                            uint8_t* u, size_t strideU, uint8_t* v, size_t strideV,
                                            int width, int height) {

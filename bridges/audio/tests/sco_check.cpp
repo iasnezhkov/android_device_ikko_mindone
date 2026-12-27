@@ -19,7 +19,10 @@ extern "C" {
 void sco_test_reset(void);
 void sco_test_set_in_call(bool in_call, bool bt_sco_voice);
 void sco_test_set_change_error(int err);
+void sco_test_set_nrec_error(int err);
 bool sco_test_bt_wb(void);
+bool sco_test_bt_nrec(void);
+unsigned int sco_test_nrec_mode_changes(void);
 bool sco_test_out_reopen_pending(void);
 bool sco_test_other_out_reopen_pending(void);
 bool sco_test_in_reopen_pending(void);
@@ -418,6 +421,31 @@ int main() {
         auto nullPortStatus = exposed.populateConnectedDevicePort(nullptr, 1);
         assert(!nullPortStatus.isOk());
         assert(nullPortStatus.getExceptionCode() == EX_ILLEGAL_ARGUMENT);
+
+        sco_test_set_in_call(false, false);
+        ScoConfig nrecReq{};
+        nrecReq.isNrecEnabled = Boolean{true};
+        ScoConfig nrecOut{};
+        assert(bt1->setScoConfig(nrecReq, &nrecOut).isOk());
+        assert(sco_test_bt_nrec());
+        assert(nrecOut.isNrecEnabled.has_value() && nrecOut.isNrecEnabled.value().value);
+        assert(sco_test_nrec_mode_changes() == 0);
+
+        sco_test_set_in_call(true, true);
+        nrecReq.isNrecEnabled = Boolean{false};
+        assert(bt1->setScoConfig(nrecReq, &nrecOut).isOk());
+        assert(!sco_test_bt_nrec());
+        assert(sco_test_nrec_mode_changes() == 1);
+
+        sco_test_set_nrec_error(-EIO);
+        nrecReq.mode = ScoConfig::Mode::SCO_WB;
+        nrecReq.isNrecEnabled = Boolean{true};
+        auto nrecFail = bt1->setScoConfig(nrecReq, &nrecOut);
+        assert(!nrecFail.isOk());
+        assert(nrecFail.getExceptionCode() == EX_ILLEGAL_STATE);
+        assert(!sco_test_bt_nrec());
+        assert(!sco_test_bt_wb());
+        sco_test_set_nrec_error(0);
     }
     assert(sco_test_close_count() == 1);
     std::cout << "PASS bridges/audio SCO, external device ports & patch wiring: getBluetooth, "

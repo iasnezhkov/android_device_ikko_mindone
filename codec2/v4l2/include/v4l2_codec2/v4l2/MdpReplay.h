@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <sys/types.h>
 
 namespace mdpreplay {
 
@@ -267,10 +268,18 @@ private:
         bool hasHwSnapshot = false;
     };
 
+    struct TrackedIova {
+        dev_t dev = 0;
+        ino_t ino = 0;
+        int dupFd = -1;
+    };
+
     bool ensureDevice(char *reason, size_t reasonLen);
     void classifyRoles(int srcFd, int dstFd);
     bool validateCapture(char *reason, size_t reasonLen);
     void onReplayFailure(const char *step);
+    void unmapIovaFd(int fd);
+    void clearTrackedFds();
     void trackFd(int fd);
     void teardown();
 
@@ -293,7 +302,7 @@ private:
     int consecutiveReplayFailures_ = 0;
     bool permanentlyDisabled_ = false;
 
-    int trackedFds_[kMaxTrackedFds];
+    TrackedIova trackedFds_[kMaxTrackedFds];
     int trackedFdCount_ = 0;
 
     OpMeta scratch_[kMaxJobs][kMaxMetasPerJob];

@@ -256,6 +256,26 @@ def validate(config, resources_text, working_table, errors):
                     f'{GPU_MAX_NODE} value {index} is outside the {len(working_table)}-entry working table'
                 )
 
+    inactive_caps = {
+        a['Node']: int(a['Value'])
+        for a in config['Actions']
+        if a['PowerHint'] == 'DISPLAY_INACTIVE' and a['Node'] in (
+            'CPULittleClusterMaxFreq', 'CPUBigClusterMaxFreq', GPU_MAX_NODE
+        )
+    }
+    if inactive_caps.get(GPU_MAX_NODE, 0) > 25:
+        errors.append(
+            f'DISPLAY_INACTIVE {GPU_MAX_NODE}={inactive_caps.get(GPU_MAX_NODE)} starves screen-off projection (must be <= 25 / >= 700 MHz)'
+        )
+    if inactive_caps.get('CPULittleClusterMaxFreq', 2000000) < 1500000:
+        errors.append('DISPLAY_INACTIVE CPULittleClusterMaxFreq < 1500000 starves screen-off projection')
+    if inactive_caps.get('CPUBigClusterMaxFreq', 2200000) < 1600000:
+        errors.append('DISPLAY_INACTIVE CPUBigClusterMaxFreq < 1600000 starves screen-off projection')
+    defined_hints = {a['PowerHint'] for a in config['Actions']}
+    for req_hint in ('GAME', 'GAME_LOADING', 'AUTOMOTIVE_PROJECTION'):
+        if req_hint not in defined_hints:
+            errors.append(f'powerhint.json missing required hint {req_hint!r}')
+
 
 def validate_open_gpu(open_config, base_config, resources_text, working_table, errors):
     nodes = validate_common_cpu_actions_adpf(open_config, 'powerhint-open-gpu.json', errors)

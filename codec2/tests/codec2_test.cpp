@@ -30,6 +30,7 @@
 #include <base/time/time.h>
 #include <v4l2_codec2/common/DmaBufHandleSelect.h>
 #include <v4l2_codec2/common/KeyFrameConfig.h>
+#include <v4l2_codec2/common/P010Convert.h>
 #include <v4l2_codec2/common/VideoPixelFormat.h>
 #include <v4l2_codec2/common/VideoTypes.h>
 #include <v4l2_codec2/components/VideoFramePool.h>
@@ -1470,6 +1471,123 @@ void testMdpDirectBlitMinigbmLayouts() {
     }
 }
 
+void testLinearP010Conversion() {
+    const int w = 5;
+    const int h = 3;
+    const size_t srcStrideY = 16;
+    const size_t srcStrideUV = 16;
+    const size_t uvOffset = srcStrideY * static_cast<size_t>(h);
+    const size_t chromaRows = (static_cast<size_t>(h) + 1u) / 2u;
+    std::vector<uint8_t> srcBuf(uvOffset + srcStrideUV * chromaRows, 0u);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const uint16_t val10 = static_cast<uint16_t>((y * 100 + x * 17 + 5) & 0x3ff);
+            const uint16_t p010 = static_cast<uint16_t>(val10 << 6);
+            srcBuf[static_cast<size_t>(y) * srcStrideY + static_cast<size_t>(x) * 2u] =
+                    static_cast<uint8_t>(p010 & 0xffu);
+            srcBuf[static_cast<size_t>(y) * srcStrideY + static_cast<size_t>(x) * 2u + 1u] =
+                    static_cast<uint8_t>(p010 >> 8);
+        }
+    }
+    const size_t chromaPairs = (static_cast<size_t>(w) + 1u) / 2u;
+    for (size_t y = 0; y < chromaRows; ++y) {
+        for (size_t p = 0; p < chromaPairs; ++p) {
+            const uint16_t u10 = static_cast<uint16_t>((200 + y * 50 + p * 31) & 0x3ff);
+            const uint16_t v10 = static_cast<uint16_t>((600 + y * 40 + p * 23) & 0x3ff);
+            const uint16_t up = static_cast<uint16_t>(u10 << 6);
+            const uint16_t vp = static_cast<uint16_t>(v10 << 6);
+            const size_t off = uvOffset + y * srcStrideUV + p * 4u;
+            srcBuf[off + 0u] = static_cast<uint8_t>(up & 0xffu);
+            srcBuf[off + 1u] = static_cast<uint8_t>(up >> 8);
+            srcBuf[off + 2u] = static_cast<uint8_t>(vp & 0xffu);
+            srcBuf[off + 3u] = static_cast<uint8_t>(vp >> 8);
+        }
+    }
+
+    android::LinearP010Image src{};
+    src.y = srcBuf.data();
+    src.uv = srcBuf.data() + uvOffset;
+    src.strideY = srcStrideY;
+    src.strideUV = srcStrideUV;
+    src.bufferSize = srcBuf.size();
+
+    std::vector<uint8_t> dstP010Y(12u * h, 0xaa);
+    std::vector<uint8_t> dstP010UV(16u * chromaRows, 0x55);
+    android::P010WritableImage p010Dst{};
+    p010Dst.y = dstP010Y.data();
+    p010Dst.uv = dstP010UV.data();
+    p010Dst.strideY = 12u;
+    p010Dst.strideUV = 16u;
+    assert(android::copyLinearP010ToP010(src, p010Dst, w, h));
+    for (int y = 0; y < h; ++y) {
+        assert(std::memcmp(dstP010Y.data() + static_cast<size_t>(y) * 12u,
+                           src.y + static_cast<size_t>(y) * srcStrideY,
+                           static_cast<size_t>(w) * 2u) == 0);
+    }
+    for (size_t y = 0; y < chromaRows; ++y) {
+        assert(std::memcmp(dstP010UV.data() + y * 16u,
+                           src.uv + y * srcStrideUV, chromaPairs * 4u) == 0);
+    }
+
+    std::vector<uint8_t> nv12Y(8u * h, 0u);
+    std::vector<uint8_t> nv12UV(8u * chromaRows, 0u);
+    android::NV12WritableImage nv12Dst{};
+    nv12Dst.y = nv12Y.data();
+    nv12Dst.uv = nv12UV.data();
+    nv12Dst.strideY = 8u;
+    nv12Dst.strideUV = 8u;
+    assert(android::convertLinearP010ToNV12(src, nv12Dst, w, h, false));
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const uint8_t expected =
+                    srcBuf[static_cast<size_t>(y) * srcStrideY + static_cast<size_t>(x) * 2u + 1u];
+            assert(nv12Y[static_cast<size_t>(y) * 8u + static_cast<size_t>(x)] == expected);
+        }
+    }
+    for (size_t y = 0; y < chromaRows; ++y) {
+        for (size_t p = 0; p < chromaPairs; ++p) {
+            const size_t off = uvOffset + y * srcStrideUV + p * 4u;
+            assert(nv12UV[y * 8u + p * 2u] == srcBuf[off + 1u]);
+            assert(nv12UV[y * 8u + p * 2u + 1u] == srcBuf[off + 3u]);
+        }
+    }
+
+    assert(android::convertLinearP010ToNV12(src, nv12Dst, w, h, true));
+    for (size_t y = 0; y < chromaRows; ++y) {
+        for (size_t p = 0; p < chromaPairs; ++p) {
+            const size_t off = uvOffset + y * srcStrideUV + p * 4u;
+            assert(nv12UV[y * 8u + p * 2u] == srcBuf[off + 3u]);
+            assert(nv12UV[y * 8u + p * 2u + 1u] == srcBuf[off + 1u]);
+        }
+    }
+
+    std::vector<uint8_t> i420Y(8u * h, 0u);
+    std::vector<uint8_t> i420U(4u * chromaRows, 0u);
+    std::vector<uint8_t> i420V(4u * chromaRows, 0u);
+    assert(android::convertLinearP010ToI420(src, i420Y.data(), 8u, i420U.data(), 4u,
+                                            i420V.data(), 4u, w, h));
+    for (size_t y = 0; y < chromaRows; ++y) {
+        for (size_t p = 0; p < chromaPairs; ++p) {
+            const size_t off = uvOffset + y * srcStrideUV + p * 4u;
+            assert(i420U[y * 4u + p] == srcBuf[off + 1u]);
+            assert(i420V[y * 4u + p] == srcBuf[off + 3u]);
+        }
+    }
+
+    android::LinearP010Image truncated = src;
+    truncated.bufferSize = uvOffset + srcStrideUV;
+    assert(!android::copyLinearP010ToP010(truncated, p010Dst, w, h));
+    assert(!android::convertLinearP010ToNV12(truncated, nv12Dst, w, h, false));
+
+    android::LinearP010Image overlapping = src;
+    overlapping.uv = src.y + srcStrideY;
+    assert(!android::copyLinearP010ToP010(overlapping, p010Dst, w, h));
+
+    android::P010WritableImage shortDst = p010Dst;
+    shortDst.strideY = static_cast<size_t>(w) * 2u - 1u;
+    assert(!android::copyLinearP010ToP010(src, shortDst, w, h));
+}
+
 }
 
 int main() {
@@ -1484,5 +1602,6 @@ int main() {
     testMdpDirectBlitIovaCacheTracker();
     testSingleBackingDmaBufSelection();
     testMdpDirectBlitMinigbmLayouts();
+    testLinearP010Conversion();
     return 0;
 }

@@ -1788,6 +1788,62 @@ int32_t V4L2Device::c2ProfileToV4L2H264Profile(C2Config::profile_t profile) {
     }
 }
 
+int32_t V4L2Device::c2ProfileToV4L2HevcProfile(C2Config::profile_t profile) {
+    switch (profile) {
+    case C2Config::PROFILE_HEVC_MAIN:
+        return V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN;
+    case C2Config::PROFILE_HEVC_MAIN_STILL:
+        return V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE;
+    case C2Config::PROFILE_HEVC_MAIN_10:
+        return V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10;
+    default:
+        ALOGE("Unsupported HEVC profile: %u", static_cast<uint32_t>(profile));
+        return -1;
+    }
+}
+
+int32_t V4L2Device::c2LevelToV4L2HevcLevel(C2Config::level_t level) {
+    switch (level) {
+    case C2Config::LEVEL_HEVC_MAIN_1:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_1;
+    case C2Config::LEVEL_HEVC_MAIN_2:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_2;
+    case C2Config::LEVEL_HEVC_MAIN_2_1:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_2_1;
+    case C2Config::LEVEL_HEVC_MAIN_3:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_3;
+    case C2Config::LEVEL_HEVC_MAIN_3_1:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1;
+    case C2Config::LEVEL_HEVC_MAIN_4:
+    case C2Config::LEVEL_HEVC_HIGH_4:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_4;
+    case C2Config::LEVEL_HEVC_MAIN_4_1:
+    case C2Config::LEVEL_HEVC_HIGH_4_1:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1;
+    case C2Config::LEVEL_HEVC_MAIN_5:
+    case C2Config::LEVEL_HEVC_HIGH_5:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_5;
+    case C2Config::LEVEL_HEVC_MAIN_5_1:
+    case C2Config::LEVEL_HEVC_HIGH_5_1:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1;
+    case C2Config::LEVEL_HEVC_MAIN_5_2:
+    case C2Config::LEVEL_HEVC_HIGH_5_2:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2;
+    case C2Config::LEVEL_HEVC_MAIN_6:
+    case C2Config::LEVEL_HEVC_HIGH_6:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_6;
+    case C2Config::LEVEL_HEVC_MAIN_6_1:
+    case C2Config::LEVEL_HEVC_HIGH_6_1:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_6_1;
+    case C2Config::LEVEL_HEVC_MAIN_6_2:
+    case C2Config::LEVEL_HEVC_HIGH_6_2:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2;
+    default:
+        ALOGE("Unrecognized HEVC C2 level: 0x%x", static_cast<uint32_t>(level));
+        return -1;
+    }
+}
+
 int32_t V4L2Device::h264LevelIdcToV4L2H264Level(uint8_t levelIdc) {
     switch (levelIdc) {
     case 10:

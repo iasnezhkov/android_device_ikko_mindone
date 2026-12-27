@@ -62,6 +62,7 @@ int mindone_audio_get_voice(struct mindone_audio_device *device, struct mindone_
 int mindone_audio_speech_gain(struct mindone_audio_device *device, int gain);
 int mindone_audio_speech_pump(struct mindone_audio_device *device);
 int mindone_audio_set_sco(struct mindone_audio_device *device, struct mindone_audio_sco sco);
+int mindone_audio_set_bt_nrec(struct mindone_audio_device *device, bool enabled);
 int mindone_audio_create_patch(struct mindone_audio_device *device,
                               unsigned int source_count, const struct audio_port_config *sources,
                               unsigned int sink_count, const struct audio_port_config *sinks,

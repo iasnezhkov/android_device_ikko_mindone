@@ -63,7 +63,8 @@ int64_t maxBlobArea(const std::vector<int32_t>& configs) {
     return area;
 }
 
-bool fixStreams(camera_metadata_t* metadata, std::set<StreamKey>* outputs) {
+bool fixStreams(camera_metadata_t* metadata, std::set<StreamKey>* outputs,
+                int64_t keepBlobArea) {
     auto configs = values<int32_t>(metadata, ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS);
     auto active = values<int32_t>(metadata, ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE);
     if (configs.empty() || configs.size() % 4 || active.size() != 4) return false;
@@ -79,7 +80,7 @@ bool fixStreams(camera_metadata_t* metadata, std::set<StreamKey>* outputs) {
         if (output) outputs->emplace(configs[i], configs[i + 1], configs[i + 2]);
     }
     const int64_t before = maxBlobArea(configs);
-    const int64_t after = maxBlobArea(kept);
+    const int64_t after = std::max(maxBlobArea(kept), keepBlobArea);
     if (!store(metadata, ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, kept.data(),
                kept.size())) {
         return false;
@@ -383,9 +384,10 @@ bool fixCharacteristics(std::vector<uint8_t>* bytes, bool maximumResolution, boo
     return editMetadata(bytes, kExtraEntries, kExtraData, [&](camera_metadata_t* metadata) {
         MaximumResolutionTables tables;
         const bool addTables = maximumResolution && findMaximumResolution(metadata, &tables);
+        const int64_t keepBlobArea = addTables ? maxBlobArea(tables.configs) : 0;
         std::set<StreamKey> outputs;
         const uint8_t readout = ANDROID_SENSOR_READOUT_TIMESTAMP_NOT_SUPPORTED;
-        return fixStreams(metadata, &outputs) &&
+        return fixStreams(metadata, &outputs, keepBlobArea) &&
                fixDurations(metadata, ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS, outputs,
                             &Duration::minFrame, true) &&
                fixDurations(metadata, ANDROID_SCALER_AVAILABLE_STALL_DURATIONS, outputs,

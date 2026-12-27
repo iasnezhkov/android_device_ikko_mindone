@@ -99,7 +99,7 @@ new file mode 100644
 index 0000000..4aec066
 --- /dev/null
 +++ b/backend/MediatekBackend.cpp
-@@ -0,0 +1,784 @@
+@@ -0,0 +1,788 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
@@ -428,6 +428,10 @@ index 0000000..4aec066
 +  }
 +
 +  if (ld.pi.transform.rotate90) {
++    return true;
++  }
++  if (ld.transfer_func == TransferFunction::kPq ||
++      ld.transfer_func == TransferFunction::kHlg) {
 +    return true;
 +  }
 +  if (IsMtkYuvFormat(bi.format) &&
@@ -932,7 +936,7 @@ new file mode 100644
 index 0000000..334094e
 --- /dev/null
 +++ b/backend/MediatekMdpBlitter.cpp
-@@ -0,0 +1,1552 @@
+@@ -0,0 +1,1553 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
@@ -1488,7 +1492,8 @@ index 0000000..334094e
 +  }
 +
 +  if (bi.color_encoding == BufferColorEncoding::kItuRec2020 ||
-+      layer.transfer_func == TransferFunction::kPq) {
++      layer.transfer_func == TransferFunction::kPq ||
++      layer.transfer_func == TransferFunction::kHlg) {
 +    return false;
 +  }
 +  if (IsYuvFormat(bi.format) &&

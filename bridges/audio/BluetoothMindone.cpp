@@ -45,17 +45,29 @@ ndk::ScopedAStatus BluetoothMindone::setScoConfig(const ScoConfig& config, ScoCo
         default:
             return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
+    const ScoConfig::Mode prevMode = mScoConfig.mode;
     if (targetBand.has_value()) {
         if (mBackend == nullptr || mBackend->setSco(*targetBand) != 0) {
             return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
         }
+    }
+    if (config.isNrecEnabled.has_value()) {
+        if (mBackend == nullptr || mBackend->setBtNrec(config.isNrecEnabled.value().value) != 0) {
+            if (targetBand.has_value()) {
+                const mindone_audio_sco_band rollbackBand =
+                        prevMode == ScoConfig::Mode::SCO_WB ? MINDONE_AUDIO_SCO_WB
+                                                            : MINDONE_AUDIO_SCO_NB;
+                (void)mBackend->setSco(rollbackBand);
+            }
+            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        }
+        mScoConfig.isNrecEnabled = config.isNrecEnabled;
+    }
+    if (targetBand.has_value()) {
         mScoConfig.mode = config.mode;
     }
     if (config.isEnabled.has_value()) {
         mScoConfig.isEnabled = config.isEnabled;
-    }
-    if (config.isNrecEnabled.has_value()) {
-        mScoConfig.isNrecEnabled = config.isNrecEnabled;
     }
     if (config.debugName.has_value()) {
         mScoConfig.debugName = config.debugName;

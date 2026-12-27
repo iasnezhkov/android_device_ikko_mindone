@@ -65,6 +65,8 @@ protected:
 
     void processCSDWork(const int32_t bitstreamId, const C2Work* work);
     void processWork(const int32_t bitstreamId, const C2Work* work);
+    bool updateCodedColorAspects(const C2Work* work, const C2ConstLinearBlock& linearBlock,
+                                 bool checkPrefixOnly);
     void processWorkBuffer(const int32_t bitstreamId, const C2ConstLinearBlock& linearBlock);
 
     std::unique_ptr<VideoFramePool> getVideoFramePool(const ui::Size& size,
@@ -115,7 +117,11 @@ protected:
 
     bool mPendingColorAspectsChange = false;
 
-    uint64_t mPendingColorAspectsChangeFrameIndex;
+    uint64_t mPendingColorAspectsChangeFrameIndex = 0;
+
+    bool mHasCodedColorAspects = false;
+
+    C2StreamColorAspectsInfo::input mLastCodedColorAspects = {0u};
 
     ::base::Thread mDecoderThread{"DecodeComponentDecoderThread"};
     scoped_refptr<::base::SequencedTaskRunner> mDecoderTaskRunner;

@@ -81,6 +81,10 @@ bool parseFlow(const void* buffer, size_t size, Flow* out) {
         !tuple(a, CTA_TUPLE_ORIG, f.family, &f.src, &f.dst, &f.sport, &f.dport, &f.proto) ||
         (f.proto != IPPROTO_TCP && f.proto != IPPROTO_UDP)) return false;
     if (a.count(CTA_ID) && !copy(a, CTA_ID, &f.id, sizeof(f.id))) return false;
+    if (a.count(CTA_MARK)) {
+        if (!copy(a, CTA_MARK, &f.mark, sizeof(f.mark))) return false;
+        f.mark = ntohl(f.mark);
+    }
     auto zone = a.find(CTA_ZONE);
     if (zone != a.end()) {
         uint16_t value = 0;
@@ -90,6 +94,18 @@ bool parseFlow(const void* buffer, size_t size, Flow* out) {
     if (!f.destroy && (!tuple(a, CTA_TUPLE_REPLY, f.family, &f.replySrc, &f.pub,
         &f.replyPort, &f.publicPort, &replyProto) || replyProto != f.proto ||
         !copy(a, CTA_TIMEOUT, &f.timeout, 4) || !copy(a, CTA_STATUS, &f.status, 4))) return false;
+    if (!f.destroy && f.proto == IPPROTO_TCP && a.count(CTA_PROTOINFO)) {
+        Attributes protoInfo, tcpInfo;
+        if (!nested(a, CTA_PROTOINFO, &protoInfo)) return false;
+        if (protoInfo.count(CTA_PROTOINFO_TCP)) {
+            if (!nested(protoInfo, CTA_PROTOINFO_TCP, &tcpInfo)) return false;
+            if (tcpInfo.count(CTA_PROTOINFO_TCP_STATE)) {
+                if (!copy(tcpInfo, CTA_PROTOINFO_TCP_STATE, &f.tcpState, sizeof(f.tcpState)))
+                    return false;
+                f.hasTcpState = true;
+            }
+        }
+    }
     f.timeout = ntohl(f.timeout);
     f.status = ntohl(f.status);
     *out = f;
@@ -108,6 +124,21 @@ bool contains(const std::string& prefix, int family, const std::array<uint8_t, 1
     if (bits > (family == AF_INET ? 32u : 128u)) return false;
     for (unsigned i = 0; i < bits; ++i)
         if ((ip[i / 8] ^ network[i / 8]) & (128 >> (i % 8))) return false;
+    return true;
+}
+bool isVpnInterfaceName(const char* name) {
+    if (!name || !name[0]) return false;
+    return strncmp(name, "tun", 3) == 0 ||
+           strncmp(name, "wg", 2) == 0 ||
+           strncmp(name, "ppp", 3) == 0 ||
+           strncmp(name, "ipsec", 5) == 0 ||
+           strncmp(name, "xfrm", 4) == 0;
+}
+bool isApOffloadInterface(const char* name) {
+    if (!name || strncmp(name, "ap", 2) != 0 || !name[2]) return false;
+    for (const char* p = name + 2; *p; ++p) {
+        if (*p < '0' || *p > '9') return false;
+    }
     return true;
 }
 }

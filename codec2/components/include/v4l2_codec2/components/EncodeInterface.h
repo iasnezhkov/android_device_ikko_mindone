@@ -67,8 +67,6 @@ protected:
     static C2R IntraRefreshPeriodSetter(bool mayBlock,
                                         C2P<C2StreamIntraRefreshTuning::output>& period);
 
-    static C2Config::level_t lowestConfigLevel;
-
     std::shared_ptr<C2ComponentKindSetting> mKind;
 
     std::shared_ptr<C2StreamBufferTypeSetting::input> mInputFormat;

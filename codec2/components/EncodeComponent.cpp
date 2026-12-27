@@ -820,6 +820,7 @@ void EncodeComponent::fetchOutputBlock(uint32_t size, std::unique_ptr<BitstreamB
     if (status != C2_OK) {
         ALOGE("Failed to fetch linear block (error: %d)", status);
         reportError(status);
+        return;
     }
 
     *buffer = std::make_unique<BitstreamBuffer>(std::move(block), 0, size);
@@ -938,7 +939,8 @@ C2Work* EncodeComponent::getWorkByTimestamp(int64_t timestamp) {
 
     auto it = std::find_if(
             mWorkQueue.begin(), mWorkQueue.end(), [timestamp](const std::unique_ptr<C2Work>& w) {
-                return !(w->input.flags & C2FrameData::FLAG_END_OF_STREAM) &&
+                return !w->input.buffers.empty() &&
+                       w->worklets.front()->output.buffers.empty() &&
                        w->input.ordinal.timestamp.peeku() == static_cast<uint64_t>(timestamp);
             });
     if (it == mWorkQueue.end()) {

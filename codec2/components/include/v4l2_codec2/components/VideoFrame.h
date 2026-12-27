@@ -12,6 +12,7 @@
 #include <ui/Rect.h>
 
 #include <v4l2_codec2/common/ImageConverter.h>
+#include <v4l2_codec2/common/P010Convert.h>
 
 namespace android {
 
@@ -38,6 +39,10 @@ public:
 
     bool detileFrom10To8(ImageConverter* converter, const TiledMT10Image& src, int width,
                          int height);
+
+    bool copyFromP010(const LinearP010Image& src, int width, int height);
+
+    bool convertFromP010To8(const LinearP010Image& src, int width, int height);
 
 private:
     VideoFrame(std::shared_ptr<C2GraphicBlock> block, std::vector<int> fds);

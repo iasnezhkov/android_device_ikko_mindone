@@ -4,6 +4,8 @@
 allow ipsec vendor_configs_file:dir r_dir_perms;
 allow ipsec vendor_configs_file:file r_file_perms;
 allow ipsec vendor_configs_file:lnk_file { read getattr };
+allow ipsec system_security_cacerts_file:dir r_dir_perms;
+allow ipsec system_security_cacerts_file:file r_file_perms;
 allow ipsec wod_sim_socket:sock_file write;
 allow ipsec epdg_wod:unix_stream_socket connectto;
 domain_auto_trans(init, charon_exec, ipsec)
@@ -18,5 +20,5 @@ allowxperm ipsec self:netlink_xfrm_socket nlmsg {
 };
 allow ipsec self:netlink_route_socket nlmsg;
 allowxperm ipsec self:netlink_route_socket nlmsg {
-  RTM_GETLINK RTM_NEWADDR RTM_DELADDR RTM_NEWROUTE RTM_DELROUTE RTM_NEWRULE RTM_DELRULE
+  RTM_GETLINK RTM_NEWADDR RTM_DELADDR RTM_GETADDR RTM_NEWROUTE RTM_DELROUTE RTM_GETROUTE RTM_NEWRULE RTM_DELRULE RTM_GETRULE
 };

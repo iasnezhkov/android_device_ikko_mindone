@@ -31,7 +31,7 @@ constexpr float kDefaultFrameRate = 30.0;
 
 constexpr uint32_t kDefaultBitrate = 64000;
 
-constexpr uint32_t kMaxBitrate = 50000000;
+constexpr uint32_t kMaxBitrate = 60000000;
 
 C2Config::profile_t preferredProfile(const std::vector<uint32_t>& profiles,
                                      std::initializer_list<C2Config::profile_t> preferred) {
@@ -45,8 +45,6 @@ C2Config::profile_t preferredProfile(const std::vector<uint32_t>& profiles,
 }
 
 }
-
-C2Config::level_t EncodeInterface::lowestConfigLevel = C2Config::LEVEL_UNUSED;
 
 C2R EncodeInterface::H264ProfileLevelSetter(bool  ,
                                             C2P<C2StreamProfileLevelInfo::output>& info,
@@ -70,10 +68,6 @@ C2R EncodeInterface::H264ProfileLevelSetter(bool  ,
             static_cast<uint64_t>((videoSize.v.width + 15) / 16) * ((videoSize.v.height + 15) / 16);
     float targetMBPS = static_cast<float>(targetFS) * frameRate.v.value;
 
-    if (lowestConfigLevel != C2Config::LEVEL_UNUSED && lowestConfigLevel < info.v.level) {
-        info.set().level = lowestConfigLevel;
-    }
-
     bool found = false;
     bool needsUpdate = !info.F(info.v.level).supportsAtAll(info.v.level);
     for (const H264LevelLimits& limit : kH264Limits) {
@@ -93,9 +87,6 @@ C2R EncodeInterface::H264ProfileLevelSetter(bool  ,
         if (targetFS <= limit.maxFS && targetMBPS <= limit.maxMBPS && bitrate.v.value <= maxBR) {
 
             if (needsUpdate) {
-
-                lowestConfigLevel = info.v.level;
-
                 ALOGD("Given level %u does not cover current configuration: "
                       "adjusting to %u",
                       info.v.level, limit.level);

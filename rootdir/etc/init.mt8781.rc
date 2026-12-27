@@ -71,7 +71,7 @@ on post-fs-data
 
     write /proc/sys/vm/watermark_boost_factor 0
     write /proc/sys/vm/page-cluster 0
-    write /proc/sys/vm/swappiness 60
+    write /proc/sys/vm/swappiness 100
     write /sys/kernel/mm/swap/vma_ra_enabled false
 
     chown system system /mnt/vendor/nvcfg
@@ -231,13 +231,53 @@ on property:sys.boot_completed=1
     write /sys/block/dm-18/queue/read_ahead_kb 128
     write /sys/block/dm-19/queue/read_ahead_kb 128
     write /sys/block/dm-20/queue/read_ahead_kb 128
+    write /sys/block/dm-21/queue/read_ahead_kb 128
+    write /sys/block/dm-22/queue/read_ahead_kb 128
+    write /sys/block/dm-23/queue/read_ahead_kb 128
+    write /sys/block/dm-24/queue/read_ahead_kb 128
+    write /sys/block/dm-25/queue/read_ahead_kb 128
+    write /sys/block/dm-26/queue/read_ahead_kb 128
+    write /sys/block/dm-27/queue/read_ahead_kb 128
+    write /sys/block/dm-28/queue/read_ahead_kb 128
+    write /sys/block/dm-29/queue/read_ahead_kb 128
+    write /sys/block/dm-30/queue/read_ahead_kb 128
+    write /sys/block/dm-31/queue/read_ahead_kb 128
+    write /sys/block/dm-32/queue/read_ahead_kb 128
+    write /sys/block/dm-33/queue/read_ahead_kb 128
+    write /sys/block/dm-34/queue/read_ahead_kb 128
+    write /sys/block/dm-35/queue/read_ahead_kb 128
+    write /sys/block/dm-36/queue/read_ahead_kb 128
+    write /sys/block/dm-37/queue/read_ahead_kb 128
+    write /sys/block/dm-38/queue/read_ahead_kb 128
+    write /sys/block/dm-39/queue/read_ahead_kb 128
+    write /sys/block/dm-40/queue/read_ahead_kb 128
+    write /sys/block/dm-41/queue/read_ahead_kb 128
+    write /sys/block/dm-42/queue/read_ahead_kb 128
+    write /sys/block/dm-43/queue/read_ahead_kb 128
+    write /sys/block/dm-44/queue/read_ahead_kb 128
+    write /sys/block/dm-45/queue/read_ahead_kb 128
+    write /sys/block/dm-46/queue/read_ahead_kb 128
+    write /sys/block/dm-47/queue/read_ahead_kb 128
+    write /sys/block/dm-48/queue/read_ahead_kb 128
+    write /sys/block/dm-49/queue/read_ahead_kb 128
+    write /sys/block/dm-50/queue/read_ahead_kb 128
+    write /sys/block/dm-51/queue/read_ahead_kb 128
+    write /sys/block/dm-52/queue/read_ahead_kb 128
+    write /sys/block/dm-53/queue/read_ahead_kb 128
+    write /sys/block/dm-54/queue/read_ahead_kb 128
+    write /sys/block/dm-55/queue/read_ahead_kb 128
+    write /sys/block/dm-56/queue/read_ahead_kb 128
+    write /sys/block/dm-57/queue/read_ahead_kb 128
+    write /sys/block/dm-58/queue/read_ahead_kb 128
+    write /sys/block/dm-59/queue/read_ahead_kb 128
+    write /sys/block/dm-60/queue/read_ahead_kb 128
+    write /sys/block/dm-61/queue/read_ahead_kb 128
+    write /sys/block/dm-62/queue/read_ahead_kb 128
+    write /sys/block/dm-63/queue/read_ahead_kb 128
     write /sys/kernel/rcu_expedited 0
     write /sys/kernel/mm/lru_gen/min_ttl_ms 1000
     write /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled madvise
     write /dev/cpuset/restricted/cpus 0-3
-    write /dev/thermal/tz-by-name/ap_ntc/policy power_allocator
-    write /dev/thermal/tz-by-name/ap_ntc/k_i 2
-    write /dev/thermal/tz-by-name/ap_ntc/integral_cutoff 1000
 
 on property:persist.vendor.mediatek.fg.disable=1
     write /dev/gauge/FG_daemon_disable 1
@@ -264,3 +304,6 @@ on property:vendor.thermal.link_ready=1
     chmod 0644 /dev/thermal/cdev-by-name/lcd-backlight/cur_state
     chown system system /dev/thermal/cdev-by-name/mutt-pa1/cur_state
     chmod 0644 /dev/thermal/cdev-by-name/mutt-pa1/cur_state
+    write /dev/thermal/tz-by-name/ap_ntc/policy power_allocator
+    write /dev/thermal/tz-by-name/ap_ntc/k_i 2
+    write /dev/thermal/tz-by-name/ap_ntc/integral_cutoff 1000

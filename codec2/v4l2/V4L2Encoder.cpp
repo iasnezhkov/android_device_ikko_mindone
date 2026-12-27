@@ -617,7 +617,7 @@ bool V4L2Encoder::configureOutputFormat(C2Config::profile_t outputProfile) {
 }
 
 bool V4L2Encoder::configureDevice(C2Config::profile_t outputProfile,
-                                  std::optional<const uint8_t> outputH264Level) {
+                                  std::optional<const uint8_t> outputLevel) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
@@ -652,18 +652,47 @@ bool V4L2Encoder::configureDevice(C2Config::profile_t outputProfile,
 
     if (outputProfile >= C2Config::PROFILE_AVC_BASELINE &&
         outputProfile <= C2Config::PROFILE_AVC_ENHANCED_MULTIVIEW_DEPTH_HIGH) {
-        return configureH264(outputProfile, outputH264Level);
+        return configureH264(outputProfile, outputLevel);
     }
 
     if (isValidProfileForCodec(VideoCodec::HEVC, outputProfile)) {
-        mInjectParamsBeforeIDR = false;
-        if (mDevice->isCtrlExposed(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR)) {
-            if (!mDevice->setExtCtrls(
-                        V4L2_CTRL_CLASS_MPEG,
-                        {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1)})) {
-                ALOGW("Failed enabling SPS/PPS prepend to IDR for HEVC");
-            }
+        return configureHEVC(outputProfile, outputLevel);
+    }
+
+    return true;
+}
+
+bool V4L2Encoder::configureHEVC(C2Config::profile_t outputProfile,
+                                std::optional<const uint8_t> outputHevcLevel) {
+    mInjectParamsBeforeIDR = false;
+    if (mDevice->isCtrlExposed(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR)) {
+        if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
+                                  {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1)})) {
+            ALOGW("Failed enabling SPS/PPS prepend to IDR for HEVC");
         }
+    }
+
+    const int32_t profile = V4L2Device::c2ProfileToV4L2HevcProfile(outputProfile);
+    if (profile < 0) {
+        ALOGE("Trying to set invalid HEVC profile");
+        return false;
+    }
+    if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
+                              {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_HEVC_PROFILE, profile)})) {
+        ALOGE("Failed setting HEVC profile to %u", outputProfile);
+        return false;
+    }
+
+    std::vector<V4L2ExtCtrl> hevcCtrls;
+    hevcCtrls.emplace_back(V4L2_CID_MPEG_VIDEO_B_FRAMES, 0);
+    const int32_t hevcLevel =
+            static_cast<int32_t>(outputHevcLevel.value_or(V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1));
+    hevcCtrls.emplace_back(V4L2_CID_MPEG_VIDEO_HEVC_LEVEL, hevcLevel);
+    if (mDevice->isCtrlExposed(V4L2_CID_MPEG_VIDEO_HEVC_TIER)) {
+        hevcCtrls.emplace_back(V4L2_CID_MPEG_VIDEO_HEVC_TIER, V4L2_MPEG_VIDEO_HEVC_TIER_MAIN);
+    }
+    if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG, std::move(hevcCtrls))) {
+        ALOGW("Failed setting HEVC level/tier/B-frames controls");
     }
 
     return true;

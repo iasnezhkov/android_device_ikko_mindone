@@ -352,8 +352,8 @@ DecodeInterface::DecodeInterface(const std::string& name,
                          .withDefault(new C2StreamPictureSizeInfo::output(
                                  0u, std::min(320, maxSize.width), std::min(240, maxSize.height)))
                          .withFields({
-                                 C2F(mSize, width).inRange(16, maxSize.width, 16),
-                                 C2F(mSize, height).inRange(16, maxSize.height, 16),
+                                 C2F(mSize, width).inRange(16, maxSize.width, 2),
+                                 C2F(mSize, height).inRange(16, maxSize.height, 2),
                          })
                          .withSetter(SizeSetter)
                          .build());
@@ -421,7 +421,10 @@ DecodeInterface::DecodeInterface(const std::string& name,
     addParameter(
             DefineParam(mCodedColorAspects, C2_PARAMKEY_VUI_COLOR_ASPECTS)
                     .withDefault(new C2StreamColorAspectsInfo::input(
-                            0u, C2Color::RANGE_LIMITED, C2Color::PRIMARIES_UNSPECIFIED,
+                            0u,
+                            mVideoCodec == VideoCodec::VP9 ? C2Color::RANGE_UNSPECIFIED
+                                                           : C2Color::RANGE_LIMITED,
+                            C2Color::PRIMARIES_UNSPECIFIED,
                             C2Color::TRANSFER_UNSPECIFIED, C2Color::MATRIX_UNSPECIFIED))
                     .withFields(
                             {C2F(mCodedColorAspects, range)
@@ -437,7 +440,8 @@ DecodeInterface::DecodeInterface(const std::string& name,
                     .withSetter(DefaultColorAspectsSetter)
                     .build());
 
-    if ((mVideoCodec == VideoCodec::H264 && !secureMode) || mVideoCodec == VideoCodec::HEVC) {
+    if ((mVideoCodec == VideoCodec::H264 && !secureMode) || mVideoCodec == VideoCodec::HEVC ||
+        mVideoCodec == VideoCodec::VP9) {
         addParameter(DefineParam(mColorAspects, C2_PARAMKEY_COLOR_ASPECTS)
                              .withDefault(new C2StreamColorAspectsInfo::output(
                                      0u, C2Color::RANGE_UNSPECIFIED, C2Color::PRIMARIES_UNSPECIFIED,

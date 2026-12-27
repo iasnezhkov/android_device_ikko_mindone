@@ -78,26 +78,30 @@
     </Decoders>
     <Encoders>
         <MediaCodec name="c2.v4l2.avc.encoder" type="video/avc" rank="1">
-            <Limit name="size" min="160x160" max="2560x1440" />
+            <Limit name="size" min="160x128" max="2560x1440" />
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="16x16" />
-            <Limit name="block-count" range="100-14400" />
-            <Limit name="blocks-per-second" range="100-432000" />
-            <Limit name="bitrate" range="1-100000000" />
+            <Limit name="block-count" range="80-14400" />
+            <Limit name="blocks-per-second" range="80-489600" />
+            <Limit name="bitrate" range="1-60000000" />
             <Limit name="concurrent-instances" max="4" />
-            <Limit name="performance-point-1920x1088" value="30" />
-            <Feature name="bitrate-modes" value="VBR,CBR,CQ" />
+            <Limit name="performance-point-1280x720" value="60" />
+            <Limit name="performance-point-1920x1088" value="60" />
+            <Limit name="performance-point-2560x1440" value="30" />
+            <Feature name="bitrate-modes" value="VBR,CBR" />
         </MediaCodec>
         <MediaCodec name="c2.v4l2.hevc.encoder" type="video/hevc" rank="1">
             <Limit name="size" min="160x128" max="2560x1440" />
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="16x16" />
-            <Limit name="block-count" range="100-14400" />
-            <Limit name="blocks-per-second" range="100-432000" />
-            <Limit name="bitrate" range="1-100000000" />
+            <Limit name="block-count" range="80-14400" />
+            <Limit name="blocks-per-second" range="80-489600" />
+            <Limit name="bitrate" range="1-60000000" />
             <Limit name="concurrent-instances" max="4" />
-            <Limit name="performance-point-1920x1088" value="30" />
-            <Feature name="bitrate-modes" value="VBR,CBR,CQ" />
+            <Limit name="performance-point-1280x720" value="60" />
+            <Limit name="performance-point-1920x1088" value="60" />
+            <Limit name="performance-point-2560x1440" value="30" />
+            <Feature name="bitrate-modes" value="VBR,CBR" />
         </MediaCodec>
     </Encoders>
 </MediaCodecs>

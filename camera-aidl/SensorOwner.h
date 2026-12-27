@@ -55,6 +55,7 @@ class SensorOwner : public std::enable_shared_from_this<SensorOwner> {
         : mTiming(timing), mNow(std::move(now)) {}
 
     std::unique_ptr<Hold> acquire(const std::string& name, bool* absent);
+    bool inUse();
     bool absent(const std::string& name);
     void setAbsent(const std::set<std::string>& names);
 

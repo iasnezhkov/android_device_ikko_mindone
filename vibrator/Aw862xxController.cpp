@@ -37,10 +37,7 @@ Aw862xxController::Aw862xxController(std::string sysfsDir,
     : mSysfsDir(std::move(sysfsDir)),
       mDoubleClickGapMs(std::max<int32_t>(1, doubleClickGapMs)),
       mDoubleClickTailMs(std::max<int32_t>(1, doubleClickTailMs)) {
-    const std::string activatePath = mSysfsDir + "/activate";
-    const std::string durationPath = mSysfsDir + "/duration";
-    mAvailable = (::access(activatePath.c_str(), W_OK) == 0) &&
-                 (::access(durationPath.c_str(), W_OK) == 0);
+    mAvailable = probeSysfsWritable();
     mWorker = std::thread(&Aw862xxController::workerLoop, this);
 }
 
@@ -66,8 +63,66 @@ std::optional<uint8_t> Aw862xxController::amplitudeToGain(float amplitude) {
     return static_cast<uint8_t>(clamped);
 }
 
-bool Aw862xxController::isAvailable() const {
+std::optional<Aw862xxController::PrimitiveSpec> Aw862xxController::lookupPrimitive(
+        Aw862xxPrimitive primitive) {
+    switch (primitive) {
+        case Aw862xxPrimitive::Noop:
+            return PrimitiveSpec{0, 0, 0, true};
+        case Aw862xxPrimitive::Click:
+            return PrimitiveSpec{kWave1DriverMs, 15, 0x80, false};
+        case Aw862xxPrimitive::Thud:
+            return PrimitiveSpec{kWave2DriverMs, 20, 0x80, false};
+        case Aw862xxPrimitive::Spin:
+            return PrimitiveSpec{kWave2DriverMs, 25, 0x78, false};
+        case Aw862xxPrimitive::QuickRise:
+            return PrimitiveSpec{kWave1DriverMs, 25, 0x78, false};
+        case Aw862xxPrimitive::QuickFall:
+            return PrimitiveSpec{kWave3DriverMs, 15, 0x68, false};
+        case Aw862xxPrimitive::Tick:
+            return PrimitiveSpec{kWave3DriverMs, 10, 0x70, false};
+        case Aw862xxPrimitive::LowTick:
+            return PrimitiveSpec{kWave3DriverMs, 10, 0x48, false};
+    }
+    return std::nullopt;
+}
+
+std::optional<int32_t> Aw862xxController::primitiveDurationMs(Aw862xxPrimitive primitive) {
+    const auto spec = lookupPrimitive(primitive);
+    if (!spec.has_value()) {
+        return std::nullopt;
+    }
+    return spec->reportDurationMs;
+}
+
+std::optional<uint8_t> Aw862xxController::scaleToGain(float scale, uint8_t maxGain) {
+    if (std::isnan(scale) || scale < 0.0f || scale > 1.0f) {
+        return std::nullopt;
+    }
+    if (scale == 0.0f) {
+        return static_cast<uint8_t>(0);
+    }
+    const long scaled = std::lround(static_cast<double>(scale) * maxGain);
+    const long clamped = std::clamp<long>(scaled, kMinGain, static_cast<long>(maxGain));
+    return static_cast<uint8_t>(clamped);
+}
+
+bool Aw862xxController::probeSysfsWritable() const {
+    const std::string activatePath = mSysfsDir + "/activate";
+    const std::string durationPath = mSysfsDir + "/duration";
+    return (::access(activatePath.c_str(), W_OK) == 0) &&
+           (::access(durationPath.c_str(), W_OK) == 0);
+}
+
+bool Aw862xxController::ensureAvailableLocked() const {
+    if (!mAvailable && probeSysfsWritable()) {
+        mAvailable = true;
+    }
     return mAvailable;
+}
+
+bool Aw862xxController::isAvailable() const {
+    std::lock_guard<std::mutex> lock(mMutex);
+    return ensureAvailableLocked();
 }
 
 std::optional<Aw862xxController::EffectSpec> Aw862xxController::lookupEffect(
@@ -124,14 +179,16 @@ bool Aw862xxController::triggerWaveform(uint8_t gain, int32_t driverDurationMs) 
 }
 
 Aw862xxStatus Aw862xxController::setAmplitude(float amplitude) {
-    if (!mAvailable) {
-        return Aw862xxStatus::Unavailable;
-    }
     const auto gain = amplitudeToGain(amplitude);
     if (!gain.has_value()) {
-        return Aw862xxStatus::InvalidArgument;
+        std::lock_guard<std::mutex> lock(mMutex);
+        return ensureAvailableLocked() ? Aw862xxStatus::InvalidArgument
+                                       : Aw862xxStatus::Unavailable;
     }
     std::lock_guard<std::mutex> lock(mMutex);
+    if (!ensureAvailableLocked()) {
+        return Aw862xxStatus::Unavailable;
+    }
     mUserGain = *gain;
     if (!writeSysfsString("gain", formatHexGain(mUserGain))) {
         return Aw862xxStatus::IoError;
@@ -140,13 +197,13 @@ Aw862xxStatus Aw862xxController::setAmplitude(float amplitude) {
 }
 
 Aw862xxStatus Aw862xxController::on(int32_t timeoutMs, std::function<void()> onComplete) {
-    if (!mAvailable) {
+    std::unique_lock<std::mutex> lock(mMutex);
+    if (!ensureAvailableLocked()) {
         return Aw862xxStatus::Unavailable;
     }
     if (timeoutMs <= 0) {
         return Aw862xxStatus::InvalidArgument;
     }
-    std::unique_lock<std::mutex> lock(mMutex);
     const uint64_t gen = ++mGeneration;
     mPending.reset();
     if (!triggerWaveform(mUserGain, timeoutMs)) {
@@ -155,8 +212,7 @@ Aw862xxStatus Aw862xxController::on(int32_t timeoutMs, std::function<void()> onC
     if (onComplete) {
         PendingTask task;
         task.generation = gen;
-        task.hasSecondPulse = false;
-        task.firstWaitMs = timeoutMs;
+        task.steps.push_back(ScheduledStep{timeoutMs, false, 0, 0, 0});
         task.onComplete = std::move(onComplete);
         mPending = std::move(task);
     }
@@ -166,10 +222,10 @@ Aw862xxStatus Aw862xxController::on(int32_t timeoutMs, std::function<void()> onC
 }
 
 Aw862xxStatus Aw862xxController::off() {
-    if (!mAvailable) {
+    std::unique_lock<std::mutex> lock(mMutex);
+    if (!ensureAvailableLocked()) {
         return Aw862xxStatus::Unavailable;
     }
-    std::unique_lock<std::mutex> lock(mMutex);
     ++mGeneration;
     mPending.reset();
     const bool ok = writeSysfsString("activate", "0");
@@ -182,21 +238,19 @@ Aw862xxStatus Aw862xxController::perform(Aw862xxEffect effect,
                                          Aw862xxStrength strength,
                                          std::function<void()> onComplete,
                                          int32_t* outDurationMs) {
-    if (!mAvailable) {
+    const auto spec = lookupEffect(effect);
+    const auto gain = spec.has_value() ? selectStrengthGain(*spec, strength) : std::nullopt;
+
+    std::unique_lock<std::mutex> lock(mMutex);
+    if (!ensureAvailableLocked()) {
         return Aw862xxStatus::Unavailable;
     }
-    const auto spec = lookupEffect(effect);
-    if (!spec.has_value()) {
-        return Aw862xxStatus::Unsupported;
-    }
-    const auto gain = selectStrengthGain(*spec, strength);
-    if (!gain.has_value()) {
+    if (!spec.has_value() || !gain.has_value()) {
         return Aw862xxStatus::Unsupported;
     }
     const int32_t reportMs = spec->isDouble ? (mDoubleClickGapMs + mDoubleClickTailMs)
                                             : spec->reportDurationMs;
 
-    std::unique_lock<std::mutex> lock(mMutex);
     const uint64_t gen = ++mGeneration;
     mPending.reset();
     if (!triggerWaveform(*gain, spec->driverDurationMs)) {
@@ -208,11 +262,82 @@ Aw862xxStatus Aw862xxController::perform(Aw862xxEffect effect,
     if (spec->isDouble || onComplete) {
         PendingTask task;
         task.generation = gen;
-        task.hasSecondPulse = spec->isDouble;
-        task.secondPulseGain = *gain;
-        task.secondPulseDriverMs = spec->driverDurationMs;
-        task.firstWaitMs = spec->isDouble ? mDoubleClickGapMs : reportMs;
-        task.secondWaitMs = spec->isDouble ? mDoubleClickTailMs : 0;
+        if (spec->isDouble) {
+            task.steps.push_back(ScheduledStep{
+                    mDoubleClickGapMs, true, *gain, spec->driverDurationMs, mDoubleClickTailMs});
+        } else {
+            task.steps.push_back(ScheduledStep{reportMs, false, 0, 0, 0});
+        }
+        task.onComplete = std::move(onComplete);
+        mPending = std::move(task);
+    }
+    lock.unlock();
+    mCv.notify_all();
+    return Aw862xxStatus::Ok;
+}
+
+Aw862xxStatus Aw862xxController::compose(const std::vector<Aw862xxCompositeStep>& steps,
+                                         std::function<void()> onComplete) {
+    if (steps.empty() || steps.size() > static_cast<size_t>(kMaxCompositionSize)) {
+        std::lock_guard<std::mutex> lock(mMutex);
+        return ensureAvailableLocked() ? Aw862xxStatus::InvalidArgument
+                                       : Aw862xxStatus::Unavailable;
+    }
+    std::vector<ScheduledStep> scheduled;
+    scheduled.reserve(steps.size());
+    for (const auto& step : steps) {
+        if (step.delayMs < 0 || step.delayMs > kMaxCompositionDelayMs) {
+            std::lock_guard<std::mutex> lock(mMutex);
+            return ensureAvailableLocked() ? Aw862xxStatus::InvalidArgument
+                                           : Aw862xxStatus::Unavailable;
+        }
+        const auto spec = lookupPrimitive(step.primitive);
+        if (!spec.has_value()) {
+            std::lock_guard<std::mutex> lock(mMutex);
+            return ensureAvailableLocked() ? Aw862xxStatus::Unsupported
+                                           : Aw862xxStatus::Unavailable;
+        }
+        const auto gain = scaleToGain(step.scale, spec->maxGain);
+        if (!gain.has_value()) {
+            std::lock_guard<std::mutex> lock(mMutex);
+            return ensureAvailableLocked() ? Aw862xxStatus::InvalidArgument
+                                           : Aw862xxStatus::Unavailable;
+        }
+        const bool play = !spec->isNoop && (*gain > 0);
+        scheduled.push_back(ScheduledStep{
+                step.delayMs, play, *gain, spec->driverDurationMs, spec->reportDurationMs});
+    }
+
+    std::unique_lock<std::mutex> lock(mMutex);
+    if (!ensureAvailableLocked()) {
+        return Aw862xxStatus::Unavailable;
+    }
+    const uint64_t gen = ++mGeneration;
+    mPending.reset();
+
+    size_t startIndex = 0;
+    if (scheduled[0].delayMs == 0 && scheduled[0].play) {
+        if (!triggerWaveform(scheduled[0].gain, scheduled[0].driverDurationMs)) {
+            return Aw862xxStatus::IoError;
+        }
+        scheduled[0].play = false;
+        scheduled[0].delayMs = scheduled[0].durationMs;
+        scheduled[0].durationMs = 0;
+        if (scheduled.size() == 1 && !onComplete) {
+            startIndex = 1;
+        }
+    } else {
+        if (!writeSysfsString("activate", "0")) {
+            return Aw862xxStatus::IoError;
+        }
+    }
+
+    if (startIndex < scheduled.size() || onComplete) {
+        PendingTask task;
+        task.generation = gen;
+        for (size_t i = startIndex; i < scheduled.size(); ++i) {
+            task.steps.push_back(scheduled[i]);
+        }
         task.onComplete = std::move(onComplete);
         mPending = std::move(task);
     }
@@ -231,25 +356,39 @@ void Aw862xxController::workerLoop() {
         PendingTask task = std::move(*mPending);
         mPending.reset();
 
-        const auto firstDeadline = std::chrono::steady_clock::now() +
-                                   std::chrono::milliseconds(task.firstWaitMs);
-        const bool cancelledFirst = mCv.wait_until(lock, firstDeadline, [this, &task] {
-            return mStopping || mGeneration != task.generation;
-        });
-        if (cancelledFirst) {
-            continue;
-        }
-
-        if (task.hasSecondPulse) {
-            (void)triggerWaveform(task.secondPulseGain, task.secondPulseDriverMs);
-            const auto secondDeadline = std::chrono::steady_clock::now() +
-                                        std::chrono::milliseconds(task.secondWaitMs);
-            const bool cancelledSecond = mCv.wait_until(lock, secondDeadline, [this, &task] {
-                return mStopping || mGeneration != task.generation;
-            });
-            if (cancelledSecond) {
-                continue;
+        bool cancelled = false;
+        for (const auto& step : task.steps) {
+            if (step.delayMs > 0) {
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::milliseconds(step.delayMs);
+                cancelled = mCv.wait_until(lock, deadline, [this, &task] {
+                    return mStopping || mGeneration != task.generation;
+                });
+                if (cancelled) {
+                    break;
+                }
+            } else if (mStopping || mGeneration != task.generation) {
+                cancelled = true;
+                break;
             }
+
+            if (step.play) {
+                (void)triggerWaveform(step.gain, step.driverDurationMs);
+            }
+
+            if (step.durationMs > 0) {
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::milliseconds(step.durationMs);
+                cancelled = mCv.wait_until(lock, deadline, [this, &task] {
+                    return mStopping || mGeneration != task.generation;
+                });
+                if (cancelled) {
+                    break;
+                }
+            }
+        }
+        if (cancelled) {
+            continue;
         }
 
         auto cb = std::move(task.onComplete);

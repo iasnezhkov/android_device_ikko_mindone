@@ -39,9 +39,43 @@ int32_t frameIndexToBitstreamId(c2_cntr64_t frameIndex) {
     return static_cast<int32_t>(frameIndex.peeku() & 0x3FFFFFFF);
 }
 
+bool hasLeadingParameterNal(const uint8_t* data, size_t size, VideoCodec codec) {
+    if (!data || size < 4) {
+        return false;
+    }
+    size_t offset = 0;
+    if (data[0] == 0x00 && data[1] == 0x00) {
+        if (data[2] == 0x01) {
+            offset = 3;
+        } else if (size >= 5 && data[2] == 0x00 && data[3] == 0x01) {
+            offset = 4;
+        }
+    }
+    if (offset == 0 || offset >= size) {
+        return false;
+    }
+    if (codec == VideoCodec::H264) {
+        const uint8_t nalType = data[offset] & 0x1f;
+        return nalType == 6 || nalType == 7 || nalType == 8 || nalType == 9;
+    }
+    if (codec == VideoCodec::HEVC) {
+        const uint8_t nalType = (data[offset] & 0x7e) >> 1;
+        return nalType == 32 || nalType == 33 || nalType == 34 || nalType == 35 ||
+               nalType == 39;
+    }
+    return false;
+}
+
 bool parseCodedColorAspects(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec,
-                            C2StreamColorAspectsInfo::input* codedAspects) {
+                            C2StreamColorAspectsInfo::input* codedAspects,
+                            bool checkPrefixOnly) {
     C2ReadView view = input.map().get();
+    if (view.error() != C2_OK || view.capacity() == 0) {
+        return false;
+    }
+    if (checkPrefixOnly && codec && !hasLeadingParameterNal(view.data(), view.capacity(), *codec)) {
+        return false;
+    }
     NalParser::ColorAspects aspects;
     std::unique_ptr<NalParser> parser;
     if (codec == VideoCodec::H264) {
@@ -271,6 +305,9 @@ void DecodeComponent::releaseTask() {
     mWorksAtDecoder.clear();
     while (!mOutputBitstreamIds.empty()) mOutputBitstreamIds.pop();
     mIsDraining = false;
+    mPendingColorAspectsChange = false;
+    mHasCodedColorAspects = false;
+    mLastCodedColorAspects = {0u};
 }
 
 c2_status_t DecodeComponent::setListener_vb(const std::shared_ptr<C2Component::Listener>& listener,
@@ -411,6 +448,41 @@ void DecodeComponent::pumpPendingWorks() {
     }
 }
 
+bool DecodeComponent::updateCodedColorAspects(const C2Work* work,
+                                              const C2ConstLinearBlock& linearBlock,
+                                              bool checkPrefixOnly) {
+    const auto codec = mIntfImpl->getVideoCodec();
+    if (mIsSecure || (codec != VideoCodec::H264 && codec != VideoCodec::HEVC)) {
+        return true;
+    }
+
+    C2StreamColorAspectsInfo::input codedAspects = {0u};
+    if (!parseCodedColorAspects(linearBlock, codec, &codedAspects, checkPrefixOnly)) {
+        return true;
+    }
+    if (mHasCodedColorAspects &&
+        codedAspects.range == mLastCodedColorAspects.range &&
+        codedAspects.primaries == mLastCodedColorAspects.primaries &&
+        codedAspects.transfer == mLastCodedColorAspects.transfer &&
+        codedAspects.matrix == mLastCodedColorAspects.matrix) {
+        return true;
+    }
+
+    std::vector<std::unique_ptr<C2SettingResult>> failures;
+    c2_status_t status = mIntfImpl->config({&codedAspects}, C2_MAY_BLOCK, &failures);
+    if (status != C2_OK) {
+        ALOGE("Failed to config color aspects to interface: %d", status);
+        reportError(status);
+        return false;
+    }
+
+    mHasCodedColorAspects = true;
+    mLastCodedColorAspects = codedAspects;
+    mPendingColorAspectsChange = true;
+    mPendingColorAspectsChangeFrameIndex = work->input.ordinal.frameIndex.peeku();
+    return true;
+}
+
 void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* work) {
 
     C2ConstLinearBlock linearBlock = work->input.buffers.front()->data().linearBlocks().front();
@@ -420,22 +492,9 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
 
         reportWorkIfFinished(bitstreamId);
         return;
-    } else if ((!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::H264) ||
-               mIntfImpl->getVideoCodec() == VideoCodec::HEVC) {
-
-        C2StreamColorAspectsInfo::input codedAspects = {0u};
-        if (parseCodedColorAspects(linearBlock, mIntfImpl->getVideoCodec(), &codedAspects)) {
-            std::vector<std::unique_ptr<C2SettingResult>> failures;
-            c2_status_t status = mIntfImpl->config({&codedAspects}, C2_MAY_BLOCK, &failures);
-            if (status != C2_OK) {
-                ALOGE("Failed to config color aspects to interface: %d", status);
-                reportError(status);
-                return;
-            }
-
-            mPendingColorAspectsChange = true;
-            mPendingColorAspectsChangeFrameIndex = work->input.ordinal.frameIndex.peeku();
-        }
+    }
+    if (!updateCodedColorAspects(work, linearBlock, false)) {
+        return;
     }
 
     processWorkBuffer(bitstreamId, linearBlock);
@@ -445,6 +504,10 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
 
     C2ConstLinearBlock linearBlock = work->input.buffers.front()->data().linearBlocks().front();
     ALOG_ASSERT(linearBlock.size() > 0u, "Input buffer of work(%d) is empty.", bitstreamId);
+
+    if (!updateCodedColorAspects(work, linearBlock, true)) {
+        return;
+    }
 
     processWorkBuffer(bitstreamId, linearBlock);
 }
@@ -512,8 +575,10 @@ void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
 
     C2ConstGraphicBlock constBlock = std::move(frame)->getGraphicBlock();
     std::shared_ptr<C2Buffer> buffer = C2Buffer::CreateGraphicBuffer(std::move(constBlock));
-    if (mPendingColorAspectsChange &&
-        work->input.ordinal.frameIndex.peeku() >= mPendingColorAspectsChangeFrameIndex) {
+    if (mIntfImpl->getVideoCodec() == VideoCodec::VP9) {
+        mIntfImpl->queryColorAspects(&mCurrentColorAspects);
+    } else if (mPendingColorAspectsChange &&
+               work->input.ordinal.frameIndex.peeku() >= mPendingColorAspectsChangeFrameIndex) {
         mIntfImpl->queryColorAspects(&mCurrentColorAspects);
         mPendingColorAspectsChange = false;
     }

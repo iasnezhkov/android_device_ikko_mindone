@@ -686,6 +686,42 @@ def check_bridge_and_rust_linkage(device_root, errors):
             )
 
 
+def check_audio_effects_preprocess(device_root, errors):
+    effects_path = device_root / "configs/audio/audio_effects_config.xml"
+    if not effects_path.is_file():
+        errors.append("configs/audio/audio_effects_config.xml: missing file")
+        return
+    root = ET.parse(effects_path).getroot()
+    ns = ""
+    if root.tag.startswith("{"):
+        ns = root.tag[: root.tag.index("}") + 1]
+    declared = {
+        e.attrib.get("name", "")
+        for e in root.findall(f"./{ns}effects/{ns}effect")
+        if e.attrib.get("name")
+    }
+    preprocess = root.find(f"./{ns}preprocess")
+    if preprocess is None:
+        errors.append("audio_effects_config.xml: missing <preprocess> section for VoIP AEC/NS/AGC")
+        return
+    streams = {}
+    for stream in preprocess.findall(f"./{ns}stream"):
+        stype = stream.attrib.get("type", "")
+        applied = [a.attrib.get("effect", "") for a in stream.findall(f"./{ns}apply")]
+        for eff in applied:
+            if eff not in declared:
+                errors.append(
+                    f"audio_effects_config.xml: preprocess stream {stype!r} references undeclared effect {eff!r}"
+                )
+        streams[stype] = set(applied)
+    vc = streams.get("voice_communication", set())
+    for required in ("acoustic_echo_canceler", "noise_suppression", "automatic_gain_control_v2"):
+        if required not in vc:
+            errors.append(
+                f"audio_effects_config.xml: voice_communication preprocess missing {required!r}"
+            )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Cross-check audio mixer kcontrols, policy ports/routes, SCO bridge wiring, and Rust linkage"
@@ -707,6 +743,7 @@ def main():
     if args.kernel_dir is not None:
         check_kernel_drivers(args.kernel_dir, used_controls, errors)
     check_policy_consistency(args.device_root, errors)
+    check_audio_effects_preprocess(args.device_root, errors)
     check_open_volume_tables(args.device_root, errors)
     check_retired_audio_blobs(args.device_root, errors)
     check_bridge_and_rust_linkage(args.device_root, errors)
