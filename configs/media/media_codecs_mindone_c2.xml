@@ -4,7 +4,6 @@
     SPDX-License-Identifier: Apache-2.0
 -->
 <MediaCodecs>
-    <Include href="media_codecs_performance_c2.xml" />
     <Decoders>
         <MediaCodec name="c2.v4l2.avc.decoder" type="video/avc" rank="1">
             <Limit name="alignment" value="2x2" />
@@ -104,4 +103,5 @@
             <Feature name="bitrate-modes" value="VBR,CBR" />
         </MediaCodec>
     </Encoders>
+    <Include href="media_codecs_performance_c2.xml" />
 </MediaCodecs>
