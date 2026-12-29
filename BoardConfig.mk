@@ -130,7 +130,7 @@ BOARD_MESA3D_VULKAN_DRIVERS :=
 endif
 BOARD_MESA3D_USES_MESON_BUILD := true
 BOARD_MESA3D_GALLIUM_DRIVERS := panfrost
-BOARD_MESA3D_MESON_ARGS := -Dmesa-clc=system -Dprecomp-compiler=system -Dglx=disabled -Dshader-cache=enabled -Dbuildtype=release -Db_ndebug=true
+BOARD_MESA3D_MESON_ARGS := -Dmesa-clc=system -Dprecomp-compiler=system -Dglx=disabled -Dshader-cache=enabled -Db_ndebug=true
 BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/open-gpu
 else
 TARGET_USES_VULKAN := true
