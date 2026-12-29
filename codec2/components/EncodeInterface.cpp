@@ -131,11 +131,30 @@ C2R EncodeInterface::VP9ProfileLevelSetter(bool  ,
     return C2R::Ok();
 }
 
+struct HevcLevelLimit {
+    C2Config::level_t level;
+    uint64_t maxLumaPs;
+    uint64_t maxLumaSr;
+    uint32_t maxBr;
+};
+
+constexpr HevcLevelLimit kHevcMainLimits[] = {
+        {C2Config::LEVEL_HEVC_MAIN_1, 36864ULL, 552960ULL, 128000U},
+        {C2Config::LEVEL_HEVC_MAIN_2, 122880ULL, 3686400ULL, 1500000U},
+        {C2Config::LEVEL_HEVC_MAIN_2_1, 245760ULL, 7372800ULL, 3000000U},
+        {C2Config::LEVEL_HEVC_MAIN_3, 552960ULL, 16588800ULL, 6000000U},
+        {C2Config::LEVEL_HEVC_MAIN_3_1, 983040ULL, 33177600ULL, 10000000U},
+        {C2Config::LEVEL_HEVC_MAIN_4, 2228224ULL, 66846720ULL, 12000000U},
+        {C2Config::LEVEL_HEVC_MAIN_4_1, 2228224ULL, 133693440ULL, 20000000U},
+        {C2Config::LEVEL_HEVC_MAIN_5, 8912896ULL, 267386880ULL, 25000000U},
+        {C2Config::LEVEL_HEVC_MAIN_5_1, 8912896ULL, 534773760ULL, 40000000U},
+};
+
 C2R EncodeInterface::HEVCProfileLevelSetter(bool  ,
                                             C2P<C2StreamProfileLevelInfo::output>& info,
-                                            const C2P<C2StreamPictureSizeInfo::input>&  ,
-                                            const C2P<C2StreamFrameRateInfo::output>&  ,
-                                            const C2P<C2StreamBitrateInfo::output>&  ) {
+                                            const C2P<C2StreamPictureSizeInfo::input>& videoSize,
+                                            const C2P<C2StreamFrameRateInfo::output>& frameRate,
+                                            const C2P<C2StreamBitrateInfo::output>& bitrate) {
     constexpr C2Config::profile_t defaultMinProfile = C2Config::PROFILE_HEVC_MAIN;
     if (!info.F(info.v.profile).supportsAtAll(info.v.profile) ||
         info.v.profile < defaultMinProfile) {
@@ -147,6 +166,33 @@ C2R EncodeInterface::HEVCProfileLevelSetter(bool  ,
                   info.v.profile, defaultMinProfile);
             return C2R(C2SettingResultBuilder::BadValue(info.F(info.v.profile)));
         }
+    }
+
+    const uint64_t lumaPs =
+            static_cast<uint64_t>(videoSize.v.width) * static_cast<uint64_t>(videoSize.v.height);
+    const double lumaSr = static_cast<double>(lumaPs) * static_cast<double>(frameRate.v.value);
+    bool found = false;
+    bool needsUpdate = !info.F(info.v.level).supportsAtAll(info.v.level);
+    for (const HevcLevelLimit& limit : kHevcMainLimits) {
+        if (!info.F(info.v.level).supportsAtAll(limit.level)) {
+            continue;
+        }
+        if (lumaPs <= limit.maxLumaPs && lumaSr <= static_cast<double>(limit.maxLumaSr) &&
+            bitrate.v.value <= limit.maxBr) {
+            if (needsUpdate) {
+                ALOGD("HEVC level %u insufficient for config: adjusting to %u", info.v.level,
+                      limit.level);
+                info.set().level = limit.level;
+            }
+            found = true;
+            break;
+        }
+        if (info.v.level <= limit.level) {
+            needsUpdate = true;
+        }
+    }
+    if (!found && info.F(info.v.level).supportsAtAll(C2Config::LEVEL_HEVC_MAIN_5_1)) {
+        info.set().level = C2Config::LEVEL_HEVC_MAIN_5_1;
     }
 
     return C2R::Ok();
@@ -232,7 +278,8 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
 
     addParameter(
             DefineParam(mBitrateMode, C2_PARAMKEY_BITRATE_MODE)
-                    .withDefault(new C2StreamBitrateModeTuning::output(0u, C2Config::BITRATE_CONST))
+                    .withDefault(
+                            new C2StreamBitrateModeTuning::output(0u, C2Config::BITRATE_VARIABLE))
                     .withFields(
                             {C2F(mBitrateMode, value)
                                      .oneOf({C2Config::BITRATE_CONST, C2Config::BITRATE_VARIABLE})})

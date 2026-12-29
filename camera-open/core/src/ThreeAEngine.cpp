@@ -158,12 +158,10 @@ StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t r
                             float bl = raw.black_level[ch];
                             float denom = std::max(raw.white_level - bl, 1.0f);
                             ch_sum[ch] += static_cast<double>(
-                                              std::max(static_cast<float>(
-                                                           raw.pixels[static_cast<size_t>(py) *
-                                                                          raw.width +
-                                                                      px]) -
-                                                           bl,
-                                                       0.0f)) /
+                                              static_cast<float>(
+                                                  raw.pixels[static_cast<size_t>(py) * raw.width +
+                                                             px]) -
+                                              bl) /
                                           static_cast<double>(denom);
                         }
                     }
@@ -171,10 +169,10 @@ StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t r
                 }
             }
             const float inv_q = 1.0f / static_cast<float>(std::max(qcnt, 1U));
-            float r = static_cast<float>(ch_sum[0]) * inv_q;
-            float g1 = static_cast<float>(ch_sum[1]) * inv_q;
-            float g2 = static_cast<float>(ch_sum[2]) * inv_q;
-            float b = static_cast<float>(ch_sum[3]) * inv_q;
+            float r = std::max(0.0f, static_cast<float>(ch_sum[0]) * inv_q);
+            float g1 = std::max(0.0f, static_cast<float>(ch_sum[1]) * inv_q);
+            float g2 = std::max(0.0f, static_cast<float>(ch_sum[2]) * inv_q);
+            float b = std::max(0.0f, static_cast<float>(ch_sum[3]) * inv_q);
             const bool raw_clipped = (r >= 0.98f || g1 >= 0.98f || g2 >= 0.98f || b >= 0.98f);
             if (use_lsc) {
                 const float nx = std::clamp(
@@ -601,11 +599,21 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
         max_shutter_ns = 4000000ULL;
     } else if (omega > 0.15f) {
         max_shutter_ns = 8333333ULL;
-    } else if (out.ois_mode == OisRequestMode::StabilizeStill ||
-               out.ois_mode == OisRequestMode::Center) {
-        max_shutter_ns = 50000000ULL;
+    } else if (!input.video_mode) {
+        if (out.ois_mode == OisRequestMode::StabilizeStill && omega < 0.08f) {
+            max_shutter_ns = 100000000ULL;
+        } else if (out.ois_mode == OisRequestMode::StabilizeStill ||
+                   out.ois_mode == OisRequestMode::Center) {
+            max_shutter_ns = 50000000ULL;
+        }
+    }
+    if (input.max_shutter_ns > 0ULL) {
+        max_shutter_ns = std::min(max_shutter_ns, input.max_shutter_ns);
     }
     const uint64_t min_shutter_ns = 50000ULL;
+    if (max_shutter_ns < min_shutter_ns) {
+        max_shutter_ns = min_shutter_ns;
+    }
 
     if (input.ae_lock) {
         const uint64_t safe_cur_exp = std::max<uint64_t>(input.current_exposure_ns, min_shutter_ns);
@@ -653,12 +661,40 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
         last_user_ev_ = user_ev;
         std::vector<float> y_vals;
         y_vals.reserve(input.stats.linear_rgb.size());
-        for (const auto& c : input.stats.linear_rgb) {
-            float raw_y = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
-            y_vals.push_back(std::isfinite(raw_y) ? std::max(1e-5f, raw_y) : 1e-5f);
+        std::vector<float> roi_y_vals;
+        const bool use_ae_roi =
+            input.has_ae_roi && input.stats.cols >= 2U && input.stats.rows >= 2U;
+        if (use_ae_roi) {
+            roi_y_vals.reserve(input.stats.linear_rgb.size() / 4U + 4U);
+        }
+        const float rx0 = std::clamp(input.ae_roi_norm[0], 0.0f, 1.0f);
+        const float ry0 = std::clamp(input.ae_roi_norm[1], 0.0f, 1.0f);
+        const float rx1 = std::clamp(input.ae_roi_norm[2], rx0, 1.0f);
+        const float ry1 = std::clamp(input.ae_roi_norm[3], ry0, 1.0f);
+        for (uint32_t r = 0; r < input.stats.rows; ++r) {
+            const float ny = (static_cast<float>(r) + 0.5f) / static_cast<float>(input.stats.rows);
+            for (uint32_t c_idx = 0; c_idx < input.stats.cols; ++c_idx) {
+                const auto& c = input.stats.linear_rgb[static_cast<size_t>(r) * input.stats.cols + c_idx];
+                float raw_y = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+                float safe_y = std::isfinite(raw_y) ? std::max(1e-5f, raw_y) : 1e-5f;
+                y_vals.push_back(safe_y);
+                if (use_ae_roi) {
+                    const float nx =
+                        (static_cast<float>(c_idx) + 0.5f) / static_cast<float>(input.stats.cols);
+                    if (nx >= rx0 && nx <= rx1 && ny >= ry0 && ny <= ry1) {
+                        roi_y_vals.push_back(safe_y);
+                    }
+                }
+            }
         }
         std::sort(y_vals.begin(), y_vals.end());
         float median_y = y_vals[y_vals.size() / 2];
+        if (!roi_y_vals.empty()) {
+            std::sort(roi_y_vals.begin(), roi_y_vals.end());
+            const float roi_median_y = roi_y_vals[roi_y_vals.size() / 2];
+            median_y = std::exp(0.75f * std::log(std::max(roi_median_y, 1e-5f)) +
+                                0.25f * std::log(std::max(median_y, 1e-5f)));
+        }
 
         float target_y = 0.18f;
         float ettr_shift_ev = 0.0f;

@@ -49,6 +49,14 @@ size_t GetMaxOutputBufferSize(const ui::Size& size) {
 #define V4L2_CID_MPEG_MTK_COLOR_DESC (V4L2_CTRL_CLASS_MPEG | 0x2007)
 #endif
 
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_OPERATION_RATE
+#define V4L2_CID_MPEG_MTK_ENCODE_OPERATION_RATE (V4L2_CTRL_CLASS_MPEG | 0x2018)
+#endif
+
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_ENABLE_HIGHQUALITY
+#define V4L2_CID_MPEG_MTK_ENCODE_ENABLE_HIGHQUALITY (V4L2_CTRL_CLASS_MPEG | 0x202D)
+#endif
+
 struct MtkColorDesc {
     uint32_t colorPrimaries;
     uint32_t transformCharacter;
@@ -219,6 +227,18 @@ bool V4L2Encoder::setFramerate(uint32_t framerate) {
     if (mDevice->ioctl(VIDIOC_S_PARM, &parms) != 0) {
         ALOGE("Setting framerate to %u failed", framerate);
         return false;
+    }
+    if (mDevice->isCtrlExposed(V4L2_CID_MPEG_MTK_ENCODE_OPERATION_RATE)) {
+        (void)mDevice->setExtCtrls(
+                V4L2_CTRL_CLASS_MPEG,
+                {V4L2ExtCtrl(V4L2_CID_MPEG_MTK_ENCODE_OPERATION_RATE,
+                             static_cast<int32_t>(framerate))});
+    }
+    if (mDevice->isCtrlExposed(V4L2_CID_MPEG_MTK_ENCODE_ENABLE_HIGHQUALITY)) {
+        (void)mDevice->setExtCtrls(
+                V4L2_CTRL_CLASS_MPEG,
+                {V4L2ExtCtrl(V4L2_CID_MPEG_MTK_ENCODE_ENABLE_HIGHQUALITY,
+                             framerate <= 60U ? 1 : 0)});
     }
     return true;
 }
@@ -457,8 +477,27 @@ bool V4L2Encoder::configureInputFormat(VideoPixelFormat inputFormat, uint32_t st
 
     std::optional<struct v4l2_format> format;
     auto fourcc = Fourcc::fromVideoPixelFormat(inputFormat, false);
+    if (!fourcc) {
+        fourcc = Fourcc::fromVideoPixelFormat(inputFormat, true);
+    }
     if (fourcc) {
-        format = mInputQueue->setFormat(fourcc->toV4L2PixFmt(), mVisibleSize, 0, stride);
+        const uint32_t pixFmt = fourcc->toV4L2PixFmt();
+        format = mInputQueue->setFormat(pixFmt, mVisibleSize, 0, stride);
+        const bool is8BitYuv = (inputFormat == VideoPixelFormat::NV12 ||
+                                inputFormat == VideoPixelFormat::NV21 ||
+                                inputFormat == VideoPixelFormat::I420 ||
+                                inputFormat == VideoPixelFormat::YV12);
+        if (format && is8BitYuv && stride > static_cast<uint32_t>(mVisibleSize.width) &&
+            stride <= 4096U && (stride % 16U) == 0U &&
+            format->fmt.pix_mp.plane_fmt[0].bytesperline != stride) {
+            auto padded = mInputQueue->setFormat(
+                    pixFmt, ui::Size(static_cast<int32_t>(stride), mVisibleSize.height), 0, stride);
+            if (padded && padded->fmt.pix_mp.plane_fmt[0].bytesperline == stride) {
+                format = padded;
+            } else {
+                format = mInputQueue->setFormat(pixFmt, mVisibleSize, 0, stride);
+            }
+        }
     }
 
     if (!format) {
@@ -648,6 +687,12 @@ bool V4L2Encoder::configureDevice(C2Config::profile_t outputProfile,
                 V4L2_CTRL_CLASS_MPEG,
                 {V4L2ExtCtrl(V4L2_CID_MPEG_MTK_COLOR_DESC, &colorDesc, sizeof(colorDesc))})) {
         ALOGW("Failed setting default colour description");
+    }
+
+    if (mDevice->isCtrlExposed(V4L2_CID_MPEG_MTK_ENCODE_ENABLE_HIGHQUALITY)) {
+        (void)mDevice->setExtCtrls(
+                V4L2_CTRL_CLASS_MPEG,
+                {V4L2ExtCtrl(V4L2_CID_MPEG_MTK_ENCODE_ENABLE_HIGHQUALITY, 1)});
     }
 
     if (outputProfile >= C2Config::PROFILE_AVC_BASELINE &&

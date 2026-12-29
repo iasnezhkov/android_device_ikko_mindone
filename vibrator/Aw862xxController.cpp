@@ -7,10 +7,12 @@
 #include "Aw862xxController.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <fstream>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace mindone::vibrator {
@@ -52,6 +54,7 @@ Aw862xxController::~Aw862xxController() {
     if (mWorker.joinable()) {
         mWorker.join();
     }
+    closeSysfsFds();
 }
 
 std::optional<uint8_t> Aw862xxController::amplitudeToGain(float amplitude) {
@@ -161,15 +164,67 @@ std::optional<uint8_t> Aw862xxController::selectStrengthGain(const EffectSpec& s
     return std::nullopt;
 }
 
+void Aw862xxController::closeSysfsFds() const {
+    if (mGainFd >= 0) {
+        ::close(mGainFd);
+        mGainFd = -1;
+    }
+    if (mDurationFd >= 0) {
+        ::close(mDurationFd);
+        mDurationFd = -1;
+    }
+    if (mActivateFd >= 0) {
+        ::close(mActivateFd);
+        mActivateFd = -1;
+    }
+}
+
+bool Aw862xxController::writeSysfsFd(int& fd, bool& isRegular, const char* filename,
+                                     const std::string& value) const {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (fd < 0) {
+            const std::string path = mSysfsDir + "/" + filename;
+            fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+            if (fd < 0) {
+                return false;
+            }
+            struct stat st{};
+            isRegular = (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+        }
+        if (isRegular) {
+            (void)::ftruncate(fd, 0);
+        }
+        ssize_t written = -1;
+        do {
+            written = ::pwrite(fd, value.data(), value.size(), 0);
+        } while (written < 0 && errno == EINTR);
+        if (written == static_cast<ssize_t>(value.size())) {
+            return true;
+        }
+        ::close(fd);
+        fd = -1;
+    }
+    return false;
+}
+
 bool Aw862xxController::writeSysfsString(const std::string& filename,
                                          const std::string& value) const {
-    std::ofstream out(mSysfsDir + "/" + filename);
-    if (!out.is_open()) {
-        return false;
+    if (filename == "gain") {
+        return writeSysfsFd(mGainFd, mGainIsReg, "gain", value);
     }
-    out << value;
-    out.flush();
-    return out.good();
+    if (filename == "duration") {
+        return writeSysfsFd(mDurationFd, mDurationIsReg, "duration", value);
+    }
+    if (filename == "activate") {
+        return writeSysfsFd(mActivateFd, mActivateIsReg, "activate", value);
+    }
+    int fd = -1;
+    bool isReg = false;
+    const bool ok = writeSysfsFd(fd, isReg, filename.c_str(), value);
+    if (fd >= 0) {
+        ::close(fd);
+    }
+    return ok;
 }
 
 bool Aw862xxController::triggerWaveform(uint8_t gain, int32_t driverDurationMs) const {

@@ -1145,10 +1145,80 @@ void testAdversarialSecurityAndContractRegressions() {
     std::cout << "Adversarial security, EIS sign, ISO-21496 gamma, AF-Off, and QB DNG regressions: PASS\n";
 }
 
+void testDarkPedestalZeroMagentaBias() {
+    auto profile = createImx766MindOneProfile();
+    constexpr uint32_t kW = 128;
+    constexpr uint32_t kH = 96;
+    constexpr float kBlack = 64.0f;
+    constexpr float kReadSigma = 12.0f;
+
+    std::mt19937 rng(777);
+    std::normal_distribution<float> ndist(0.0f, kReadSigma);
+    std::vector<RawImage> burst(8);
+    for (size_t i = 0; i < burst.size(); ++i) {
+        RawImage& r = burst[i];
+        r.width = kW;
+        r.height = kH;
+        r.bit_depth = 10;
+        r.cfa = CfaPattern::Rggb;
+        r.black_level = {kBlack, kBlack, kBlack, kBlack};
+        r.white_level = 1023.0f;
+        r.pixels.resize(static_cast<size_t>(kW) * kH);
+        for (size_t p = 0; p < r.pixels.size(); ++p) {
+            float v = kBlack + ndist(rng);
+            r.pixels[p] = static_cast<uint16_t>(std::clamp(std::lround(v), 0L, 1023L));
+        }
+    }
+
+    BurstAlignConfig bcfg;
+    bcfg.ref_frame_index = 0;
+    bcfg.analog_gain = 16.0f;
+    bcfg.wiener_c = 10.0f;
+    bcfg.pyramid_levels = 3;
+    bcfg.search_radius = 4;
+
+    BurstMergeResult mres;
+    CHECK(mergeHdrPlusBurst(burst, profile, bcfg, &mres).ok());
+    CHECK(mres.merged_raw.valid());
+
+    double dn_sum = 0.0;
+    uint64_t dn_cnt = 0;
+    for (uint32_t y = 16; y < kH - 16; ++y) {
+        for (uint32_t x = 16; x < kW - 16; ++x) {
+            dn_sum += static_cast<double>(mres.merged_raw.pixels[static_cast<size_t>(y) * kW + x]);
+            dn_cnt++;
+        }
+    }
+    double merged_mean_dn = dn_sum / static_cast<double>(dn_cnt);
+    CHECK(std::abs(merged_mean_dn - kBlack) < 2.0);
+
+    LinearIspConfig icfg;
+    icfg.wb_gains = {2.2f, 1.0f, 1.85f};
+    icfg.analog_gain = 16.0f;
+    icfg.enable_ltm = false;
+    icfg.enable_local_contrast = false;
+    icfg.enable_lut = false;
+    icfg.enable_rl_deconv = false;
+    icfg.enable_sharpen = false;
+    icfg.enable_lsc = false;
+    icfg.enable_dpc = false;
+
+    LinearIspPipeline pipe;
+    RgbImageU8 dark_srgb;
+    CHECK(pipe.process(mres.merged_raw, profile, icfg, nullptr, &dark_srgb).ok());
+    auto m = evaluateIqMetrics(dark_srgb);
+    std::cout << "Dark-pedestal 8-frame burst: merged_dn=" << merged_mean_dn
+              << " srgb_rgb=(" << m.mean_r << "," << m.mean_g << "," << m.mean_b << ")\n";
+    CHECK(m.mean_r < 8.0f && m.mean_g < 8.0f && m.mean_b < 8.0f);
+    CHECK(std::abs(m.mean_r - m.mean_g) < 3.0f);
+    CHECK(std::abs(m.mean_b - m.mean_g) < 3.0f);
+}
+
 }
 
 int main() {
     testHasinoffHdrPlusSnrAndZeroGhosting();
+    testDarkPedestalZeroMagentaBias();
     testRealMindOneDngBurstHdrPlus();
     testWronski2xMfsrDetailRecovery();
     testRlDeconvSaturationAndHighlightNeutrality();

@@ -1026,12 +1026,12 @@ static enum sph_param_source sph_param_source(void)
     char value[PROPERTY_VALUE_MAX];
 
     if (property_get(PROP_SPH_PARAM_ENABLE, value, "") <= 0)
-        return SPH_PARAM_SOURCE_VENDOR;
+        return SPH_PARAM_SOURCE_OPEN;
     if (!strcmp(value, "open"))
         return SPH_PARAM_SOURCE_OPEN;
     if (!strcmp(value, "vendor") || !strcmp(value, "legacy"))
         return SPH_PARAM_SOURCE_VENDOR;
-    return property_get_bool(PROP_SPH_PARAM_ENABLE, true) ? SPH_PARAM_SOURCE_VENDOR
+    return property_get_bool(PROP_SPH_PARAM_ENABLE, true) ? SPH_PARAM_SOURCE_OPEN
                                                           : SPH_PARAM_SOURCE_OFF;
 }
 
@@ -1227,9 +1227,7 @@ static int ccci_receive(int fd, uint16_t expected, bool stale)
         now = sph_monotonic_ms();
         if (now < 0 || now >= deadline)
             return -ETIMEDOUT;
-        int timeout = (int)(deadline - now);
-        if (stale && timeout > 50)
-            timeout = 50;
+        int timeout = stale ? 0 : (int)(deadline - now);
         int rc = poll(&pfd, 1, timeout);
         if (rc < 0 && errno == EINTR)
             continue;
@@ -1439,13 +1437,11 @@ static int speech_ccci_on(struct mindone_audio_device *adev, enum output_device 
     adev->speech_fd = open(CCCI_AUD_NODE, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (adev->speech_fd < 0)
         return -errno;
-    for (size_t i = 0; i < sizeof(messages) / sizeof(messages[0]); ++i) {
-        build_sph_info(info);
-        if (out == OUT_DEVICE_BT_SCO)
-            speech_bt_info(info, adev->bt_wb);
-        rc = sph_param_fetch(adev, out, info);
-        if (rc)
-            break;
+    build_sph_info(info);
+    if (out == OUT_DEVICE_BT_SCO)
+        speech_bt_info(info, adev->bt_wb);
+    rc = sph_param_fetch(adev, out, info);
+    for (size_t i = 0; !rc && i < sizeof(messages) / sizeof(messages[0]); ++i) {
         rc = ccci_receive(adev->speech_fd, 0, true);
         if (rc)
             break;
@@ -1912,7 +1908,6 @@ static int start_output_stream(struct mindone_stream_out *out)
 
 #define SPK_HPF_HZ          180.0f
 #define SPK_LIMIT_CEILING   0.89f
-#define SPK_LIM_ATTACK      0.002f
 #define SPK_LIM_RELEASE     0.00002f
 
 static void speaker_dsp_process(struct mindone_stream_out *out, int16_t *data, size_t frames)
@@ -1961,7 +1956,7 @@ static void speaker_dsp_process(struct mindone_stream_out *out, int16_t *data, s
             const float want = (peak * out->lim_gain > SPK_LIMIT_CEILING && peak > 0.0f)
                                ? SPK_LIMIT_CEILING / peak : 1.0f;
             if (want < out->lim_gain)
-                out->lim_gain -= SPK_LIM_ATTACK;
+                out->lim_gain = want;
             else
                 out->lim_gain += SPK_LIM_RELEASE;
             if (out->lim_gain > 1.0f)
@@ -1971,7 +1966,16 @@ static void speaker_dsp_process(struct mindone_stream_out *out, int16_t *data, s
         }
 
         for (c = 0; c < ch && c < OUT_CHANNEL_COUNT; c++) {
-            float y = v[c] * out->lim_gain * 32768.0f;
+            float s = v[c] * out->lim_gain;
+            if (s > SPK_LIMIT_CEILING)
+                s = SPK_LIMIT_CEILING +
+                    (1.0f - SPK_LIMIT_CEILING) *
+                        tanhf((s - SPK_LIMIT_CEILING) / (1.0f - SPK_LIMIT_CEILING));
+            else if (s < -SPK_LIMIT_CEILING)
+                s = -SPK_LIMIT_CEILING -
+                    (1.0f - SPK_LIMIT_CEILING) *
+                        tanhf((-s - SPK_LIMIT_CEILING) / (1.0f - SPK_LIMIT_CEILING));
+            float y = s * 32768.0f;
             if (y > 32767.0f)
                 y = 32767.0f;
             else if (y < -32768.0f)
@@ -2413,9 +2417,9 @@ static ssize_t out_write(struct mindone_stream_out *out, const void *buffer,
             out->dsp_frames = frames;
         }
         memcpy(out->dsp_buf, buffer, bytes);
+        output_volume_process(out, out->dsp_buf, frames);
         if (routed_device == OUT_DEVICE_SPEAKER)
             speaker_dsp_process(out, out->dsp_buf, frames);
-        output_volume_process(out, out->dsp_buf, frames);
         buffer = out->dsp_buf;
     }
 
@@ -3028,6 +3032,12 @@ static int open_output_stream(struct mindone_audio_device *adev,
     }
 
     out->frame_size = OUT_CHANNEL_COUNT * sizeof(int16_t);
+    {
+        const size_t init_frames = (size_t)out->config.period_size * out->config.period_count;
+        out->dsp_buf = malloc(init_frames * out->frame_size);
+        if (out->dsp_buf)
+            out->dsp_frames = init_frames;
+    }
 
     out->dev = adev;
     out->flags = flags;
@@ -3041,6 +3051,7 @@ static int open_output_stream(struct mindone_audio_device *adev,
     out->volume_right = 1.0f;
     rc = pthread_mutex_init(&out->lock, NULL);
     if (rc) {
+        free(out->dsp_buf);
         free(out);
         return -rc;
     }

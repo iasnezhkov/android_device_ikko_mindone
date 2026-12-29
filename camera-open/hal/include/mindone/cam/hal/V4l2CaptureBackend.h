@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -395,10 +396,13 @@ struct V4l2DevicePaths {
     std::string vcm_subdev = "/dev/v4l-subdev1";
     std::string seninf_subdev = "/dev/v4l-subdev2";
     std::string flash_subdev = "/dev/v4l-subdev3";
+    std::string eeprom_sysfs_path =
+        "/sys/devices/platform/soc/11eb1000.i2c/i2c-4/4-0010/eeprom";
     V4l2MemoryMode memory_mode = V4l2MemoryMode::Mmap;
     uint32_t buffer_count = 4;
     int poll_timeout_ms = 2000;
     bool subscribe_frame_sync = true;
+    uint8_t exposure_pipeline_lag_frames = 0;
     std::vector<V4l2DmaBufSlot> dmabuf_slots;
 };
 
@@ -531,6 +535,7 @@ class V4l2CaptureBackend : public ICaptureBackend,
 
     Status setFlipOrientation(bool hflip, bool vflip);
     Status setDmaBufSlots(std::vector<V4l2DmaBufSlot> slots);
+    Status readEeprom(uint32_t offset, uint32_t length, std::vector<uint8_t>* out) const;
 
     const V4l2NegotiatedFormat& negotiatedFormat() const { return negotiated_; }
     V4l2MediaTopology mediaTopology() const;
@@ -561,8 +566,14 @@ class V4l2CaptureBackend : public ICaptureBackend,
     uint64_t seq_ = 0;
     uint16_t current_vcm_code_ = 240;
     uint64_t last_vcm_move_ns_ = 0;
+    struct PendingExposure {
+        uint64_t apply_at_seq = 0;
+        uint64_t exposure_ns = 10000000ULL;
+        float analog_gain = 1.0f;
+    };
     uint64_t last_exposure_ns_ = 10000000ULL;
     float last_analog_gain_ = 1.0f;
+    std::deque<PendingExposure> pending_exposures_;
 };
 
 }

@@ -65,6 +65,7 @@ if(ANDROID)
     target_link_libraries(mindone_mnn_bridge PRIVATE log dl m)
     target_link_options(mindone_mnn_bridge PRIVATE
         -Wl,-z,max-page-size=16384
+        -Wl,--as-needed
         -Wl,--exclude-libs,ALL
     )
 elseif(UNIX AND NOT APPLE)

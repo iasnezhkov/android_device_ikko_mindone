@@ -173,6 +173,8 @@ void SileadBackend::shutdown() {
     if (device_ && device_->isOpen()) {
         device_->close();
     }
+    activeGroupLoaded_ = false;
+    loadedStorePath_.clear();
 }
 
 void SileadBackend::setCallbacks(BackendCallbacks callbacks) {
@@ -427,7 +429,10 @@ int32_t SileadBackend::setActiveGroup(uint32_t gid, const std::string& storePath
     cancelAndWaitIdle();
 
     std::lock_guard<std::mutex> taGuard(taLock_);
-    activeGid_ = gid;
+    if (activeGroupLoaded_ && loadedGid_ == gid && loadedStorePath_ == storePath) {
+        return kSlSuccess;
+    }
+    activeGroupLoaded_ = false;
     storePath_ = storePath;
 
     const int32_t gidRc = ta_.setGid(gid);
@@ -458,6 +463,9 @@ int32_t SileadBackend::setActiveGroup(uint32_t gid, const std::string& storePath
     }
 
     refreshAuthIdLocked();
+    loadedGid_ = gid;
+    loadedStorePath_ = storePath;
+    activeGroupLoaded_ = true;
     return kSlSuccess;
 }
 
@@ -1014,6 +1022,7 @@ void SileadBackend::runEnrollLocked(uint64_t generation, uint64_t secId, uint32_
         if (remaining == 0u) remaining = kDefaultEnrollSteps;
         startRc = ta_.enrollStart();
         if (startRc < 0) {
+            activeGroupLoaded_ = false;
             enterIdleState();
         }
     }
@@ -1109,6 +1118,9 @@ void SileadBackend::runEnrollLocked(uint64_t generation, uint64_t secId, uint32_
             }
             const int32_t taEndRc = ta_.enrollEnd(cancelFlag, fid);
             if (endRc >= 0) endRc = taEndRc;
+            if (taEndRc < 0) {
+                activeGroupLoaded_ = false;
+            }
             if (cancelFlag != 0 && fid != 0u) {
                 if (isStoreNormal()) tplStore_.removeTemplate(fid);
                 ta_.fpRemove(fid);
@@ -1138,6 +1150,7 @@ void SileadBackend::runAuthLocked(uint64_t generation, uint64_t opId) {
         std::lock_guard<std::mutex> taGuard(taLock_);
         startRc = ta_.authStart();
         if (startRc < 0) {
+            activeGroupLoaded_ = false;
             enterIdleState();
         }
     }

@@ -145,6 +145,10 @@ class VulkanIspPipeline : public IIspPipeline {
     Status initializeLocked();
     bool processGpu(const RawImage& raw, const SensorProfile& profile, const LinearIspConfig& cfg,
                     RgbImageF32* out_linear, RgbImageU8* out_srgb, VulkanPassTimings* out_timings);
+    bool processGpuLocked(const RawImage& raw, const SensorProfile& profile,
+                          const LinearIspConfig& cfg, RgbImageF32* out_linear,
+                          RgbImageU8* out_srgb, VulkanPassTimings* out_timings,
+                          bool use_gpu_hdr_out = false);
     bool processVideoFrameGpu(const RawImage& raw, const uint16_t* host_pixels,
                               AHardwareBuffer* raw_ahb, const SensorProfile& profile,
                               const LinearIspConfig& cfg, const RollingShutterMesh& eis_mesh,
@@ -158,6 +162,10 @@ class VulkanIspPipeline : public IIspPipeline {
     bool mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst, const SensorProfile& profile,
                               const BurstAlignConfig& cfg, BurstMergeResult* out_result,
                               double* out_merge_ms);
+    bool mergeHdrPlusBurstGpuLocked(const std::vector<RawImage>& burst,
+                                    const SensorProfile& profile, const BurstAlignConfig& cfg,
+                                    BurstMergeResult* out_result, double* out_merge_ms,
+                                    bool readback_raw = true);
 
     VulkanIspConfig cfg_;
     VulkanDeviceInfo info_;

@@ -57,7 +57,7 @@ StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& pr
     c.exposure_min_ns = 50000LL;
     c.exposure_max_ns = 2000000000LL;
     c.max_frame_duration_ns = c.exposure_max_ns;
-    c.max_regions_ae = 0;
+    c.max_regions_ae = 1;
     c.max_regions_awb = 0;
     c.max_regions_af = 1;
     c.tonemap_max_curve_points = 64U;
@@ -90,7 +90,7 @@ StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& pr
         StreamUseCase::StillCapture,      StreamUseCase::VideoRecord,
         StreamUseCase::PreviewVideoStill, StreamUseCase::VideoCall,
     };
-    c.available_capabilities = {0, 1, 2, 3, 5};
+    c.available_capabilities = {0, 1, 2, 3, 5, 6, 19};
     if (c.supports_ultra_high_res) {
         c.available_capabilities.push_back(16);
     }
@@ -102,11 +102,16 @@ StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& pr
 
     const uint32_t bw = profile.binned_width;
     const uint32_t bh = profile.binned_height;
+    addDefault(StreamFormat::ImplementationDefined, 640, 480, 33333333ULL, 0);
+    addDefault(StreamFormat::ImplementationDefined, 1280, 720, 8333333ULL, 0);
     addDefault(StreamFormat::ImplementationDefined, 1440, 1080, 33333333ULL, 0);
     addDefault(StreamFormat::ImplementationDefined, 1920, 1080, 16666667ULL, 0);
     addDefault(StreamFormat::ImplementationDefined, 2560, 1440, 33333333ULL, 0);
+    addDefault(StreamFormat::Ycbcr420888, 640, 480, 33333333ULL, 0);
+    addDefault(StreamFormat::Ycbcr420888, 1280, 720, 8333333ULL, 0);
     addDefault(StreamFormat::Ycbcr420888, 1440, 1080, 33333333ULL, 0);
     addDefault(StreamFormat::Ycbcr420888, 1920, 1080, 16666667ULL, 0);
+    addDefault(StreamFormat::Ycbcr420888, 2560, 1440, 33333333ULL, 0);
     addDefault(StreamFormat::Ycbcr420888, bw, bh, 35971223ULL, 0);
     addDefault(StreamFormat::Blob, bw, bh, 35971223ULL, 250000000ULL);
     addDefault(StreamFormat::Raw16, bw, bh, 35971223ULL, 0);

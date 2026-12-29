@@ -130,18 +130,18 @@ void main() {
 
     float scale = inv_denom * gain * wb * pc.wb_ev.w;
     float fpn_c = quadRowFpnAt(y);
-    float v = min(max(center_raw - fpn_c - bl, 0.0) * scale, 3.0);
+    float v = clamp((center_raw - fpn_c - bl) * scale, -0.25, 3.0);
     if (pc.enable_dpc != 0u) {
         uint step_px = (pc.is_quad_bayer != 0u) ? 4u : 2u;
         if (x >= step_px && x + step_px < pc.width && y >= step_px && y + step_px < pc.height) {
-            float n0 = min(max(readRawPixel(x - step_px, y) - fpn_c - bl, 0.0) * scale, 3.0);
-            float n1 = min(max(readRawPixel(x + step_px, y) - fpn_c - bl, 0.0) * scale, 3.0);
-            float n2 = min(max(readRawPixel(x, y - step_px) - quadRowFpnAt(y - step_px) - bl, 0.0) *
-                               scale,
-                           3.0);
-            float n3 = min(max(readRawPixel(x, y + step_px) - quadRowFpnAt(y + step_px) - bl, 0.0) *
-                               scale,
-                           3.0);
+            float n0 = clamp((readRawPixel(x - step_px, y) - fpn_c - bl) * scale, -0.25, 3.0);
+            float n1 = clamp((readRawPixel(x + step_px, y) - fpn_c - bl) * scale, -0.25, 3.0);
+            float n2 = clamp((readRawPixel(x, y - step_px) - quadRowFpnAt(y - step_px) - bl) *
+                                 scale,
+                             -0.25, 3.0);
+            float n3 = clamp((readRawPixel(x, y + step_px) - quadRowFpnAt(y + step_px) - bl) *
+                                 scale,
+                             -0.25, 3.0);
             float nmin = min(min(n0, n1), min(n2, n3));
             float nmax = max(max(n0, n1), max(n2, n3));
             float span = max(nmax - nmin, 0.08);

@@ -970,6 +970,7 @@ void serializeDefaultTemplate(const CaptureRequest& defaults, ad::RequestTemplat
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_LOCK, &ae_lock, 1);
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, fps_range, 2);
     int32_t af_region[5] = {0, 0, 0, 0, 0};
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_REGIONS, af_region, 5);
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AF_MODE, &af_mode, 1);
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AF_REGIONS, af_region, 5);
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AWB_MODE, &awb_mode, 1);
@@ -1190,6 +1191,12 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
     putEntry(ANDROID_STATISTICS_INFO_MAX_FACE_COUNT, &max_faces, 1);
     uint8_t face_modes[] = {ANDROID_STATISTICS_FACE_DETECT_MODE_OFF};
     putEntry(ANDROID_STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES, face_modes, 1);
+    int32_t lsc_size[2] = {static_cast<int32_t>(chars.lsc_map_width),
+                           static_cast<int32_t>(chars.lsc_map_height)};
+    putEntry(ANDROID_LENS_INFO_SHADING_MAP_SIZE, lsc_size, 2);
+    uint8_t lsc_map_modes[] = {ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_OFF,
+                               ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_ON};
+    putEntry(ANDROID_STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES, lsc_map_modes, 2);
 
     int32_t max_tonemap_pts = static_cast<int32_t>(chars.tonemap_max_curve_points);
     putEntry(ANDROID_TONEMAP_MAX_CURVE_POINTS, &max_tonemap_pts, 1);
@@ -1324,6 +1331,7 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
         ANDROID_CONTROL_AE_ANTIBANDING_MODE,
         ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
         ANDROID_CONTROL_AE_LOCK,
+        ANDROID_CONTROL_AE_REGIONS,
         ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
         ANDROID_CONTROL_AF_MODE,
         ANDROID_CONTROL_AF_REGIONS,
@@ -1338,9 +1346,12 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
         ANDROID_SENSOR_FRAME_DURATION,
         ANDROID_SENSOR_SENSITIVITY,
         ANDROID_STATISTICS_FACE_DETECT_MODE,
+        ANDROID_STATISTICS_LENS_SHADING_MAP_MODE,
         ANDROID_TONEMAP_MODE,
         ANDROID_NOISE_REDUCTION_MODE,
         ANDROID_EDGE_MODE,
+        ANDROID_JPEG_ORIENTATION,
+        ANDROID_JPEG_QUALITY,
     };
     std::vector<int32_t> res_keys = {
         ANDROID_SENSOR_TIMESTAMP,
@@ -1349,24 +1360,33 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
         ANDROID_SENSOR_ROLLING_SHUTTER_SKEW,
         ANDROID_SENSOR_SENSITIVITY,
         ANDROID_SENSOR_NEUTRAL_COLOR_POINT,
+        ANDROID_SENSOR_NOISE_PROFILE,
+        ANDROID_SENSOR_DYNAMIC_BLACK_LEVEL,
         ANDROID_CONTROL_MODE,
         ANDROID_CONTROL_AE_MODE,
+        ANDROID_CONTROL_AE_ANTIBANDING_MODE,
         ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
+        ANDROID_CONTROL_AE_REGIONS,
         ANDROID_CONTROL_AE_STATE,
         ANDROID_CONTROL_AF_MODE,
         ANDROID_CONTROL_AF_REGIONS,
         ANDROID_CONTROL_AF_STATE,
         ANDROID_CONTROL_AWB_MODE,
         ANDROID_CONTROL_AWB_STATE,
+        ANDROID_CONTROL_ZOOM_RATIO,
         ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
         ANDROID_LENS_FOCUS_DISTANCE,
         ANDROID_LENS_STATE,
         ANDROID_FLASH_MODE,
         ANDROID_FLASH_STATE,
+        ANDROID_STATISTICS_LENS_SHADING_MAP_MODE,
+        ANDROID_STATISTICS_LENS_SHADING_MAP,
         ANDROID_COLOR_CORRECTION_TRANSFORM,
         ANDROID_COLOR_CORRECTION_GAINS,
         ANDROID_NOISE_REDUCTION_MODE,
         ANDROID_EDGE_MODE,
+        ANDROID_JPEG_ORIENTATION,
+        ANDROID_JPEG_QUALITY,
     };
     if (chars.supports_ultra_high_res) {
         req_keys.push_back(ANDROID_SENSOR_PIXEL_MODE);
@@ -1375,6 +1395,8 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
 
     putEntry(ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, req_keys.data(), req_keys.size());
     putEntry(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, res_keys.data(), res_keys.size());
+    int32_t session_keys[] = {ANDROID_CONTROL_AE_TARGET_FPS_RANGE};
+    putEntry(ANDROID_REQUEST_AVAILABLE_SESSION_KEYS, session_keys, 1);
     char_keys.push_back(static_cast<int32_t>(ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS));
     add_camera_metadata_entry(meta, ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS, char_keys.data(),
                               char_keys.size());
@@ -1464,10 +1486,46 @@ void applyRequestMetadata(const std::vector<uint8_t>& raw_bytes, int32_t iso_bas
         req->android_ae_mode = static_cast<int8_t>(entry.data.u8[0]);
         req->ae_off = (entry.data.u8[0] == ANDROID_CONTROL_AE_MODE_OFF);
     }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AE_ANTIBANDING_MODE, &entry) == 0 &&
+        entry.type == TYPE_BYTE && entry.count >= 1 && entry.data.u8[0] < 128U) {
+        req->android_antibanding_mode = static_cast<int8_t>(entry.data.u8[0]);
+        if (entry.data.u8[0] == ANDROID_CONTROL_AE_ANTIBANDING_MODE_OFF) {
+            req->antiflicker_hz = 0U;
+        } else if (entry.data.u8[0] == ANDROID_CONTROL_AE_ANTIBANDING_MODE_60HZ) {
+            req->antiflicker_hz = 60U;
+        } else {
+            req->antiflicker_hz = 50U;
+        }
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry) == 0 &&
+        entry.type == TYPE_INT32 && entry.count >= 2 && entry.data.i32[0] > 0 &&
+        entry.data.i32[1] >= entry.data.i32[0]) {
+        req->target_fps_min = static_cast<uint32_t>(std::min(entry.data.i32[0], 240));
+        req->target_fps_max = static_cast<uint32_t>(std::min(entry.data.i32[1], 240));
+    }
     if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, &entry) == 0 &&
         entry.type == TYPE_INT32 && entry.count >= 1) {
         req->ae_exposure_compensation =
             OpenCameraProviderService::clampAeCompensation(entry.data.i32[0]);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AE_REGIONS, &entry) == 0 &&
+        entry.type == TYPE_INT32 && entry.count >= 5) {
+        const std::array<int32_t, 5> region = {
+            entry.data.i32[0], entry.data.i32[1], entry.data.i32[2],
+            entry.data.i32[3], entry.data.i32[4],
+        };
+        std::array<float, 4> roi_norm{};
+        std::array<int32_t, 5> clamped_region{};
+        if (OpenCameraProviderService::normalizeAfRegion(
+                region, req->request_max_resolution, active_w, active_h, max_res_active_w,
+                max_res_active_h, &roi_norm, &clamped_region)) {
+            req->has_ae_roi = true;
+            req->ae_roi_norm = roi_norm;
+            req->android_ae_region = clamped_region;
+        } else {
+            req->has_ae_roi = false;
+            req->android_ae_region = {0, 0, 0, 0, 0};
+        }
     }
     if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AWB_MODE, &entry) == 0 &&
         entry.type == TYPE_BYTE && entry.count >= 1 && entry.data.u8[0] < 128U) {
@@ -1501,6 +1559,19 @@ void applyRequestMetadata(const std::vector<uint8_t>& raw_bytes, int32_t iso_bas
         req->manual_exposure_ns =
             std::min<uint64_t>(static_cast<uint64_t>(entry.data.i64[0]), 60000000000ULL);
     }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_SENSOR_FRAME_DURATION, &entry) == 0 &&
+        entry.type == TYPE_INT64 && entry.count >= 1 && entry.data.i64[0] > 0) {
+        req->manual_frame_duration_ns =
+            std::min<uint64_t>(static_cast<uint64_t>(entry.data.i64[0]), 60000000000ULL);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_JPEG_ORIENTATION, &entry) == 0 &&
+        entry.type == TYPE_INT32 && entry.count >= 1) {
+        req->jpeg_orientation = entry.data.i32[0];
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_JPEG_QUALITY, &entry) == 0 &&
+        entry.type == TYPE_BYTE && entry.count >= 1 && entry.data.u8[0] >= 1U) {
+        req->jpeg_quality = std::min<uint8_t>(entry.data.u8[0], 100U);
+    }
     if (find_camera_metadata_ro_entry(meta, ANDROID_SENSOR_SENSITIVITY, &entry) == 0 &&
         entry.type == TYPE_INT32 && entry.count >= 1 && entry.data.i32[0] > 0) {
         const int32_t clamped_iso = std::min<int32_t>(entry.data.i32[0], 1000000);
@@ -1514,6 +1585,12 @@ void applyRequestMetadata(const std::vector<uint8_t>& raw_bytes, int32_t iso_bas
         entry.type == TYPE_FLOAT && entry.count >= 1 && std::isfinite(entry.data.f[0]) &&
         entry.data.f[0] >= 1.0f) {
         req->zoom_ratio = std::clamp(entry.data.f[0], 1.0f, 16.0f);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_STATISTICS_LENS_SHADING_MAP_MODE, &entry) ==
+            0 &&
+        entry.type == TYPE_BYTE && entry.count >= 1) {
+        req->request_lsc_map =
+            (entry.data.u8[0] == ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_ON);
     }
 }
 
@@ -1640,6 +1717,24 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         if (!session_) {
             return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
         }
+        uint32_t session_max_fps = 0U;
+        if (config.operationMode == ad::StreamConfigurationMode::CONSTRAINED_HIGH_SPEED_MODE) {
+            session_max_fps = 120U;
+        }
+        if (config.sessionParams.metadata.size() >= 16U) {
+            const camera_metadata_t* sp = reinterpret_cast<const camera_metadata_t*>(
+                config.sessionParams.metadata.data());
+            size_t expected_size = config.sessionParams.metadata.size();
+            if (validate_camera_metadata_structure(sp, &expected_size) == 0) {
+                camera_metadata_ro_entry_t fps_e{};
+                if (find_camera_metadata_ro_entry(sp, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &fps_e) ==
+                        0 &&
+                    fps_e.type == TYPE_INT32 && fps_e.count >= 2 && fps_e.data.i32[1] > 0) {
+                    session_max_fps =
+                        static_cast<uint32_t>(std::min(fps_e.data.i32[1], 240));
+                }
+            }
+        }
         const uint32_t jpeg_max_size = defaultJpegMaxSizeBytes(chars_);
         std::vector<StreamConfig> internal;
         internal.reserve(config.streams.size());
@@ -1658,6 +1753,7 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
             sc.use_case = mapAidlUseCase(s);
             sc.max_resolution = isAidlStreamMaxResolution(s, chars_);
             sc.dynamic_range_hlg10 = (static_cast<uint64_t>(s.dynamicRangeProfile) > 1ULL);
+            sc.target_max_fps = session_max_fps;
             internal.push_back(sc);
 
             ad::HalStream hs;
@@ -2214,7 +2310,8 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
 
     void serializeResultMetadata(const CaptureResult& res, int32_t iso_base,
                                  ad::CaptureResult* aidl_res) {
-        camera_metadata_t* rmeta = allocate_camera_metadata(64, 2048);
+        const size_t data_cap = 2048U + res.lens_shading_map.size() * sizeof(float);
+        camera_metadata_t* rmeta = allocate_camera_metadata(96, data_cap);
         if (!rmeta) {
             return;
         }
@@ -2261,10 +2358,18 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         add_camera_metadata_entry(rmeta, ANDROID_SENSOR_ROLLING_SHUTTER_SKEW, &rs_skew, 1);
         add_camera_metadata_entry(rmeta, ANDROID_SENSOR_SENSITIVITY, &iso, 1);
         add_camera_metadata_entry(rmeta, ANDROID_SENSOR_NEUTRAL_COLOR_POINT, neutral_pt, 3);
+        add_camera_metadata_entry(rmeta, ANDROID_SENSOR_NOISE_PROFILE,
+                                  res.sensor_noise_profile.data(), 8);
+        add_camera_metadata_entry(rmeta, ANDROID_SENSOR_DYNAMIC_BLACK_LEVEL,
+                                  res.dynamic_black_level.data(), 4);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_MODE, &ctrl_mode, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_MODE, &ae_mode, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_ANTIBANDING_MODE,
+                                  &res.applied_antibanding_mode, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
                                   &res.applied_ae_exposure_compensation, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_REGIONS,
+                                  res.applied_ae_region.data(), 5);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_STATE, &ae_st, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AF_MODE, &af_mode, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AF_REGIONS,
@@ -2272,14 +2377,26 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AF_STATE, &af_st, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AWB_MODE, &awb_mode, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AWB_STATE, &awb_st, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_ZOOM_RATIO, &res.applied_zoom_ratio, 1);
         add_camera_metadata_entry(rmeta, ANDROID_LENS_OPTICAL_STABILIZATION_MODE, &ois_m, 1);
         add_camera_metadata_entry(rmeta, ANDROID_LENS_FOCUS_DISTANCE, &focus_diopters, 1);
         add_camera_metadata_entry(rmeta, ANDROID_LENS_STATE, &lens_state, 1);
         add_camera_metadata_entry(rmeta, ANDROID_FLASH_MODE, &flash_mode, 1);
         add_camera_metadata_entry(rmeta, ANDROID_FLASH_STATE, &flash_state, 1);
+        uint8_t lsc_map_mode = res.lens_shading_map.empty()
+                                   ? ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_OFF
+                                   : ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_ON;
+        add_camera_metadata_entry(rmeta, ANDROID_STATISTICS_LENS_SHADING_MAP_MODE, &lsc_map_mode,
+                                  1);
+        if (!res.lens_shading_map.empty()) {
+            add_camera_metadata_entry(rmeta, ANDROID_STATISTICS_LENS_SHADING_MAP,
+                                      res.lens_shading_map.data(), res.lens_shading_map.size());
+        }
         add_camera_metadata_entry(rmeta, ANDROID_NOISE_REDUCTION_MODE,
                                   &res.applied_noise_reduction_mode, 1);
         add_camera_metadata_entry(rmeta, ANDROID_EDGE_MODE, &res.applied_edge_mode, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_JPEG_ORIENTATION, &res.applied_jpeg_orientation, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_JPEG_QUALITY, &res.applied_jpeg_quality, 1);
         if (chars_.supports_ultra_high_res) {
             uint8_t pmode = res.used_max_resolution ? ANDROID_SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION
                                                     : ANDROID_SENSOR_PIXEL_MODE_DEFAULT;

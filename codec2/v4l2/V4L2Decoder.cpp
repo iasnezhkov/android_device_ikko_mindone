@@ -764,6 +764,7 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
 
             if (primaryFailed && !mMdpFailed) {
                 mMdpFailed = true;
+                mMdpImageConverter.reset();
                 ALOGE("MDP hardware image converter failed, falling back to CPU libyuv detile "
                       "for the rest of this stream");
             }

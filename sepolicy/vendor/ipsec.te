@@ -8,6 +8,8 @@ allow ipsec system_security_cacerts_file:dir r_dir_perms;
 allow ipsec system_security_cacerts_file:file r_file_perms;
 allow ipsec wod_sim_socket:sock_file write;
 allow ipsec epdg_wod:unix_stream_socket connectto;
+allow ipsec wod_ipsec_conf_file:dir create_dir_perms;
+allow ipsec wod_ipsec_conf_file:sock_file create_file_perms;
 domain_auto_trans(init, charon_exec, ipsec)
 
 allow ipsec self:netlink_xfrm_socket nlmsg;

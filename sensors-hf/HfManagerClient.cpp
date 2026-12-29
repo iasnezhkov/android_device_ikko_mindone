@@ -293,12 +293,14 @@ bool HfManagerClient::waitAndReadEvents(int timeoutMs, std::vector<hf_manager_ev
     constexpr size_t kBatch = 64;
     constexpr size_t kMaxEvents = 128;
     constexpr size_t kMaxReads = 16;
-    std::vector<hf_manager_event> buf(kBatch);
+    if (readBuf_.size() < kBatch) {
+        readBuf_.resize(kBatch);
+    }
     for (size_t reads = 0; reads < kMaxReads && out->size() < kMaxEvents; ++reads) {
         size_t capacity = kMaxEvents - out->size();
         if (capacity > kBatch) capacity = kBatch;
         const size_t bytes = capacity * sizeof(hf_manager_event);
-        ssize_t n = ::read(fd_, buf.data(), bytes);
+        ssize_t n = ::read(fd_, readBuf_.data(), bytes);
         if (n < 0) {
             if (errno == EINTR) continue;
             ALOGE("read(hf_manager) failed: %s", strerror(errno));
@@ -317,7 +319,7 @@ bool HfManagerClient::waitAndReadEvents(int timeoutMs, std::vector<hf_manager_ev
         for (size_t index = 0; index < count; ++index) {
             mindone_hf_decoded_event decoded{};
             const int32_t status = mindone_hf_decode_event(
-                    reinterpret_cast<const uint8_t*>(&buf[index]), sizeof(hf_manager_event),
+                    reinterpret_cast<const uint8_t*>(&readBuf_[index]), sizeof(hf_manager_event),
                     &decoded);
             if (status != 0) {
                 ALOGE("hf_manager returned an invalid event: %d", status);
@@ -333,7 +335,7 @@ bool HfManagerClient::waitAndReadEvents(int timeoutMs, std::vector<hf_manager_ev
             out->push_back(event);
         }
 #else
-        out->insert(out->end(), buf.begin(), buf.begin() + count);
+        out->insert(out->end(), readBuf_.begin(), readBuf_.begin() + count);
 #endif
         if (count < capacity) break;
     }

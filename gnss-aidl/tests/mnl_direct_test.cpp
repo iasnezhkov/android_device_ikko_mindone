@@ -106,6 +106,11 @@ class MockTransport final : public IMnlTransport {
         failStart_ = fail;
     }
 
+    void setFailSends(bool fail) {
+        std::lock_guard lock(mutex_);
+        failSends_ = fail;
+    }
+
     void setInjectOnStart(const Mnl2HalMessage& msg) {
         auto encoded = encodeMnl2HalPacket(msg);
         CHECK(encoded.has_value());
@@ -1345,6 +1350,29 @@ void testStartLifecycleRollbackAndInitialDispatch() {
     backend.stop();
 }
 
+void testEarlyBootDeferredGpsInitReplayOnMnldReboot() {
+    auto transport = std::make_shared<MockTransport>();
+    DirectMnlBackend backend(transport);
+    CHECK(backend.start());
+    (void)transport->takeSentOpcodes();
+
+    transport->setFailSends(true);
+    auto listener = std::make_shared<GnssEventListener>();
+    DirectMnlBackend::InitialSessionInfo initInfo{};
+    CHECK(backend.openSessionNoCallbacks(listener, &initInfo));
+    CHECK(transport->takeSentOpcodes().empty());
+
+    transport->setFailSends(false);
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::MnldReboot, MnlEmptyPayload{}});
+    auto ops = transport->takeSentOpcodes();
+    CHECK(ops.size() >= 2);
+    CHECK(ops[0] == static_cast<int32_t>(Hal2MnlOpcode::GpsInit));
+    CHECK(ops[1] == static_cast<int32_t>(Hal2MnlOpcode::RequestAidlCapability));
+
+    CHECK(backend.closeSession());
+    backend.stop();
+}
+
 }
 
 int main() {
@@ -1359,6 +1387,7 @@ int main() {
     testAllExtensionsAndCallbacks();
     testGpsStartStopConcurrencyInvariant();
     testStartLifecycleRollbackAndInitialDispatch();
+    testEarlyBootDeferredGpsInitReplayOnMnldReboot();
     std::printf("ALL mnl_direct_test CHECKS PASSED\n");
     return 0;
 }

@@ -101,7 +101,7 @@ vec3 demosaicQuadBinnedShared(int qx, int qy, int qlx, int qly) {
             r = v_avg;
         }
     }
-    return max(vec3(r, g, b), vec3(0.0));
+    return vec3(r, g, b);
 }
 
 float interpGreenShared(int lx, int ly, uint x, uint y) {
@@ -121,7 +121,7 @@ float interpGreenShared(int lx, int ly, uint x, uint y) {
     float dv = abs(gu - gd) + abs(2.0 * c - cu2 - cd2);
     float gh = 0.5 * (gl + gr) + 0.125 * (2.0 * c - cl2 - cr2);
     float gv = 0.5 * (gu + gd) + 0.125 * (2.0 * c - cu2 - cd2);
-    return max(0.0, ((dv + 1e-4) * gh + (dh + 1e-4) * gv) / (dh + dv + 2e-4));
+    return ((dv + 1e-4) * gh + (dh + 1e-4) * gv) / (dh + dv + 2e-4);
 }
 
 void main() {
@@ -257,14 +257,14 @@ void main() {
         float b10 = s_tile[(ly - 1) * 22 + lx + 1] - s_green[sy - 1][sx + 1];
         float b01 = s_tile[(ly + 1) * 22 + lx - 1] - s_green[sy + 1][sx - 1];
         float b11 = s_tile[(ly + 1) * 22 + lx + 1] - s_green[sy + 1][sx + 1];
-        b = max(0.0, g + 0.25 * (b00 + b10 + b01 + b11));
+        b = g + 0.25 * (b00 + b10 + b01 + b11);
     } else if (color == 2u) {
         b = s_tile[ly * 22 + lx];
         float r00 = s_tile[(ly - 1) * 22 + lx - 1] - s_green[sy - 1][sx - 1];
         float r10 = s_tile[(ly - 1) * 22 + lx + 1] - s_green[sy - 1][sx + 1];
         float r01 = s_tile[(ly + 1) * 22 + lx - 1] - s_green[sy + 1][sx - 1];
         float r11 = s_tile[(ly + 1) * 22 + lx + 1] - s_green[sy + 1][sx + 1];
-        r = max(0.0, g + 0.25 * (r00 + r10 + r01 + r11));
+        r = g + 0.25 * (r00 + r10 + r01 + r11);
     } else {
         uint left_c = cfaColorAt(x > 0u ? x - 1u : x + 1u, y, 0u);
         float hd = 0.5 * ((s_tile[ly * 22 + lx - 1] - s_green[sy][sx - 1]) +
@@ -272,11 +272,11 @@ void main() {
         float vd = 0.5 * ((s_tile[(ly - 1) * 22 + lx] - s_green[sy - 1][sx]) +
                           (s_tile[(ly + 1) * 22 + lx] - s_green[sy + 1][sx]));
         if (left_c == 0u) {
-            r = max(0.0, g + hd);
-            b = max(0.0, g + vd);
+            r = g + hd;
+            b = g + vd;
         } else {
-            b = max(0.0, g + hd);
-            r = max(0.0, g + vd);
+            b = g + hd;
+            r = g + vd;
         }
     }
 

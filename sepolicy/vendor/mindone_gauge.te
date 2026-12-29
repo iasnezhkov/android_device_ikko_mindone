@@ -21,3 +21,4 @@ allow mindone_gauged nvcfg_file:dir search;
 allow mindone_gauged nvcfg_file:file { getattr open read };
 allow mindone_gauged MT_pmic_adc_cali_device:chr_file rw_file_perms;
 get_prop(mindone_gauged, vendor_mindone_gauge_config_prop)
+dontaudit mindone_gauged kmsg_debug_device:chr_file write;

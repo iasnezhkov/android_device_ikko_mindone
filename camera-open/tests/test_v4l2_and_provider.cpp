@@ -1458,6 +1458,37 @@ void testV4l2AuditRegressions() {
         auto mock = std::make_shared<MockMindOneKernelDriver>();
         V4l2DevicePaths paths;
         paths.subscribe_frame_sync = false;
+        paths.exposure_pipeline_lag_frames = 2U;
+        V4l2CaptureBackend backend(paths, mock);
+        CHECK(backend.open(profile).ok());
+        SensorMode m0 = profile.modes[0];
+        m0.width = 64;
+        m0.height = 48;
+        m0.is_quad_bayer = false;
+        m0.has_pdaf = false;
+        CHECK(backend.configureMode(m0).ok());
+        CHECK(backend.applyExposure(10000000ULL, 1.0f, 33333333ULL).ok());
+        CHECK(backend.startStreaming().ok());
+
+        CapturedFrame l1, l2, l3, l4;
+        CHECK(backend.dequeueFrame(&l1).ok());
+        CHECK(l1.exposure_ns == 10000000ULL && std::abs(l1.analog_gain - 1.0f) < 1e-4f);
+        CHECK(backend.applyExposure(25000000ULL, 4.0f, 33333333ULL).ok());
+        CHECK(backend.dequeueFrame(&l2).ok());
+        CHECK(l2.exposure_ns == 10000000ULL && std::abs(l2.analog_gain - 1.0f) < 1e-4f);
+        CHECK(backend.dequeueFrame(&l3).ok());
+        CHECK(l3.exposure_ns == 10000000ULL && std::abs(l3.analog_gain - 1.0f) < 1e-4f);
+        CHECK(backend.dequeueFrame(&l4).ok());
+        CHECK(l4.exposure_ns == 25000000ULL && std::abs(l4.analog_gain - 4.0f) < 1e-4f);
+
+        CHECK(backend.stopStreaming().ok());
+        backend.close();
+    }
+
+    {
+        auto mock = std::make_shared<MockMindOneKernelDriver>();
+        V4l2DevicePaths paths;
+        paths.subscribe_frame_sync = false;
         V4l2CaptureBackend backend(paths, mock);
         CHECK(backend.open(profile).ok());
 
@@ -2062,10 +2093,47 @@ void testWarmStandbyDestructorAndTorchFlush() {
     CHECK(ois->readModeString(&ois_mode).ok() && ois_mode == "off");
 }
 
+void testV4l2EepromReadAndBoundaryChecks() {
+    TempDir tmp("v4l2_eeprom");
+    auto ee_path = tmp.dir / "eeprom";
+    std::string blob(8192U, '\0');
+    for (size_t i = 0; i < blob.size(); ++i) {
+        blob[i] = static_cast<char>((i * 37U + 11U) & 0xFFU);
+    }
+    writeFile(ee_path, blob);
+
+    auto mock = std::make_shared<MockMindOneKernelDriver>();
+    V4l2DevicePaths paths;
+    paths.eeprom_sysfs_path = ee_path.string();
+    V4l2CaptureBackend backend(paths, mock);
+
+    std::vector<uint8_t> full;
+    CHECK(backend.readEeprom(0U, 8192U, &full).ok());
+    CHECK(full.size() == 8192U);
+    CHECK(full[0] == static_cast<uint8_t>(blob[0]));
+    CHECK(full[4095] == static_cast<uint8_t>(blob[4095]));
+    CHECK(full[8191] == static_cast<uint8_t>(blob[8191]));
+
+    std::vector<uint8_t> slice;
+    CHECK(backend.readEeprom(256U, 64U, &slice).ok());
+    CHECK(slice.size() == 64U);
+    CHECK(std::memcmp(slice.data(), blob.data() + 256U, 64U) == 0);
+
+    std::vector<uint8_t> oob;
+    CHECK(!backend.readEeprom(8192U, 16U, &oob).ok());
+    CHECK(!backend.readEeprom(0U, 0U, &oob).ok());
+
+    V4l2DevicePaths missing_paths;
+    missing_paths.eeprom_sysfs_path = (tmp.dir / "missing_eeprom").string();
+    V4l2CaptureBackend missing_backend(missing_paths, mock);
+    CHECK(!missing_backend.readEeprom(0U, 64U, &oob).ok());
+}
+
 }
 
 int main() {
     testV4l2MediaController12MpAnd50MpMmap();
+    testV4l2EepromReadAndBoundaryChecks();
     testV4l2DmaBufZeroCopyAndFlushRestart();
     testV4l2PollErrorsAndRecovery();
     testOisControllerModesStatusAndTelemetry();

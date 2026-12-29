@@ -146,7 +146,7 @@ int main(void)
         return 2;
 
     g_prop_len = 0;
-    if (sph_param_source() != SPH_PARAM_SOURCE_VENDOR) return 3;
+    if (sph_param_source() != SPH_PARAM_SOURCE_OPEN) return 3;
     g_prop_len = (int)snprintf(g_prop, sizeof(g_prop), "open");
     if (sph_param_source() != SPH_PARAM_SOURCE_OPEN) return 4;
     g_prop_len = (int)snprintf(g_prop, sizeof(g_prop), "vendor");
@@ -156,9 +156,9 @@ int main(void)
     g_prop_len = (int)snprintf(g_prop, sizeof(g_prop), "0");
     if (sph_param_source() != SPH_PARAM_SOURCE_OFF) return 7;
     g_prop_len = (int)snprintf(g_prop, sizeof(g_prop), "1");
-    if (sph_param_source() != SPH_PARAM_SOURCE_VENDOR) return 8;
+    if (sph_param_source() != SPH_PARAM_SOURCE_OPEN) return 8;
     g_prop_len = (int)snprintf(g_prop, sizeof(g_prop), "garbage");
-    if (sph_param_source() != SPH_PARAM_SOURCE_VENDOR) return 9;
+    if (sph_param_source() != SPH_PARAM_SOURCE_OPEN) return 9;
 
     if (expect_attr(OUT_DEVICE_EARPIECE, AUDIO_DEVICE_OUT_EARPIECE, AUDIO_DEVICE_IN_BUILTIN_MIC))
         return 10;
@@ -183,7 +183,7 @@ int main(void)
         return 17;
     mindone_speech_param_reset_cache();
 
-    g_prop_len = 0;
+    g_prop_len = (int)snprintf(g_prop, sizeof(g_prop), "vendor");
     memset(info, 0, sizeof(info));
     if (sph_param_fetch(&adev, OUT_DEVICE_EARPIECE, info) != -ENOENT || info[0] != 0xAA)
         return 18;
@@ -265,8 +265,8 @@ int main(void)
     g_md_version = MINDONE_SPEECH_PARAM_MD_VERSION_GEN95;
 
     printf("PASS audio_hw sph_param gating: sp_input_attr matches the 28-byte MediaTek ABI with "
-           "ttyMode at +0x10 and speechFeatureOn at +0x14; unset/vendor/legacy/1/garbage keep the "
-           "blob, 0 disables, open selects the Rust packer; 5 route attribute pairs round-trip "
+           "ttyMode at +0x10 and speechFeatureOn at +0x14; unset/open/1/garbage select the Rust "
+           "packer, vendor/legacy keep the blob, 0 disables; 5 route attribute pairs round-trip "
            "into mindone_sph_input_attr; the FFI rejects null arguments, short buffers, wrong "
            "buffers and a mismatched MD version; the dispatcher propagates the blob error, the "
            "disabled no-op and the open build, and falls back to the vendor parser when the modem "

@@ -99,12 +99,16 @@ struct ThreeAInput {
     bool af_trigger_cancel = false;
     bool has_af_roi = false;
     std::array<float, 4> af_roi_norm = {0.30f, 0.30f, 0.70f, 0.70f};
+    bool has_ae_roi = false;
+    std::array<float, 4> ae_roi_norm = {0.25f, 0.25f, 0.75f, 0.75f};
     uint8_t vcm_pipeline_lag_frames = 0;
     bool ae_lock = false;
     float user_ev_compensation = 0.0f;
     bool awb_lock = false;
     bool flipped_front = false;
+    bool video_mode = false;
     uint32_t antiflicker_hz = 50;
+    uint64_t max_shutter_ns = 0ULL;
     uint16_t current_vcm_code = 240;
     uint64_t current_exposure_ns = 10000000ULL;
     float current_analog_gain = 1.0f;

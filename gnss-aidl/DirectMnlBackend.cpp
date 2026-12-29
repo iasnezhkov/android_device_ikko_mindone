@@ -261,7 +261,6 @@ bool DirectMnlBackend::openSessionNoCallbacks(std::shared_ptr<GnssEventListener>
     }
     InitialSessionInfo info{};
     info.yearOfHw = options_.yearOfHw;
-    bool ok = false;
     {
         std::lock_guard cmdLock(cmdMutex_);
         {
@@ -285,19 +284,8 @@ bool DirectMnlBackend::openSessionNoCallbacks(std::shared_ptr<GnssEventListener>
             info.gpsCaps = rawGpsCaps_;
             info.aidlCaps = rawAidlCaps_;
         }
-        ok = sendEncoded(mnl::encodeGpsInit());
+        static_cast<void>(sendEncoded(mnl::encodeGpsInit()));
         static_cast<void>(sendEncoded(mnl::encodeRequestAidlCapability()));
-        if (!ok) {
-            std::unique_lock lock(stateMutex_);
-            gnssListener_.reset();
-            sessionOpen_ = false;
-            ++sessionGen_;
-        }
-    }
-    if (!ok) {
-        std::unique_lock lock(stateMutex_);
-        waitForCallbacksDrainedLocked(lock);
-        return false;
     }
     if (outInfo != nullptr) {
         *outInfo = std::move(info);

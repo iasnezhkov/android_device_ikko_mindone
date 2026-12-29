@@ -177,11 +177,13 @@ index c681d55..7812d29 100644
  
  	drv->priv = priv;
  
-@@ -308,6 +344,40 @@ static int mediatek_init(struct driver *drv)
+@@ -308,6 +344,42 @@ static int mediatek_init(struct driver *drv)
  			    BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE | BO_USE_SW_MASK);
  #endif
  
 +#ifdef MTK_MT6789
++	drv_modify_combination(drv, DRM_FORMAT_R8, &LINEAR_METADATA,
++			       BO_USE_GPU_DATA_BUFFER | BO_USE_TEXTURE | BO_USE_RENDERING);
 +	drv_add_combination(drv, DRM_FORMAT_R16, &LINEAR_METADATA,
 +			    BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE | BO_USE_SW_MASK |
 +				BO_USE_LINEAR | BO_USE_GPU_DATA_BUFFER);
@@ -218,7 +220,7 @@ index c681d55..7812d29 100644
  	for (unsigned i = 0; i < ARRAY_SIZE(render_target_formats); i++) {
  		drv_modify_combination(drv, render_target_formats[i], &metadata,
  				       BO_USE_GPU_DATA_BUFFER);
-@@ -327,6 +397,12 @@ static void mediatek_close(struct driver *drv)
+@@ -327,6 +399,12 @@ static void mediatek_close(struct driver *drv)
  	if (priv->dma_heap_fd >= 0)
  		close(priv->dma_heap_fd);
  
@@ -231,7 +233,7 @@ index c681d55..7812d29 100644
  	if (priv->subdrv) {
  		drv_destroy(priv->subdrv);
  		close(priv->subdrv_fd);
-@@ -336,6 +412,347 @@ static void mediatek_close(struct driver *drv)
+@@ -336,6 +414,347 @@ static void mediatek_close(struct driver *drv)
  	drv->priv = NULL;
  }
  

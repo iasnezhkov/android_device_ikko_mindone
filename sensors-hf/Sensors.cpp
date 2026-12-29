@@ -18,6 +18,8 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -481,7 +483,14 @@ bool Sensors::isTouchProximityHandle(int32_t handle) const {
 }
 
 void Sensors::readerLoop() {
+    struct sched_param sp{};
+    sp.sched_priority = 10;
+    (void)::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);
+
     std::vector<hf_manager_event> kevents;
+    kevents.reserve(128);
+    std::vector<Event> aidlEvents;
+    aidlEvents.reserve(128);
     while (!stopReader_.load()) {
         if (!hf_.waitAndReadEvents(5000, &kevents)) {
             ALOGE("hf_manager event stream broken - reader thread exiting");
@@ -489,8 +498,7 @@ void Sensors::readerLoop() {
         }
         if (kevents.empty()) continue;
 
-        std::vector<Event> aidlEvents;
-        aidlEvents.reserve(kevents.size() * 2);
+        aidlEvents.clear();
         for (const auto& ke : kevents) {
             if (ke.action == ::mindone::hf::RAW_ACTION &&
                 ke.sensor_type == ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD) {

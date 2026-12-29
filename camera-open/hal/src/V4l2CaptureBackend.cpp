@@ -14,6 +14,12 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/sysmacros.h>
+#else
+#include <sys/types.h>
+#endif
 #include <unistd.h>
 
 namespace mindone::cam::hal {
@@ -80,12 +86,34 @@ class PosixV4l2FdOps : public V4l2FdOps {
 
     int lastErrno() const override { return errno; }
 
-    std::string resolveDevNode(uint32_t major, uint32_t minor) const override {
-        if (major == 0U && minor == 0U) {
+    std::string resolveDevNode(uint32_t dev_major, uint32_t dev_minor) const override {
+        if (dev_major == 0U && dev_minor == 0U) {
             return {};
         }
+        auto probePrefix = [&](const char* prefix, uint32_t limit) -> std::string {
+            for (uint32_t i = 0; i < limit; ++i) {
+                std::string cand = std::string(prefix) + std::to_string(i);
+                struct stat st{};
+                if (::stat(cand.c_str(), &st) == 0 && S_ISCHR(st.st_mode) &&
+                    static_cast<uint32_t>(major(st.st_rdev)) == dev_major &&
+                    static_cast<uint32_t>(minor(st.st_rdev)) == dev_minor) {
+                    return cand;
+                }
+            }
+            return {};
+        };
+        if (auto p = probePrefix("/dev/video", 32U); !p.empty()) {
+            return p;
+        }
+        if (auto p = probePrefix("/dev/v4l-subdev", 32U); !p.empty()) {
+            return p;
+        }
+        if (auto p = probePrefix("/dev/media", 8U); !p.empty()) {
+            return p;
+        }
         std::string uevent =
-            "/sys/dev/char/" + std::to_string(major) + ":" + std::to_string(minor) + "/uevent";
+            "/sys/dev/char/" + std::to_string(dev_major) + ":" + std::to_string(dev_minor) +
+            "/uevent";
         std::error_code ec;
         if (!fs::exists(uevent, ec) || ec) {
             return {};
@@ -1644,6 +1672,11 @@ Status V4l2CaptureBackend::startStreaming() {
 }
 
 Status V4l2CaptureBackend::stopStreamingLocked() {
+    if (!pending_exposures_.empty()) {
+        last_exposure_ns_ = pending_exposures_.back().exposure_ns;
+        last_analog_gain_ = pending_exposures_.back().analog_gain;
+        pending_exposures_.clear();
+    }
     if (!streaming_) {
         return Status::Ok();
     }
@@ -1665,6 +1698,11 @@ Status V4l2CaptureBackend::dequeueFrame(CapturedFrame* out_frame) {
     Status st = transport_->pullFrame(profile_, active_mode_, ++seq_, out_frame);
     if (!st.ok()) {
         return st;
+    }
+    while (!pending_exposures_.empty() && pending_exposures_.front().apply_at_seq <= seq_) {
+        last_exposure_ns_ = pending_exposures_.front().exposure_ns;
+        last_analog_gain_ = pending_exposures_.front().analog_gain;
+        pending_exposures_.pop_front();
     }
     out_frame->vcm_code = current_vcm_code_;
     out_frame->exposure_ns = last_exposure_ns_;
@@ -1689,8 +1727,20 @@ Status V4l2CaptureBackend::applyExposure(uint64_t exposure_ns, float analog_gain
     }
     Status st = transport_->applyExposure(active_mode_, exposure_ns, analog_gain, frame_duration_ns);
     if (st.ok()) {
-        last_exposure_ns_ = exposure_ns;
-        last_analog_gain_ = analog_gain;
+        if (paths_.exposure_pipeline_lag_frames == 0U || !streaming_) {
+            pending_exposures_.clear();
+            last_exposure_ns_ = exposure_ns;
+            last_analog_gain_ = analog_gain;
+        } else {
+            const uint64_t target_seq =
+                seq_ + 1ULL + static_cast<uint64_t>(paths_.exposure_pipeline_lag_frames);
+            if (!pending_exposures_.empty() && pending_exposures_.back().apply_at_seq == target_seq) {
+                pending_exposures_.back().exposure_ns = exposure_ns;
+                pending_exposures_.back().analog_gain = analog_gain;
+            } else {
+                pending_exposures_.push_back({target_seq, exposure_ns, analog_gain});
+            }
+        }
     }
     return st;
 }
@@ -1827,6 +1877,66 @@ void V4l2CaptureBackend::closeNow() {
 
 void V4l2CaptureBackend::close() {
     closeNow();
+}
+
+Status V4l2CaptureBackend::readEeprom(uint32_t offset, uint32_t length,
+                                      std::vector<uint8_t>* out) const {
+    if (!out || length == 0U || length > 65536U || offset > 65536U - length) {
+        return Status::Error(ErrorCode::InvalidArgument, "invalid EEPROM read range");
+    }
+    std::string primary;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        primary = paths_.eeprom_sysfs_path;
+    }
+    static constexpr const char* kDefaultEepromPath =
+        "/sys/devices/platform/soc/11eb1000.i2c/i2c-4/4-0010/eeprom";
+    const bool allow_nvmem_fallback = primary.empty() || primary == kDefaultEepromPath;
+    const char* candidates[2] = {
+        primary.empty() ? nullptr : primary.c_str(),
+        allow_nvmem_fallback ? "/sys/bus/nvmem/devices/4-0050/nvmem" : nullptr,
+    };
+    int fd = -1;
+    for (const char* path : candidates) {
+        if (!path || !path[0]) {
+            continue;
+        }
+        int open_flags = O_RDONLY | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+        open_flags |= O_NOFOLLOW;
+#endif
+        fd = ::open(path, open_flags);
+        if (fd >= 0) {
+            break;
+        }
+    }
+    if (fd < 0) {
+        return Status::Error(ErrorCode::IoError, "failed opening V4L2 EEPROM sysfs");
+    }
+    std::vector<uint8_t> buf(length);
+    size_t done = 0U;
+    while (done < length) {
+        const ssize_t n =
+            ::pread(fd, buf.data() + done, length - done, static_cast<off_t>(offset + done));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ::close(fd);
+            return Status::Error(ErrorCode::IoError, "failed reading V4L2 EEPROM sysfs");
+        }
+        if (n == 0) {
+            break;
+        }
+        done += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    if (done == 0U) {
+        return Status::Error(ErrorCode::IoError, "empty V4L2 EEPROM sysfs read");
+    }
+    buf.resize(done);
+    *out = std::move(buf);
+    return Status::Ok();
 }
 
 }

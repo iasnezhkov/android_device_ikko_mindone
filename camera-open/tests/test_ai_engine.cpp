@@ -104,7 +104,7 @@ void testAiConfigJsonOverride() {
             << "  \"cache_dir\": \"/tmp/custom_cache\",\n"
             << "  \"enable_pmrid\": false,\n"
             << "  \"enable_ia3dlut\": true,\n"
-            << "  \"pmrid_use_opencl\": false,\n"
+            << "  \"pmrid_use_opencl\": true,\n"
             << "  \"pmrid_min_gain\": 6.5,\n"
             << "  \"pmrid_min_gain_50mp\": 3.0,\n"
             << "  \"pmrid_strength\": 0.72,\n"
@@ -121,7 +121,7 @@ void testAiConfigJsonOverride() {
     CHECK(cfg.cache_dir == "/tmp/custom_cache");
     CHECK(!cfg.enable_pmrid);
     CHECK(cfg.enable_ia3dlut);
-    CHECK(!cfg.pmrid_use_opencl);
+    CHECK(cfg.pmrid_use_opencl);
     CHECK(std::fabs(cfg.pmrid_min_gain - 6.5f) < 1e-3f);
     CHECK(std::fabs(cfg.pmrid_min_gain_50mp - 3.0f) < 1e-3f);
     CHECK(std::fabs(cfg.pmrid_strength - 0.72f) < 1e-3f);
@@ -721,10 +721,23 @@ void testMnnBridgeRuntimeLoadingAndInference() {
 
     ::setenv("MINDONE_MNN_BRIDGE_PATH", MINDONE_TEST_MNN_BRIDGE_PATH, 1);
     {
+        AiPhotoEngine cpu_ai;
+        AiPhotoConfig cpu_cfg;
+        CHECK(!cpu_cfg.pmrid_use_opencl);
+        cpu_cfg.model_dir = work.string();
+        cpu_cfg.cache_dir = (work / "cache").string();
+        CHECK(cpu_ai.initialize(cpu_cfg).ok());
+        CHECK(cpu_ai.stats().mnn_bridge_loaded);
+        CHECK(cpu_ai.stats().pmrid_loaded);
+        CHECK(!cpu_ai.stats().pmrid_using_opencl);
+    }
+
+    {
         AiPhotoEngine ai;
         AiPhotoConfig cfg;
         cfg.model_dir = work.string();
         cfg.cache_dir = (work / "cache").string();
+        cfg.pmrid_use_opencl = true;
         CHECK(ai.initialize(cfg).ok());
         const auto st = ai.stats();
         CHECK(!st.mnn_compiled);

@@ -148,7 +148,13 @@ fn run_detect_sequence<O: WmtOps>(
     }
     let adie_chip_id = adie_raw as u32;
     let adie_str = format!("0x{adie_chip_id:04x}");
-    ops.set_property(PROP_ADIE_CHIP_ID, &adie_str)?;
+    if let Err(err) = ops.set_property(PROP_ADIE_CHIP_ID, &adie_str) {
+        ops.log(
+            LogLevel::Warn,
+            TAG,
+            &format!("failed to set {PROP_ADIE_CHIP_ID}={adie_str}: {err}"),
+        );
+    }
     ops.log(
         LogLevel::Info,
         TAG,

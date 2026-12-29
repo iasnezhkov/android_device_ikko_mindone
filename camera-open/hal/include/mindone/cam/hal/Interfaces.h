@@ -44,6 +44,7 @@ struct StreamConfig {
     StreamUseCase use_case = StreamUseCase::Default;
     bool max_resolution = false;
     bool dynamic_range_hlg10 = false;
+    uint32_t target_max_fps = 0;
 };
 
 struct CapturedFrame {
@@ -68,6 +69,9 @@ struct CaptureRequest {
     bool has_af_roi = false;
     std::array<float, 4> af_roi_norm = {0.30f, 0.30f, 0.70f, 0.70f};
     std::array<int32_t, 5> android_af_region = {0, 0, 0, 0, 0};
+    bool has_ae_roi = false;
+    std::array<float, 4> ae_roi_norm = {0.25f, 0.25f, 0.75f, 0.75f};
+    std::array<int32_t, 5> android_ae_region = {0, 0, 0, 0, 0};
     bool ae_lock = false;
     int32_t ae_exposure_compensation = 0;
     bool awb_lock = false;
@@ -85,7 +89,15 @@ struct CaptureRequest {
     uint8_t android_scene_mode = 0;
     bool ae_off = false;
     uint64_t manual_exposure_ns = 0;
+    uint64_t manual_frame_duration_ns = 0;
     float manual_analog_gain = 0.0f;
+    uint32_t antiflicker_hz = 50;
+    int8_t android_antibanding_mode = -1;
+    uint32_t target_fps_min = 0;
+    uint32_t target_fps_max = 0;
+    int32_t jpeg_orientation = 0;
+    uint8_t jpeg_quality = 92;
+    bool request_lsc_map = false;
     float zoom_ratio = 1.0f;
     std::vector<int32_t> output_stream_ids;
 };
@@ -124,9 +136,17 @@ struct CaptureResult {
     int32_t applied_ae_exposure_compensation = 0;
     AfMode applied_af_mode = AfMode::ContinuousPicture;
     std::array<int32_t, 5> applied_af_region = {0, 0, 0, 0, 0};
+    std::array<int32_t, 5> applied_ae_region = {0, 0, 0, 0, 0};
     uint8_t applied_awb_mode = 1;
     uint8_t applied_noise_reduction_mode = 2;
     uint8_t applied_edge_mode = 2;
+    uint8_t applied_antibanding_mode = 3;
+    int32_t applied_jpeg_orientation = 0;
+    uint8_t applied_jpeg_quality = 92;
+    float applied_zoom_ratio = 1.0f;
+    std::array<double, 8> sensor_noise_profile = {};
+    std::array<float, 4> dynamic_black_level = {64.0f, 64.0f, 64.0f, 64.0f};
+    std::vector<float> lens_shading_map;
     bool used_ai_pmrid = false;
     bool used_ai_lut = false;
     bool used_ai_sci = false;

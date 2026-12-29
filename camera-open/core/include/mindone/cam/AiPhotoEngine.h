@@ -25,7 +25,7 @@ struct AiPhotoConfig {
     bool enable_c5_awb = true;
     bool enable_sci_night = true;
     bool enable_selfie_mask = true;
-    bool pmrid_use_opencl = true;
+    bool pmrid_use_opencl = false;
     uint32_t cpu_threads = 4U;
     float pmrid_min_gain = 8.0f;
     float pmrid_min_gain_50mp = 4.0f;

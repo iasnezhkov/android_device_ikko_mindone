@@ -31,6 +31,7 @@ struct MockLoaderOps {
     module_init_result: Result<i32, WmtError>,
     adie_result: Result<i32, WmtError>,
     chown_error: Option<i32>,
+    fail_prop_key: Option<String>,
     events: Vec<Event>,
 }
 
@@ -49,6 +50,7 @@ impl MockLoaderOps {
             module_init_result: Ok(0),
             adie_result: Ok(ADIE_MT6631 as i32),
             chown_error: None,
+            fail_prop_key: None,
             events: Vec::new(),
         }
     }
@@ -117,6 +119,9 @@ impl WmtOps for MockLoaderOps {
     fn set_property(&mut self, key: &str, value: &str) -> Result<(), WmtError> {
         self.events
             .push(Event::SetProp(key.to_string(), value.to_string()));
+        if self.fail_prop_key.as_deref() == Some(key) {
+            return Err(WmtError::io("set_property", 13));
+        }
         self.props.insert(key.to_string(), value.to_string());
         Ok(())
     }
@@ -293,4 +298,24 @@ fn closes_fd_and_never_sets_driver_ready_on_hw_init_or_adie_failure() {
         .events
         .contains(&Event::IoctlInt(COMBO_IOCTL_GET_ADIE_CHIP_ID, 0)));
     assert!(!ops3.props.contains_key(PROP_DRIVER_READY));
+}
+
+#[test]
+fn warns_and_completes_when_adie_property_write_is_denied() {
+    let mut ops = MockLoaderOps::new();
+    ops.fail_prop_key = Some(PROP_ADIE_CHIP_ID.to_string());
+    let outcome = run_loader(&mut ops, &LoaderConfig::default()).expect("soft-fail adie prop");
+    assert_eq!(
+        outcome,
+        LoaderOutcome::Initialized {
+            chip_id: CHIP_ID_MT6789,
+            adie_chip_id: ADIE_MT6631,
+            chip_id_from_property: false,
+        }
+    );
+    assert!(!ops.props.contains_key(PROP_ADIE_CHIP_ID));
+    assert_eq!(
+        ops.props.get(PROP_DRIVER_READY).map(String::as_str),
+        Some("yes")
+    );
 }

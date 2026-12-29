@@ -677,21 +677,17 @@ void splitBayerSubplanes(const RawImage& raw, std::array<std::vector<float>, 4>*
             size_t qo = static_cast<size_t>(y) * qw;
             for (uint32_t x = 0; x < qw; ++x) {
                 uint32_t bx = x * 2U;
-                float p0 = std::max(static_cast<float>(raw.pixels[r0 + bx]) -
-                                        raw.black_level[cfa_map[0]],
-                                    0.0f) *
+                float p0 = (static_cast<float>(raw.pixels[r0 + bx]) -
+                            raw.black_level[cfa_map[0]]) *
                            inv_span[0];
-                float p1 = std::max(static_cast<float>(raw.pixels[r0 + bx + 1U]) -
-                                        raw.black_level[cfa_map[1]],
-                                    0.0f) *
+                float p1 = (static_cast<float>(raw.pixels[r0 + bx + 1U]) -
+                            raw.black_level[cfa_map[1]]) *
                            inv_span[1];
-                float p2 = std::max(static_cast<float>(raw.pixels[r1 + bx]) -
-                                        raw.black_level[cfa_map[2]],
-                                    0.0f) *
+                float p2 = (static_cast<float>(raw.pixels[r1 + bx]) -
+                            raw.black_level[cfa_map[2]]) *
                            inv_span[2];
-                float p3 = std::max(static_cast<float>(raw.pixels[r1 + bx + 1U]) -
-                                        raw.black_level[cfa_map[3]],
-                                    0.0f) *
+                float p3 = (static_cast<float>(raw.pixels[r1 + bx + 1U]) -
+                            raw.black_level[cfa_map[3]]) *
                            inv_span[3];
                 (*planes)[0][qo + x] = p0;
                 (*planes)[1][qo + x] = p1;
@@ -1106,7 +1102,7 @@ Status mergeHdrPlusBurst(const std::vector<RawImage>& burst, const SensorProfile
                             }
 
                             const float noise_var = profile.noise_model.variance(
-                                mean_sig, cfg.analog_gain, cfg.sensor_temp_c);
+                                std::max(mean_sig, 0.0f), cfg.analog_gain, cfg.sensor_temp_c);
                             const float c_sigma2 = wiener_c * noise_var;
                             const float hi_guard = max_sig > 0.94f ? 0.35f : 1.0f;
 
@@ -1230,7 +1226,7 @@ Status mergeHdrPlusBurst(const std::vector<RawImage>& burst, const SensorProfile
                                 for (uint32_t c = 0; c < kDctN; ++c) {
                                     const uint32_t sx = std::min(tx + c, qw - 1U);
                                     mrow[sx] += wr * tbl.window[c] *
-                                                std::max(0.0f, merged_spatial[r * kDctN + c]);
+                                                merged_spatial[r * kDctN + c];
                                 }
                             }
                         }

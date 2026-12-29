@@ -154,7 +154,10 @@ bool SileadDevice::disableIrq() {
 void SileadDevice::clearIrq() {
     if (devFd_ < 0) return;
     enableIrq();
-    ::usleep(5000);
+    struct pollfd pfd{};
+    pfd.fd = devFd_;
+    pfd.events = POLLIN;
+    (void)::poll(&pfd, 1, 4);
     disableIrq();
     drainDeviceEvents();
 }

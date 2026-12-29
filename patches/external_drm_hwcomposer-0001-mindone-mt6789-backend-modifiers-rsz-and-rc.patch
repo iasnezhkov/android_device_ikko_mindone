@@ -1408,9 +1408,9 @@ index 0000000..334094e
 +
 +UniqueFd OpenDmaHeap() {
 +  static constexpr const char* kHeapPaths[] = {
++      "/dev/dma_heap/system",
 +      "/dev/dma_heap/mtk_mm-uncached",
 +      "/dev/dma_heap/mtk_mm",
-+      "/dev/dma_heap/system",
 +  };
 +  for (const char* path : kHeapPaths) {
 +    int fd = open(path, O_RDONLY | O_CLOEXEC);

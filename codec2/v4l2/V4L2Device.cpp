@@ -2120,6 +2120,7 @@ std::optional<VideoFrameLayout> V4L2Device::v4L2FormatToVideoFrameLayout(
         const size_t yStrideAbs = static_cast<size_t>(yStride);
         switch (pixFmt) {
         case V4L2_PIX_FMT_NV12:
+        case V4L2_PIX_FMT_NV21:
 
             planes.push_back(VideoFramePlane{yStride, yStrideAbs * pixMp.height,
                                              yStrideAbs * pixMp.height / 2});

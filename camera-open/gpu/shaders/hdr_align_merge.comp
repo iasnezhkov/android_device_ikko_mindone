@@ -326,10 +326,10 @@ void main() {
         if (ch == 4u) {
             uint w0 = raw_in[base + (y * 2u) * pc.width + x];
             uint w1 = raw_in[base + (y * 2u + 1u) * pc.width + x];
-            float v0 = max(float(w0 & 0xFFFFu) - b.bl_arr.x, 0.0) * b.inv_span.x;
-            float v1 = max(float(w0 >> 16u) - b.bl_arr.y, 0.0) * b.inv_span.y;
-            float v2 = max(float(w1 & 0xFFFFu) - b.bl_arr.z, 0.0) * b.inv_span.z;
-            float v3 = max(float(w1 >> 16u) - b.bl_arr.w, 0.0) * b.inv_span.w;
+            float v0 = (float(w0 & 0xFFFFu) - b.bl_arr.x) * b.inv_span.x;
+            float v1 = (float(w0 >> 16u) - b.bl_arr.y) * b.inv_span.y;
+            float v2 = (float(w1 & 0xFFFFu) - b.bl_arr.z) * b.inv_span.z;
+            float v3 = (float(w1 >> 16u) - b.bl_arr.w) * b.inv_span.w;
             val = 0.25 * (v0 + v1 + v2 + v3);
         } else {
             uint row = (ch < 2u) ? (y * 2u) : (y * 2u + 1u);
@@ -340,7 +340,7 @@ void main() {
             float inv_s =
                 (ch == 0u) ? b.inv_span.x
                            : ((ch == 1u) ? b.inv_span.y : ((ch == 2u) ? b.inv_span.z : b.inv_span.w));
-            val = max(raw_v - bl, 0.0) * inv_s;
+            val = (raw_v - bl) * inv_s;
         }
         uint idx = y * pc.width + x;
         if (f == 0u) {
@@ -1200,11 +1200,11 @@ void main() {
             uint dst_idx = (ty + r) * pc.width + (tx + t);
             float alt_spatial = uintBitsToFloat(s_mem[r * 17u + t]);
             if (spatial_pass) {
-                merged_acc[dst_idx] += max(alt_spatial, 0.0) * w;
+                merged_acc[dst_idx] += alt_spatial * w;
             } else {
-                float contrib = max(alt_spatial, 0.0);
+                float contrib = alt_spatial;
                 if (add_ref) {
-                    contrib += max(ref_plane[dst_idx], 0.0);
+                    contrib += ref_plane[dst_idx];
                 }
                 merged_acc[dst_idx] += contrib * w * pc.inv_nframes;
             }

@@ -225,9 +225,23 @@ void testV4l2BackendAndSessionLifecycle() {
     CHECK(session.open().ok());
     CHECK(session.state() == SessionState::Opened);
 
+    std::vector<StreamConfig> streams_1080p30 = {
+        {1, 1440, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},
+        {2, 1920, 1080, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, true, 30},
+    };
+    CHECK(session.configureStreams(streams_1080p30).ok());
+    CHECK(transport->last_mode_id == 1);
+
+    std::vector<StreamConfig> streams_720p120 = {
+        {1, 1280, 720, StreamFormat::ImplementationDefined, StreamUseCase::VideoRecord, false, false, 120},
+    };
+    CHECK(session.configureStreams(streams_720p120).ok());
+    CHECK(transport->last_mode_id == 3);
+    CHECK(video_bridge->configured_fps == 120);
+
     std::vector<StreamConfig> streams = {
         {1, 1440, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},
-        {2, 1920, 1080, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, true},
+        {2, 1920, 1080, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, true, 60},
         {3, 4096, 3072, StreamFormat::Raw16, StreamUseCase::StillCapture, false, false},
     };
     CHECK(session.configureStreams(streams).ok());
@@ -607,7 +621,7 @@ void testAfRegionAndAeCompensation() {
     auto profile = createImx766MindOneProfile();
     LogicalCameraInfo rear{"0", profile.sensor_id, false, 90, true};
     StaticCameraCharacteristics c0 = StaticMetadataBuilder::build(profile, rear);
-    CHECK(c0.max_regions_ae == 0);
+    CHECK(c0.max_regions_ae == 1);
     CHECK(c0.max_regions_awb == 0);
     CHECK(c0.max_regions_af == 1);
 
@@ -733,6 +747,108 @@ void testAfRegionAndAeCompensation() {
     sess.close();
 }
 
+void testWaveD1VideoRangeExifAndThreeACaps() {
+    auto profile = createImx766MindOneProfile();
+    LogicalCameraInfo rear{"0", profile.sensor_id, false, 90, true};
+
+    OpenThreeAEngine video_3a(profile);
+    ThreeAInput vin;
+    vin.frame_number = 1;
+    vin.sof_boottime_ns = 100000000ULL;
+    vin.af_mode = AfMode::ContinuousVideo;
+    vin.video_mode = true;
+    vin.antiflicker_hz = 60;
+    vin.max_shutter_ns = 15800000ULL;
+    vin.current_exposure_ns = 10000000ULL;
+    vin.current_analog_gain = 1.0f;
+    vin.stats.cols = 4;
+    vin.stats.rows = 4;
+    vin.stats.linear_rgb.assign(16, {0.01f, 0.01f, 0.01f});
+    vin.stats.sharpness.assign(16, 10.0f);
+    ThreeAOutput vout = video_3a.process(vin);
+    CHECK(vout.target_exposure_ns <= 15800000ULL);
+
+    OpenThreeAEngine still_3a(profile);
+    ThreeAInput sin = vin;
+    sin.af_mode = AfMode::Off;
+    sin.video_mode = false;
+    sin.antiflicker_hz = 50;
+    sin.max_shutter_ns = 0ULL;
+    sin.gyro_rps = {0.01f, 0.01f, 0.01f};
+    ThreeAOutput sout = still_3a.process(sin);
+    CHECK(sout.ois_mode == OisRequestMode::StabilizeStill);
+    CHECK(sout.target_exposure_ns > 50000000ULL && sout.target_exposure_ns <= 100000000ULL);
+
+    OpenThreeAEngine roi_3a(profile);
+    ThreeAInput rin;
+    rin.frame_number = 1;
+    rin.sof_boottime_ns = 100000000ULL;
+    rin.af_mode = AfMode::Off;
+    rin.current_exposure_ns = 10000000ULL;
+    rin.current_analog_gain = 1.0f;
+    rin.stats.cols = 8;
+    rin.stats.rows = 8;
+    rin.stats.linear_rgb.assign(64, {0.50f, 0.50f, 0.50f});
+    rin.stats.sharpness.assign(64, 10.0f);
+    for (uint32_t y = 2; y < 6; ++y) {
+        for (uint32_t x = 2; x < 6; ++x) {
+            rin.stats.linear_rgb[y * 8 + x] = {0.03f, 0.03f, 0.03f};
+        }
+    }
+    const ThreeAOutput r_global = roi_3a.process(rin);
+    roi_3a.reset(profile);
+    rin.has_ae_roi = true;
+    rin.ae_roi_norm = {0.25f, 0.25f, 0.75f, 0.75f};
+    const ThreeAOutput r_roi = roi_3a.process(rin);
+    const double glob_tot =
+        static_cast<double>(r_global.target_exposure_ns) * r_global.target_analog_gain;
+    const double roi_tot = static_cast<double>(r_roi.target_exposure_ns) * r_roi.target_analog_gain;
+    CHECK(roi_tot > glob_tot * 2.0);
+
+    auto fake_t = std::make_shared<FakeV4l2Transport>();
+    auto fake_b = std::make_shared<V4l2CaptureBackend>(V4l2DevicePaths{}, fake_t);
+    CameraSessionCore sess(profile, rear, fake_b, nullptr);
+    CHECK(sess.open().ok());
+    std::vector<StreamConfig> streams = {
+        {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, false, 30},
+        {2, 64, 48, StreamFormat::Blob, StreamUseCase::StillCapture, false, false, 0},
+    };
+    CHECK(sess.configureStreams(streams).ok());
+    CaptureRequest req;
+    req.frame_number = 1;
+    req.antiflicker_hz = 60;
+    req.android_antibanding_mode = 2;
+    req.jpeg_orientation = 90;
+    req.jpeg_quality = 95;
+    req.zoom_ratio = 2.0f;
+    req.request_lsc_map = true;
+    req.output_stream_ids = {1, 2};
+    CaptureResult res;
+    CHECK(sess.processCaptureRequest(req, &res).ok());
+    CHECK(res.applied_antibanding_mode == 2U);
+    CHECK(res.applied_jpeg_orientation == 90);
+    CHECK(res.applied_jpeg_quality == 95U);
+    CHECK(std::fabs(res.applied_zoom_ratio - 2.0f) < 1e-4f);
+    CHECK(res.sensor_noise_profile[0] > 0.0 && res.sensor_noise_profile[1] > 0.0);
+    CHECK(res.lens_shading_map.size() ==
+          static_cast<size_t>(sess.characteristics().lsc_map_width) *
+              sess.characteristics().lsc_map_height * 4U);
+    for (float g : res.lens_shading_map) {
+        CHECK(g >= 1.0f && g <= 6.0f);
+    }
+    CHECK(res.outputs.size() == 2U);
+    CHECK(res.outputs[0].nv12.valid());
+    CHECK(res.outputs[0].nv12.range == YuvRange::Limited);
+    for (uint8_t yv : res.outputs[0].nv12.y_plane) {
+        CHECK(yv >= 16U && yv <= 235U);
+    }
+    CHECK(!res.outputs[1].jpeg_bytes.empty());
+    std::string jpeg_str(reinterpret_cast<const char*>(res.outputs[1].jpeg_bytes.data()),
+                         res.outputs[1].jpeg_bytes.size());
+    CHECK(jpeg_str.find("2026:12:15 12:00:00") == std::string::npos);
+    sess.close();
+}
+
 }
 
 int main() {
@@ -743,6 +859,7 @@ int main() {
     testEepromAndWarmAwbAndSensorDriver();
     testRound2ThreeAAndSessionRegressions();
     testAfRegionAndAeCompensation();
+    testWaveD1VideoRangeExifAndThreeACaps();
     std::cout << "test_hal_and_3a: ALL PASSED\n";
     return 0;
 }

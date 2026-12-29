@@ -158,6 +158,7 @@ class CameraSessionCore {
     std::array<float, 3> c5_cached_wb_ = {1.96f, 1.0f, 1.56f};
     float c5_cached_cct_ = 5200.0f;
     std::atomic<bool> flush_requested_{false};
+    std::atomic<bool> has_external_imu_{false};
     TileWorkerPool pool_{0};
     mutable std::mutex eis_mu_;
     mutable std::mutex mu_;

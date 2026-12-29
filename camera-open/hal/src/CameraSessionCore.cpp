@@ -16,7 +16,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
 
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
@@ -25,6 +27,26 @@
 namespace mindone::cam::hal {
 
 namespace {
+
+std::string formatExifDateTimeNow() {
+    std::time_t now = std::time(nullptr);
+    std::tm tm_buf{};
+    if (localtime_r(&now, &tm_buf) == nullptr) {
+        return "2026:01:01 00:00:00";
+    }
+    char out[32] = {};
+    std::snprintf(out, sizeof(out), "%04d:%02d:%02d %02d:%02d:%02d", tm_buf.tm_year + 1900,
+                  tm_buf.tm_mon + 1, tm_buf.tm_mday, tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+    return std::string(out);
+}
+
+uint16_t jpegDegreesToExifOrientation(int32_t degrees) {
+    int32_t norm = ((degrees % 360) + 360) % 360;
+    if (norm == 90) return 6U;
+    if (norm == 180) return 3U;
+    if (norm == 270) return 8U;
+    return 1U;
+}
 
 bool allowWritableAiOverride() {
 #if defined(__ANDROID__)
@@ -48,28 +70,61 @@ std::shared_ptr<ICaptureBackend> createDefaultCaptureBackend() {
     if (rep.recommended_backend == "legacy_mtk_isp6s") {
         return std::make_shared<MtkIsp6sLegacyBackend>();
     }
-    return std::make_shared<V4l2CaptureBackend>();
+    V4l2DevicePaths paths;
+    paths.exposure_pipeline_lag_frames = 2U;
+    return std::make_shared<V4l2CaptureBackend>(paths);
+}
+
+void applyZoomToMesh(RollingShutterMesh* mesh, float zoom_ratio) {
+    if (!mesh || !std::isfinite(zoom_ratio) || zoom_ratio <= 1.001f ||
+        mesh->width < 2U || mesh->height < 2U) {
+        return;
+    }
+    const float inv_z = 1.0f / std::clamp(zoom_ratio, 1.0f, 16.0f);
+    const float tx = 0.5f * static_cast<float>(mesh->width) * (1.0f - inv_z);
+    const float ty = 0.5f * static_cast<float>(mesh->height) * (1.0f - inv_z);
+    for (auto& h : mesh->homographies) {
+        const auto m = h.m;
+        h.m[0] = m[0] * inv_z;
+        h.m[1] = m[1] * inv_z;
+        h.m[2] = m[0] * tx + m[1] * ty + m[2];
+        h.m[3] = m[3] * inv_z;
+        h.m[4] = m[4] * inv_z;
+        h.m[5] = m[3] * tx + m[4] * ty + m[5];
+        h.m[6] = m[6] * inv_z;
+        h.m[7] = m[7] * inv_z;
+        h.m[8] = m[6] * tx + m[7] * ty + m[8];
+    }
 }
 
 RgbImageU8 resizeRgbBilinear(const RgbImageU8& src, uint32_t dst_w, uint32_t dst_h,
-                             TileWorkerPool& pool) {
-    if (!src.valid() || dst_w == 0 || dst_h == 0 || (src.width == dst_w && src.height == dst_h)) {
+                             TileWorkerPool& pool, float zoom_ratio = 1.0f) {
+    if (!src.valid() || dst_w == 0 || dst_h == 0) {
+        return src;
+    }
+    const float z = std::isfinite(zoom_ratio) ? std::clamp(zoom_ratio, 1.0f, 16.0f) : 1.0f;
+    if (z <= 1.001f && src.width == dst_w && src.height == dst_h) {
         return src;
     }
     RgbImageU8 dst;
     dst.width = dst_w;
     dst.height = dst_h;
     dst.rgb.resize(static_cast<size_t>(dst_w) * dst_h * 3U);
-    const float sx =
-        dst_w > 1U ? static_cast<float>(src.width - 1U) / static_cast<float>(dst_w - 1U) : 0.0f;
-    const float sy =
-        dst_h > 1U ? static_cast<float>(src.height - 1U) / static_cast<float>(dst_h - 1U) : 0.0f;
+    const float crop_w = static_cast<float>(src.width) / z;
+    const float crop_h = static_cast<float>(src.height) / z;
+    const float ox = 0.5f * (static_cast<float>(src.width) - crop_w);
+    const float oy = 0.5f * (static_cast<float>(src.height) - crop_h);
+    const float sx = dst_w > 1U ? std::max(0.0f, crop_w - 1.0f) / static_cast<float>(dst_w - 1U)
+                                : 0.0f;
+    const float sy = dst_h > 1U ? std::max(0.0f, crop_h - 1.0f) / static_cast<float>(dst_h - 1U)
+                                : 0.0f;
     std::vector<uint32_t> x0_lut(dst_w);
     std::vector<uint32_t> x1_lut(dst_w);
     std::vector<float> tx_lut(dst_w);
     const uint32_t max_sx = src.width - 1U;
     for (uint32_t x = 0; x < dst_w; ++x) {
-        const float fx = static_cast<float>(x) * sx;
+        const float fx = std::clamp(ox + static_cast<float>(x) * sx, 0.0f,
+                                    static_cast<float>(max_sx));
         const uint32_t x0 = std::min(static_cast<uint32_t>(fx), max_sx);
         const uint32_t x1 = std::min(x0 + 1U, max_sx);
         x0_lut[x] = x0 * 3U;
@@ -83,7 +138,8 @@ RgbImageU8 resizeRgbBilinear(const RgbImageU8& src, uint32_t dst_w, uint32_t dst
     const uint32_t max_sy = src.height - 1U;
     auto runRows = [&](uint32_t y_begin, uint32_t y_end, uint32_t) {
         for (uint32_t y = y_begin; y < y_end; ++y) {
-            const float fy = static_cast<float>(y) * sy;
+            const float fy = std::clamp(oy + static_cast<float>(y) * sy, 0.0f,
+                                        static_cast<float>(max_sy));
             const uint32_t y0 = std::min(static_cast<uint32_t>(fy), max_sy);
             const uint32_t y1 = std::min(y0 + 1U, max_sy);
             const float ty = fy - static_cast<float>(y0);
@@ -116,24 +172,33 @@ RgbImageU8 resizeRgbBilinear(const RgbImageU8& src, uint32_t dst_w, uint32_t dst
 }
 
 RgbImageF32 resizeLinearBilinear(const RgbImageF32& src, uint32_t dst_w, uint32_t dst_h,
-                                 TileWorkerPool& pool) {
-    if (!src.valid() || dst_w == 0 || dst_h == 0 || (src.width == dst_w && src.height == dst_h)) {
+                                 TileWorkerPool& pool, float zoom_ratio = 1.0f) {
+    if (!src.valid() || dst_w == 0 || dst_h == 0) {
+        return src;
+    }
+    const float z = std::isfinite(zoom_ratio) ? std::clamp(zoom_ratio, 1.0f, 16.0f) : 1.0f;
+    if (z <= 1.001f && src.width == dst_w && src.height == dst_h) {
         return src;
     }
     RgbImageF32 dst;
     dst.width = dst_w;
     dst.height = dst_h;
     dst.rgb.resize(static_cast<size_t>(dst_w) * dst_h * 3U);
-    const float sx =
-        dst_w > 1U ? static_cast<float>(src.width - 1U) / static_cast<float>(dst_w - 1U) : 0.0f;
-    const float sy =
-        dst_h > 1U ? static_cast<float>(src.height - 1U) / static_cast<float>(dst_h - 1U) : 0.0f;
+    const float crop_w = static_cast<float>(src.width) / z;
+    const float crop_h = static_cast<float>(src.height) / z;
+    const float ox = 0.5f * (static_cast<float>(src.width) - crop_w);
+    const float oy = 0.5f * (static_cast<float>(src.height) - crop_h);
+    const float sx = dst_w > 1U ? std::max(0.0f, crop_w - 1.0f) / static_cast<float>(dst_w - 1U)
+                                : 0.0f;
+    const float sy = dst_h > 1U ? std::max(0.0f, crop_h - 1.0f) / static_cast<float>(dst_h - 1U)
+                                : 0.0f;
     std::vector<uint32_t> x0_lut(dst_w);
     std::vector<uint32_t> x1_lut(dst_w);
     std::vector<float> tx_lut(dst_w);
     const uint32_t max_sx = src.width - 1U;
     for (uint32_t x = 0; x < dst_w; ++x) {
-        const float fx = static_cast<float>(x) * sx;
+        const float fx = std::clamp(ox + static_cast<float>(x) * sx, 0.0f,
+                                    static_cast<float>(max_sx));
         const uint32_t x0 = std::min(static_cast<uint32_t>(fx), max_sx);
         const uint32_t x1 = std::min(x0 + 1U, max_sx);
         x0_lut[x] = x0 * 3U;
@@ -147,7 +212,8 @@ RgbImageF32 resizeLinearBilinear(const RgbImageF32& src, uint32_t dst_w, uint32_
     const uint32_t max_sy = src.height - 1U;
     auto runRows = [&](uint32_t y_begin, uint32_t y_end, uint32_t) {
         for (uint32_t y = y_begin; y < y_end; ++y) {
-            const float fy = static_cast<float>(y) * sy;
+            const float fy = std::clamp(oy + static_cast<float>(y) * sy, 0.0f,
+                                        static_cast<float>(max_sy));
             const uint32_t y0 = std::min(static_cast<uint32_t>(fy), max_sy);
             const uint32_t y1 = std::min(y0 + 1U, max_sy);
             const float ty = fy - static_cast<float>(y0);
@@ -338,14 +404,18 @@ Status CameraSessionCore::open() {
         return st;
     }
     if (!eeprom_loaded_) {
+        std::vector<uint8_t> ee_blob;
+        Status ee_st = Status::Error(ErrorCode::NotFound, "no EEPROM backend");
         if (auto legacy = std::dynamic_pointer_cast<MtkIsp6sLegacyBackend>(backend_)) {
-            std::vector<uint8_t> ee_blob;
-            if (legacy->readEeprom(0U, 8192U, &ee_blob).ok() && !ee_blob.empty()) {
-                Imx766EepromData ee{};
-                if (parseImx766Eeprom(ee_blob, &ee).ok()) {
-                    applyImx766EepromToProfile(ee, &profile_, false);
-                    eeprom_loaded_ = true;
-                }
+            ee_st = legacy->readEeprom(0U, 8192U, &ee_blob);
+        } else if (auto v4l2_ee = std::dynamic_pointer_cast<V4l2CaptureBackend>(backend_)) {
+            ee_st = v4l2_ee->readEeprom(0U, 8192U, &ee_blob);
+        }
+        if (ee_st.ok() && !ee_blob.empty()) {
+            Imx766EepromData ee{};
+            if (parseImx766Eeprom(ee_blob, &ee).ok()) {
+                applyImx766EepromToProfile(ee, &profile_, true);
+                eeprom_loaded_ = true;
             }
         }
     }
@@ -353,6 +423,9 @@ Status CameraSessionCore::open() {
         const bool hw_flip_180 =
             flipped_front_ && (logical_.orientation_deg == profile_.flip_hinge.rear_orientation);
         (void)v4l2->setFlipOrientation(hw_flip_180, hw_flip_180);
+    }
+    if (auto ois_ctrl = std::dynamic_pointer_cast<OisController>(ois_)) {
+        ois_ctrl->invalidateModeCache();
     }
     three_a_.reset(profile_);
     zsl_.clear();
@@ -374,17 +447,19 @@ const SensorMode* CameraSessionCore::selectModeForStreams(const std::vector<Stre
         }
     }
     bool video_16_9 = false;
-    bool high_fps = false;
+    uint32_t requested_max_fps = 0U;
     for (const auto& s : streams) {
+        if (s.target_max_fps > requested_max_fps) {
+            requested_max_fps = s.target_max_fps;
+        }
         if (s.use_case == StreamUseCase::VideoRecord) {
-            if (s.width <= 1920 && s.height <= 1080) {
-                high_fps = true;
-            } else {
-                video_16_9 = true;
-            }
+            video_16_9 = true;
         }
     }
-    if (high_fps) {
+    if (requested_max_fps > 60U) {
+        if (const SensorMode* m = profile_.findMode(3)) return m;
+    }
+    if (requested_max_fps > 30U) {
         if (const SensorMode* m = profile_.findMode(2)) return m;
     }
     if (video_16_9) {
@@ -472,10 +547,18 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
     }
 
     if (next_has_video && video_bridge_) {
-        uint32_t fps = static_cast<uint32_t>(std::min(chosen->max_fps, 60.0f));
+        uint32_t fps = static_cast<uint32_t>(std::min(chosen->max_fps, 120.0f));
         Status vst = video_bridge_->configure(video_w, video_h, fps, video_hlg10);
         if (!vst.ok()) {
             return vst;
+        }
+    }
+
+    if (auto ois_ctrl = std::dynamic_pointer_cast<OisController>(ois_)) {
+        if (next_has_video && ois_ctrl->isAvailable()) {
+            (void)ois_ctrl->startPolling(200U);
+        } else {
+            ois_ctrl->stopPolling();
         }
     }
 
@@ -492,6 +575,7 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
         std::lock_guard<std::mutex> elock(eis_mu_);
         eis_.reset(ecfg);
     }
+    has_external_imu_.store(false, std::memory_order_release);
 
     has_video_stream_ = next_has_video;
     active_mode_ = *chosen;
@@ -503,6 +587,7 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
 }
 
 void CameraSessionCore::pushGyroSample(const ImuGyroSample& sample) {
+    has_external_imu_.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(eis_mu_);
     eis_.pushGyroSample(sample);
 }
@@ -565,6 +650,15 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
         return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
     }
 
+    uint64_t min_frame_dur_ns =
+        active_mode_.max_fps > 0.0f
+            ? static_cast<uint64_t>(1e9 / static_cast<double>(active_mode_.max_fps))
+            : 33333333ULL;
+    if (request.target_fps_max > 0U) {
+        const uint64_t req_min_dur = 1000000000ULL / static_cast<uint64_t>(request.target_fps_max);
+        min_frame_dur_ns = std::max(min_frame_dur_ns, req_min_dur);
+    }
+
     ThreeAInput in_3a;
     in_3a.frame_number = request.frame_number;
     in_3a.sof_boottime_ns = frame.sof_boottime_ns;
@@ -573,12 +667,22 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
     in_3a.af_trigger_cancel = request.af_trigger_cancel;
     in_3a.has_af_roi = request.has_af_roi;
     in_3a.af_roi_norm = request.af_roi_norm;
+    in_3a.has_ae_roi = request.has_ae_roi;
+    in_3a.ae_roi_norm = request.ae_roi_norm;
     in_3a.vcm_pipeline_lag_frames = (frame.raw.width >= 1920U && !request.ae_off) ? 2U : 0U;
     in_3a.ae_lock = request.ae_lock;
     in_3a.user_ev_compensation =
         static_cast<float>(std::clamp(request.ae_exposure_compensation, -12, 12)) / 3.0f;
     in_3a.awb_lock = request.awb_lock;
     in_3a.flipped_front = flipped_front_;
+    in_3a.video_mode = has_video_stream_;
+    in_3a.antiflicker_hz = request.antiflicker_hz;
+    if (has_video_stream_) {
+        in_3a.max_shutter_ns =
+            (min_frame_dur_ns > 800000ULL) ? (min_frame_dur_ns - 800000ULL) : min_frame_dur_ns;
+    } else if (request.target_fps_min >= 24U) {
+        in_3a.max_shutter_ns = 1000000000ULL / static_cast<uint64_t>(request.target_fps_min);
+    }
     in_3a.current_vcm_code = frame.vcm_code;
     in_3a.current_exposure_ns = frame.exposure_ns;
     in_3a.current_analog_gain = frame.analog_gain;
@@ -597,12 +701,11 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
         (request.ae_off && request.manual_analog_gain > 0.0f)
             ? request.manual_analog_gain
             : out_3a.target_analog_gain;
-    uint64_t min_frame_dur_ns =
-        active_mode_.max_fps > 0.0f
-            ? static_cast<uint64_t>(1e9 / static_cast<double>(active_mode_.max_fps))
-            : 33333333ULL;
 
     uint64_t applied_frame_dur_ns = std::max(min_frame_dur_ns, eff_exp_ns);
+    if (request.ae_off && request.manual_frame_duration_ns > 0ULL) {
+        applied_frame_dur_ns = std::max(applied_frame_dur_ns, request.manual_frame_duration_ns);
+    }
     const bool night_scene = (request.android_scene_mode == 5U);
     bool has_still_blob = false;
     bool need_linear = false;
@@ -656,21 +759,32 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
     if (request.android_ois_mode == 0) {
         eff_ois_mode = OisRequestMode::Center;
     } else if (request.android_ois_mode == 1) {
-        eff_ois_mode =
-            has_video_stream_ ? OisRequestMode::StabilizeVideo : OisRequestMode::StabilizeStill;
+        if (!has_video_stream_ && out_3a.af_state == AfState::ActiveScan) {
+            eff_ois_mode = OisRequestMode::Center;
+        } else {
+            eff_ois_mode =
+                has_video_stream_ ? OisRequestMode::StabilizeVideo : OisRequestMode::StabilizeStill;
+        }
     }
 
     if (ois_) {
         (void)ois_->setMode(eff_ois_mode);
         if (auto ois_ctrl = std::dynamic_pointer_cast<OisController>(ois_)) {
-            std::lock_guard<std::mutex> elock(eis_mu_);
-            (void)ois_ctrl->pollAndFeedEis(&eis_, frame.sof_boottime_ns);
+            if (ois_ctrl->isPolling()) {
+                std::lock_guard<std::mutex> elock(eis_mu_);
+                (void)ois_ctrl->feedEisFromRing(&eis_);
+            } else if (request.enable_video_eis) {
+                std::lock_guard<std::mutex> elock(eis_mu_);
+                (void)ois_ctrl->pollAndFeedEis(&eis_, frame.sof_boottime_ns);
+            }
         }
     } else if (auto ois = std::dynamic_pointer_cast<IOisDriver>(backend_)) {
         (void)ois->setMode(eff_ois_mode);
     }
 
-    {
+    const bool frame_has_gyro =
+        (frame.gyro_rps.x != 0.0f || frame.gyro_rps.y != 0.0f || frame.gyro_rps.z != 0.0f);
+    if (!has_external_imu_.load(std::memory_order_acquire) || frame_has_gyro) {
         std::lock_guard<std::mutex> elock(eis_mu_);
         eis_.pushGyroSample({frame.sof_boottime_ns, frame.gyro_rps});
     }
@@ -748,13 +862,19 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
         (request.ae_off && request.manual_analog_gain > 0.0f)
             ? eff_gain
             : (frame.analog_gain > 0.0f ? frame.analog_gain : eff_gain);
-    const uint64_t reported_frame_dur_ns = std::max(min_frame_dur_ns, reported_exp_ns);
+    uint64_t reported_frame_dur_ns = std::max(min_frame_dur_ns, reported_exp_ns);
+    if (request.ae_off && request.manual_frame_duration_ns > 0ULL) {
+        reported_frame_dur_ns =
+            std::max(reported_frame_dur_ns, request.manual_frame_duration_ns);
+    }
 
     *out_result = {};
     out_result->frame_number = request.frame_number;
     out_result->sensor_timestamp_ns = frame.sof_boottime_ns;
     out_result->three_a = out_3a;
-    out_result->reported_ois_mode = OisController::toAndroidOisMode(eff_ois_mode);
+    out_result->reported_ois_mode =
+        (request.android_ois_mode >= 0) ? static_cast<uint8_t>(request.android_ois_mode)
+                                        : OisController::toAndroidOisMode(eff_ois_mode);
     out_result->applied_exposure_ns = reported_exp_ns;
     out_result->applied_frame_duration_ns = reported_frame_dur_ns;
     const uint64_t readout_ns =
@@ -777,11 +897,47 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
         std::clamp(request.ae_exposure_compensation, -12, 12);
     out_result->applied_af_mode = request.af_mode;
     out_result->applied_af_region = request.android_af_region;
+    out_result->applied_ae_region = request.android_ae_region;
     out_result->applied_awb_mode = request.android_awb_mode >= 0
                                        ? static_cast<uint8_t>(request.android_awb_mode)
                                        : (request.ae_off ? 0U : 1U);
     out_result->applied_noise_reduction_mode = eff_nr_mode;
     out_result->applied_edge_mode = eff_edge_mode;
+    out_result->applied_antibanding_mode =
+        request.android_antibanding_mode >= 0
+            ? static_cast<uint8_t>(request.android_antibanding_mode)
+            : (request.antiflicker_hz == 0U ? 0U : (request.antiflicker_hz == 60U ? 2U : 3U));
+    out_result->applied_jpeg_orientation = request.jpeg_orientation;
+    out_result->applied_jpeg_quality = std::clamp<uint8_t>(request.jpeg_quality, 1U, 100U);
+    const float eff_zoom =
+        std::isfinite(request.zoom_ratio)
+            ? std::clamp(request.zoom_ratio, 1.0f, std::max(characteristics_.max_digital_zoom, 1.0f))
+            : 1.0f;
+    out_result->applied_zoom_ratio = eff_zoom;
+    const double noise_o =
+        std::max(0.0, static_cast<double>(profile_.noise_model.variance(0.0f, reported_gain)));
+    const double noise_s = std::max(
+        0.0, static_cast<double>(profile_.noise_model.variance(1.0f, reported_gain)) - noise_o);
+    out_result->sensor_noise_profile = {noise_s, noise_o, noise_s, noise_o,
+                                        noise_s, noise_o, noise_s, noise_o};
+    out_result->dynamic_black_level = profile_.black_level;
+    if (request.request_lsc_map && characteristics_.lsc_map_width >= 2U &&
+        characteristics_.lsc_map_height >= 2U) {
+        const uint32_t lw = characteristics_.lsc_map_width;
+        const uint32_t lh = characteristics_.lsc_map_height;
+        out_result->lens_shading_map.resize(static_cast<size_t>(lw) * lh * 4U);
+        for (uint32_t ly = 0; ly < lh; ++ly) {
+            const float ny = static_cast<float>(ly) / static_cast<float>(lh - 1U);
+            for (uint32_t lx = 0; lx < lw; ++lx) {
+                const float nx = static_cast<float>(lx) / static_cast<float>(lw - 1U);
+                const size_t base = (static_cast<size_t>(ly) * lw + lx) * 4U;
+                for (uint8_t ch = 0; ch < 4U; ++ch) {
+                    out_result->lens_shading_map[base + ch] =
+                        std::max(1.0f, profile_.default_lsc.sample(nx, ny, ch));
+                }
+            }
+        }
+    }
     out_result->used_max_resolution =
         active_mode_.is_quad_bayer && active_mode_.width == profile_.full_width;
     out_result->color_correction_transform = profile_.interpolateCcm(isp_cfg.cct_kelvin);
@@ -921,7 +1077,7 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
                 } else if (vk_isp_) {
                     hst = vk_isp_->processHdrPlusBurst(
                         burst, profile_, bcfg, isp_cfg,
-                        need_linear ? &processed_linear : nullptr, &processed_srgb, &mres);
+                        need_linear ? &processed_linear : nullptr, &processed_srgb, nullptr);
                     out_result->used_vulkan_gpu =
                         out_result->used_vulkan_gpu || vk_isp_->lastTimings().used_gpu_device;
                 } else {
@@ -1013,10 +1169,14 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
             } else {
                 mesh = makeIdentityMesh(frame.sof_boottime_ns, sc.width, sc.height);
             }
+            applyZoomToMesh(&mesh, eff_zoom);
             gpu::VideoGpuTimings vtimings{};
+            const YuvRange yuv_range = (sc.use_case == StreamUseCase::VideoRecord)
+                                           ? YuvRange::Limited
+                                           : YuvRange::Full;
             Status vst = vk_isp_->processVideoFrame(
                 frame.raw, profile_, isp_cfg, mesh, sc.width, sc.height, &out_f.nv12, &vtimings,
-                YuvColorStandard::Bt709, YuvRange::Full);
+                YuvColorStandard::Bt709, yuv_range);
             if (!vst.ok()) {
                 return vst;
             }
@@ -1027,7 +1187,7 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
             if (need_rgb_preview) {
                 if (processed_srgb.valid() && !request.enable_video_eis) {
                     out_f.preview_or_still =
-                        resizeRgbBilinear(processed_srgb, sc.width, sc.height, pool_);
+                        resizeRgbBilinear(processed_srgb, sc.width, sc.height, pool_, eff_zoom);
                 } else {
                     Status dst = decodeNv12ToRgb(out_f.nv12, &out_f.preview_or_still);
                     if (!dst.ok()) {
@@ -1043,7 +1203,8 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
                 }
             }
         } else {
-            out_f.preview_or_still = resizeRgbBilinear(processed_srgb, sc.width, sc.height, pool_);
+            out_f.preview_or_still =
+                resizeRgbBilinear(processed_srgb, sc.width, sc.height, pool_, eff_zoom);
             if (sc.format == StreamFormat::Ycbcr420888 ||
                 sc.format == StreamFormat::ImplementationDefined) {
                 if (request.enable_video_eis) {
@@ -1064,20 +1225,25 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
                 }
                 if ((sc.width & 1U) == 0U && (sc.height & 1U) == 0U && sc.width >= 2U &&
                     sc.height >= 2U) {
+                    const YuvRange yuv_range = (sc.use_case == StreamUseCase::VideoRecord)
+                                                   ? YuvRange::Limited
+                                                   : YuvRange::Full;
                     Status yst = encodeRgbToNv12(out_f.preview_or_still, YuvColorStandard::Bt709,
-                                                 YuvRange::Full, &out_f.nv12);
+                                                 yuv_range, &out_f.nv12);
                     if (!yst.ok()) {
                         return yst;
                     }
                 }
             } else if (sc.format == StreamFormat::Blob || sc.format == StreamFormat::JpegR) {
                 JpegEncodeOptions jopts;
-                jopts.quality = 92;
+                jopts.quality = std::clamp<uint8_t>(request.jpeg_quality, 1U, 100U);
                 jopts.subsample_420 = true;
                 jopts.include_exif = true;
                 jopts.exif.make = "iKKO";
                 jopts.exif.model = "MindOne";
                 jopts.exif.software = "MindOne Open Camera";
+                jopts.exif.date_time = formatExifDateTimeNow();
+                jopts.exif.orientation = jpegDegreesToExifOrientation(request.jpeg_orientation);
                 jopts.exif.iso = static_cast<uint32_t>(std::max(
                     1L, std::lround(static_cast<double>(profile_.iso_base) * frame.analog_gain)));
                 jopts.exif.exposure_ns = frame.exposure_ns;
@@ -1093,7 +1259,7 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
                     }
                 } else {
                     RgbImageF32 hdr_resized =
-                        resizeLinearBilinear(processed_linear, sc.width, sc.height, pool_);
+                        resizeLinearBilinear(processed_linear, sc.width, sc.height, pool_, eff_zoom);
                     UltraHdrGainmapImage gainmap;
                     Status gst = generateUltraHdrGainmap(hdr_resized, out_f.preview_or_still, 4U,
                                                          &gainmap);
@@ -1151,6 +1317,9 @@ void CameraSessionCore::close() {
         torch_active_ = false;
     }
     if (ois_) {
+        if (auto ois_ctrl = std::dynamic_pointer_cast<OisController>(ois_)) {
+            ois_ctrl->stopPolling();
+        }
         (void)ois_->setMode(OisRequestMode::Center);
     }
     if (backend_) {
@@ -1174,6 +1343,9 @@ void CameraSessionCore::closeWarm() {
         torch_active_ = false;
     }
     if (ois_) {
+        if (auto ois_ctrl = std::dynamic_pointer_cast<OisController>(ois_)) {
+            ois_ctrl->stopPolling();
+        }
         (void)ois_->setMode(OisRequestMode::Center);
     }
     if (auto v4l2 = std::dynamic_pointer_cast<V4l2CaptureBackend>(backend_)) {
@@ -1284,7 +1456,6 @@ void CameraProviderCore::armWarmStandbyLocked() {
 }
 
 void CameraProviderCore::flushWarmStandbyLocked() {
-    cancelWarmStandby();
     std::shared_ptr<ICaptureBackend> backend_copy;
     std::shared_ptr<IOisDriver> ois_copy;
     bool has_active = false;
@@ -1304,6 +1475,7 @@ void CameraProviderCore::flushWarmStandbyLocked() {
             (void)ois_copy->setMode(OisRequestMode::Off);
         }
     }
+    cancelWarmStandby();
 }
 
 void CameraProviderCore::flushWarmStandby() {
@@ -1338,7 +1510,6 @@ void CameraProviderCore::standbyLoop() {
                 std::chrono::steady_clock::now() < standby_deadline_) {
                 continue;
             }
-            standby_active_ = false;
         }
         std::shared_ptr<ICaptureBackend> backend_copy;
         std::shared_ptr<IOisDriver> ois_copy;
@@ -1359,6 +1530,7 @@ void CameraProviderCore::standbyLoop() {
                 (void)ois_copy->setMode(OisRequestMode::Off);
             }
         }
+        cancelWarmStandby();
     }
 }
 

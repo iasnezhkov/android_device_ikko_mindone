@@ -148,12 +148,19 @@ Status OisController::setModeString(const std::string& mode_str) {
     if (!writeFileText(path, mode_str + "\n")) {
         if (allow_center_fallback && writeFileText(path, "center\n")) {
             current_mode_ = mapped;
+            last_mode_str_ = "center";
             return Status::Ok();
         }
         return Status::Error(ErrorCode::IoError, "failed writing OIS mode to " + path);
     }
     current_mode_ = mapped;
+    last_mode_str_ = mode_str;
     return Status::Ok();
+}
+
+void OisController::invalidateModeCache() {
+    std::lock_guard<std::mutex> lock(mu_);
+    last_mode_str_.clear();
 }
 
 Status OisController::setAndroidOisMode(uint8_t android_ois_mode, bool video_active) {
@@ -167,11 +174,16 @@ Status OisController::setAndroidOisMode(uint8_t android_ois_mode, bool video_act
 Status OisController::setMode(OisRequestMode mode) {
     const std::string mode_str = modeToSysfsString(mode);
     std::lock_guard<std::mutex> lock(mu_);
+    if (last_mode_str_ == mode_str) {
+        current_mode_ = mode;
+        return Status::Ok();
+    }
     std::string path = sysfs_root_ + "/mode";
     if (!writeFileText(path, mode_str + "\n")) {
         return Status::Error(ErrorCode::IoError, "failed writing OIS mode to " + path);
     }
     current_mode_ = mode;
+    last_mode_str_ = mode_str;
     return Status::Ok();
 }
 
@@ -363,7 +375,13 @@ void OisController::pollLoop(uint32_t target_hz) {
     auto next_tick = std::chrono::steady_clock::now();
     while (poll_running_.load(std::memory_order_acquire)) {
         OisRawTelemetry raw;
-        Status st = readTelemetry(&raw, 0ULL);
+        std::string text;
+        Status st;
+        if (readFileText(sysfs_root_ + "/pos_xy", &text)) {
+            st = parseTelemetryText(text, 0ULL, &raw);
+        } else {
+            st = readTelemetry(&raw, 0ULL);
+        }
         total_reads_.fetch_add(1ULL, std::memory_order_relaxed);
         if (st.ok()) {
             if (raw.online) {

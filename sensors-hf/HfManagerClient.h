@@ -32,7 +32,7 @@ class HfManagerClient {
 
     bool querySensorInfo(uint8_t sensorType, sensor_info* out);
 
-    bool waitUntilReady(int timeoutMs, int pollIntervalMs = 300);
+    bool waitUntilReady(int timeoutMs, int pollIntervalMs = 50);
 
     int countRegisteredSensors();
 
@@ -52,6 +52,7 @@ class HfManagerClient {
 
   private:
     int fd_ = -1;
+    std::vector<hf_manager_event> readBuf_;
 };
 
 }

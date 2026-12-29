@@ -219,7 +219,11 @@ bool MdpImageConverter::convertMM21ToNV12(const TiledMM21Image& src, const NV12W
     }
     const uint64_t yBytes = static_cast<uint64_t>(src.strideY) * height;
     const uint64_t uvBytes = static_cast<uint64_t>(src.strideUV) * (height / 2);
-    if (width % 16 || height % 32 || src.strideY != static_cast<size_t>(width) ||
+    const bool validSrcStride = mUseDirect
+                                        ? (src.strideY >= static_cast<size_t>(width) &&
+                                           (src.strideY % 16) == 0)
+                                        : (src.strideY == static_cast<size_t>(width));
+    if (width % 16 || height % 32 || !validSrcStride ||
         src.strideUV != src.strideY || yBytes > UINT32_MAX || uvBytes > UINT32_MAX ||
         yBytes + uvBytes > src.dmaBufSize ||
         reinterpret_cast<uintptr_t>(src.uv) < reinterpret_cast<uintptr_t>(src.y) ||

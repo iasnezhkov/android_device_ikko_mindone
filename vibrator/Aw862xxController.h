@@ -123,6 +123,9 @@ private:
     static std::optional<uint8_t> selectStrengthGain(const EffectSpec& spec,
                                                      Aw862xxStrength strength);
     bool writeSysfsString(const std::string& filename, const std::string& value) const;
+    bool writeSysfsFd(int& fd, bool& isRegular, const char* filename,
+                      const std::string& value) const;
+    void closeSysfsFds() const;
     bool probeSysfsWritable() const;
     bool ensureAvailableLocked() const;
     bool triggerWaveform(uint8_t gain, int32_t driverDurationMs) const;
@@ -132,6 +135,12 @@ private:
     int32_t mDoubleClickGapMs;
     int32_t mDoubleClickTailMs;
     mutable bool mAvailable = false;
+    mutable int mGainFd = -1;
+    mutable int mDurationFd = -1;
+    mutable int mActivateFd = -1;
+    mutable bool mGainIsReg = false;
+    mutable bool mDurationIsReg = false;
+    mutable bool mActivateIsReg = false;
 
     mutable std::mutex mMutex;
     std::condition_variable mCv;

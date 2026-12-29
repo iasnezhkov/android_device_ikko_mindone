@@ -88,13 +88,13 @@ void buildNormalizedBayerAndLuma(const RawImage& raw, const SensorProfile& profi
             uint8_t quad_ch = cfaChannelAt(raw.cfa, x, y);
             float bl = raw.black_level[quad_ch];
             float denom = std::max(raw.white_level - bl, 1.0f);
-            float v = std::max(static_cast<float>(raw.pixels[idx]) - bl, 0.0f) / denom;
+            float v = (static_cast<float>(raw.pixels[idx]) - bl) / denom;
             if (cfg.enable_lsc && lsc.valid()) {
                 float nx = static_cast<float>(raw.sensor_crop_x + x) * inv_full_w;
                 v *= lsc.sample(nx, ny, quad_ch);
             }
             uint8_t color = cfaColorAt(raw.cfa, x, y, false);
-            (*bayer_norm)[idx] = std::min(v * cfg.wb_gains[color] * ev_scale, 3.0f);
+            (*bayer_norm)[idx] = std::clamp(v * cfg.wb_gains[color] * ev_scale, -0.25f, 3.0f);
         }
     }
 
@@ -535,9 +535,10 @@ Status runWronskiMfsr(const std::vector<RawImage>& burst, const SensorProfile& p
             for (uint32_t c = 0; c < 3U; ++c) {
                 size_t idx = pidx * 3U + c;
                 if (accum_den[idx] > 1e-5f) {
-                    out_result->linear_camera_rgb.rgb[idx] = accum_num[idx] / accum_den[idx];
+                    out_result->linear_camera_rgb.rgb[idx] =
+                        std::max(0.0f, accum_num[idx] / accum_den[idx]);
                 } else {
-                    out_result->linear_camera_rgb.rgb[idx] = fallback_l;
+                    out_result->linear_camera_rgb.rgb[idx] = std::max(0.0f, fallback_l);
                 }
             }
         }

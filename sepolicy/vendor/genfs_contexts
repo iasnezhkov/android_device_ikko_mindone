@@ -44,6 +44,8 @@ genfscon sysfs /module/imgsensor_isp6s/parameters/imx766_4cell u:object_r:sysfs_
 genfscon sysfs /devices/platform/soc/11eb1000.i2c/i2c-4/4-0069/mode u:object_r:sysfs_mindone_ois:s0
 genfscon sysfs /devices/platform/soc/11eb1000.i2c/i2c-4/4-0069/status u:object_r:sysfs_mindone_ois:s0
 genfscon sysfs /devices/platform/soc/11eb1000.i2c/i2c-4/4-0069/telemetry u:object_r:sysfs_mindone_ois:s0
+genfscon sysfs /devices/platform/soc/11eb1000.i2c/i2c-4/4-0069/pos_xy u:object_r:sysfs_mindone_ois:s0
+genfscon sysfs /devices/platform/soc/11eb1000.i2c/i2c-4/4-0010/eeprom u:object_r:sysfs_mindone_camera_eeprom:s0
 genfscon sysfs /devices/platform/soc/11270000.ufshci/host0/target0:0:0/0:0:0:0/block u:object_r:sysfs_devices_block:s0
 genfscon sysfs /devices/platform/soc/11270000.ufshci/host0/target0:0:0/0:0:0:1/block u:object_r:sysfs_devices_block:s0
 genfscon sysfs /devices/platform/soc/11270000.ufshci/host0/target0:0:0/0:0:0:2/block u:object_r:sysfs_devices_block:s0

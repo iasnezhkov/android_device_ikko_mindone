@@ -176,7 +176,7 @@ void demosaicBayerEdgeAwareScalar(const float* p_data, uint32_t w, uint32_t h, C
                 float gv = 0.5f * (gu + gd) + 0.125f * (2.0f * c - cu2 - cd2);
                 float wh = 1.0f / (dh + 1e-4f);
                 float wv = 1.0f / (dv + 1e-4f);
-                g_data[idx] = std::max(0.0f, (wh * gh + wv * gv) / (wh + wv));
+                g_data[idx] = (wh * gh + wv * gv) / (wh + wv);
             }
         }
     }
@@ -202,10 +202,10 @@ void demosaicBayerEdgeAwareScalar(const float* p_data, uint32_t w, uint32_t h, C
                                     atClampedPtr(g_data, w, h, ix + 1, iy + 1)));
                 if (color == 0U) {
                     r = p_data[idx];
-                    b = std::max(0.0f, g + d);
+                    b = g + d;
                 } else {
                     b = p_data[idx];
-                    r = std::max(0.0f, g + d);
+                    r = g + d;
                 }
             } else {
                 uint8_t left_c = cfaColorAt(pat, x > 0U ? x - 1U : x + 1U, y, false);
@@ -218,11 +218,11 @@ void demosaicBayerEdgeAwareScalar(const float* p_data, uint32_t w, uint32_t h, C
                                        (atClampedPtr(p_data, w, h, ix, iy + 1) -
                                         atClampedPtr(g_data, w, h, ix, iy + 1)));
                 if (left_c == 0U) {
-                    r = std::max(0.0f, g + h_diff);
-                    b = std::max(0.0f, g + v_diff);
+                    r = g + h_diff;
+                    b = g + v_diff;
                 } else {
-                    b = std::max(0.0f, g + h_diff);
-                    r = std::max(0.0f, g + v_diff);
+                    b = g + h_diff;
+                    r = g + v_diff;
                 }
             }
 
@@ -271,7 +271,7 @@ void demosaicBayerEdgeAwareFast(const float* p_data, uint32_t w, uint32_t h, Cfa
                 float gv = 0.5f * (gu + gd) + 0.125f * (2.0f * c - cu2 - cd2);
                 float wh = 1.0f / (dh + 1e-4f);
                 float wv = 1.0f / (dv + 1e-4f);
-                float g = std::max(0.0f, (wh * gh + wv * gv) / (wh + wv));
+                float g = (wh * gh + wv * gv) / (wh + wv);
                 g_data[idx] = g;
                 d_data[idx] = c - g;
             }
@@ -353,8 +353,8 @@ void demosaicBayerEdgeAwareFast(const float* p_data, uint32_t w, uint32_t h, Cfa
                     float32x4_t gv = vfmaq_f32(vmulq_f32(vhalf, vaddq_f32(gu, gd)), v0125, lap_v);
                     float32x4_t wh = vdivq_f32(vone, vaddq_f32(dh, veps));
                     float32x4_t wv = vdivq_f32(vone, vaddq_f32(dv, veps));
-                    float32x4_t g_interp = vmaxq_f32(
-                        vzero, vdivq_f32(vfmaq_f32(vmulq_f32(wh, gh), wv, gv), vaddq_f32(wh, wv)));
+                    float32x4_t g_interp =
+                        vdivq_f32(vfmaq_f32(vmulq_f32(wh, gh), wv, gv), vaddq_f32(wh, wv));
                     float32x4_t d_chroma = vsubq_f32(c, g_interp);
 
                     float32x4x2_t g_out;
@@ -396,7 +396,7 @@ void demosaicBayerEdgeAwareFast(const float* p_data, uint32_t w, uint32_t h, Cfa
                     float gv = 0.5f * (gu + gd) + 0.125f * (2.0f * c - cu2 - cd2);
                     float wh = 1.0f / (dh + 1e-4f);
                     float wv = 1.0f / (dv + 1e-4f);
-                    float g = std::max(0.0f, (wh * gh + wv * gv) / (wh + wv));
+                    float g = (wh * gh + wv * gv) / (wh + wv);
                     g_row[x] = g;
                     d_row[x] = c - g;
                 }
@@ -422,10 +422,10 @@ void demosaicBayerEdgeAwareFast(const float* p_data, uint32_t w, uint32_t h, Cfa
                                       atClampedPtr(d_data, w, h, ix + 1, iy + 1));
                 if (color == 0U) {
                     r = p_data[idx];
-                    b = std::max(0.0f, g + diag);
+                    b = g + diag;
                 } else {
                     b = p_data[idx];
-                    r = std::max(0.0f, g + diag);
+                    r = g + diag;
                 }
             } else {
                 uint8_t left_c = cfaColorAt(pat, x > 0U ? x - 1U : x + 1U, y, false);
@@ -434,11 +434,11 @@ void demosaicBayerEdgeAwareFast(const float* p_data, uint32_t w, uint32_t h, Cfa
                 float v_diff = 0.5f * (atClampedPtr(d_data, w, h, ix, iy - 1) +
                                        atClampedPtr(d_data, w, h, ix, iy + 1));
                 if (left_c == 0U) {
-                    r = std::max(0.0f, g + h_diff);
-                    b = std::max(0.0f, g + v_diff);
+                    r = g + h_diff;
+                    b = g + v_diff;
                 } else {
-                    b = std::max(0.0f, g + h_diff);
-                    r = std::max(0.0f, g + v_diff);
+                    b = g + h_diff;
+                    r = g + v_diff;
                 }
             }
             rgb_data[idx * 3U + 0U] = r;
@@ -471,7 +471,6 @@ void demosaicBayerEdgeAwareFast(const float* p_data, uint32_t w, uint32_t h, Cfa
 
 #if defined(__aarch64__)
             if (use_neon) {
-                const float32x4_t vzero = vdupq_n_f32(0.0f);
                 const float32x4_t v025 = vdupq_n_f32(0.25f);
                 const float32x4_t v050 = vdupq_n_f32(0.5f);
                 for (; x + 8U <= w - 2U; x += 8U) {
@@ -496,12 +495,12 @@ void demosaicBayerEdgeAwareFast(const float* p_data, uint32_t w, uint32_t h, Cfa
                         float32x4_t diag = vaddq_f32(vaddq_f32(dm1_m2.val[1], dm1.val[1]),
                                                      vaddq_f32(dp1_m2.val[1], dp1.val[1]));
                         float32x4_t ch_same_even = p_cur.val[0];
-                        float32x4_t ch_opp_even = vmaxq_f32(vzero, vfmaq_f32(g_even, v025, diag));
+                        float32x4_t ch_opp_even = vfmaq_f32(g_even, v025, diag);
 
-                        float32x4_t ch_same_odd = vmaxq_f32(
-                            vzero, vfmaq_f32(g_odd, v050, vaddq_f32(d0.val[0], d0_p2.val[0])));
-                        float32x4_t ch_opp_odd = vmaxq_f32(
-                            vzero, vfmaq_f32(g_odd, v050, vaddq_f32(dm1.val[1], dp1.val[1])));
+                        float32x4_t ch_same_odd =
+                            vfmaq_f32(g_odd, v050, vaddq_f32(d0.val[0], d0_p2.val[0]));
+                        float32x4_t ch_opp_odd =
+                            vfmaq_f32(g_odd, v050, vaddq_f32(dm1.val[1], dp1.val[1]));
 
                         if (!row_has_blue) {
                             r_even = ch_same_even;
@@ -519,15 +518,15 @@ void demosaicBayerEdgeAwareFast(const float* p_data, uint32_t w, uint32_t h, Cfa
                         float32x4x2_t dm1_p2 = vld2q_f32(d_m1 + x + 2U);
                         float32x4x2_t dp1_p2 = vld2q_f32(d_p1 + x + 2U);
 
-                        float32x4_t ch_same_even = vmaxq_f32(
-                            vzero, vfmaq_f32(g_even, v050, vaddq_f32(d0_m2.val[1], d0.val[1])));
-                        float32x4_t ch_opp_even = vmaxq_f32(
-                            vzero, vfmaq_f32(g_even, v050, vaddq_f32(dm1.val[0], dp1.val[0])));
+                        float32x4_t ch_same_even =
+                            vfmaq_f32(g_even, v050, vaddq_f32(d0_m2.val[1], d0.val[1]));
+                        float32x4_t ch_opp_even =
+                            vfmaq_f32(g_even, v050, vaddq_f32(dm1.val[0], dp1.val[0]));
 
                         float32x4_t diag = vaddq_f32(vaddq_f32(dm1.val[0], dm1_p2.val[0]),
                                                      vaddq_f32(dp1.val[0], dp1_p2.val[0]));
                         float32x4_t ch_same_odd = p_cur.val[1];
-                        float32x4_t ch_opp_odd = vmaxq_f32(vzero, vfmaq_f32(g_odd, v025, diag));
+                        float32x4_t ch_opp_odd = vfmaq_f32(g_odd, v025, diag);
 
                         if (!row_has_blue) {
                             r_even = ch_same_even;
@@ -566,20 +565,20 @@ void demosaicBayerEdgeAwareFast(const float* p_data, uint32_t w, uint32_t h, Cfa
                         0.25f * (d_m1[x - 1U] + d_m1[x + 1U] + d_p1[x - 1U] + d_p1[x + 1U]);
                     if (color == 0U) {
                         r = p_row[x];
-                        b = std::max(0.0f, g + diag);
+                        b = g + diag;
                     } else {
                         b = p_row[x];
-                        r = std::max(0.0f, g + diag);
+                        r = g + diag;
                     }
                 } else {
                     float h_diff = 0.5f * (d_row[x - 1U] + d_row[x + 1U]);
                     float v_diff = 0.5f * (d_m1[x] + d_p1[x]);
                     if (!row_has_blue) {
-                        r = std::max(0.0f, g + h_diff);
-                        b = std::max(0.0f, g + v_diff);
+                        r = g + h_diff;
+                        b = g + v_diff;
                     } else {
-                        b = std::max(0.0f, g + h_diff);
-                        r = std::max(0.0f, g + v_diff);
+                        b = g + h_diff;
+                        r = g + v_diff;
                     }
                 }
                 out_row[x * 3U + 0U] = r;
@@ -640,7 +639,7 @@ void demosaicQuadBayerSnrAdaptive(const float* plane, uint32_t w, uint32_t h, Cf
                 float shrink = smoothstep(0.75f * sigma_px, 2.25f * sigma_px, std::abs(hf));
                 float hf_clean = hf * shrink;
                 float base_val = (quad_color == bayer_color) ? bin_same : binned_rgb[bidx + bayer_color];
-                remosaiced[idx] = std::max(0.0f, base_val + hf_clean);
+                remosaiced[idx] = std::clamp(base_val + hf_clean, -0.25f, 3.0f);
             }
         }
     });
@@ -1288,17 +1287,25 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
                 in.val[0] = neonSanitizeFinite(in.val[0], vzero);
                 in.val[1] = neonSanitizeFinite(in.val[1], vzero);
                 in.val[2] = neonSanitizeFinite(in.val[2], vzero);
-                float32x4_t cx = vmaxq_f32(
-                    vzero,
-                    vfmaq_f32(vfmaq_f32(vmulq_f32(m00, in.val[0]), m01, in.val[1]), m02, in.val[2]));
-                float32x4_t cy = vmaxq_f32(
-                    vzero,
-                    vfmaq_f32(vfmaq_f32(vmulq_f32(m10, in.val[0]), m11, in.val[1]), m12, in.val[2]));
-                float32x4_t cz = vmaxq_f32(
-                    vzero,
-                    vfmaq_f32(vfmaq_f32(vmulq_f32(m20, in.val[0]), m21, in.val[1]), m22, in.val[2]));
-                float32x4_t y_lin =
+                float32x4_t cx = vfmaq_f32(
+                    vfmaq_f32(vmulq_f32(m00, in.val[0]), m01, in.val[1]), m02, in.val[2]);
+                float32x4_t cy = vfmaq_f32(
+                    vfmaq_f32(vmulq_f32(m10, in.val[0]), m11, in.val[1]), m12, in.val[2]);
+                float32x4_t cz = vfmaq_f32(
+                    vfmaq_f32(vmulq_f32(m20, in.val[0]), m21, in.val[1]), m22, in.val[2]);
+                float32x4_t y_signed =
                     vfmaq_f32(vfmaq_f32(vmulq_f32(vkr, cx), vkg, cy), vkb, cz);
+                float32x4_t y_lin = vmaxq_f32(vzero, y_signed);
+                float32x4_t c_min_s = vminq_f32(vminq_f32(cx, cy), cz);
+                uint32x4_t neg_ch = vcltq_f32(c_min_s, vzero);
+                uint32x4_t pos_y = vcgtq_f32(y_signed, vzero);
+                float32x4_t denom =
+                    vmaxq_f32(vsubq_f32(y_lin, vminq_f32(vzero, c_min_s)), veps6);
+                float32x4_t t_clip = vbslq_f32(
+                    pos_y, vbslq_f32(neg_ch, vdivq_f32(y_lin, denom), vone), vzero);
+                cx = vmaxq_f32(vzero, vfmaq_f32(y_lin, t_clip, vsubq_f32(cx, y_lin)));
+                cy = vmaxq_f32(vzero, vfmaq_f32(y_lin, t_clip, vsubq_f32(cy, y_lin)));
+                cz = vmaxq_f32(vzero, vfmaq_f32(y_lin, t_clip, vsubq_f32(cz, y_lin)));
                 float32x4_t r_out = vmaxq_f32(vzero, vfmaq_f32(y_lin, vsat, vsubq_f32(cx, y_lin)));
                 float32x4_t g_out = vmaxq_f32(vzero, vfmaq_f32(y_lin, vsat, vsubq_f32(cy, y_lin)));
                 float32x4_t b_out = vmaxq_f32(vzero, vfmaq_f32(y_lin, vsat, vsubq_f32(cz, y_lin)));
@@ -1375,10 +1382,19 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
                         finiteOr(rgb_data[i * 3U + 1U], 0.0f),
                         finiteOr(rgb_data[i * 3U + 2U], 0.0f)};
             Vec3f c = ccm.mul(in);
-            c.x = std::max(0.0f, c.x);
-            c.y = std::max(0.0f, c.y);
-            c.z = std::max(0.0f, c.z);
             float y_lin = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+            if (y_lin <= 0.0f) {
+                c = {0.0f, 0.0f, 0.0f};
+                y_lin = 0.0f;
+            } else {
+                float c_min_s = std::min({c.x, c.y, c.z});
+                if (c_min_s < 0.0f) {
+                    float t_clip = y_lin / (y_lin - c_min_s);
+                    c.x = std::max(0.0f, y_lin + (c.x - y_lin) * t_clip);
+                    c.y = std::max(0.0f, y_lin + (c.y - y_lin) * t_clip);
+                    c.z = std::max(0.0f, y_lin + (c.z - y_lin) * t_clip);
+                }
+            }
             float r_out = std::max(0.0f, y_lin + (c.x - y_lin) * eff_sat);
             float g_out = std::max(0.0f, y_lin + (c.y - y_lin) * eff_sat);
             float b_out = std::max(0.0f, y_lin + (c.z - y_lin) * eff_sat);
@@ -2759,7 +2775,7 @@ Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& prof
                 if (use_neon) {
                     const float32x4_t vbl = {bl0, bl1, bl0, bl1};
                     const float32x4_t vscale = {scale0, scale1, scale0, scale1};
-                    const float32x4_t vzero = vdupq_n_f32(0.0f);
+                    const float32x4_t vmin_neg = vdupq_n_f32(-0.25f);
                     const float32x4_t vmax3 = vdupq_n_f32(3.0f);
                     const float32x4_t vinv_wl = vdupq_n_f32(inv_wl);
                     const float32x4_t vsat_lo = vdupq_n_f32(sat_lo);
@@ -2784,8 +2800,8 @@ Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& prof
                         uint16x8_t pix = vld1q_u16(row_y + x);
                         float32x4_t pf0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(pix)));
                         float32x4_t pf1 = vcvtq_f32_u32(vmovl_high_u16(pix));
-                        float32x4_t v0 = vmulq_f32(vmaxq_f32(vsubq_f32(pf0, vbl), vzero), vscale);
-                        float32x4_t v1 = vmulq_f32(vmaxq_f32(vsubq_f32(pf1, vbl), vzero), vscale);
+                        float32x4_t v0 = vmulq_f32(vsubq_f32(pf0, vbl), vscale);
+                        float32x4_t v1 = vmulq_f32(vsubq_f32(pf1, vbl), vscale);
 
                         if (do_lsc) {
                             alignas(16) float g_arr[8];
@@ -2806,8 +2822,8 @@ Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& prof
                             v0 = vmulq_f32(v0, lg0);
                             v1 = vmulq_f32(v1, lg1);
                         }
-                        vst1q_f32(p_row + x, vminq_f32(v0, vmax3));
-                        vst1q_f32(p_row + x + 4U, vminq_f32(v1, vmax3));
+                        vst1q_f32(p_row + x, vmaxq_f32(vminq_f32(v0, vmax3), vmin_neg));
+                        vst1q_f32(p_row + x + 4U, vmaxq_f32(vminq_f32(v1, vmax3), vmin_neg));
                     }
                 }
 #endif
@@ -2821,14 +2837,14 @@ Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& prof
                     uint8_t ch = even ? ch0 : ch1;
                     float bl = even ? bl0 : bl1;
                     float sc = even ? scale0 : scale1;
-                    float v = std::max(static_cast<float>(row_y[x]) - bl, 0.0f) * sc;
+                    float v = (static_cast<float>(row_y[x]) - bl) * sc;
                     if (do_lsc) {
                         float tx = lsc_tx[x];
                         float lg = row_lsc[lsc_x0[x] * 4U + ch] * (1.0f - tx) +
                                    row_lsc[lsc_x1[x] * 4U + ch] * tx;
                         v *= std::clamp(lg, 1.0f, lsc.max_gain_clamp);
                     }
-                    p_row[x] = std::min(v, 3.0f);
+                    p_row[x] = std::clamp(v, -0.25f, 3.0f);
                 }
             } else {
                 const float row_off = quad_row_fpn[(raw.sensor_crop_y + y) & 7U];
@@ -2841,7 +2857,7 @@ Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& prof
                     uint8_t quad_ch = cfaChannelAt(raw.cfa, x >> 1U, y >> 1U);
                     float bl = finiteOr(raw.black_level[quad_ch], 0.0f);
                     float denom = std::max(wl - bl, 1.0f);
-                    float v = std::max(static_cast<float>(row_y[x]) - bl - row_off, 0.0f) / denom;
+                    float v = (static_cast<float>(row_y[x]) - bl - row_off) / denom;
                     if (do_lsc) {
                         float tx = lsc_tx[x];
                         float lg = row_lsc[lsc_x0[x] * 4U + quad_ch] * (1.0f - tx) +
@@ -2849,7 +2865,7 @@ Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& prof
                         v *= std::clamp(lg, 1.0f, lsc.max_gain_clamp);
                     }
                     uint8_t color = cfaColorAt(raw.cfa, x, y, true);
-                    p_row[x] = std::min(v * safe_wb[color] * ev_scale, 3.0f);
+                    p_row[x] = std::clamp(v * safe_wb[color] * ev_scale, -0.25f, 3.0f);
                 }
             }
         }

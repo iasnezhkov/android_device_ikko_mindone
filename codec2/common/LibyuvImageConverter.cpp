@@ -5,7 +5,13 @@
 
 #include <v4l2_codec2/common/LibyuvImageConverter.h>
 
+#include <algorithm>
+#include <cstring>
 #include <limits>
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include <libyuv/convert.h>
 #include <log/log.h>
@@ -28,46 +34,100 @@ int mt10RoundUp(int v, int mult) {
     return (v + mult - 1) / mult * mult;
 }
 
-uint16_t mt10DecodeSample(const uint8_t* plane, int tileRow, int tileCol, int rowInTile,
-                          int colInTile, int tileBytes, int tilesPerRow, bool raster) {
-    const int partition = rowInTile / kMt10PartRows;
-    const int rowInPart = rowInTile % kMt10PartRows;
-    const long tileIndex = static_cast<long>(tileRow) * tilesPerRow + tileCol;
-    const uint8_t* part =
-            plane + tileIndex * tileBytes + static_cast<long>(partition) * kMt10PartBytes;
-    const uint8_t* lsb = part;
-    const uint8_t* msb = part + kMt10PartLsbBytes;
-    const uint8_t msbByte = msb[rowInPart * kMt10MsbRowBytes + colInTile];
-    uint8_t lsb2;
-
-    if (!raster) {
-        lsb2 = (lsb[colInTile] >> (rowInPart * 2)) & 3;
-    } else {
-        const int idx = rowInPart * 4 + colInTile / 4;
-        const int shift = (colInTile % 4) * 2;
-        lsb2 = (lsb[idx] >> shift) & 3;
-    }
-    return static_cast<uint16_t>(((static_cast<uint16_t>(msbByte) << 2) | lsb2) << 6);
-}
-
 void mt10DecodePlane(const uint8_t* src, int tileBytes, int tileRows, int tilesPerRow, int widthOut,
                      int heightRows, bool raster, uint8_t* dst, size_t dstStrideBytes,
                      int bytesPerSample) {
+    const int fullTiles = widthOut / kMt10TileW;
+    const int remCols = widthOut % kMt10TileW;
     for (int y = 0; y < heightRows; y++) {
         const int tileRow = y / tileRows;
         const int rowInTile = y % tileRows;
+        const int partition = rowInTile / kMt10PartRows;
+        const int rowInPart = rowInTile % kMt10PartRows;
+        const int shiftNonRaster = rowInPart * 2;
         uint8_t* drow = dst + static_cast<size_t>(y) * dstStrideBytes;
+        const uint8_t* tileBase = src + static_cast<size_t>(tileRow) * tilesPerRow * tileBytes +
+                                  static_cast<size_t>(partition) * kMt10PartBytes;
 
-        for (int x = 0; x < widthOut; x++) {
-            const int tileCol = x / kMt10TileW;
-            const int colInTile = x % kMt10TileW;
-            const uint16_t sample = mt10DecodeSample(src, tileRow, tileCol, rowInTile, colInTile,
-                                                      tileBytes, tilesPerRow, raster);
-            if (bytesPerSample == 2) {
-                drow[x * 2] = static_cast<uint8_t>(sample & 0xff);
-                drow[x * 2 + 1] = static_cast<uint8_t>(sample >> 8);
-            } else {
-                drow[x] = static_cast<uint8_t>(sample >> 8);
+        if (bytesPerSample == 1) {
+            for (int tc = 0; tc < fullTiles; tc++) {
+                const uint8_t* msbRow =
+                        tileBase + static_cast<size_t>(tc) * tileBytes + kMt10PartLsbBytes +
+                        rowInPart * kMt10MsbRowBytes;
+                std::memcpy(drow + tc * kMt10TileW, msbRow, kMt10TileW);
+            }
+            if (remCols > 0) {
+                const uint8_t* msbRow =
+                        tileBase + static_cast<size_t>(fullTiles) * tileBytes + kMt10PartLsbBytes +
+                        rowInPart * kMt10MsbRowBytes;
+                std::memcpy(drow + fullTiles * kMt10TileW, msbRow, static_cast<size_t>(remCols));
+            }
+            continue;
+        }
+
+        if (!raster) {
+            for (int tc = 0; tc < fullTiles; tc++) {
+                const uint8_t* part = tileBase + static_cast<size_t>(tc) * tileBytes;
+                const uint8_t* lsb = part;
+                const uint8_t* msbRow = part + kMt10PartLsbBytes + rowInPart * kMt10MsbRowBytes;
+                uint8_t* dout = drow + static_cast<size_t>(tc) * (kMt10TileW * 2);
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                uint8x16_t v_lsb = vld1q_u8(lsb);
+                uint8x16_t v_msb = vld1q_u8(msbRow);
+                int8x16_t v_sh = vdupq_n_s8(static_cast<int8_t>(-shiftNonRaster));
+                uint8x16_t v_lo =
+                        vshlq_n_u8(vandq_u8(vshlq_u8(v_lsb, v_sh), vdupq_n_u8(3)), 6);
+                uint8x16x2_t paired = {{v_lo, v_msb}};
+                vst2q_u8(dout, paired);
+#else
+                for (int c = 0; c < kMt10TileW; c++) {
+                    const uint8_t lsb2 = (lsb[c] >> shiftNonRaster) & 3U;
+                    dout[c * 2] = static_cast<uint8_t>(lsb2 << 6);
+                    dout[c * 2 + 1] = msbRow[c];
+                }
+#endif
+            }
+            if (remCols > 0) {
+                const uint8_t* part = tileBase + static_cast<size_t>(fullTiles) * tileBytes;
+                const uint8_t* lsb = part;
+                const uint8_t* msbRow = part + kMt10PartLsbBytes + rowInPart * kMt10MsbRowBytes;
+                uint8_t* dout = drow + static_cast<size_t>(fullTiles) * (kMt10TileW * 2);
+                for (int c = 0; c < remCols; c++) {
+                    const uint8_t lsb2 = (lsb[c] >> shiftNonRaster) & 3U;
+                    dout[c * 2] = static_cast<uint8_t>(lsb2 << 6);
+                    dout[c * 2 + 1] = msbRow[c];
+                }
+            }
+        } else {
+            const int lsbRowOff = rowInPart * 4;
+            for (int tc = 0; tc < fullTiles; tc++) {
+                const uint8_t* part = tileBase + static_cast<size_t>(tc) * tileBytes;
+                const uint8_t* lsbRow = part + lsbRowOff;
+                const uint8_t* msbRow = part + kMt10PartLsbBytes + rowInPart * kMt10MsbRowBytes;
+                uint8_t* dout = drow + static_cast<size_t>(tc) * (kMt10TileW * 2);
+                for (int g = 0; g < 4; g++) {
+                    const uint8_t b = lsbRow[g];
+                    const int base = g * 4;
+                    dout[(base + 0) * 2] = static_cast<uint8_t>((b & 3U) << 6);
+                    dout[(base + 0) * 2 + 1] = msbRow[base + 0];
+                    dout[(base + 1) * 2] = static_cast<uint8_t>(((b >> 2) & 3U) << 6);
+                    dout[(base + 1) * 2 + 1] = msbRow[base + 1];
+                    dout[(base + 2) * 2] = static_cast<uint8_t>(((b >> 4) & 3U) << 6);
+                    dout[(base + 2) * 2 + 1] = msbRow[base + 2];
+                    dout[(base + 3) * 2] = static_cast<uint8_t>(((b >> 6) & 3U) << 6);
+                    dout[(base + 3) * 2 + 1] = msbRow[base + 3];
+                }
+            }
+            if (remCols > 0) {
+                const uint8_t* part = tileBase + static_cast<size_t>(fullTiles) * tileBytes;
+                const uint8_t* lsbRow = part + lsbRowOff;
+                const uint8_t* msbRow = part + kMt10PartLsbBytes + rowInPart * kMt10MsbRowBytes;
+                uint8_t* dout = drow + static_cast<size_t>(fullTiles) * (kMt10TileW * 2);
+                for (int c = 0; c < remCols; c++) {
+                    const uint8_t lsb2 = (lsbRow[c / 4] >> ((c % 4) * 2)) & 3U;
+                    dout[c * 2] = static_cast<uint8_t>(lsb2 << 6);
+                    dout[c * 2 + 1] = msbRow[c];
+                }
             }
         }
     }
@@ -142,20 +202,23 @@ bool LibyuvImageConverter::convertMT10ToI420(const TiledMT10Image& src, uint8_t*
     for (int row = 0; row < chromaRows; ++row) {
         const int tileRow = row / kMt10ChromaTileRows;
         const int rowInTile = row % kMt10ChromaTileRows;
+        const int partition = rowInTile / kMt10PartRows;
+        const int rowInPart = rowInTile % kMt10PartRows;
+        const uint8_t* rowBase = chromaSrc +
+                                 static_cast<size_t>(tileRow) * tilesPerRow * kMt10ChromaTileBytes +
+                                 static_cast<size_t>(partition) * kMt10PartBytes +
+                                 kMt10PartLsbBytes + rowInPart * kMt10MsbRowBytes;
         uint8_t* uRow = u + static_cast<size_t>(row) * strideU;
         uint8_t* vRow = v + static_cast<size_t>(row) * strideV;
         for (int pair = 0; pair < static_cast<int>(chromaWidth); ++pair) {
             const int xU = pair * 2;
             const int xV = xU + 1;
-            const uint16_t sU = mt10DecodeSample(chromaSrc, tileRow, xU / kMt10TileW, rowInTile,
-                                                 xU % kMt10TileW, kMt10ChromaTileBytes,
-                                                 tilesPerRow, src.raster);
-            uRow[pair] = static_cast<uint8_t>(sU >> 8);
+            const uint8_t* tileU = rowBase + static_cast<size_t>(xU / kMt10TileW) * kMt10ChromaTileBytes;
+            uRow[pair] = tileU[xU % kMt10TileW];
             if (xV < uvWidth) {
-                const uint16_t sV = mt10DecodeSample(chromaSrc, tileRow, xV / kMt10TileW, rowInTile,
-                                                     xV % kMt10TileW, kMt10ChromaTileBytes,
-                                                     tilesPerRow, src.raster);
-                vRow[pair] = static_cast<uint8_t>(sV >> 8);
+                const uint8_t* tileV =
+                        rowBase + static_cast<size_t>(xV / kMt10TileW) * kMt10ChromaTileBytes;
+                vRow[pair] = tileV[xV % kMt10TileW];
             } else {
                 vRow[pair] = 128;
             }

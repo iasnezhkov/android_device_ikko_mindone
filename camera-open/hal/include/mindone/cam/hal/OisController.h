@@ -70,6 +70,7 @@ class OisController : public IOisDriver {
 
     Status setMode(OisRequestMode mode) override;
     OisRequestMode currentMode() const override;
+    void invalidateModeCache();
 
     Status setModeString(const std::string& mode_str);
     Status readModeString(std::string* out_mode) const;
@@ -104,6 +105,7 @@ class OisController : public IOisDriver {
     mutable std::mutex mu_;
     mutable std::mutex drain_mu_;
     OisRequestMode current_mode_ = OisRequestMode::Off;
+    std::string last_mode_str_;
     std::array<OisRawTelemetry, kRingCapacity> ring_{};
     std::atomic<size_t> ring_head_{0U};
     std::atomic<size_t> ring_tail_{0U};

@@ -4,7 +4,7 @@
 service vendor.camera-provider-mindone-open /vendor/bin/hw/android.hardware.camera.provider-service.mindone.open
     class hal
     user cameraserver
-    group camera input graphics
+    group camera input graphics system
     ioprio rt 4
     capabilities SYS_NICE
     task_profiles CameraServiceCapacity MaxPerformance

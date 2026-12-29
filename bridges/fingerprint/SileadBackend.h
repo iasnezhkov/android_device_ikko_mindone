@@ -158,6 +158,9 @@ class SileadBackend {
     bool workerBusy_ = false;
     uint64_t opGeneration_ = 0;
     uint64_t activeOpId_ = 0;
+    uint32_t loadedGid_ = 0;
+    std::string loadedStorePath_;
+    bool activeGroupLoaded_ = false;
     uint64_t enrollSecId_ = 0;
     uint32_t activeGid_ = 0;
     uint32_t enrollTimeoutSec_ = 60;

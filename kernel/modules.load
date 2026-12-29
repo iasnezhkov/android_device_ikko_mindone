@@ -145,6 +145,7 @@ cam_qos.ko
 camera_isp.ko
 camera_rsc_isp60.ko
 camera_dip_isp6s.ko
+ois_mindone.ko
 imgsensor_isp6s.ko
 flashlight.ko
 flashlights-dummy-gpio.ko
@@ -170,7 +171,6 @@ wlan_drv_gen4m_6789.ko
 mcupm.ko
 fhctl.ko
 mainaf.ko
-ois_mindone.ko
 md_cooling_all.ko
 mtk_cm_ipi.ko
 mtk_vcodec_dec_v1.ko

@@ -32,9 +32,9 @@
 
 /dev/nxp-nci              0660   nfc        nfc
 
-/dev/video*      0660 camera system
-/dev/media*      0660 camera system
-/dev/v4l-subdev* 0660 camera system
+/dev/video*      0660 system camera
+/dev/media*      0660 system camera
+/dev/v4l-subdev* 0660 system camera
 
 /dev/vcu    0660 media system
 

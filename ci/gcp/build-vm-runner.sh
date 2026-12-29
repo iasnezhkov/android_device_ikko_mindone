@@ -140,7 +140,7 @@ if [ -n "$OPEN_HAL_FLAGS_RAW" ]; then
       k="${tok%%=*}"
       v="${tok#*=}"
       case "$k" in
-        MINDONE_OPEN_HWC|MINDONE_OPEN_MDP_DIRECT|MINDONE_OPEN_FINGERPRINT|MINDONE_OPEN_TEE_REE|MINDONE_OPEN_GNSS_DIRECT|MINDONE_OPEN_CONNSYS_WMT|MINDONE_OPEN_MODEM_PLUMBING|MINDONE_OPEN_MODEM_BOOT|MINDONE_OPEN_RADIO|MINDONE_OPEN_SENSORS_RUST)
+        MINDONE_OPEN_HWC|MINDONE_OPEN_MDP_DIRECT|MINDONE_OPEN_FINGERPRINT|MINDONE_OPEN_TEE_REE|MINDONE_OPEN_GNSS_DIRECT|MINDONE_OPEN_CONNSYS_WMT|MINDONE_OPEN_MODEM_PLUMBING|MINDONE_OPEN_MODEM_BOOT|MINDONE_OPEN_RADIO|MINDONE_OPEN_VOWIFI|MINDONE_OPEN_SENSORS_RUST)
           case "$v" in
             true|false) ;;
             *) echo "FATAL: invalid value for ${k}: ${v}" >&2; exit 1 ;;
@@ -220,6 +220,10 @@ fi
 if [ "$OPEN_GPU_MODE" = "panfrost" ] && [[ "$KERNEL_OPTIN_SEEN" != *" panfrost_mt6789 "* ]]; then
   KERNEL_OPTIN_SEEN="${KERNEL_OPTIN_SEEN}panfrost_mt6789 "
   KERNEL_OPTIN_LIST+=("panfrost_mt6789")
+fi
+if [ "$OPEN_CAMERA_MODE" = "open" ] && [[ "$KERNEL_OPTIN_SEEN" != *" mindone_cam_v4l2 "* ]]; then
+  KERNEL_OPTIN_SEEN="${KERNEL_OPTIN_SEEN}mindone_cam_v4l2 "
+  KERNEL_OPTIN_LIST+=("mindone_cam_v4l2")
 fi
 KERNEL_OPTIN_MODULES="${KERNEL_OPTIN_LIST[*]:-}"
 
@@ -1243,6 +1247,14 @@ if [ "$OPEN_GPU_MODE" = "panfrost" ]; then
     fi
   done
 fi
+if [ "$OPEN_CAMERA_MODE" = "open" ]; then
+  for req_opt in mindone_imx766.ko dw9800w_vcm.ko mtk_seninf_isp6s.ko mtk_isp6s_v4l2.ko mindone_flash_gpio.ko mindone-camera-open.dtbo; do
+    if [ ! -f "${KERNEL_CACHED_STAGE}/optin/mindone_cam_v4l2/${req_opt}" ]; then
+      echo "FATAL: MINDONE_OPEN_CAMERA=open requires optin/mindone_cam_v4l2/${req_opt} in kernel archive (use kernel_and_rom or an opt-in kernel_release_tag)" >&2
+      exit 1
+    fi
+  done
+fi
 
 TOTAL_FLAVORS="${#BUILD_FLAVORS[@]}"
 FLAVOR_IDX=0
@@ -1517,6 +1529,98 @@ PY
     fi
     mv -f device/ikko/mindone/kernel/dtb/mindone.dtb.panfrost device/ikko/mindone/kernel/dtb/mindone.dtb
     echo "Staged opt-in panfrost_mt6789 kernel modules, load lists, and merged mindone-panfrost.dtbo"
+  fi
+  if [ "$OPEN_CAMERA_MODE" = "open" ]; then
+    OPTIN_CAM_DIR="device/ikko/mindone/kernel/optin/mindone_cam_v4l2"
+    for req_opt in mindone_imx766.ko dw9800w_vcm.ko mtk_seninf_isp6s.ko mtk_isp6s_v4l2.ko mindone_flash_gpio.ko mindone-camera-open.dtbo; do
+      if [ ! -f "${OPTIN_CAM_DIR}/${req_opt}" ]; then
+        echo "FATAL: MINDONE_OPEN_CAMERA=open requires ${OPTIN_CAM_DIR}/${req_opt} in kernel archive" >&2
+        exit 1
+      fi
+    done
+    cp -f "${OPTIN_CAM_DIR}/mindone_imx766.ko" \
+      "${OPTIN_CAM_DIR}/dw9800w_vcm.ko" \
+      "${OPTIN_CAM_DIR}/mtk_seninf_isp6s.ko" \
+      "${OPTIN_CAM_DIR}/mtk_isp6s_v4l2.ko" \
+      "${OPTIN_CAM_DIR}/mindone_flash_gpio.ko" \
+      device/ikko/mindone/kernel/modules/
+    rm -f \
+      device/ikko/mindone/kernel/modules/camera_eeprom.ko \
+      device/ikko/mindone/kernel/modules/camera_mem.ko \
+      device/ikko/mindone/kernel/modules/camera_fdvt_isp51.ko \
+      device/ikko/mindone/kernel/modules/cam_qos.ko \
+      device/ikko/mindone/kernel/modules/camera_isp.ko \
+      device/ikko/mindone/kernel/modules/camera_rsc_isp60.ko \
+      device/ikko/mindone/kernel/modules/camera_dip_isp6s.ko \
+      device/ikko/mindone/kernel/modules/imgsensor_isp6s.ko \
+      device/ikko/mindone/kernel/modules/flashlight.ko \
+      device/ikko/mindone/kernel/modules/flashlights-dummy-gpio.ko \
+      device/ikko/mindone/kernel/modules/mainaf.ko
+    python3 -B - device/ikko/mindone/kernel <<'PY'
+import sys
+from pathlib import Path
+
+kdir = Path(sys.argv[1])
+drop_legacy_cam = {
+    "camera_eeprom.ko",
+    "camera_mem.ko",
+    "camera_fdvt_isp51.ko",
+    "cam_qos.ko",
+    "camera_isp.ko",
+    "camera_rsc_isp60.ko",
+    "camera_dip_isp6s.ko",
+    "imgsensor_isp6s.ko",
+    "flashlight.ko",
+    "flashlights-dummy-gpio.ko",
+    "mainaf.ko",
+}
+add_open_cam = [
+    "mindone_imx766.ko",
+    "dw9800w_vcm.ko",
+    "mindone_flash_gpio.ko",
+    "mtk_seninf_isp6s.ko",
+    "mtk_isp6s_v4l2.ko",
+]
+for fname in ("modules.load", "vendor_dlkm.modules.load"):
+    p = kdir / fname
+    if not p.is_file():
+        continue
+    lines = [l.strip() for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+    if "imgsensor_isp6s.ko" not in lines:
+        raise SystemExit(f"FATAL: imgsensor_isp6s.ko not found in {fname}")
+    had_ois = "ois_mindone.ko" in lines
+    kept = []
+    inserted = False
+    for line in lines:
+        if line in add_open_cam or line == "ois_mindone.ko":
+            continue
+        if line in drop_legacy_cam:
+            if not inserted and line == "imgsensor_isp6s.ko":
+                if had_ois:
+                    kept.append("ois_mindone.ko")
+                kept.extend(add_open_cam)
+                inserted = True
+            continue
+        kept.append(line)
+    if not inserted:
+        if had_ois:
+            kept.append("ois_mindone.ko")
+        kept.extend(add_open_cam)
+    p.write_text("\n".join(kept) + "\n", encoding="utf-8")
+PY
+    if ! command -v fdtoverlay >/dev/null 2>&1; then
+      echo "FATAL: fdtoverlay not available to merge mindone-camera-open.dtbo" >&2
+      exit 1
+    fi
+    fdtoverlay -i device/ikko/mindone/kernel/dtb/mindone.dtb \
+      -o device/ikko/mindone/kernel/dtb/mindone.dtb.camopen \
+      "${OPTIN_CAM_DIR}/mindone-camera-open.dtbo"
+    if ! fdtget -l device/ikko/mindone/kernel/dtb/mindone.dtb.camopen /__symbols__ >/dev/null 2>&1; then
+      echo "FATAL: merged mindone.dtb lost /__symbols__ after mindone-camera-open.dtbo" >&2
+      exit 1
+    fi
+    mv -f device/ikko/mindone/kernel/dtb/mindone.dtb.camopen device/ikko/mindone/kernel/dtb/mindone.dtb
+    echo "Staged opt-in mindone_cam_v4l2 kernel modules, load lists, and merged mindone-camera-open.dtbo"
   fi
 
   touch "$BUILD_ROOT/.mka_started"
