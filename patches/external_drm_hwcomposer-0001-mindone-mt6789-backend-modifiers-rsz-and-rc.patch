@@ -935,7 +935,7 @@ new file mode 100644
 index 0000000..9c45939
 --- /dev/null
 +++ b/backend/MediatekMdpBlitter.cpp
-@@ -0,0 +1,1827 @@
+@@ -0,0 +1,1848 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
@@ -1169,7 +1169,17 @@ index 0000000..9c45939
 +}
 +
 +bool IsSupportedDstFormat(uint32_t fmt) {
-+  return fmt == DRM_FORMAT_XBGR8888 || fmt == DRM_FORMAT_YUYV;
++  return fmt == DRM_FORMAT_XBGR8888 || fmt == DRM_FORMAT_ABGR8888 ||
++         fmt == DRM_FORMAT_YUYV;
++}
++
++uint32_t ChooseMdpDstFormat(const LayerData& src_layer) {
++  const long alpha_u16 =
++      std::lround(src_layer.pi.alpha * static_cast<float>(UINT16_MAX));
++  if (alpha_u16 < UINT16_MAX) {
++    return DRM_FORMAT_ABGR8888;
++  }
++  return DRM_FORMAT_XBGR8888;
 +}
 +
 +bool IsYuvFormat(uint32_t fmt) {
@@ -1424,8 +1434,9 @@ index 0000000..9c45939
 +UniqueFd OpenDmaHeap() {
 +  static constexpr const char* kHeapPaths[] = {
 +      "/dev/dma_heap/mtk_mm-uncached",
-+      "/dev/dma_heap/system",
++      "/dev/dma_heap/system-uncached",
 +      "/dev/dma_heap/mtk_mm",
++      "/dev/dma_heap/system",
 +  };
 +  for (const char* path : kHeapPaths) {
 +    int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -1525,7 +1536,11 @@ index 0000000..9c45939
 +  }
 +  const long alpha_u16 =
 +      std::lround(layer.pi.alpha * static_cast<float>(UINT16_MAX));
-+  if (alpha_u16 != UINT16_MAX) {
++  if (alpha_u16 < 0 || alpha_u16 > UINT16_MAX) {
++    return false;
++  }
++  if (alpha_u16 < UINT16_MAX && bi.blend_mode != BufferBlendMode::kPreMult &&
++      bi.blend_mode != BufferBlendMode::kNone) {
 +    return false;
 +  }
 +
@@ -2447,11 +2462,17 @@ index 0000000..9c45939
 +  out.bi = slot.bi;
 +  out.fb = slot.fb;
 +  out.pi.transform = {false, false, false};
-+  out.pi.alpha = kAlphaOpaque;
++  if (slot.bi.format == DRM_FORMAT_ABGR8888) {
++    out.bi->blend_mode = BufferBlendMode::kPreMult;
++    out.pi.alpha = src_layer.pi.alpha;
++  } else {
++    out.pi.alpha = kAlphaOpaque;
++  }
 +  out.pi.source_crop.f_rect = {0.0F, 0.0F, static_cast<float>(slot.bi.width),
 +                               static_cast<float>(slot.bi.height)};
 +  out.pi.display_frame.i_rect = geom.dst_rect;
-+  if (slot.bi.format == DRM_FORMAT_XBGR8888 &&
++  if ((slot.bi.format == DRM_FORMAT_XBGR8888 ||
++       slot.bi.format == DRM_FORMAT_ABGR8888) &&
 +      (src_layer.colorspace == Colorspace::kBt709Ycc ||
 +       src_layer.colorspace == Colorspace::kBt601Ycc ||
 +       src_layer.colorspace == Colorspace::kSmpte170MYcc ||
@@ -2477,7 +2498,7 @@ index 0000000..9c45939
 +
 +  const PoolKey key{static_cast<uint32_t>(geom.dst_rect.Width()),
 +                    static_cast<uint32_t>(geom.dst_rect.Height()),
-+                    DRM_FORMAT_XBGR8888};
++                    ChooseMdpDstFormat(src_layer)};
 +
 +  std::lock_guard<std::mutex> lock(mutex_);
 +  if (!IsAvailable()) {
@@ -2553,7 +2574,7 @@ index 0000000..9c45939
 +
 +  const PoolKey key{static_cast<uint32_t>(geom.dst_rect.Width()),
 +                    static_cast<uint32_t>(geom.dst_rect.Height()),
-+                    DRM_FORMAT_XBGR8888};
++                    ChooseMdpDstFormat(src_layer)};
 +  const BlitCacheKey cache_key = MakeBlitCacheKey(src_layer, geom, cache_tag);
 +
 +  if (cache_key.IsValid()) {

@@ -138,7 +138,8 @@
         "390000000"
       ],
       "DefaultIndex": 5,
-      "ResetOnInit": true
+      "ResetOnInit": true,
+      "HoldFd": true
     },
     {
       "Name": "GPUMaxFreqIndex",
@@ -524,7 +525,7 @@
     {
       "PowerHint": "INTERACTION",
       "Node": "GPUMinFreqIndex",
-      "Value": "596000000",
+      "Value": "700000000",
       "Duration": 250
     },
     {
@@ -554,7 +555,7 @@
     {
       "PowerHint": "DISPLAY_UPDATE_IMMINENT",
       "Node": "GPUMinFreqIndex",
-      "Value": "596000000",
+      "Value": "700000000",
       "Duration": 200
     },
     {
@@ -822,6 +823,12 @@
       "Duration": 0
     },
     {
+      "PowerHint": "CAMERA_STREAMING_MID",
+      "Node": "GPUMinFreqIndex",
+      "Value": "700000000",
+      "Duration": 0
+    },
+    {
       "PowerHint": "CAMERA_STREAMING_HIGH",
       "Node": "CPULittleClusterMinFreq",
       "Value": "1200000",
@@ -831,6 +838,12 @@
       "PowerHint": "CAMERA_STREAMING_HIGH",
       "Node": "CPUBigClusterMinFreq",
       "Value": "1300000",
+      "Duration": 0
+    },
+    {
+      "PowerHint": "CAMERA_STREAMING_HIGH",
+      "Node": "GPUMinFreqIndex",
+      "Value": "868000000",
       "Duration": 0
     },
     {

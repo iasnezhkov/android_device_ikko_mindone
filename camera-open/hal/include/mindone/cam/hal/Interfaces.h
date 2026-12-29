@@ -121,6 +121,9 @@ struct CaptureRequest {
     bool request_lsc_map = false;
     float zoom_ratio = 1.0f;
     std::vector<int32_t> output_stream_ids;
+    std::function<bool(int32_t stream_id, const uint8_t* src_y, const uint8_t* src_uv,
+                       uint32_t src_pitch, uint32_t width, uint32_t height)>
+        direct_yuv_sink;
 };
 
 struct OutputFrame {
@@ -129,6 +132,7 @@ struct OutputFrame {
     uint32_t width = 0;
     uint32_t height = 0;
     uint64_t timestamp_ns = 0;
+    bool written_direct = false;
     RgbImageU8 preview_or_still;
     Nv12Image nv12;
     std::vector<uint8_t> jpeg_bytes;

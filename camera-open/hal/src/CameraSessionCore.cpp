@@ -1718,6 +1718,8 @@ Status CameraSessionCore::processCaptureRequestInternal(
         has_frame_eis_mesh = mst.ok();
     }
 
+    const uint64_t frame_raw_token = ++upload_token_counter_;
+
     for (int32_t sid : request.output_stream_ids) {
         const StreamConfig& sc = streams_[sid];
         if (defer_still && (sc.format == StreamFormat::Blob || sc.format == StreamFormat::JpegR)) {
@@ -1755,16 +1757,27 @@ Status CameraSessionCore::processCaptureRequestInternal(
             const YuvColorStandard yuv_std =
                 is_video_rec ? YuvColorStandard::Bt709 : YuvColorStandard::Bt601;
             const YuvRange yuv_range = is_video_rec ? YuvRange::Limited : YuvRange::Full;
+            const bool need_rgb_preview =
+                (!prefer_nv12_preview_ && sc.use_case != StreamUseCase::VideoRecord) ||
+                (sc.use_case == StreamUseCase::VideoRecord && video_bridge_);
+            gpu::DirectYuvWriteFn direct_sink;
+            if (!need_rgb_preview && request.direct_yuv_sink) {
+                direct_sink = [&](const uint8_t* src_y, const uint8_t* src_uv, uint32_t src_pitch,
+                                  uint32_t w, uint32_t h) -> bool {
+                    if (request.direct_yuv_sink(sid, src_y, src_uv, src_pitch, w, h)) {
+                        out_f.written_direct = true;
+                        return true;
+                    }
+                    return false;
+                };
+            }
             Status vst = vk_isp_->processVideoFrame(
                 frame.raw, profile_, isp_cfg, mesh, sc.width, sc.height, &out_f.nv12, &vtimings,
-                yuv_std, yuv_range);
+                yuv_std, yuv_range, frame_raw_token, direct_sink);
             if (!vst.ok()) {
                 return vst;
             }
             out_result->used_vulkan_gpu = out_result->used_vulkan_gpu || vtimings.used_gpu_device;
-            const bool need_rgb_preview =
-                (!prefer_nv12_preview_ && sc.use_case != StreamUseCase::VideoRecord) ||
-                (sc.use_case == StreamUseCase::VideoRecord && video_bridge_);
             if (need_rgb_preview) {
                 if (processed_srgb.valid() && !eff_video_eis) {
                     out_f.preview_or_still = resizeRgbBilinear(

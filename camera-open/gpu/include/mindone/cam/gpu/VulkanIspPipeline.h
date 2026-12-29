@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -24,6 +25,8 @@ struct AHardwareBuffer;
 namespace mindone::cam::gpu {
 
 using YuvImageNv12 = Nv12Image;
+using DirectYuvWriteFn = std::function<bool(const uint8_t* src_y, const uint8_t* src_uv,
+                                            uint32_t src_pitch, uint32_t width, uint32_t height)>;
 
 struct SpirvShaderAsset {
     std::string name;
@@ -101,7 +104,8 @@ class VulkanIspPipeline : public IIspPipeline {
                              uint32_t out_w, uint32_t out_h, Nv12Image* out_nv12,
                              VideoGpuTimings* out_timings = nullptr,
                              YuvColorStandard standard = YuvColorStandard::Bt709,
-                             YuvRange range = YuvRange::Full);
+                             YuvRange range = YuvRange::Full, uint64_t raw_frame_token = 0ULL,
+                             const DirectYuvWriteFn& direct_sink = nullptr);
 
     Status processVideoFrameAhb(AHardwareBuffer* raw_ahb, uint32_t raw_width, uint32_t raw_height,
                                 CfaPattern bayer, uint16_t white_level,
@@ -163,7 +167,8 @@ class VulkanIspPipeline : public IIspPipeline {
                               const LinearIspConfig& cfg, const RollingShutterMesh& eis_mesh,
                               uint32_t out_w, uint32_t out_h, YuvColorStandard standard,
                               YuvRange range, Nv12Image* out_nv12, VideoGpuTimings* out_timings,
-                              Status* out_error = nullptr);
+                              Status* out_error = nullptr, uint64_t raw_frame_token = 0ULL,
+                              const DirectYuvWriteFn& direct_sink = nullptr);
     Status processVideoFrameCpu(const RawImage& raw, const SensorProfile& profile,
                                 const LinearIspConfig& cfg, const RollingShutterMesh& eis_mesh,
                                 uint32_t out_w, uint32_t out_h, YuvColorStandard standard,

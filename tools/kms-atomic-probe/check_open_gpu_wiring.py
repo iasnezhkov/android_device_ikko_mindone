@@ -543,8 +543,13 @@ def check_makefiles(errors):
             errors.append(f'powerhint-open-gpu.json action targets unknown node {act["Node"]}')
         elif act['Value'] not in nodes_open[act['Node']]['Values']:
             errors.append(f'powerhint-open-gpu.json action {act["PowerHint"]} uses unknown value {act["Value"]}')
-    if len(ph_open['Actions']) != len(ph_base['Actions']):
-        errors.append('powerhint-open-gpu.json action count differs from powerhint.json')
+    extra_open_gpu_actions = [
+        act for act in ph_open['Actions']
+        if act['Node'] == 'GPUMinFreqIndex'
+        and act['PowerHint'] in ('CAMERA_STREAMING_MID', 'CAMERA_STREAMING_HIGH')
+    ]
+    if len(ph_open['Actions']) - len(extra_open_gpu_actions) != len(ph_base['Actions']):
+        errors.append('powerhint-open-gpu.json action count differs from powerhint.json outside open-camera GPU ISP hints')
     if ph_open['AdpfConfig'] != ph_base['AdpfConfig']:
         errors.append('powerhint-open-gpu.json AdpfConfig diverged from powerhint.json')
 

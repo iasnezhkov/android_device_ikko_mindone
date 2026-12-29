@@ -1693,6 +1693,9 @@ struct VulkanIspPipeline::RuntimeHandles {
     bool video_descriptors_dirty = true;
     bool hdr_descriptors_dirty = true;
     bool vid_ae_initialized = false;
+    uint64_t uploaded_vid_raw_token = 0ULL;
+    uint64_t uploaded_vid_raw_bytes = 0ULL;
+    VkBufferHandle uploaded_vid_raw_buf = 0;
 
     int32_t findMemoryType(uint32_t type_bits, uint32_t required, uint32_t preferred) const {
         for (uint32_t i = 0; i < mem_props.memoryTypeCount && i < 32U; ++i) {
@@ -2229,6 +2232,9 @@ struct VulkanIspPipeline::RuntimeHandles {
         bound_vid_input = 0;
         video_descriptors_dirty = true;
         vid_ae_initialized = false;
+        uploaded_vid_raw_token = 0ULL;
+        uploaded_vid_raw_bytes = 0ULL;
+        uploaded_vid_raw_buf = 0;
     }
 
     void releaseHdrBuffers() {
@@ -4520,7 +4526,9 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
                                              const RollingShutterMesh& eis_mesh, uint32_t out_w,
                                              uint32_t out_h, YuvColorStandard standard,
                                              YuvRange range, Nv12Image* out_nv12,
-                                             VideoGpuTimings* out_timings, Status* out_error) {
+                                             VideoGpuTimings* out_timings, Status* out_error,
+                                             uint64_t raw_frame_token,
+                                             const DirectYuvWriteFn& direct_sink) {
     const uint32_t min_raw_dim = raw.is_quad_bayer ? 4U : 2U;
     const uint32_t raw_dim_mask = raw.is_quad_bayer ? 3U : 1U;
     const bool zero_copy = raw_ahb != nullptr;
@@ -4632,15 +4640,28 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
 
     auto tu0 = std::chrono::steady_clock::now();
     if (!zero_copy) {
-        const uint64_t copy_bytes = raw_npix * sizeof(uint16_t);
-        rt_->parallelMemcpy(rt_->buf_vid_raw.mapped, host_pixels,
-                            static_cast<size_t>(copy_bytes));
-        if ((raw_npix & 1ULL) != 0ULL) {
-            uint8_t* tail = static_cast<uint8_t*>(rt_->buf_vid_raw.mapped) + copy_bytes;
-            tail[0] = 0U;
-            tail[1] = 0U;
+        const bool reuse_uploaded_raw =
+            raw_frame_token != 0ULL && raw_frame_token == rt_->uploaded_vid_raw_token &&
+            raw_packed_bytes == rt_->uploaded_vid_raw_bytes &&
+            rt_->buf_vid_raw.buffer == rt_->uploaded_vid_raw_buf;
+        if (!reuse_uploaded_raw) {
+            const uint64_t copy_bytes = raw_npix * sizeof(uint16_t);
+            rt_->parallelMemcpy(rt_->buf_vid_raw.mapped, host_pixels,
+                                static_cast<size_t>(copy_bytes));
+            if ((raw_npix & 1ULL) != 0ULL) {
+                uint8_t* tail = static_cast<uint8_t*>(rt_->buf_vid_raw.mapped) + copy_bytes;
+                tail[0] = 0U;
+                tail[1] = 0U;
+            }
+            rt_->flushBuffer(rt_->buf_vid_raw, raw_packed_bytes);
+            rt_->uploaded_vid_raw_token = raw_frame_token;
+            rt_->uploaded_vid_raw_bytes = raw_packed_bytes;
+            rt_->uploaded_vid_raw_buf = rt_->buf_vid_raw.buffer;
         }
-        rt_->flushBuffer(rt_->buf_vid_raw, raw_packed_bytes);
+    } else {
+        rt_->uploaded_vid_raw_token = 0ULL;
+        rt_->uploaded_vid_raw_bytes = 0ULL;
+        rt_->uploaded_vid_raw_buf = 0;
     }
 
     if (do_lsc) {
@@ -4853,24 +4874,31 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     out_nv12->uv_stride = out_w;
     out_nv12->standard = standard;
     out_nv12->range = range;
-    out_nv12->y_plane.resize(static_cast<size_t>(out_w) * out_h);
-    out_nv12->uv_plane.resize(static_cast<size_t>(out_w) * (out_h / 2U));
 
     const uint8_t* src_y = static_cast<const uint8_t*>(rt_->buf_vid_y.mapped);
     const uint8_t* src_uv = static_cast<const uint8_t*>(rt_->buf_vid_uv.mapped);
     const size_t src_pitch = static_cast<size_t>(stride_u32) * 4U;
-    if (src_pitch == out_w) {
-        std::memcpy(out_nv12->y_plane.data(), src_y, out_nv12->y_plane.size());
-        std::memcpy(out_nv12->uv_plane.data(), src_uv, out_nv12->uv_plane.size());
+    const bool consumed_direct =
+        direct_sink && direct_sink(src_y, src_uv, static_cast<uint32_t>(src_pitch), out_w, out_h);
+    if (!consumed_direct) {
+        out_nv12->y_plane.resize(static_cast<size_t>(out_w) * out_h);
+        out_nv12->uv_plane.resize(static_cast<size_t>(out_w) * (out_h / 2U));
+        if (src_pitch == out_w) {
+            std::memcpy(out_nv12->y_plane.data(), src_y, out_nv12->y_plane.size());
+            std::memcpy(out_nv12->uv_plane.data(), src_uv, out_nv12->uv_plane.size());
+        } else {
+            for (uint32_t y = 0; y < out_h; ++y) {
+                std::memcpy(out_nv12->y_plane.data() + static_cast<size_t>(y) * out_w,
+                            src_y + static_cast<size_t>(y) * src_pitch, out_w);
+            }
+            for (uint32_t y = 0; y < out_h / 2U; ++y) {
+                std::memcpy(out_nv12->uv_plane.data() + static_cast<size_t>(y) * out_w,
+                            src_uv + static_cast<size_t>(y) * src_pitch, out_w);
+            }
+        }
     } else {
-        for (uint32_t y = 0; y < out_h; ++y) {
-            std::memcpy(out_nv12->y_plane.data() + static_cast<size_t>(y) * out_w,
-                        src_y + static_cast<size_t>(y) * src_pitch, out_w);
-        }
-        for (uint32_t y = 0; y < out_h / 2U; ++y) {
-            std::memcpy(out_nv12->uv_plane.data() + static_cast<size_t>(y) * out_w,
-                        src_uv + static_cast<size_t>(y) * src_pitch, out_w);
-        }
+        out_nv12->y_plane.clear();
+        out_nv12->uv_plane.clear();
     }
     auto tr1 = std::chrono::steady_clock::now();
 
@@ -5237,7 +5265,9 @@ Status VulkanIspPipeline::processVideoFrame(const RawImage& raw, const SensorPro
                                             const RollingShutterMesh& eis_mesh, uint32_t out_w,
                                             uint32_t out_h, Nv12Image* out_nv12,
                                             VideoGpuTimings* out_timings,
-                                            YuvColorStandard standard, YuvRange range) {
+                                            YuvColorStandard standard, YuvRange range,
+                                            uint64_t raw_frame_token,
+                                            const DirectYuvWriteFn& direct_sink) {
     const uint32_t min_raw_dim = raw.is_quad_bayer ? 4U : 2U;
     if (!raw.valid() || !out_nv12 || raw.width < min_raw_dim || raw.height < min_raw_dim ||
         out_w < 2U || out_h < 2U || (out_w & 1U) != 0U || (out_h & 1U) != 0U) {
@@ -5253,7 +5283,8 @@ Status VulkanIspPipeline::processVideoFrame(const RawImage& raw, const SensorPro
     auto t0 = std::chrono::steady_clock::now();
     VideoGpuTimings vt{};
     if (processVideoFrameGpu(raw, raw.pixels.data(), nullptr, profile, cfg, eis_mesh, out_w, out_h,
-                             standard, range, out_nv12, &vt)) {
+                             standard, range, out_nv12, &vt, nullptr, raw_frame_token,
+                             direct_sink)) {
         auto t1 = std::chrono::steady_clock::now();
         vt.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         if (out_timings) {
@@ -5263,6 +5294,15 @@ Status VulkanIspPipeline::processVideoFrame(const RawImage& raw, const SensorPro
     }
     Status st = processVideoFrameCpu(raw, profile, cfg, eis_mesh, out_w, out_h, standard, range,
                                      out_nv12);
+    if (st.ok() && direct_sink && out_nv12->valid()) {
+        const uint32_t pitch =
+            out_nv12->y_stride >= out_nv12->width ? out_nv12->y_stride : out_nv12->width;
+        if (direct_sink(out_nv12->y_plane.data(), out_nv12->uv_plane.data(), pitch, out_nv12->width,
+                        out_nv12->height)) {
+            out_nv12->y_plane.clear();
+            out_nv12->uv_plane.clear();
+        }
+    }
     auto t1 = std::chrono::steady_clock::now();
     if (out_timings) {
         *out_timings = {};

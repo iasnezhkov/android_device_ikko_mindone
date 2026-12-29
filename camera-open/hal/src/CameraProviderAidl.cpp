@@ -2136,7 +2136,14 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                 static_cast<uint64_t>(agc::BufferUsage::CPU_WRITE_OFTEN));
             hs.consumerUsage = static_cast<agc::BufferUsage>(0);
             hs.maxBuffers = 8;
-            hs.overrideDataSpace = s.dataSpace;
+            if (static_cast<int32_t>(s.dataSpace) == 0 &&
+                (sc.format == StreamFormat::Ycbcr420888 ||
+                 sc.format == StreamFormat::ImplementationDefined)) {
+                hs.overrideDataSpace = static_cast<agc::Dataspace>(
+                    sc.use_case == StreamUseCase::VideoRecord ? 0x10c10000 : 0x08c20000);
+            } else {
+                hs.overrideDataSpace = s.dataSpace;
+            }
             hs.physicalCameraId = "";
             hs.supportOffline = false;
             next_hal_streams.push_back(hs);
@@ -2481,6 +2488,9 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         int32_t stream_id = -1;
         int64_t buffer_id = 0;
         int acquire_fence_fd = -1;
+        int32_t direct_release_fence_fd = -1;
+        bool direct_written = false;
+        bool direct_fence_failed = false;
         AHardwareBuffer* ahwb = nullptr;
         size_t dmabuf_bytes = 0;
         bool has_meta = false;
@@ -2534,6 +2544,10 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
             if (qob.acquire_fence_fd >= 0) {
                 ::close(qob.acquire_fence_fd);
                 qob.acquire_fence_fd = -1;
+            }
+            if (qob.direct_release_fence_fd >= 0) {
+                ::close(qob.direct_release_fence_fd);
+                qob.direct_release_fence_fd = -1;
             }
             if (qob.ahwb) {
                 AHardwareBuffer_release(qob.ahwb);
@@ -2596,25 +2610,38 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
             sb.bufferId = qob.buffer_id;
             sb.status = ad::BufferStatus::OK;
 
-            if (qob.acquire_fence_fd >= 0) {
-                int sw_rc = sync_wait(qob.acquire_fence_fd, kAcquireFenceTimeoutMs);
-                if (sw_rc != 0) {
-                    sb.status = ad::BufferStatus::ERROR;
+            if (qob.direct_written) {
+                if (qob.direct_release_fence_fd >= 0) {
+                    sb.releaseFence = dupFdToAidl(qob.direct_release_fence_fd);
+                    ::close(qob.direct_release_fence_fd);
+                    qob.direct_release_fence_fd = -1;
+                }
+                out_sbs->push_back(std::move(sb));
+                continue;
+            }
+
+            if (qob.direct_fence_failed ||
+                (qob.acquire_fence_fd >= 0 &&
+                 sync_wait(qob.acquire_fence_fd, kAcquireFenceTimeoutMs) != 0)) {
+                sb.status = ad::BufferStatus::ERROR;
+                if (qob.acquire_fence_fd >= 0) {
                     sb.releaseFence = dupFdToAidl(qob.acquire_fence_fd);
                     ::close(qob.acquire_fence_fd);
                     qob.acquire_fence_fd = -1;
-                    ad::ErrorMsg berr;
-                    berr.frameNumber = frame_number;
-                    berr.errorStreamId = qob.stream_id;
-                    berr.errorCode = ad::ErrorCode::ERROR_BUFFER;
-                    ad::NotifyMsg bmsg = ad::NotifyMsg::make<ad::NotifyMsg::Tag::error>(berr);
-                    {
-                        std::lock_guard<std::mutex> cblock(cb_mu_);
-                        (void)callback_->notify({bmsg});
-                    }
-                    out_sbs->push_back(std::move(sb));
-                    continue;
                 }
+                ad::ErrorMsg berr;
+                berr.frameNumber = frame_number;
+                berr.errorStreamId = qob.stream_id;
+                berr.errorCode = ad::ErrorCode::ERROR_BUFFER;
+                ad::NotifyMsg bmsg = ad::NotifyMsg::make<ad::NotifyMsg::Tag::error>(berr);
+                {
+                    std::lock_guard<std::mutex> cblock(cb_mu_);
+                    (void)callback_->notify({bmsg});
+                }
+                out_sbs->push_back(std::move(sb));
+                continue;
+            }
+            if (qob.acquire_fence_fd >= 0) {
                 ::close(qob.acquire_fence_fd);
                 qob.acquire_fence_fd = -1;
             }
@@ -2781,11 +2808,38 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                     }
                     CaptureResult res;
                     std::unique_ptr<DeferredStillTask> deferred_still;
+                    job.internal.direct_yuv_sink =
+                        [&job](int32_t stream_id, const uint8_t* src_y, const uint8_t* src_uv,
+                               uint32_t src_pitch, uint32_t width, uint32_t height) -> bool {
+                        for (auto& qob : job.output_buffers) {
+                            if (qob.stream_id != stream_id || !qob.has_meta || !qob.ahwb) {
+                                continue;
+                            }
+                            if (qob.acquire_fence_fd >= 0) {
+                                if (sync_wait(qob.acquire_fence_fd, kAcquireFenceTimeoutMs) != 0) {
+                                    qob.direct_fence_failed = true;
+                                    return true;
+                                }
+                                ::close(qob.acquire_fence_fd);
+                                qob.acquire_fence_fd = -1;
+                            }
+                            int32_t rel_fence = -1;
+                            if (!copyNv12RowsToAhb(qob.ahwb, src_y, src_pitch, src_uv, src_pitch,
+                                                   width, height, &rel_fence)) {
+                                return false;
+                            }
+                            qob.direct_written = true;
+                            qob.direct_release_fence_fd = rel_fence;
+                            return true;
+                        }
+                        return false;
+                    };
                     Status st =
                         sess_copy
                             ? sess_copy->processCaptureRequestSplit(job.internal, &res,
                                                                     &deferred_still)
                             : Status::Error(ErrorCode::Disconnected, "session closed");
+                    job.internal.direct_yuv_sink = nullptr;
                     if (!st.ok() || flushing_.load(std::memory_order_acquire) ||
                         closed_.load(std::memory_order_acquire)) {
                         waitForStillDrain();
@@ -3113,6 +3167,90 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         return true;
     }
 
+    static bool copyNv12RowsToAhb(AHardwareBuffer* ahwb, const uint8_t* src_y, size_t src_y_stride,
+                                  const uint8_t* src_uv, size_t src_uv_stride, uint32_t src_w,
+                                  uint32_t src_h, int32_t* out_release_fence) {
+        if (!ahwb || !src_y || !src_uv || src_w < 2U || src_h < 2U || src_y_stride < src_w ||
+            src_uv_stride < src_w) {
+            return false;
+        }
+        AHardwareBuffer_Desc desc{};
+        AHardwareBuffer_describe(ahwb, &desc);
+        AHardwareBuffer_Planes planes{};
+        if (AHardwareBuffer_lockPlanes(ahwb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, nullptr,
+                                       &planes) != 0) {
+            return false;
+        }
+        bool ok = false;
+        const uint32_t copy_w = std::min(src_w, desc.width);
+        const uint32_t copy_h = std::min(src_h, desc.height);
+        const uint32_t ch = copy_h / 2U;
+        const uint32_t cw = copy_w / 2U;
+        if (planes.planeCount >= 3U && planes.planes[0].data && planes.planes[1].data &&
+            planes.planes[2].data && planes.planes[0].rowStride >= copy_w) {
+            const uint32_t u_pstride = std::max<uint32_t>(1U, planes.planes[1].pixelStride);
+            const uint32_t v_pstride = std::max<uint32_t>(1U, planes.planes[2].pixelStride);
+            if (cw == 0U || (planes.planes[1].rowStride >= (cw - 1U) * u_pstride + 1U &&
+                             planes.planes[2].rowStride >= (cw - 1U) * v_pstride + 1U)) {
+                uint8_t* dst_y = static_cast<uint8_t*>(planes.planes[0].data);
+                for (uint32_t y = 0; y < copy_h; ++y) {
+                    std::memcpy(dst_y + static_cast<size_t>(y) * planes.planes[0].rowStride,
+                                src_y + static_cast<size_t>(y) * src_y_stride, copy_w);
+                }
+                uint8_t* dst_u = static_cast<uint8_t*>(planes.planes[1].data);
+                uint8_t* dst_v = static_cast<uint8_t*>(planes.planes[2].data);
+                const bool is_nv12 = (u_pstride == 2U && v_pstride == 2U && dst_v == dst_u + 1 &&
+                                      planes.planes[1].rowStride == planes.planes[2].rowStride);
+                const bool is_nv21 = (u_pstride == 2U && v_pstride == 2U && dst_u == dst_v + 1 &&
+                                      planes.planes[1].rowStride == planes.planes[2].rowStride);
+                const bool is_planar = (u_pstride == 1U && v_pstride == 1U);
+                for (uint32_t y = 0; y < ch; ++y) {
+                    const uint8_t* row_src_uv = src_uv + static_cast<size_t>(y) * src_uv_stride;
+                    uint8_t* row_u = dst_u + static_cast<size_t>(y) * planes.planes[1].rowStride;
+                    uint8_t* row_v = dst_v + static_cast<size_t>(y) * planes.planes[2].rowStride;
+                    if (is_nv12) {
+                        std::memcpy(row_u, row_src_uv, static_cast<size_t>(cw) * 2U);
+                    } else if (is_nv21) {
+                        uint32_t x = 0;
+#if defined(__aarch64__)
+                        for (; x + 8U <= cw; x += 8U) {
+                            uint8x16_t v = vld1q_u8(row_src_uv + static_cast<size_t>(x) * 2U);
+                            vst1q_u8(row_v + static_cast<size_t>(x) * 2U, vrev16q_u8(v));
+                        }
+#endif
+                        for (; x < cw; ++x) {
+                            row_v[static_cast<size_t>(x) * 2U] =
+                                row_src_uv[static_cast<size_t>(x) * 2U + 1U];
+                            row_v[static_cast<size_t>(x) * 2U + 1U] =
+                                row_src_uv[static_cast<size_t>(x) * 2U];
+                        }
+                    } else if (is_planar) {
+                        uint32_t x = 0;
+#if defined(__aarch64__)
+                        for (; x + 16U <= cw; x += 16U) {
+                            uint8x16x2_t uv = vld2q_u8(row_src_uv + static_cast<size_t>(x) * 2U);
+                            vst1q_u8(row_u + x, uv.val[0]);
+                            vst1q_u8(row_v + x, uv.val[1]);
+                        }
+#endif
+                        for (; x < cw; ++x) {
+                            row_u[x] = row_src_uv[static_cast<size_t>(x) * 2U];
+                            row_v[x] = row_src_uv[static_cast<size_t>(x) * 2U + 1U];
+                        }
+                    } else {
+                        for (uint32_t x = 0; x < cw; ++x) {
+                            row_u[static_cast<size_t>(x) * u_pstride] = row_src_uv[x * 2U];
+                            row_v[static_cast<size_t>(x) * v_pstride] = row_src_uv[x * 2U + 1U];
+                        }
+                    }
+                }
+                ok = true;
+            }
+        }
+        int urc = AHardwareBuffer_unlock(ahwb, out_release_fence);
+        return ok && (urc == 0);
+    }
+
     static bool writeOutputToHardwareBuffer(const QueuedOutputBuffer& qob, const OutputFrame* frame,
                                             int32_t* out_release_fence) {
         if (!frame || !qob.has_meta || !qob.ahwb) {
@@ -3127,12 +3265,6 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
             if (!frame->nv12.valid()) {
                 return false;
             }
-            AHardwareBuffer_Planes planes{};
-            if (AHardwareBuffer_lockPlanes(ahwb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1,
-                                           nullptr, &planes) != 0) {
-                return false;
-            }
-            bool ok = false;
             const uint32_t copy_w = std::min(frame->nv12.width, desc.width);
             const uint32_t copy_h = std::min(frame->nv12.height, desc.height);
             const uint32_t ch = copy_h / 2U;
@@ -3148,75 +3280,12 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                 (ch == 0U ||
                  static_cast<size_t>(ch - 1U) * src_uv_stride + static_cast<size_t>(cw) * 2U <=
                      frame->nv12.uv_plane.size());
-            if (src_bounds_ok && planes.planeCount >= 3U && planes.planes[0].data &&
-                planes.planes[1].data && planes.planes[2].data &&
-                planes.planes[0].rowStride >= copy_w) {
-                const uint32_t u_pstride = std::max<uint32_t>(1U, planes.planes[1].pixelStride);
-                const uint32_t v_pstride = std::max<uint32_t>(1U, planes.planes[2].pixelStride);
-                if (cw == 0U ||
-                    (planes.planes[1].rowStride >= (cw - 1U) * u_pstride + 1U &&
-                     planes.planes[2].rowStride >= (cw - 1U) * v_pstride + 1U)) {
-                    uint8_t* dst_y = static_cast<uint8_t*>(planes.planes[0].data);
-                    for (uint32_t y = 0; y < copy_h; ++y) {
-                        std::memcpy(dst_y + static_cast<size_t>(y) * planes.planes[0].rowStride,
-                                    frame->nv12.y_plane.data() + static_cast<size_t>(y) * src_y_stride,
-                                    copy_w);
-                    }
-                    uint8_t* dst_u = static_cast<uint8_t*>(planes.planes[1].data);
-                    uint8_t* dst_v = static_cast<uint8_t*>(planes.planes[2].data);
-                    const bool is_nv12 = (u_pstride == 2U && v_pstride == 2U &&
-                                          dst_v == dst_u + 1 &&
-                                          planes.planes[1].rowStride == planes.planes[2].rowStride);
-                    const bool is_nv21 = (u_pstride == 2U && v_pstride == 2U &&
-                                          dst_u == dst_v + 1 &&
-                                          planes.planes[1].rowStride == planes.planes[2].rowStride);
-                    const bool is_planar = (u_pstride == 1U && v_pstride == 1U);
-                    for (uint32_t y = 0; y < ch; ++y) {
-                        const uint8_t* src_uv =
-                            frame->nv12.uv_plane.data() + static_cast<size_t>(y) * src_uv_stride;
-                        uint8_t* row_u =
-                            dst_u + static_cast<size_t>(y) * planes.planes[1].rowStride;
-                        uint8_t* row_v =
-                            dst_v + static_cast<size_t>(y) * planes.planes[2].rowStride;
-                        if (is_nv12) {
-                            std::memcpy(row_u, src_uv, static_cast<size_t>(cw) * 2U);
-                        } else if (is_nv21) {
-                            uint32_t x = 0;
-#if defined(__aarch64__)
-                            for (; x + 8U <= cw; x += 8U) {
-                                uint8x16_t v = vld1q_u8(src_uv + static_cast<size_t>(x) * 2U);
-                                vst1q_u8(row_v + static_cast<size_t>(x) * 2U, vrev16q_u8(v));
-                            }
-#endif
-                            for (; x < cw; ++x) {
-                                row_v[static_cast<size_t>(x) * 2U] = src_uv[static_cast<size_t>(x) * 2U + 1U];
-                                row_v[static_cast<size_t>(x) * 2U + 1U] = src_uv[static_cast<size_t>(x) * 2U];
-                            }
-                        } else if (is_planar) {
-                            uint32_t x = 0;
-#if defined(__aarch64__)
-                            for (; x + 16U <= cw; x += 16U) {
-                                uint8x16x2_t uv = vld2q_u8(src_uv + static_cast<size_t>(x) * 2U);
-                                vst1q_u8(row_u + x, uv.val[0]);
-                                vst1q_u8(row_v + x, uv.val[1]);
-                            }
-#endif
-                            for (; x < cw; ++x) {
-                                row_u[x] = src_uv[static_cast<size_t>(x) * 2U];
-                                row_v[x] = src_uv[static_cast<size_t>(x) * 2U + 1U];
-                            }
-                        } else {
-                            for (uint32_t x = 0; x < cw; ++x) {
-                                row_u[static_cast<size_t>(x) * u_pstride] = src_uv[x * 2U];
-                                row_v[static_cast<size_t>(x) * v_pstride] = src_uv[x * 2U + 1U];
-                            }
-                        }
-                    }
-                    ok = true;
-                }
+            if (!src_bounds_ok) {
+                return false;
             }
-            int urc = AHardwareBuffer_unlock(ahwb, out_release_fence);
-            return ok && (urc == 0);
+            return copyNv12RowsToAhb(ahwb, frame->nv12.y_plane.data(), src_y_stride,
+                                     frame->nv12.uv_plane.data(), src_uv_stride, frame->nv12.width,
+                                     frame->nv12.height, out_release_fence);
         }
 
         if (frame->format == StreamFormat::Raw16) {

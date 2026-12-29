@@ -1711,6 +1711,64 @@ void runGroupJWave1OpenStackQuality() {
         double y_hi = evalAeOffY(0.35f);
         CTS_REQUIRE("OPEN_J06_AE_OFF_LINEARITY", y_hi > y_lo + 45.0);
         CTS_PASS("OPEN_J06_AE_OFF_LINEARITY");
+
+        {
+            RawImage dual_raw = makeUniformBayer(160, 120, profile, 0.30f);
+            auto dbackend = std::make_shared<V4l2CaptureBackend>(
+                V4l2DevicePaths{}, std::make_shared<CustomRawTransport>(dual_raw));
+            auto dsess = std::make_shared<CameraSessionCore>(profile, rear, dbackend, vk);
+            dsess->setPreferNv12Preview(true);
+            CTS_REQUIRE("OPEN_J07_DIRECT_YUV_SINK_AND_DUAL_STREAM_COLORIMETRY",
+                        dsess->open().ok());
+            std::vector<StreamConfig> dstreams = {
+                {1, 160, 120, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+                {2, 160, 90, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, false},
+            };
+            CTS_REQUIRE("OPEN_J07_DIRECT_YUV_SINK_AND_DUAL_STREAM_COLORIMETRY",
+                        dsess->configureStreams(dstreams).ok());
+            uint32_t sink_calls = 0U;
+            bool saw_preview = false;
+            bool saw_video = false;
+            CaptureRequest dreq;
+            dreq.frame_number = 1;
+            dreq.ae_off = true;
+            dreq.output_stream_ids = {1, 2};
+            dreq.direct_yuv_sink = [&](int32_t sid, const uint8_t* sy, const uint8_t* suv,
+                                       uint32_t pitch, uint32_t w, uint32_t h) -> bool {
+                if (!sy || !suv || pitch < w) {
+                    return false;
+                }
+                ++sink_calls;
+                if (sid == 1 && w == 160U && h == 120U && sy[60U * pitch + 80U] > 40U) {
+                    saw_preview = true;
+                }
+                if (sid == 2 && w == 160U && h == 90U && sy[45U * pitch + 80U] > 40U) {
+                    saw_video = true;
+                }
+                return true;
+            };
+            CaptureResult dres;
+            CTS_REQUIRE("OPEN_J07_DIRECT_YUV_SINK_AND_DUAL_STREAM_COLORIMETRY",
+                        dsess->processCaptureRequest(dreq, &dres).ok() && dres.outputs.size() == 2U);
+            CTS_REQUIRE("OPEN_J07_DIRECT_YUV_SINK_AND_DUAL_STREAM_COLORIMETRY",
+                        sink_calls == 2U && saw_preview && saw_video);
+            for (const auto& out : dres.outputs) {
+                CTS_REQUIRE("OPEN_J07_DIRECT_YUV_SINK_AND_DUAL_STREAM_COLORIMETRY",
+                            out.written_direct && out.nv12.y_plane.empty() &&
+                                out.nv12.uv_plane.empty());
+                if (out.stream_id == 1) {
+                    CTS_REQUIRE("OPEN_J07_DIRECT_YUV_SINK_AND_DUAL_STREAM_COLORIMETRY",
+                                out.nv12.standard == YuvColorStandard::Bt601 &&
+                                    out.nv12.range == YuvRange::Full);
+                } else {
+                    CTS_REQUIRE("OPEN_J07_DIRECT_YUV_SINK_AND_DUAL_STREAM_COLORIMETRY",
+                                out.nv12.standard == YuvColorStandard::Bt709 &&
+                                    out.nv12.range == YuvRange::Limited);
+                }
+            }
+            dsess->close();
+            CTS_PASS("OPEN_J07_DIRECT_YUV_SINK_AND_DUAL_STREAM_COLORIMETRY");
+        }
     }
 }
 
