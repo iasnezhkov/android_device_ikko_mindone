@@ -44,10 +44,24 @@ _RAW_FILE_CACHE = {}
 _RAW_FILE_LOCK = threading.Lock()
 
 
+def _url_host(url):
+    return (urllib.parse.urlparse(url or "").hostname or "").lower()
+
+
+def _is_googlesource(url):
+    host = _url_host(url)
+    return host == "googlesource.com" or host.endswith(".googlesource.com")
+
+
+def _is_gitlab(url):
+    host = _url_host(url)
+    return host == "gitlab.com" or host.endswith(".gitlab.com") or "gitlab" in host.split(".")
+
+
 def http_get(url, headers=None, timeout=25, retries=4):
     req_headers = {"User-Agent": "mindone-upstream-watch/1.0"}
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if token and ("api.github.com" in url or "raw.githubusercontent.com" in url):
+    if token and _url_host(url) in ("api.github.com", "raw.githubusercontent.com"):
         req_headers["Authorization"] = f"Bearer {token}"
     if headers:
         req_headers.update(headers)
@@ -453,14 +467,14 @@ def fetch_raw_file(remote_fetch, repo_name, rev, rel_path):
         cached = _RAW_FILE_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    if remote_fetch and "googlesource.com" in remote_fetch:
+    if _is_googlesource(remote_fetch):
         base = remote_fetch.rstrip("/")
         url = (
             f"{base}/{repo_name}/+/"
             f"{urllib.parse.quote(rev, safe='/')}/{urllib.parse.quote(rel_path, safe='/')}?format=TEXT"
         )
         data = base64.b64decode(http_get(url))
-    elif remote_fetch and "gitlab" in remote_fetch:
+    elif _is_gitlab(remote_fetch):
         base = remote_fetch.rstrip("/")
         url = (
             f"{base}/{repo_name}/-/raw/"
@@ -488,7 +502,7 @@ def test_project_patch_series(flavor, proj_path, remote_fetch, gh_repo, gh_branc
 
     fetched = {}
     fetch_errors = {}
-    workers = 2 if (remote_fetch and "googlesource.com" in remote_fetch) else 8
+    workers = 2 if _is_googlesource(remote_fetch) else 8
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futs = {pool.submit(fetch_raw_file, remote_fetch, gh_repo, gh_branch, rel): rel for rel in sorted(needed)}
         for fut, rel in futs.items():
