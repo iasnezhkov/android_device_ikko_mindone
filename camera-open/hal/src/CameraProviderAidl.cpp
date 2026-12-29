@@ -1373,6 +1373,7 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
         ANDROID_CONTROL_AF_STATE,
         ANDROID_CONTROL_AWB_MODE,
         ANDROID_CONTROL_AWB_STATE,
+        ANDROID_CONTROL_VIDEO_STABILIZATION_MODE,
         ANDROID_CONTROL_ZOOM_RATIO,
         ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
         ANDROID_LENS_FOCUS_DISTANCE,
@@ -1547,8 +1548,9 @@ void applyRequestMetadata(const std::vector<uint8_t>& raw_bytes, int32_t iso_bas
     if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_VIDEO_STABILIZATION_MODE, &entry) ==
             0 &&
         entry.type == TYPE_BYTE && entry.count >= 1) {
-        req->enable_video_eis =
-            (entry.data.u8[0] != ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+        const uint8_t stab_mode = (entry.data.u8[0] <= 2U) ? entry.data.u8[0] : 0U;
+        req->android_video_stabilization_mode = static_cast<int8_t>(stab_mode);
+        req->enable_video_eis = (stab_mode != ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF);
     }
     if (find_camera_metadata_ro_entry(meta, ANDROID_FLASH_MODE, &entry) == 0 &&
         entry.type == TYPE_BYTE && entry.count >= 1) {
@@ -2377,6 +2379,8 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AF_STATE, &af_st, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AWB_MODE, &awb_mode, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AWB_STATE, &awb_st, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_VIDEO_STABILIZATION_MODE,
+                                  &res.applied_video_stabilization_mode, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_ZOOM_RATIO, &res.applied_zoom_ratio, 1);
         add_camera_metadata_entry(rmeta, ANDROID_LENS_OPTICAL_STABILIZATION_MODE, &ois_m, 1);
         add_camera_metadata_entry(rmeta, ANDROID_LENS_FOCUS_DISTANCE, &focus_diopters, 1);

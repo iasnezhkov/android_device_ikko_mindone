@@ -10,6 +10,7 @@
 #include "mindone/cam/UltraHdrGainmap.h"
 #include "mindone/cam/YuvEncoder.h"
 #include "mindone/cam/hal/HallFlipMonitor.h"
+#include "mindone/cam/hal/HfImuPoller.h"
 #include "mindone/cam/hal/MtkIsp6sLegacyBackend.h"
 #include "mindone/cam/hal/OisController.h"
 #include "mindone/cam/hal/V4l2CaptureBackend.h"
@@ -526,12 +527,16 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
     }
 
     if (state_ == SessionState::Streaming) {
+        stopImuPollingLocked();
+        stopOisPollingLocked();
         Status stop_st = backend_->stopStreaming();
         state_ = SessionState::Opened;
         if (!stop_st.ok()) {
             return stop_st;
         }
     } else if (state_ == SessionState::Configured) {
+        stopImuPollingLocked();
+        stopOisPollingLocked();
         state_ = SessionState::Opened;
     }
 
@@ -554,13 +559,8 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
         }
     }
 
-    if (auto ois_ctrl = std::dynamic_pointer_cast<OisController>(ois_)) {
-        if (next_has_video && ois_ctrl->isAvailable()) {
-            (void)ois_ctrl->startPolling(200U);
-        } else {
-            ois_ctrl->stopPolling();
-        }
-    }
+    stopImuPollingLocked();
+    stopOisPollingLocked();
 
     VideoEisConfig ecfg;
     ecfg.frame_width = eis_w;
@@ -576,6 +576,12 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
         eis_.reset(ecfg);
     }
     has_external_imu_.store(false, std::memory_order_release);
+    eis_active_ = next_has_video;
+
+    if (next_has_video) {
+        startOisPollingLocked();
+        startImuPollingLocked();
+    }
 
     has_video_stream_ = next_has_video;
     active_mode_ = *chosen;
@@ -620,6 +626,18 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
         Status st = backend_->startStreaming();
         if (!st.ok()) {
             return st;
+        }
+        if (has_video_stream_) {
+            if (!eis_active_) {
+                resetEisStateLocked();
+                eis_active_ = true;
+            }
+            if (!ois_polling_owned_) {
+                startOisPollingLocked();
+            }
+            if (!imu_polling_owned_) {
+                startImuPollingLocked();
+            }
         }
         state_ = SessionState::Streaming;
     }
@@ -708,6 +726,7 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
     }
     const bool night_scene = (request.android_scene_mode == 5U);
     bool has_still_blob = false;
+    bool any_yuv_output = false;
     bool need_linear = false;
     bool need_still_isp = false;
     for (int32_t sid : request.output_stream_ids) {
@@ -716,10 +735,21 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
             has_still_blob = true;
             need_still_isp = true;
         }
+        if (sc.format == StreamFormat::Ycbcr420888 ||
+            sc.format == StreamFormat::ImplementationDefined) {
+            any_yuv_output = true;
+        }
         if (sc.format == StreamFormat::JpegR) {
             need_linear = true;
         }
     }
+    const uint8_t eff_stab_mode =
+        (request.android_video_stabilization_mode >= 0)
+            ? ((request.android_video_stabilization_mode <= 2)
+                   ? static_cast<uint8_t>(request.android_video_stabilization_mode)
+                   : 0U)
+            : (request.enable_video_eis ? 1U : 0U);
+    const bool eff_video_eis = (eff_stab_mode > 0U);
     const bool is_still_photo = (request.is_still_capture || has_still_blob);
     for (int32_t sid : request.output_stream_ids) {
         const StreamConfig& sc = streams_[sid];
@@ -732,7 +762,7 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
             const bool can_use_video_pipe =
                 (vk_isp_ != nullptr) && (sc.width >= 2U) && (sc.height >= 2U) &&
                 ((sc.width & 1U) == 0U) && ((sc.height & 1U) == 0U) &&
-                (request.enable_video_eis || sc.use_case == StreamUseCase::VideoRecord ||
+                (eff_video_eis || sc.use_case == StreamUseCase::VideoRecord ||
                  (!is_still_photo && preview_use_case &&
                   (!frame.raw.is_quad_bayer ||
                    (frame.raw.width >= 4U && frame.raw.height >= 4U))));
@@ -755,15 +785,41 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
         (void)actuator->moveTo(out_3a.target_vcm_code);
     }
 
+    const bool stabilizing_video = has_video_stream_ || eff_video_eis;
+    const bool still_only_request = has_still_blob && !any_yuv_output;
+    if (eff_video_eis) {
+        if (!eis_active_) {
+            resetEisStateLocked();
+            eis_active_ = true;
+        }
+        if (!imu_polling_owned_) {
+            startImuPollingLocked();
+        }
+        if (!ois_polling_owned_) {
+            startOisPollingLocked();
+        }
+    } else if (!stabilizing_video && !still_only_request) {
+        if (imu_polling_owned_) {
+            stopImuPollingLocked();
+        }
+        if (ois_polling_owned_) {
+            stopOisPollingLocked();
+        }
+        if (eis_active_) {
+            resetEisStateLocked();
+            eis_active_ = false;
+        }
+    }
+
     OisRequestMode eff_ois_mode = out_3a.ois_mode;
     if (request.android_ois_mode == 0) {
         eff_ois_mode = OisRequestMode::Center;
     } else if (request.android_ois_mode == 1) {
-        if (!has_video_stream_ && out_3a.af_state == AfState::ActiveScan) {
+        if (!stabilizing_video && out_3a.af_state == AfState::ActiveScan) {
             eff_ois_mode = OisRequestMode::Center;
         } else {
             eff_ois_mode =
-                has_video_stream_ ? OisRequestMode::StabilizeVideo : OisRequestMode::StabilizeStill;
+                stabilizing_video ? OisRequestMode::StabilizeVideo : OisRequestMode::StabilizeStill;
         }
     }
 
@@ -773,7 +829,7 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
             if (ois_ctrl->isPolling()) {
                 std::lock_guard<std::mutex> elock(eis_mu_);
                 (void)ois_ctrl->feedEisFromRing(&eis_);
-            } else if (request.enable_video_eis) {
+            } else if (eff_video_eis) {
                 std::lock_guard<std::mutex> elock(eis_mu_);
                 (void)ois_ctrl->pollAndFeedEis(&eis_, frame.sof_boottime_ns);
             }
@@ -1139,6 +1195,18 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
         }
     }
 
+    bool has_frame_eis_mesh = false;
+    RollingShutterMesh frame_eis_mesh;
+    if (eff_video_eis && any_yuv_output) {
+        Status mst;
+        {
+            std::lock_guard<std::mutex> elock(eis_mu_);
+            mst = eis_.computeFrameMesh(frame.sof_boottime_ns, frame.exposure_ns,
+                                        &frame_eis_mesh);
+        }
+        has_frame_eis_mesh = mst.ok();
+    }
+
     for (int32_t sid : request.output_stream_ids) {
         const StreamConfig& sc = streams_[sid];
         OutputFrame out_f;
@@ -1153,19 +1221,16 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
                     sc.format == StreamFormat::ImplementationDefined) &&
                    vk_isp_ && sc.width >= 2U && sc.height >= 2U && (sc.width & 1U) == 0U &&
                    (sc.height & 1U) == 0U &&
-                   (request.enable_video_eis || sc.use_case == StreamUseCase::VideoRecord ||
+                   (eff_video_eis || sc.use_case == StreamUseCase::VideoRecord ||
                     !need_still_isp)) {
             RollingShutterMesh mesh;
-            if (request.enable_video_eis) {
-                Status mst;
-                {
-                    std::lock_guard<std::mutex> elock(eis_mu_);
-                    mst = eis_.computeFrameMesh(frame.sof_boottime_ns, frame.exposure_ns, &mesh);
+            if (eff_video_eis) {
+                mesh = has_frame_eis_mesh
+                           ? frame_eis_mesh
+                           : makeIdentityMesh(frame.sof_boottime_ns, sc.width, sc.height);
+                if (has_frame_eis_mesh) {
+                    out_result->used_video_eis = true;
                 }
-                if (!mst.ok()) {
-                    mesh = makeIdentityMesh(frame.sof_boottime_ns, sc.width, sc.height);
-                }
-                out_result->used_video_eis = true;
             } else {
                 mesh = makeIdentityMesh(frame.sof_boottime_ns, sc.width, sc.height);
             }
@@ -1185,7 +1250,7 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
                 (!prefer_nv12_preview_ && sc.use_case != StreamUseCase::VideoRecord) ||
                 (sc.use_case == StreamUseCase::VideoRecord && video_bridge_);
             if (need_rgb_preview) {
-                if (processed_srgb.valid() && !request.enable_video_eis) {
+                if (processed_srgb.valid() && !eff_video_eis) {
                     out_f.preview_or_still =
                         resizeRgbBilinear(processed_srgb, sc.width, sc.height, pool_, eff_zoom);
                 } else {
@@ -1207,20 +1272,13 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
                 resizeRgbBilinear(processed_srgb, sc.width, sc.height, pool_, eff_zoom);
             if (sc.format == StreamFormat::Ycbcr420888 ||
                 sc.format == StreamFormat::ImplementationDefined) {
-                if (request.enable_video_eis) {
-                    RollingShutterMesh mesh;
-                    Status mst;
-                    {
-                        std::lock_guard<std::mutex> elock(eis_mu_);
-                        mst = eis_.computeFrameMesh(frame.sof_boottime_ns, frame.exposure_ns, &mesh);
-                    }
-                    if (mst.ok()) {
-                        RgbImageU8 warped;
-                        if (VideoEisPipeline::warpFrameRgb(out_f.preview_or_still, mesh, &warped)
-                                .ok()) {
-                            out_f.preview_or_still = std::move(warped);
-                            out_result->used_video_eis = true;
-                        }
+                if (eff_video_eis && has_frame_eis_mesh) {
+                    RgbImageU8 warped;
+                    if (VideoEisPipeline::warpFrameRgb(out_f.preview_or_still, frame_eis_mesh,
+                                                       &warped)
+                            .ok()) {
+                        out_f.preview_or_still = std::move(warped);
+                        out_result->used_video_eis = true;
                     }
                 }
                 if ((sc.width & 1U) == 0U && (sc.height & 1U) == 0U && sc.width >= 2U &&
@@ -1284,6 +1342,8 @@ Status CameraSessionCore::processCaptureRequest(const CaptureRequest& request,
         out_result->outputs.push_back(std::move(out_f));
     }
 
+    out_result->applied_video_stabilization_mode =
+        out_result->used_video_eis ? eff_stab_mode : 0U;
     return Status::Ok();
 }
 
@@ -1300,6 +1360,10 @@ Status CameraSessionCore::flush() {
         st = backend_->stopStreaming();
         state_ = SessionState::Configured;
     }
+    stopImuPollingLocked();
+    stopOisPollingLocked();
+    resetEisStateLocked();
+    eis_active_ = false;
     flush_requested_.store(false, std::memory_order_release);
     return st;
 }
@@ -1307,6 +1371,9 @@ Status CameraSessionCore::flush() {
 void CameraSessionCore::close() {
     flush_requested_.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(mu_);
+    stopImuPollingLocked();
+    stopOisPollingLocked();
+    eis_active_ = false;
     if (state_ == SessionState::Closed) {
         return;
     }
@@ -1317,9 +1384,6 @@ void CameraSessionCore::close() {
         torch_active_ = false;
     }
     if (ois_) {
-        if (auto ois_ctrl = std::dynamic_pointer_cast<OisController>(ois_)) {
-            ois_ctrl->stopPolling();
-        }
         (void)ois_->setMode(OisRequestMode::Center);
     }
     if (backend_) {
@@ -1333,6 +1397,9 @@ void CameraSessionCore::close() {
 void CameraSessionCore::closeWarm() {
     flush_requested_.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(mu_);
+    stopImuPollingLocked();
+    stopOisPollingLocked();
+    eis_active_ = false;
     if (state_ == SessionState::Closed) {
         return;
     }
@@ -1343,9 +1410,6 @@ void CameraSessionCore::closeWarm() {
         torch_active_ = false;
     }
     if (ois_) {
-        if (auto ois_ctrl = std::dynamic_pointer_cast<OisController>(ois_)) {
-            ois_ctrl->stopPolling();
-        }
         (void)ois_->setMode(OisRequestMode::Center);
     }
     if (auto v4l2 = std::dynamic_pointer_cast<V4l2CaptureBackend>(backend_)) {
@@ -1362,7 +1426,68 @@ void CameraSessionCore::closeWarm() {
 
 void CameraSessionCore::setOisDriver(std::shared_ptr<IOisDriver> ois) {
     std::lock_guard<std::mutex> lock(mu_);
+    stopOisPollingLocked();
     ois_ = std::move(ois);
+}
+
+void CameraSessionCore::startOisPollingLocked() {
+    auto ois_ctrl = std::dynamic_pointer_cast<OisController>(ois_);
+    if (!ois_ctrl || !ois_ctrl->isAvailable()) {
+        return;
+    }
+    if (ois_ctrl->startPolling(200U).ok()) {
+        ois_polling_owned_ = true;
+    }
+}
+
+void CameraSessionCore::stopOisPollingLocked() {
+    if (ois_polling_owned_) {
+        if (auto ois_ctrl = std::dynamic_pointer_cast<OisController>(ois_)) {
+            ois_ctrl->stopPolling();
+        }
+        ois_polling_owned_ = false;
+    }
+}
+
+void CameraSessionCore::resetEisStateLocked() {
+    {
+        std::lock_guard<std::mutex> elock(eis_mu_);
+        const VideoEisConfig cfg = eis_.config();
+        eis_.reset(cfg);
+    }
+    has_external_imu_.store(false, std::memory_order_release);
+}
+
+void CameraSessionCore::startImuPollingLocked() {
+    if (!imu_ || !imu_->isAvailable()) {
+        return;
+    }
+    const int32_t rear_orient = profile_.flip_hinge.rear_orientation;
+    Status st = imu_->startPolling(200U, [this, rear_orient](const ImuGyroSample& dev_sample) {
+        ImuGyroSample cam_sample;
+        cam_sample.timestamp_ns = dev_sample.timestamp_ns;
+        cam_sample.angular_vel_rps =
+            HfImuPoller::rotateDeviceGyroToCameraFrame(dev_sample.angular_vel_rps, rear_orient);
+        pushGyroSample(cam_sample);
+    });
+    if (st.ok()) {
+        imu_polling_owned_ = true;
+    }
+}
+
+void CameraSessionCore::stopImuPollingLocked() {
+    if (imu_polling_owned_) {
+        if (imu_) {
+            imu_->stopPolling();
+        }
+        imu_polling_owned_ = false;
+    }
+}
+
+void CameraSessionCore::setImuGyroDriver(std::shared_ptr<IImuGyroDriver> imu) {
+    std::lock_guard<std::mutex> lock(mu_);
+    stopImuPollingLocked();
+    imu_ = std::move(imu);
 }
 
 void CameraSessionCore::setAiEngine(std::shared_ptr<AiPhotoEngine> ai) {
@@ -1569,6 +1694,16 @@ void CameraProviderCore::setOisDriver(std::shared_ptr<IOisDriver> ois) {
 std::shared_ptr<IOisDriver> CameraProviderCore::oisDriver() const {
     std::lock_guard<std::mutex> lock(sessions_mu_);
     return ois_;
+}
+
+void CameraProviderCore::setImuGyroDriver(std::shared_ptr<IImuGyroDriver> imu) {
+    std::lock_guard<std::mutex> lock(sessions_mu_);
+    imu_ = std::move(imu);
+}
+
+std::shared_ptr<IImuGyroDriver> CameraProviderCore::imuGyroDriver() const {
+    std::lock_guard<std::mutex> lock(sessions_mu_);
+    return imu_;
 }
 
 void CameraProviderCore::setIspPipeline(std::shared_ptr<IIspPipeline> isp) {
@@ -1879,6 +2014,7 @@ Status CameraProviderCore::openSession(const std::string& camera_id,
         cancelWarmStandby();
 
         std::shared_ptr<IOisDriver> ois_copy;
+        std::shared_ptr<IImuGyroDriver> imu_copy;
         std::shared_ptr<IIspPipeline> isp_copy;
         std::shared_ptr<ICaptureBackend> backend_copy;
         std::shared_ptr<AiPhotoEngine> ai_copy;
@@ -1888,6 +2024,7 @@ Status CameraProviderCore::openSession(const std::string& camera_id,
         {
             std::lock_guard<std::mutex> lock(sessions_mu_);
             ois_copy = ois_;
+            imu_copy = imu_;
             if (!isp_) {
                 auto vk = std::make_shared<gpu::VulkanIspPipeline>();
                 (void)vk->initialize();
@@ -1935,6 +2072,9 @@ Status CameraProviderCore::openSession(const std::string& camera_id,
         }
         if (ois_copy) {
             session->setOisDriver(ois_copy);
+        }
+        if (imu_copy) {
+            session->setImuGyroDriver(imu_copy);
         }
         Status st = session->open();
         if (!st.ok()) {

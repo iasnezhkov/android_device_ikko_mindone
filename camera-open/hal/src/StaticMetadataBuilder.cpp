@@ -83,7 +83,7 @@ StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& pr
     c.hyperfocal_distance = 0.25f;
     c.max_digital_zoom = 8.0f;
     c.available_ois_modes = c.supports_ois ? std::vector<uint8_t>{0, 1} : std::vector<uint8_t>{0};
-    c.available_video_stabilization_modes = {0, 1};
+    c.available_video_stabilization_modes = {0, 1, 2};
     c.available_ae_fps_ranges = {{10, 30}, {15, 30}, {30, 30}, {60, 60}, {120, 120}};
     c.available_stream_use_cases = {
         StreamUseCase::Default,           StreamUseCase::Preview,

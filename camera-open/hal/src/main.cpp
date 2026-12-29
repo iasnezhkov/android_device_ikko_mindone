@@ -7,6 +7,7 @@
 #include "mindone/cam/hal/CameraProviderAidl.h"
 #include "mindone/cam/hal/CameraSessionCore.h"
 #include "mindone/cam/hal/HallFlipMonitor.h"
+#include "mindone/cam/hal/HfImuPoller.h"
 #include "mindone/cam/hal/MtkIsp6sLegacyBackend.h"
 #include "mindone/cam/hal/OisController.h"
 #include "mindone/cam/hal/V4l2CaptureBackend.h"
@@ -45,11 +46,15 @@ int main() {
         core->setOisDriver(ois);
     }
 
+    auto imu = std::make_shared<mindone::cam::hal::HfImuPoller>();
+    core->setImuGyroDriver(imu);
+
 #if defined(MINDONE_ANDROID_SOONG_BUILD)
     bool hall_attached = core->attachHallFlipMonitor(
         mindone::cam::hal::HallFlipMonitor::kDefaultHallSysfsPath);
-    ALOGI("MindOne Open Camera Provider: hall_flip=%s ois=%s vulkan=%s",
+    ALOGI("MindOne Open Camera Provider: hall_flip=%s ois=%s imu=%s vulkan=%s",
           hall_attached ? "active" : "absent", ois->isAvailable() ? "ready" : "absent",
+          imu->isAvailable() ? "hf_manager" : "absent",
           vk_isp->deviceInfo().using_cpu_fallback ? "cpu_fallback" : "gpu");
 
     ABinderProcess_setThreadPoolMaxThreadCount(16);

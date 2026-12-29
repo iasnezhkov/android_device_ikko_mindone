@@ -1450,6 +1450,7 @@ EOF
   rm -rf device/ikko/mindone/kernel
   mkdir -p device/ikko/mindone/kernel
   cp -a "$KERNEL_CACHED_STAGE/." device/ikko/mindone/kernel/
+  OPTIN_DTBO_LIST=()
   if [ "$OPEN_GPU_MODE" = "panfrost" ]; then
     OPTIN_GPU_DIR="device/ikko/mindone/kernel/optin/panfrost_mt6789"
     for req_opt in gpu-sched.ko panfrost_mt6789.ko mtk_regulator_coupler_mt6789.ko mindone-panfrost.dtbo; do
@@ -1516,19 +1517,8 @@ for fname in ("modules.load", "vendor_dlkm.modules.load"):
         kept.append(line)
     p.write_text("\n".join(kept) + "\n", encoding="utf-8")
 PY
-    if ! command -v fdtoverlay >/dev/null 2>&1; then
-      echo "FATAL: fdtoverlay not available to merge mindone-panfrost.dtbo" >&2
-      exit 1
-    fi
-    fdtoverlay -i device/ikko/mindone/kernel/dtb/mindone.dtb \
-      -o device/ikko/mindone/kernel/dtb/mindone.dtb.panfrost \
-      "${OPTIN_GPU_DIR}/mindone-panfrost.dtbo"
-    if ! fdtget -l device/ikko/mindone/kernel/dtb/mindone.dtb.panfrost /__symbols__ >/dev/null 2>&1; then
-      echo "FATAL: merged mindone.dtb lost /__symbols__ required for runtime dtbo.img overlay" >&2
-      exit 1
-    fi
-    mv -f device/ikko/mindone/kernel/dtb/mindone.dtb.panfrost device/ikko/mindone/kernel/dtb/mindone.dtb
-    echo "Staged opt-in panfrost_mt6789 kernel modules, load lists, and merged mindone-panfrost.dtbo"
+    OPTIN_DTBO_LIST+=("${OPTIN_GPU_DIR}/mindone-panfrost.dtbo")
+    echo "Staged opt-in panfrost_mt6789 kernel modules and load lists"
   fi
   if [ "$OPEN_CAMERA_MODE" = "open" ]; then
     OPTIN_CAM_DIR="device/ikko/mindone/kernel/optin/mindone_cam_v4l2"
@@ -1608,19 +1598,154 @@ for fname in ("modules.load", "vendor_dlkm.modules.load"):
         kept.extend(add_open_cam)
     p.write_text("\n".join(kept) + "\n", encoding="utf-8")
 PY
-    if ! command -v fdtoverlay >/dev/null 2>&1; then
-      echo "FATAL: fdtoverlay not available to merge mindone-camera-open.dtbo" >&2
+    OPTIN_DTBO_LIST+=("${OPTIN_CAM_DIR}/mindone-camera-open.dtbo")
+    echo "Staged opt-in mindone_cam_v4l2 kernel modules and load lists"
+  fi
+  if [ "${#OPTIN_DTBO_LIST[@]}" -gt 0 ]; then
+    if ! command -v fdtoverlay >/dev/null 2>&1 || ! command -v fdtget >/dev/null 2>&1; then
+      echo "FATAL: fdtoverlay/fdtget not available to merge opt-in DTBOs" >&2
       exit 1
     fi
-    fdtoverlay -i device/ikko/mindone/kernel/dtb/mindone.dtb \
-      -o device/ikko/mindone/kernel/dtb/mindone.dtb.camopen \
-      "${OPTIN_CAM_DIR}/mindone-camera-open.dtbo"
-    if ! fdtget -l device/ikko/mindone/kernel/dtb/mindone.dtb.camopen /__symbols__ >/dev/null 2>&1; then
-      echo "FATAL: merged mindone.dtb lost /__symbols__ after mindone-camera-open.dtbo" >&2
-      exit 1
+    if [ "$OPEN_CAMERA_MODE" = "open" ]; then
+      if ! command -v dtc >/dev/null 2>&1; then
+        echo "FATAL: dtc not available to build no-op dtbo.img for merged open-camera DTB" >&2
+        exit 1
+      fi
+      DTBO_WORK="$(mktemp -d)"
+      python3 -B - device/ikko/mindone/kernel/dtbo.img "$DTBO_WORK/mindone-overlay.dtbo" "$DTBO_WORK/dtbo-meta.json" <<'PY'
+import json
+import pathlib
+import struct
+import sys
+
+raw = pathlib.Path(sys.argv[1]).read_bytes()
+if len(raw) < 64:
+    raise SystemExit(f"FATAL: dtbo.img too small ({len(raw)} B)")
+magic, total_size, hdr_size, ent_size, ent_cnt, ent_off, page_size, version = struct.unpack(">8I", raw[:32])
+if magic != 0xD7B7AB1E or ent_cnt != 1 or ent_size < 32 or ent_off + ent_size > len(raw):
+    raise SystemExit(f"FATAL: invalid dtbo.img header (magic={magic:#x}, cnt={ent_cnt})")
+dt_size, dt_off, dt_id, dt_rev, c0, c1, c2, c3 = struct.unpack(">8I", raw[ent_off:ent_off + 32])
+entry = raw[dt_off:dt_off + dt_size]
+if len(entry) != dt_size or entry[:4] != b"\xd0\x0d\xfe\xed":
+    raise SystemExit("FATAL: dtbo.img entry 0 is not a valid FDT")
+pathlib.Path(sys.argv[2]).write_bytes(entry)
+pathlib.Path(sys.argv[3]).write_text(json.dumps({
+    "page_size": page_size,
+    "version": version,
+    "id": dt_id,
+    "rev": dt_rev,
+    "custom": [c0, c1, c2, c3],
+}), encoding="utf-8")
+PY
+      fdtoverlay -i device/ikko/mindone/kernel/dtb/mindone.dtb \
+        -o device/ikko/mindone/kernel/dtb/mindone.dtb.merged \
+        "$DTBO_WORK/mindone-overlay.dtbo" "${OPTIN_DTBO_LIST[@]}"
+      if ! fdtget -l device/ikko/mindone/kernel/dtb/mindone.dtb.merged /__symbols__ >/dev/null 2>&1; then
+        rm -rf "$DTBO_WORK"
+        echo "FATAL: merged mindone.dtb lost /__symbols__ required for runtime dtbo.img overlay" >&2
+        exit 1
+      fi
+      python3 -B - device/ikko/mindone/kernel/dtb/mindone.dtb.merged "$OPEN_GPU_MODE" <<'PY'
+import subprocess
+import sys
+
+dtb, gpu_mode = sys.argv[1], sys.argv[2]
+
+def fdt_str(path, prop):
+    return subprocess.check_output(["fdtget", "-t", "s", dtb, path, prop], text=True).strip()
+
+for sym in (
+    "mindone_imx766",
+    "mindone_dw9800w",
+    "camera_main_ois",
+    "mtk_seninf_isp6s_v4l2",
+    "mtk_isp6s_v4l2",
+    "mindone_flash",
+):
+    p = fdt_str("/__symbols__", sym)
+    st = fdt_str(p, "status")
+    if st != "okay":
+        raise SystemExit(f"FATAL: merged DTB {sym} ({p}) status={st!r}, expected 'okay'")
+
+for sym in (
+    "kd_camera_hw1",
+    "camera_main_mtk",
+    "camera_main_af_mtk",
+    "mtk_camera_eeprom0",
+    "gpio_flashled",
+    "lm3643",
+    "seninf_top",
+    "camisp_legacy",
+    "cam1_legacy",
+    "camsv2_legacy",
+    "camsv3_legacy",
+):
+    p = fdt_str("/__symbols__", sym)
+    st = fdt_str(p, "status")
+    if st != "disabled":
+        raise SystemExit(f"FATAL: merged DTB legacy {sym} ({p}) status={st!r}, expected 'disabled'")
+
+if gpu_mode == "panfrost":
+    if fdt_str(fdt_str("/__symbols__", "mali"), "status") != "okay":
+        raise SystemExit("FATAL: merged DTB mali status is not 'okay'")
+    for sym in ("gpufreq", "ged"):
+        if fdt_str(fdt_str("/__symbols__", sym), "status") != "disabled":
+            raise SystemExit(f"FATAL: merged DTB {sym} status is not 'disabled'")
+PY
+      printf '/dts-v1/;\n/plugin/;\n&chosen {\n};\n' > "$DTBO_WORK/noop.dtso"
+      dtc -@ -a 8 -I dts -O dtb -o "$DTBO_WORK/noop.dtbo" "$DTBO_WORK/noop.dtso"
+      fdtoverlay -i device/ikko/mindone/kernel/dtb/mindone.dtb.merged \
+        -o "$DTBO_WORK/post-lk.dtb" "$DTBO_WORK/noop.dtbo"
+      python3 -B - "$DTBO_WORK/noop.dtbo" "$DTBO_WORK/dtbo-meta.json" device/ikko/mindone/kernel/dtbo.img <<'PY'
+import json
+import pathlib
+import struct
+import sys
+
+dtbo = pathlib.Path(sys.argv[1]).read_bytes()
+meta = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+hdr_size, ent_size, ent_cnt, ent_off = 32, 32, 1, 32
+dt_off = hdr_size + ent_size
+total_size = dt_off + len(dtbo)
+hdr = struct.pack(
+    ">8I",
+    0xD7B7AB1E,
+    total_size,
+    hdr_size,
+    ent_size,
+    ent_cnt,
+    ent_off,
+    int(meta["page_size"]),
+    int(meta["version"]),
+)
+c0, c1, c2, c3 = (int(x) for x in meta["custom"])
+ent = struct.pack(
+    ">8I",
+    len(dtbo),
+    dt_off,
+    int(meta["id"]),
+    int(meta["rev"]),
+    c0,
+    c1,
+    c2,
+    c3,
+)
+pathlib.Path(sys.argv[3]).write_bytes(hdr + ent + dtbo)
+PY
+      mv -f device/ikko/mindone/kernel/dtb/mindone.dtb.merged device/ikko/mindone/kernel/dtb/mindone.dtb
+      rm -rf "$DTBO_WORK"
+      echo "Merged mindone-overlay.dtbo + opt-in DTBOs into mindone.dtb and packed no-op dtbo.img"
+    else
+      fdtoverlay -i device/ikko/mindone/kernel/dtb/mindone.dtb \
+        -o device/ikko/mindone/kernel/dtb/mindone.dtb.merged \
+        "${OPTIN_DTBO_LIST[@]}"
+      if ! fdtget -l device/ikko/mindone/kernel/dtb/mindone.dtb.merged /__symbols__ >/dev/null 2>&1; then
+        echo "FATAL: merged mindone.dtb lost /__symbols__ required for runtime dtbo.img overlay" >&2
+        exit 1
+      fi
+      mv -f device/ikko/mindone/kernel/dtb/mindone.dtb.merged device/ikko/mindone/kernel/dtb/mindone.dtb
+      echo "Merged opt-in DTBOs into mindone.dtb"
     fi
-    mv -f device/ikko/mindone/kernel/dtb/mindone.dtb.camopen device/ikko/mindone/kernel/dtb/mindone.dtb
-    echo "Staged opt-in mindone_cam_v4l2 kernel modules, load lists, and merged mindone-camera-open.dtbo"
   fi
 
   touch "$BUILD_ROOT/.mka_started"

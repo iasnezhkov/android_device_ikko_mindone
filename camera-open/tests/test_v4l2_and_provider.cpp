@@ -10,6 +10,7 @@
 #include "mindone/cam/hal/CameraProviderAidl.h"
 #include "mindone/cam/hal/CameraSessionCore.h"
 #include "mindone/cam/hal/HallFlipMonitor.h"
+#include "mindone/cam/hal/HfImuPoller.h"
 #include "mindone/cam/hal/OisController.h"
 #include "mindone/cam/hal/V4l2CaptureBackend.h"
 
@@ -2129,6 +2130,364 @@ void testV4l2EepromReadAndBoundaryChecks() {
     CHECK(!missing_backend.readEeprom(0U, 64U, &oob).ok());
 }
 
+class MockHfImuIo final : public IHfImuIo {
+  public:
+    bool existsAndAccessible(const std::string&) const override { return available_; }
+
+    int openDevice(const std::string&) override {
+        if (!available_) {
+            return -1;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        ++open_calls_;
+        return 42;
+    }
+
+    void closeDevice(int fd) override {
+        if (fd >= 0) {
+            std::lock_guard<std::mutex> lock(mu_);
+            ++close_calls_;
+        }
+    }
+
+    bool querySensorInfo(int fd, uint8_t sensor_type, HfSensorInfo* out_info) override {
+        if (fd < 0 || !out_info || sensor_type != kHfSensorTypeGyroscope) {
+            return false;
+        }
+        HfSensorInfo info{};
+        info.sensor_type = sensor_type;
+        info.gain = gain_;
+        *out_info = info;
+        return true;
+    }
+
+    bool writeCmd(int fd, const HfManagerCmd& cmd) override {
+        if (fd < 0) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        cmds_.push_back(cmd);
+        return true;
+    }
+
+    int pollReadable(int fd, int, int) override {
+        if (fd < 0) {
+            return -1;
+        }
+        std::unique_lock<std::mutex> lock(mu_);
+        if (!queue_.empty()) {
+            return 1;
+        }
+        cv_.wait_for(lock, std::chrono::milliseconds(5));
+        return queue_.empty() ? 0 : 1;
+    }
+
+    ssize_t readEvents(int fd, HfManagerEvent* buf, size_t max_events) override {
+        if (fd < 0 || !buf || max_events == 0U) {
+            return -1;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        size_t n = std::min(max_events, queue_.size());
+        for (size_t i = 0; i < n; ++i) {
+            buf[i] = queue_.front();
+            queue_.pop_front();
+        }
+        return static_cast<ssize_t>(n);
+    }
+
+    void pushEvent(const HfManagerEvent& ev) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            queue_.push_back(ev);
+        }
+        cv_.notify_all();
+    }
+
+    bool available_ = true;
+    uint32_t gain_ = 1000000U;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<HfManagerEvent> queue_;
+    std::vector<HfManagerCmd> cmds_;
+    uint32_t open_calls_ = 0U;
+    uint32_t close_calls_ = 0U;
+};
+
+void testHfImuPollerAndHybridVideoEis() {
+    CHECK(HfImuPoller::isWriteCmdSuccess(0));
+    CHECK(HfImuPoller::isWriteCmdSuccess(static_cast<ssize_t>(sizeof(HfManagerCmd))));
+    CHECK(!HfImuPoller::isWriteCmdSuccess(-1));
+    CHECK(!HfImuPoller::isWriteCmdSuccess(1));
+
+    const Vec3f dev{0.25f, -0.15f, 0.05f};
+    const Vec3f rot90 = HfImuPoller::rotateDeviceGyroToCameraFrame(dev, 90);
+    CHECK(std::abs(rot90.x - 0.15f) < 1e-6f);
+    CHECK(std::abs(rot90.y + 0.25f) < 1e-6f);
+    CHECK(std::abs(rot90.z + 0.05f) < 1e-6f);
+    const Vec3f rot0 = HfImuPoller::rotateDeviceGyroToCameraFrame(dev, 0);
+    CHECK(std::abs(rot0.x - 0.25f) < 1e-6f && std::abs(rot0.y - 0.15f) < 1e-6f &&
+          std::abs(rot0.z + 0.05f) < 1e-6f);
+    const Vec3f rot180 = HfImuPoller::rotateDeviceGyroToCameraFrame(dev, 180);
+    CHECK(std::abs(rot180.x + 0.25f) < 1e-6f && std::abs(rot180.y + 0.15f) < 1e-6f &&
+          std::abs(rot180.z + 0.05f) < 1e-6f);
+    const Vec3f rot270 = HfImuPoller::rotateDeviceGyroToCameraFrame(dev, 270);
+    CHECK(std::abs(rot270.x + 0.15f) < 1e-6f && std::abs(rot270.y - 0.25f) < 1e-6f &&
+          std::abs(rot270.z + 0.05f) < 1e-6f);
+
+    auto mock_io = std::make_shared<MockHfImuIo>();
+    auto imu = std::make_shared<HfImuPoller>("/dev/hf_manager", mock_io);
+    CHECK(imu->isAvailable());
+    CHECK(!imu->isPolling());
+
+    {
+        std::thread t1([&]() {
+            for (int k = 0; k < 20; ++k) {
+                (void)imu->startPolling(200U, [](const ImuGyroSample&) {});
+                imu->stopPolling();
+            }
+        });
+        std::thread t2([&]() {
+            for (int k = 0; k < 20; ++k) {
+                (void)imu->startPolling(200U, [](const ImuGyroSample&) {});
+                imu->stopPolling();
+            }
+        });
+        t1.join();
+        t2.join();
+        imu->stopPolling();
+        CHECK(!imu->isPolling());
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mock_io->mu_);
+        CHECK(mock_io->open_calls_ == mock_io->close_calls_);
+        mock_io->open_calls_ = 0U;
+        mock_io->close_calls_ = 0U;
+        mock_io->cmds_.clear();
+    }
+
+    std::mutex cb_mu;
+    std::vector<ImuGyroSample> received;
+    CHECK(imu->startPolling(200U, [&](const ImuGyroSample& s) {
+        std::lock_guard<std::mutex> lock(cb_mu);
+        received.push_back(s);
+    }).ok());
+    CHECK(imu->isPolling());
+
+    HfManagerEvent noise_ev{};
+    noise_ev.timestamp = 100000000LL;
+    noise_ev.sensor_type = 1U;
+    noise_ev.action = kHfEventActionData;
+    noise_ev.word[0] = 999999;
+    mock_io->pushEvent(noise_ev);
+
+    HfManagerEvent flush_ev{};
+    flush_ev.timestamp = 105000000LL;
+    flush_ev.sensor_type = kHfSensorTypeGyroscope;
+    flush_ev.action = 1U;
+    mock_io->pushEvent(flush_ev);
+
+    HfManagerEvent gyro_ev{};
+    gyro_ev.timestamp = 110000000LL;
+    gyro_ev.sensor_type = kHfSensorTypeGyroscope;
+    gyro_ev.action = kHfEventActionData;
+    gyro_ev.word[0] = 250000;
+    gyro_ev.word[1] = -150000;
+    gyro_ev.word[2] = 50000;
+    mock_io->pushEvent(gyro_ev);
+
+    for (int i = 0; i < 40 && imu->deliveredSamples() == 0U; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    imu->stopPolling();
+    CHECK(!imu->isPolling());
+    CHECK(imu->deliveredSamples() == 1U);
+    {
+        std::lock_guard<std::mutex> lock(cb_mu);
+        CHECK(received.size() == 1U);
+        CHECK(received[0].timestamp_ns == 110000000ULL);
+        CHECK(std::abs(received[0].angular_vel_rps.x - 0.25f) < 1e-5f);
+        CHECK(std::abs(received[0].angular_vel_rps.y + 0.15f) < 1e-5f);
+        CHECK(std::abs(received[0].angular_vel_rps.z - 0.05f) < 1e-5f);
+    }
+    {
+        std::lock_guard<std::mutex> lock(mock_io->mu_);
+        CHECK(mock_io->open_calls_ == 1U && mock_io->close_calls_ == 1U);
+        CHECK(mock_io->cmds_.size() == 2U);
+        CHECK(mock_io->cmds_[0].sensor_type == kHfSensorTypeGyroscope);
+        CHECK(mock_io->cmds_[0].action_bits == kHfActionEnable);
+        HfManagerBatch b{};
+        std::memcpy(&b, mock_io->cmds_[0].data, sizeof(b));
+        CHECK(b.delay == 5000000LL && b.latency == 0LL);
+        CHECK(mock_io->cmds_[1].action_bits == kHfActionDisable);
+    }
+
+    SensorProfile profile = createImx766MindOneProfile();
+    for (auto& m : profile.modes) {
+        m.width = 64;
+        m.height = 48;
+        m.is_quad_bayer = false;
+        m.has_pdaf = false;
+    }
+    SensorRegistry reg;
+    reg.registerProfile(profile);
+    auto mock_drv = std::make_shared<MockMindOneKernelDriver>();
+    V4l2DevicePaths paths;
+    paths.subscribe_frame_sync = false;
+    auto backend = std::make_shared<V4l2CaptureBackend>(paths, mock_drv);
+    TempDir ois_tmp("imu_ois_test");
+    auto ois_dir = ois_tmp.dir / "ois";
+    std::filesystem::create_directories(ois_dir);
+    writeFile(ois_dir / "mode", "off\n");
+    writeFile(ois_dir / "pos_xy", "10 -20\n");
+    auto ois = std::make_shared<OisController>(ois_dir.string());
+
+    auto core = std::make_shared<CameraProviderCore>(reg, backend);
+    core->setWarmStandbyMs(0U);
+    core->setOisDriver(ois);
+    core->setImuGyroDriver(imu);
+    CHECK(core->imuGyroDriver() == imu);
+
+    std::shared_ptr<CameraSessionCore> sess;
+    CHECK(core->openSession("0", &sess).ok());
+    std::vector<StreamConfig> photo_streams = {
+        {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+        {3, 64, 48, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
+    };
+    CHECK(sess->configureStreams(photo_streams).ok());
+    CHECK(!imu->isPolling());
+    CHECK(!ois->isPolling());
+
+    std::vector<StreamConfig> video_streams = {
+        {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+        {2, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, false},
+    };
+    CHECK(sess->configureStreams(video_streams).ok());
+    CHECK(imu->isPolling());
+    CHECK(ois->isPolling());
+
+    for (int k = 0; k < 4; ++k) {
+        HfManagerEvent ev{};
+        ev.timestamp = 200000000LL + k * 5000000LL;
+        ev.sensor_type = kHfSensorTypeGyroscope;
+        ev.action = kHfEventActionData;
+        ev.word[0] = 100000;
+        ev.word[1] = -80000;
+        ev.word[2] = 20000;
+        mock_io->pushEvent(ev);
+    }
+    for (int i = 0; i < 40 && imu->deliveredSamples() < 5U; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(imu->deliveredSamples() >= 5U);
+
+    CaptureRequest req;
+    req.frame_number = 1;
+    req.enable_video_eis = true;
+    req.output_stream_ids = {1, 2};
+    CaptureResult res;
+    CHECK(sess->processCaptureRequest(req, &res).ok());
+    CHECK(res.used_video_eis);
+    CHECK(res.applied_video_stabilization_mode == 1U);
+
+    CHECK(sess->flush().ok());
+    CHECK(!imu->isPolling());
+    CHECK(!ois->isPolling());
+
+    req.frame_number = 2;
+    CHECK(sess->processCaptureRequest(req, &res).ok());
+    CHECK(imu->isPolling());
+    CHECK(ois->isPolling());
+
+    CHECK(sess->configureStreams(photo_streams).ok());
+    CHECK(!imu->isPolling());
+    CHECK(!ois->isPolling());
+
+    StaticCameraCharacteristics chars;
+    CHECK(core->getCharacteristics("0", &chars).ok());
+    CHECK(chars.available_video_stabilization_modes == std::vector<uint8_t>({0U, 1U, 2U}));
+
+    CaptureRequest prev_stab_req;
+    prev_stab_req.frame_number = 3;
+    prev_stab_req.android_video_stabilization_mode = 2;
+    prev_stab_req.output_stream_ids = {1};
+    CaptureResult prev_stab_res;
+    CHECK(sess->processCaptureRequest(prev_stab_req, &prev_stab_res).ok());
+    CHECK(imu->isPolling());
+    CHECK(ois->isPolling());
+    CHECK(prev_stab_res.used_video_eis);
+    CHECK(prev_stab_res.applied_video_stabilization_mode == 2U);
+
+    CaptureRequest still_req;
+    still_req.frame_number = 4;
+    still_req.is_still_capture = true;
+    still_req.android_video_stabilization_mode = 0;
+    still_req.output_stream_ids = {3};
+    CaptureResult still_res;
+    CHECK(sess->processCaptureRequest(still_req, &still_res).ok());
+    CHECK(imu->isPolling());
+    CHECK(ois->isPolling());
+    CHECK(!still_res.used_video_eis);
+    CHECK(still_res.applied_video_stabilization_mode == 0U);
+
+    CaptureRequest unknown_req;
+    unknown_req.frame_number = 5;
+    unknown_req.android_video_stabilization_mode = 9;
+    unknown_req.output_stream_ids = {1};
+    CaptureResult unknown_res;
+    CHECK(sess->processCaptureRequest(unknown_req, &unknown_res).ok());
+    CHECK(!imu->isPolling());
+    CHECK(!ois->isPolling());
+    CHECK(!unknown_res.used_video_eis);
+    CHECK(unknown_res.applied_video_stabilization_mode == 0U);
+
+    CaptureRequest reenable_req;
+    reenable_req.frame_number = 6;
+    reenable_req.android_video_stabilization_mode = 2;
+    reenable_req.output_stream_ids = {1};
+    CaptureResult reenable_res;
+    CHECK(sess->processCaptureRequest(reenable_req, &reenable_res).ok());
+    CHECK(imu->isPolling());
+    CHECK(ois->isPolling());
+    CHECK(reenable_res.used_video_eis);
+    CHECK(reenable_res.applied_video_stabilization_mode == 2U);
+
+    CHECK(sess->flush().ok());
+    CHECK(!imu->isPolling());
+    CHECK(!ois->isPolling());
+
+    CaptureRequest off_req;
+    off_req.frame_number = 7;
+    off_req.android_video_stabilization_mode = 0;
+    off_req.output_stream_ids = {1};
+    CaptureResult off_res;
+    CHECK(sess->processCaptureRequest(off_req, &off_res).ok());
+    CHECK(!imu->isPolling());
+    CHECK(!ois->isPolling());
+    CHECK(!off_res.used_video_eis);
+    CHECK(off_res.applied_video_stabilization_mode == 0U);
+
+    core->closeSession("0");
+    std::shared_ptr<CameraSessionCore> sess1;
+    CHECK(core->openSession("1", &sess1).ok());
+    CHECK(sess1->configureStreams(video_streams).ok());
+    CHECK(imu->isPolling());
+    CHECK(ois->isPolling());
+
+    sess.reset();
+    CHECK(imu->isPolling());
+    CHECK(ois->isPolling());
+
+    core->closeSession("1");
+    sess1.reset();
+    CHECK(!imu->isPolling());
+    CHECK(!ois->isPolling());
+    {
+        std::lock_guard<std::mutex> lock(mock_io->mu_);
+        CHECK(mock_io->open_calls_ == mock_io->close_calls_);
+    }
+}
+
 }
 
 int main() {
@@ -2137,6 +2496,7 @@ int main() {
     testV4l2DmaBufZeroCopyAndFlushRestart();
     testV4l2PollErrorsAndRecovery();
     testOisControllerModesStatusAndTelemetry();
+    testHfImuPollerAndHybridVideoEis();
     testEndToEndProviderFlipOisMultistreamHdrPlusEis();
     testV4l2AuditRegressions();
     testOfflineTorchAndAsyncProviderCallbacks();

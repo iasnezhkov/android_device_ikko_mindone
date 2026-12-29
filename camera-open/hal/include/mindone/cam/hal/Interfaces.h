@@ -10,9 +10,11 @@
 #include "mindone/cam/SensorProfile.h"
 #include "mindone/cam/ThreeAEngine.h"
 #include "mindone/cam/Types.h"
+#include "mindone/cam/VideoEisPipeline.h"
 #include "mindone/cam/YuvEncoder.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -79,6 +81,7 @@ struct CaptureRequest {
     bool enable_hdr_plus = false;
     uint32_t hdr_burst_frames = 4;
     bool enable_video_eis = false;
+    int8_t android_video_stabilization_mode = -1;
     int8_t android_ois_mode = -1;
     uint8_t android_flash_mode = 0;
     int8_t android_control_mode = -1;
@@ -124,6 +127,7 @@ struct CaptureResult {
     bool used_hdr_plus_burst = false;
     uint32_t hdr_frames_merged = 0;
     bool used_video_eis = false;
+    uint8_t applied_video_stabilization_mode = 0;
     uint64_t applied_exposure_ns = 0;
     uint64_t applied_frame_duration_ns = 33333333ULL;
     uint64_t rolling_shutter_skew_ns = 11500000ULL;
@@ -187,6 +191,16 @@ class IOisDriver {
     virtual ~IOisDriver() = default;
     virtual Status setMode(OisRequestMode mode) = 0;
     virtual OisRequestMode currentMode() const = 0;
+};
+
+class IImuGyroDriver {
+  public:
+    using SampleCallback = std::function<void(const ImuGyroSample&)>;
+    virtual ~IImuGyroDriver() = default;
+    virtual bool isAvailable() const = 0;
+    virtual Status startPolling(uint32_t target_hz, SampleCallback cb) = 0;
+    virtual void stopPolling() = 0;
+    virtual bool isPolling() const = 0;
 };
 
 class IFlashDriver {

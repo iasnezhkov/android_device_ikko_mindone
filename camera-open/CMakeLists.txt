@@ -70,6 +70,7 @@ add_library(mindone_open_camera_hal STATIC
     hal/src/MtkIsp6sLegacyBackend.cpp
     hal/src/StaticMetadataBuilder.cpp
     hal/src/OisController.cpp
+    hal/src/HfImuPoller.cpp
     hal/src/HallFlipMonitor.cpp
     hal/src/CameraSessionCore.cpp
     hal/src/CameraProviderAidl.cpp

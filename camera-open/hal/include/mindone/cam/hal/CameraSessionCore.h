@@ -91,6 +91,7 @@ class CameraSessionCore {
     void closeWarm();
 
     void setOisDriver(std::shared_ptr<IOisDriver> ois);
+    void setImuGyroDriver(std::shared_ptr<IImuGyroDriver> imu);
     void pushGyroSample(const ImuGyroSample& sample);
     void setAiEngine(std::shared_ptr<AiPhotoEngine> ai);
     void setEepromLoaded(bool loaded) {
@@ -132,6 +133,11 @@ class CameraSessionCore {
   private:
     const SensorMode* selectModeForStreams(const std::vector<StreamConfig>& streams,
                                            bool max_res) const;
+    void startImuPollingLocked();
+    void stopImuPollingLocked();
+    void startOisPollingLocked();
+    void stopOisPollingLocked();
+    void resetEisStateLocked();
 
     SensorProfile profile_;
     LogicalCameraInfo logical_;
@@ -141,6 +147,7 @@ class CameraSessionCore {
     std::shared_ptr<gpu::VulkanIspPipeline> vk_isp_;
     std::shared_ptr<IVideoEncoderBridge> video_bridge_;
     std::shared_ptr<IOisDriver> ois_;
+    std::shared_ptr<IImuGyroDriver> imu_;
     std::shared_ptr<AiPhotoEngine> ai_engine_;
     OpenThreeAEngine three_a_;
     VideoEisPipeline eis_;
@@ -149,6 +156,9 @@ class CameraSessionCore {
     SensorMode active_mode_;
     std::unordered_map<int32_t, StreamConfig> streams_;
     bool has_video_stream_ = false;
+    bool imu_polling_owned_ = false;
+    bool ois_polling_owned_ = false;
+    bool eis_active_ = false;
     bool flipped_front_ = false;
     bool torch_active_ = false;
     bool prefer_nv12_preview_ = false;
@@ -188,6 +198,8 @@ class CameraProviderCore {
 
     void setOisDriver(std::shared_ptr<IOisDriver> ois);
     std::shared_ptr<IOisDriver> oisDriver() const;
+    void setImuGyroDriver(std::shared_ptr<IImuGyroDriver> imu);
+    std::shared_ptr<IImuGyroDriver> imuGyroDriver() const;
     void setIspPipeline(std::shared_ptr<IIspPipeline> isp);
     std::shared_ptr<IIspPipeline> ispPipeline() const;
     void setPresenceCallback(PresenceCallback cb);
@@ -222,6 +234,7 @@ class CameraProviderCore {
     SensorRegistry registry_;
     std::shared_ptr<ICaptureBackend> backend_;
     std::shared_ptr<IOisDriver> ois_;
+    std::shared_ptr<IImuGyroDriver> imu_;
     std::shared_ptr<IIspPipeline> isp_;
     std::shared_ptr<AiPhotoEngine> ai_engine_;
     std::unordered_map<std::string, SensorProfile> cached_eeprom_profiles_;
