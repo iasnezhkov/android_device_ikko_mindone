@@ -39,8 +39,9 @@ enum class Aw862xxPrimitive {
     Thud,
     Spin,
     QuickRise,
+    SlowRise,
     QuickFall,
-    Tick,
+    LightTick,
     LowTick,
 };
 

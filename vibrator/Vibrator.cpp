@@ -90,10 +90,12 @@ std::optional<Aw862xxPrimitive> mapPrimitive(CompositePrimitive primitive) {
             return Aw862xxPrimitive::Spin;
         case CompositePrimitive::QUICK_RISE:
             return Aw862xxPrimitive::QuickRise;
+        case CompositePrimitive::SLOW_RISE:
+            return Aw862xxPrimitive::SlowRise;
         case CompositePrimitive::QUICK_FALL:
             return Aw862xxPrimitive::QuickFall;
-        case CompositePrimitive::TICK:
-            return Aw862xxPrimitive::Tick;
+        case CompositePrimitive::LIGHT_TICK:
+            return Aw862xxPrimitive::LightTick;
         case CompositePrimitive::LOW_TICK:
             return Aw862xxPrimitive::LowTick;
         default:
@@ -204,8 +206,9 @@ ndk::ScopedAStatus Vibrator::getSupportedPrimitives(
         CompositePrimitive::THUD,
         CompositePrimitive::SPIN,
         CompositePrimitive::QUICK_RISE,
+        CompositePrimitive::SLOW_RISE,
         CompositePrimitive::QUICK_FALL,
-        CompositePrimitive::TICK,
+        CompositePrimitive::LIGHT_TICK,
         CompositePrimitive::LOW_TICK,
     };
     return ndk::ScopedAStatus::ok();

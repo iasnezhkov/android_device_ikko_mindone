@@ -182,8 +182,9 @@ void testComposePrimitives() {
     assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::Thud) == 20);
     assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::Spin) == 25);
     assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::QuickRise) == 25);
+    assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::SlowRise) == 50);
     assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::QuickFall) == 15);
-    assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::Tick) == 10);
+    assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::LightTick) == 10);
     assert(Aw862xxController::primitiveDurationMs(Aw862xxPrimitive::LowTick) == 10);
 
     Aw862xxController missing("/nonexistent/mindone/vibrator/path");
@@ -195,7 +196,7 @@ void testComposePrimitives() {
 
     assert(ctrl.compose({}, nullptr) == Aw862xxStatus::InvalidArgument);
     std::vector<Aw862xxCompositeStep> tooMany(Aw862xxController::kMaxCompositionSize + 1,
-                                              Aw862xxCompositeStep{Aw862xxPrimitive::Tick, 0.5f, 0});
+                                              Aw862xxCompositeStep{Aw862xxPrimitive::LightTick, 0.5f, 0});
     assert(ctrl.compose(tooMany, nullptr) == Aw862xxStatus::InvalidArgument);
     assert(ctrl.compose({Aw862xxCompositeStep{Aw862xxPrimitive::Click, -0.1f, 0}}, nullptr) ==
            Aw862xxStatus::InvalidArgument);

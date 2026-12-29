@@ -76,9 +76,11 @@ std::optional<Aw862xxController::PrimitiveSpec> Aw862xxController::lookupPrimiti
             return PrimitiveSpec{kWave2DriverMs, 25, 0x78, false};
         case Aw862xxPrimitive::QuickRise:
             return PrimitiveSpec{kWave1DriverMs, 25, 0x78, false};
+        case Aw862xxPrimitive::SlowRise:
+            return PrimitiveSpec{kWave1DriverMs, 50, 0x60, false};
         case Aw862xxPrimitive::QuickFall:
             return PrimitiveSpec{kWave3DriverMs, 15, 0x68, false};
-        case Aw862xxPrimitive::Tick:
+        case Aw862xxPrimitive::LightTick:
             return PrimitiveSpec{kWave3DriverMs, 10, 0x70, false};
         case Aw862xxPrimitive::LowTick:
             return PrimitiveSpec{kWave3DriverMs, 10, 0x48, false};
