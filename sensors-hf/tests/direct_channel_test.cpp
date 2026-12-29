@@ -321,6 +321,109 @@ void testSensorTypeMapDirectFlags() {
     }
 }
 
+void testJitteryFeedAndConcurrentLifecycle() {
+    DirectChannelManager mgr;
+    constexpr size_t kSlots = 8;
+    constexpr size_t kSize = kSlots * sizeof(DirectSensorEvent);
+    const int fdMag = makeTempBackedFd(kSize);
+    const int fdGrav = makeTempBackedFd(kSize);
+    void* viewMag = ::mmap(nullptr, kSize, PROT_READ, MAP_SHARED, fdMag, 0);
+    void* viewGrav = ::mmap(nullptr, kSize, PROT_READ, MAP_SHARED, fdGrav, 0);
+    expect(viewMag != MAP_FAILED && viewGrav != MAP_FAILED, "jitter views mapped");
+
+    int32_t chMag = -1;
+    int32_t chGrav = -1;
+    expect(mgr.registerAshmemChannel(fdMag, kSize, &chMag) ==
+                   DirectChannelManager::RegisterResult::Ok,
+           "register mag channel");
+    expect(mgr.registerAshmemChannel(fdGrav, kSize, &chGrav) ==
+                   DirectChannelManager::RegisterResult::Ok,
+           "register grav channel");
+    ::close(fdMag);
+    ::close(fdGrav);
+
+    constexpr int32_t kMag = mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD;
+    constexpr int32_t kGrav = mindone::hf::SENSOR_TYPE_GRAVITY;
+    int32_t token = 0;
+    expect(mgr.configReport(chMag, kMag, DirectRateLevel::Normal, DirectRateLevel::Normal, &token,
+                            nullptr),
+           "config mag Normal");
+    expect(mgr.configReport(chGrav, kGrav, DirectRateLevel::Fast, DirectRateLevel::Fast, &token,
+                            nullptr),
+           "config grav Fast");
+
+    const auto* slotsMag = static_cast<const DirectSensorEvent*>(viewMag);
+    const auto* slotsGrav = static_cast<const DirectSensorEvent*>(viewGrav);
+    uint32_t lastMagC = 0;
+    uint32_t lastGravC = 0;
+    size_t magDelivered = 0;
+    size_t gravDelivered = 0;
+
+    int64_t tsMag = 1000000000LL;
+    for (int i = 0; i < 50; ++i) {
+        float data[16]{};
+        data[0] = static_cast<float>(i);
+        mgr.publishEvent(kMag, 2, tsMag, data);
+        for (size_t s = 0; s < kSlots; ++s) {
+            const uint32_t c = __atomic_load_n(&slotsMag[s].atomicCounter, __ATOMIC_ACQUIRE);
+            if (c > lastMagC) {
+                lastMagC = c;
+                ++magDelivered;
+            }
+        }
+        tsMag += (i % 2 == 0) ? 16500000LL : 23500000LL;
+    }
+    expect(magDelivered == 50, "jittery 50Hz mag (16.5/23.5ms) never drops to half-rate");
+
+    int64_t tsGrav = 1000000000LL;
+    for (int i = 0; i < 200; ++i) {
+        float data[16]{};
+        data[0] = static_cast<float>(i);
+        mgr.publishEvent(kGrav, 9, tsGrav, data);
+        for (size_t s = 0; s < kSlots; ++s) {
+            const uint32_t c = __atomic_load_n(&slotsGrav[s].atomicCounter, __ATOMIC_ACQUIRE);
+            if (c > lastGravC) {
+                lastGravC = c;
+                ++gravDelivered;
+            }
+        }
+        tsGrav += (i % 2 == 0) ? 4100000LL : 5900000LL;
+    }
+    expect(gravDelivered == 200, "jittery 200Hz gravity (4.1/5.9ms) never drops to half-rate");
+
+    mgr.unregisterChannel(chMag);
+    mgr.unregisterChannel(chGrav);
+    ::munmap(viewMag, kSize);
+    ::munmap(viewGrav, kSize);
+
+    std::atomic<bool> stopPub{false};
+    std::thread publisher([&] {
+        int64_t ts = 1000000000LL;
+        float data[16]{};
+        while (!stopPub.load(std::memory_order_acquire)) {
+            data[0] += 1.0f;
+            mgr.publishEvent(mindone::hf::SENSOR_TYPE_GYROSCOPE, 4, ts, data);
+            ts += 5000000LL;
+        }
+    });
+    for (int iter = 0; iter < 60; ++iter) {
+        const int fd = makeTempBackedFd(kSize);
+        int32_t h = -1;
+        expect(mgr.registerAshmemChannel(fd, kSize, &h) ==
+                       DirectChannelManager::RegisterResult::Ok,
+               "stress register");
+        ::close(fd);
+        int32_t tok = 0;
+        expect(mgr.configReport(h, mindone::hf::SENSOR_TYPE_GYROSCOPE, DirectRateLevel::Fast,
+                                DirectRateLevel::Fast, &tok, nullptr),
+               "stress config");
+        std::this_thread::yield();
+        mgr.unregisterChannel(h);
+    }
+    stopPub.store(true, std::memory_order_release);
+    publisher.join();
+}
+
 }
 
 int main() {
@@ -328,6 +431,7 @@ int main() {
     testConfigArbitrationDecimationAndRingWrap();
     testConcurrentSeqlockReaderWriter();
     testSensorTypeMapDirectFlags();
-    std::printf("PASS sensors direct channel tests (ABI, SIGBUS guard, decimation, seqlock, flags)\n");
+    testJitteryFeedAndConcurrentLifecycle();
+    std::printf("PASS sensors direct channel tests (ABI, SIGBUS guard, decimation, seqlock, flags, wait-free)\n");
     return 0;
 }

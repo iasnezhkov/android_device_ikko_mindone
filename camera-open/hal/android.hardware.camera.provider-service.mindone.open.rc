@@ -7,6 +7,7 @@ service vendor.camera-provider-mindone-open /vendor/bin/hw/android.hardware.came
     group camera input graphics system
     ioprio rt 4
     capabilities SYS_NICE
+    setenv MESA_SHADER_CACHE_DIR /data/vendor/camera/mindone
     task_profiles CameraServiceCapacity MaxPerformance
 
 on post-fs-data

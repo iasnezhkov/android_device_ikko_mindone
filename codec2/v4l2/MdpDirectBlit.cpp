@@ -538,10 +538,7 @@ bool MdpDirectBlit::Init() {
         return true;
     }
 
-    mdpFd_ = open(mdpreplay::kMdpDeviceNode, O_RDWR | O_CLOEXEC);
-    if (mdpFd_ < 0) {
-        mdpFd_ = open(mdpreplay::kMdpDeviceNode, O_RDONLY | O_CLOEXEC);
-    }
+    mdpFd_ = open(mdpreplay::kMdpDeviceNode, O_RDONLY | O_CLOEXEC);
     if (mdpFd_ < 0) {
         ALOGE("open(%s) failed: %s", mdpreplay::kMdpDeviceNode, strerror(errno));
         return false;

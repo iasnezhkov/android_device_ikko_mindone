@@ -4,11 +4,12 @@
 type mindone_open_camera_data_file, file_type, data_file_type;
 
 allow vendor_init mindone_open_camera_data_file:dir create_dir_perms;
-allow mtk_hal_camera video_device:chr_file rw_file_perms;
+allow vendor_init vendor_camera_color_file:dir create_dir_perms;
+allow mtk_hal_camera video_device:chr_file { rw_file_perms map };
 allow mtk_hal_camera mtk_v4l2_media_device:dir r_dir_perms;
 allow mtk_hal_camera mtk_v4l2_media_device:chr_file rw_file_perms;
 allow mtk_hal_camera gpu_device:dir search;
-allow mtk_hal_camera gpu_device:chr_file rw_file_perms;
+allow mtk_hal_camera gpu_device:chr_file { rw_file_perms map };
 allow mtk_hal_camera dmabuf_system_heap_device:chr_file r_file_perms;
 allow mtk_hal_camera mindone_open_camera_data_file:dir create_dir_perms;
 allow mtk_hal_camera mindone_open_camera_data_file:file { create_file_perms map };

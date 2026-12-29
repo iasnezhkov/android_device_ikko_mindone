@@ -1662,11 +1662,11 @@ void testDvfsColorDescCacheFlagsAndPoolSizing() {
     auto dvfs60 = android::computeDecoderDvfsControls(59.94f, 0);
     assert(dvfs60.operatingRate == 60 && dvfs60.realTimePriority == 0);
     auto dvfsBg = android::computeDecoderDvfsControls(120.0f, -1);
-    assert(dvfsBg.operatingRate == 120 && dvfsBg.realTimePriority == 1);
+    assert(dvfsBg.operatingRate == 120 && dvfsBg.realTimePriority == -1);
     auto dvfsClamp = android::computeDecoderDvfsControls(32767.0f, 5);
     assert(dvfsClamp.operatingRate == 4096 && dvfsClamp.realTimePriority == 0);
     auto dvfsNan = android::computeDecoderDvfsControls(std::nanf(""), -3);
-    assert(dvfsNan.operatingRate == 0 && dvfsNan.realTimePriority == 1);
+    assert(dvfsNan.operatingRate == 0 && dvfsNan.realTimePriority == -1);
 
     assert(android::computeEncoderOperatingRate(30u, 0.0f) == 30u);
     assert(android::computeEncoderOperatingRate(30u, 120.0f) == 120u);

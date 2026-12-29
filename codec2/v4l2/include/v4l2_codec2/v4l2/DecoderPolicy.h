@@ -45,7 +45,7 @@ inline MtkDvfsControls computeDecoderDvfsControls(float operatingRate, int32_t c
         const long rounded = std::lround(operatingRate);
         result.operatingRate = static_cast<int32_t>(std::clamp(rounded, 1L, 4096L));
     }
-    result.realTimePriority = (c2Priority < 0) ? 1 : 0;
+    result.realTimePriority = (c2Priority < 0) ? -1 : 0;
     return result;
 }
 

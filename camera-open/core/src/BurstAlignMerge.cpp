@@ -1175,10 +1175,10 @@ Status mergeHdrPlusBurst(const std::vector<const RawImage*>& burst, const Sensor
                                 if (bx >= 0.0f && by >= 0.0f &&
                                     bx + static_cast<float>(kDctN) <= static_cast<float>(qw - 1U) &&
                                     by + static_cast<float>(kDctN) <= static_cast<float>(qh - 1U)) {
-                                    const uint32_t ix = static_cast<uint32_t>(bx);
-                                    const uint32_t iy = static_cast<uint32_t>(by);
-                                    const float ft_x = bx - static_cast<float>(ix);
-                                    const float ft_y = by - static_cast<float>(iy);
+                                    const uint32_t bx_i = static_cast<uint32_t>(bx);
+                                    const uint32_t by_i = static_cast<uint32_t>(by);
+                                    const float ft_x = bx - static_cast<float>(bx_i);
+                                    const float ft_y = by - static_cast<float>(by_i);
                                     const float w00 = (1.0f - ft_x) * (1.0f - ft_y);
                                     const float w10 = ft_x * (1.0f - ft_y);
                                     const float w01 = (1.0f - ft_x) * ft_y;
@@ -1191,7 +1191,7 @@ Status mergeHdrPlusBurst(const std::vector<const RawImage*>& burst, const Sensor
                                     const float32x4_t vw11 = vdupq_n_f32(w11);
                                     for (uint32_t r = 0; r < kDctN; ++r) {
                                         const float* r0 =
-                                            aptr + static_cast<size_t>(iy + r) * qw + ix;
+                                            aptr + static_cast<size_t>(by_i + r) * qw + bx_i;
                                         const float* r1 = r0 + qw;
                                         float* dst_row = alt_tile + r * kDctN;
                                         for (uint32_t c = 0; c < kDctN; c += 4U) {
@@ -1205,7 +1205,7 @@ Status mergeHdrPlusBurst(const std::vector<const RawImage*>& burst, const Sensor
 #else
                                     for (uint32_t r = 0; r < kDctN; ++r) {
                                         const float* r0 =
-                                            aptr + static_cast<size_t>(iy + r) * qw + ix;
+                                            aptr + static_cast<size_t>(by_i + r) * qw + bx_i;
                                         const float* r1 = r0 + qw;
                                         float* dst_row = alt_tile + r * kDctN;
                                         for (uint32_t c = 0; c < kDctN; ++c) {

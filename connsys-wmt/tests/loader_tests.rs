@@ -8,7 +8,7 @@ use mindone_connsys_wmt::ops::{Fd, LogLevel, PollOutcome, WmtError, WmtOps};
 use mindone_connsys_wmt::protocol::{
     ADIE_MT6631, ADIE_MT6635, CHIP_ID_MT6789, COMBO_IOCTL_CONNSYS_SOC_HW_INIT,
     COMBO_IOCTL_DO_MODULE_INIT, COMBO_IOCTL_GET_ADIE_CHIP_ID, COMBO_IOCTL_GET_SOC_CHIP_ID,
-    COMBO_IOCTL_MODULE_CLEANUP, COMBO_IOCTL_SET_CHIP_ID, DEV_WMT_DETECT, PROC_WMT_AEE,
+    COMBO_IOCTL_MODULE_CLEANUP, COMBO_IOCTL_SET_CHIP_ID, DEV_WMT_DETECT,
     PROC_WMT_DBG, PROP_ADIE_CHIP_ID, PROP_CHIP_ID, PROP_DRIVER_READY, SHELL_UID, SYSTEM_GID,
 };
 
@@ -193,7 +193,6 @@ fn cold_boot_executes_exact_ioctl_and_property_ordering() {
             Event::SetProp(PROP_ADIE_CHIP_ID.to_string(), "0x6631".to_string()),
             Event::Close(7),
             Event::Chown(PROC_WMT_DBG.to_string(), SHELL_UID, SYSTEM_GID),
-            Event::Chown(PROC_WMT_AEE.to_string(), SHELL_UID, SYSTEM_GID),
             Event::SetProp(PROP_DRIVER_READY.to_string(), "yes".to_string()),
         ]
     );

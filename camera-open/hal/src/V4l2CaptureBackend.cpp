@@ -309,6 +309,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         warm_standby_ = false;
         resumed_from_warm_standby_ = false;
         buffers_queued_ = false;
+        pdaf_buffers_queued_ = false;
         return Status::Ok();
     }
 
@@ -318,6 +319,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             int mtype = static_cast<int>(V4L2_BUF_TYPE_META_CAPTURE);
             (void)fd_ops_->ioctl(pdaf_fd_, VIDIOC_STREAMOFF, &mtype);
             pdaf_streaming_ = false;
+            pdaf_buffers_queued_ = false;
         }
         if (streaming_) {
             int type = static_cast<int>(V4L2_BUF_TYPE_VIDEO_CAPTURE);
@@ -406,7 +408,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                     }
                 }
                 if (requeue_ok && negotiated_.pdaf_enabled && pdaf_fd_ >= 0 &&
-                    !pdaf_bufs_.empty()) {
+                    !pdaf_bufs_.empty() && !pdaf_buffers_queued_) {
                     for (uint32_t i = 0; i < static_cast<uint32_t>(pdaf_bufs_.size()); ++i) {
                         struct v4l2_buffer qbuf{};
                         qbuf.type = V4L2_BUF_TYPE_META_CAPTURE;
@@ -417,6 +419,9 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                             requeue_ok = false;
                             break;
                         }
+                    }
+                    if (requeue_ok) {
+                        pdaf_buffers_queued_ = true;
                     }
                 }
                 if (requeue_ok) {
@@ -559,7 +564,12 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                         return Status::Error(ErrorCode::HardwareError, "re-queue VIDIOC_QBUF failed");
                     }
                 }
-                if (negotiated_.pdaf_enabled && pdaf_fd_ >= 0 && !pdaf_bufs_.empty()) {
+                buffers_queued_ = true;
+            }
+            if (negotiated_.pdaf_enabled && pdaf_fd_ >= 0 && !pdaf_bufs_.empty()) {
+                bool pdaf_ready = pdaf_buffers_queued_;
+                if (!pdaf_ready) {
+                    pdaf_ready = true;
                     for (uint32_t i = 0; i < static_cast<uint32_t>(pdaf_bufs_.size()); ++i) {
                         struct v4l2_buffer qbuf{};
                         qbuf.type = V4L2_BUF_TYPE_META_CAPTURE;
@@ -567,21 +577,30 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                         qbuf.index = i;
                         qbuf.length = static_cast<uint32_t>(pdaf_bufs_[i].len);
                         if (ioctlRetry(pdaf_fd_, VIDIOC_QBUF, &qbuf) < 0) {
-                            return Status::Error(ErrorCode::HardwareError, "re-queue PDAF VIDIOC_QBUF failed");
+                            pdaf_ready = false;
+                            break;
                         }
                     }
+                    if (pdaf_ready) {
+                        pdaf_buffers_queued_ = true;
+                    }
                 }
-                buffers_queued_ = true;
+                if (pdaf_ready) {
+                    int mtype = static_cast<int>(V4L2_BUF_TYPE_META_CAPTURE);
+                    if (fd_ops_->ioctl(pdaf_fd_, VIDIOC_STREAMON, &mtype) == 0) {
+                        pdaf_streaming_ = true;
+                    }
+                }
             }
             int type = static_cast<int>(V4L2_BUF_TYPE_VIDEO_CAPTURE);
             if (fd_ops_->ioctl(active_fd_, VIDIOC_STREAMON, &type) < 0) {
-                return Status::Error(ErrorCode::HardwareError, "VIDIOC_STREAMON failed");
-            }
-            if (negotiated_.pdaf_enabled && pdaf_fd_ >= 0 && !pdaf_bufs_.empty()) {
-                int mtype = static_cast<int>(V4L2_BUF_TYPE_META_CAPTURE);
-                if (fd_ops_->ioctl(pdaf_fd_, VIDIOC_STREAMON, &mtype) == 0) {
-                    pdaf_streaming_ = true;
+                if (pdaf_streaming_ && pdaf_fd_ >= 0) {
+                    int mtype = static_cast<int>(V4L2_BUF_TYPE_META_CAPTURE);
+                    (void)fd_ops_->ioctl(pdaf_fd_, VIDIOC_STREAMOFF, &mtype);
+                    pdaf_streaming_ = false;
+                    pdaf_buffers_queued_ = false;
                 }
+                return Status::Error(ErrorCode::HardwareError, "VIDIOC_STREAMON failed");
             }
             streaming_ = true;
             return Status::Ok();
@@ -690,8 +709,10 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         const uint32_t buf_flags = buf.flags;
         const uint32_t buf_sequence = buf.sequence;
         const uint64_t raw_buf_ts_ns =
-            static_cast<uint64_t>(buf.timestamp.tv_sec) * 1000000000ULL +
-            static_cast<uint64_t>(buf.timestamp.tv_usec) * 1000ULL;
+            (buf.timestamp.tv_sec >= 0 && buf.timestamp.tv_usec >= 0)
+                ? (static_cast<uint64_t>(buf.timestamp.tv_sec) * 1000000000ULL +
+                   static_cast<uint64_t>(buf.timestamp.tv_usec) * 1000ULL)
+                : 0ULL;
 
         auto requeueBuf = [&](struct v4l2_buffer& b) {
             if (active_memory_type_ == V4L2_MEMORY_DMABUF && b.index < dmabuf_slots_.size()) {
@@ -747,6 +768,11 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
 
         out_frame->pdaf = {};
         if (pdaf_streaming_ && pdaf_fd_ >= 0) {
+            const uint64_t half_frame_ns =
+                (mode.max_fps > 0.0f)
+                    ? static_cast<uint64_t>(500000000.0 /
+                                            std::clamp<double>(mode.max_fps, 1.0, 240.0))
+                    : 16000000ULL;
             const uint32_t max_drain =
                 static_cast<uint32_t>(std::max<size_t>(pdaf_bufs_.size(), 4U)) + 4U;
             for (uint32_t attempt = 0; attempt < max_drain; ++attempt) {
@@ -760,7 +786,14 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                     }
                     break;
                 }
-                const bool stale = static_cast<int32_t>(pbuf.sequence - buf_sequence) < 0;
+                const uint64_t pdaf_ts_ns =
+                    (pbuf.timestamp.tv_sec >= 0 && pbuf.timestamp.tv_usec >= 0)
+                        ? (static_cast<uint64_t>(pbuf.timestamp.tv_sec) * 1000000000ULL +
+                           static_cast<uint64_t>(pbuf.timestamp.tv_usec) * 1000ULL)
+                        : 0ULL;
+                const bool stale = (raw_buf_ts_ns > 0ULL && pdaf_ts_ns > 0ULL)
+                                       ? (pdaf_ts_ns + half_frame_ns < raw_buf_ts_ns)
+                                       : (static_cast<int32_t>(pbuf.sequence - buf_sequence) < 0);
                 if (!stale && pbuf.index < pdaf_bufs_.size() && pdaf_bufs_[pbuf.index].addr &&
                     (pbuf.flags & V4L2_BUF_FLAG_ERROR) == 0U) {
                     size_t plen = pbuf.bytesused > 0U
@@ -1070,6 +1103,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         warm_standby_ = false;
         resumed_from_warm_standby_ = false;
         buffers_queued_ = false;
+        pdaf_buffers_queued_ = false;
         links_.clear();
     }
 
@@ -1429,6 +1463,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 return Status::Error(ErrorCode::HardwareError, "PDAF VIDIOC_QBUF failed");
             }
         }
+        pdaf_buffers_queued_ = true;
         return Status::Ok();
     }
 
@@ -1466,6 +1501,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             req.memory = V4L2_MEMORY_MMAP;
             (void)fd_ops_->ioctl(pdaf_fd_, VIDIOC_REQBUFS, &req);
         }
+        pdaf_buffers_queued_ = false;
     }
 
     void releaseAllBuffers() {
@@ -1517,6 +1553,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
     uint32_t active_mbus_code_ = 0;
     bool buffers_allocated_ = false;
     bool buffers_queued_ = false;
+    bool pdaf_buffers_queued_ = false;
     bool streaming_ = false;
     bool pdaf_streaming_ = false;
     bool frame_sync_subscribed_ = false;

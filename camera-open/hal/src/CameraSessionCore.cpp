@@ -906,7 +906,7 @@ Status CameraSessionCore::executeDeferredStillTask(const DeferredStillTask& task
     if (task.flush_flag && task.flush_flag->load(std::memory_order_acquire)) {
         return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
     }
-    TileWorkerPool pool(0);
+    thread_local TileWorkerPool pool(0);
     out_frames->reserve(task.still_streams.size());
     for (const auto& sc : task.still_streams) {
         if (task.flush_flag && task.flush_flag->load(std::memory_order_acquire)) {

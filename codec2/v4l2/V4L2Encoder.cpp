@@ -891,7 +891,7 @@ bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
     auto index = frame->index();
     auto timestamp = frame->timestamp();
 
-    ALOGV("%s(): queuing input buffer (index: %" PRId64 ")", __func__, index);
+    ALOGV("%s(): queuing input buffer (index: %" PRIu64 ")", __func__, index);
 
     auto buffer = mInputQueue->getFreeBuffer();
     if (!buffer) {
@@ -975,7 +975,7 @@ bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
         return false;
     }
 
-    ALOGV("Queued buffer in input queue (index: %" PRId64 ", timestamp: %" PRId64
+    ALOGV("Queued buffer in input queue (index: %" PRIu64 ", timestamp: %" PRId64
           ", bufferId: %zu)",
           index, timestamp, bufferId);
 
@@ -1047,7 +1047,7 @@ bool V4L2Encoder::dequeueInputBuffer() {
     uint64_t index = mInputBuffers[buffer->bufferId()]->index();
     int64_t timestamp = buffer->getTimeStamp().tv_usec +
                         buffer->getTimeStamp().tv_sec * ::base::Time::kMicrosecondsPerSecond;
-    ALOGV("Dequeued buffer from input queue (index: %" PRId64 ", timestamp: %" PRId64
+    ALOGV("Dequeued buffer from input queue (index: %" PRIu64 ", timestamp: %" PRId64
           ", bufferId: %zu)",
           index, timestamp, buffer->bufferId());
 

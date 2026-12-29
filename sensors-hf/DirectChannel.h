@@ -11,7 +11,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 
 #include "hf_manager_uapi.h"
@@ -49,7 +48,6 @@ constexpr size_t kMaxDirectChannels = 16;
 constexpr size_t kMaxDirectChannelBytes = 16u * 1024u * 1024u;
 
 int64_t directRatePeriodNs(DirectRateLevel rate);
-int64_t directRateDecimationThresholdNs(DirectRateLevel rate);
 
 class DirectChannelManager {
   public:
@@ -87,30 +85,41 @@ class DirectChannelManager {
                       const float data[16]);
 
   private:
-    struct ReportConfig {
-        DirectRateLevel rate = DirectRateLevel::Stop;
-        int64_t lastSentTsNs = 0;
+    static constexpr size_t kSensorSlots = ::mindone::hf::SENSOR_TYPE_SENSOR_MAX;
+
+    struct DetachedResource {
+        int fd = -1;
+        void* base = nullptr;
+        size_t size = 0;
     };
 
-    struct Channel {
+    struct ChannelSlot {
+        std::atomic<bool> active{false};
+        std::atomic<uint32_t> readers{0};
+        int32_t handle = -1;
         int fd = -1;
         void* base = nullptr;
         size_t size = 0;
         size_t capacity = 0;
         size_t writeIndex = 0;
         uint32_t nextCounter = 1;
-        std::unordered_map<int32_t, ReportConfig> reports;
+        std::array<std::atomic<uint8_t>, kSensorSlots> rateBySensor{};
+        std::array<std::atomic<uint32_t>, kSensorSlots> genBySensor{};
+        std::array<int64_t, kSensorSlots> nextDueNs{};
+        std::array<uint32_t, kSensorSlots> seenGen{};
     };
 
-    static void releaseChannelResources(Channel& ch);
+    static void releaseDetached(DetachedResource& res);
+    static void waitReadersDrain(ChannelSlot& slot);
     void recomputeActiveFlagsLocked();
     int32_t allocateHandleLocked();
+    int findSlotByHandleLocked(int32_t channelHandle) const;
 
-    mutable std::mutex lock_;
+    mutable std::mutex controlLock_;
     int32_t nextChannelHandle_ = 1;
-    std::unordered_map<int32_t, Channel> channels_;
+    std::array<ChannelSlot, kMaxDirectChannels> slots_{};
     std::atomic<bool> hasAnyActive_{false};
-    std::array<std::atomic<bool>, ::mindone::hf::SENSOR_TYPE_SENSOR_MAX> sensorActive_{};
+    std::array<std::atomic<bool>, kSensorSlots> sensorActive_{};
 };
 
 }

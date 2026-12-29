@@ -183,7 +183,7 @@ index c681d55..7812d29 100644
  
 +#ifdef MTK_MT6789
 +	drv_modify_combination(drv, DRM_FORMAT_R8, &LINEAR_METADATA,
-+			       BO_USE_GPU_DATA_BUFFER | BO_USE_TEXTURE | BO_USE_RENDERING);
++			       BO_USE_GPU_DATA_BUFFER | BO_USE_TEXTURE | BO_USE_RENDERING | BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE | BO_USE_SW_MASK);
 +	drv_add_combination(drv, DRM_FORMAT_R16, &LINEAR_METADATA,
 +			    BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE | BO_USE_SW_MASK |
 +				BO_USE_LINEAR | BO_USE_GPU_DATA_BUFFER | BO_USE_TEXTURE);
@@ -202,7 +202,7 @@ index c681d55..7812d29 100644
 +	drv_modify_combination(drv, DRM_FORMAT_YVU420, &metadata,
 +			       BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE | BO_USE_SW_MASK);
 +	drv_modify_combination(drv, DRM_FORMAT_YVU420_ANDROID, &metadata,
-+			       BO_USE_CAMERA_READ | BO_USE_HW_VIDEO_ENCODER);
++			       BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE | BO_USE_HW_VIDEO_ENCODER);
 +	drv_modify_combination(drv, DRM_FORMAT_P010, &metadata,
 +			       BO_USE_HW_VIDEO_DECODER | BO_USE_SW_MASK | BO_USE_TEXTURE);
 +	if (drv->compression) {

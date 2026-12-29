@@ -199,10 +199,7 @@ bool MdpReplayEngine::ensureDevice(char *reason, size_t reasonLen) {
         return true;
     }
 
-    mdpFd_ = open(kMdpDeviceNode, O_RDWR | O_CLOEXEC);
-    if (mdpFd_ < 0) {
-        mdpFd_ = open(kMdpDeviceNode, O_RDONLY | O_CLOEXEC);
-    }
+    mdpFd_ = open(kMdpDeviceNode, O_RDONLY | O_CLOEXEC);
     if (mdpFd_ < 0) {
         snprintf(reason, reasonLen, "open %s failed: %s", kMdpDeviceNode, strerror(errno));
         return false;

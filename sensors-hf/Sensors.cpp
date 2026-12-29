@@ -667,7 +667,7 @@ void Sensors::translateRawMag(const hf_manager_event& ke, std::vector<Event>* ou
         data[0] = sample.calX;
         data[1] = sample.calY;
         data[2] = sample.calZ;
-        const int32_t statusWord = static_cast<int8_t>(sample.status);
+        const uint32_t statusWord = static_cast<uint8_t>(sample.status);
         std::memcpy(&data[3], &statusWord, sizeof(statusWord));
         directChannels_.publishEvent(kMag, static_cast<int32_t>(SensorType::MAGNETIC_FIELD),
                                      ke.timestamp, data);
@@ -857,7 +857,7 @@ void Sensors::publishEventToDirectChannel(const Event& ev) {
             data[0] = v.x;
             data[1] = v.y;
             data[2] = v.z;
-            const int32_t statusWord = static_cast<int8_t>(v.status);
+            const uint32_t statusWord = static_cast<uint8_t>(v.status);
             std::memcpy(&data[3], &statusWord, sizeof(statusWord));
             break;
         }

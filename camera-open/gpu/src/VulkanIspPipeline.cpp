@@ -733,10 +733,12 @@ struct alignas(16) HdrDctBasisUbo {
     float inv_span[4];
     float span_arr[4];
     float max_dn_pad[4];
+    float frame_ev_scale[16];
 };
-static_assert(sizeof(HdrDctBasisUbo) == 128U);
+static_assert(sizeof(HdrDctBasisUbo) == 192U);
 static_assert(offsetof(HdrDctBasisUbo, bl_arr) == 64U);
 static_assert(offsetof(HdrDctBasisUbo, max_dn_pad) == 112U);
+static_assert(offsetof(HdrDctBasisUbo, frame_ev_scale) == 128U);
 
 using PfnVoid = void (*)();
 using PfnGetInstanceProcAddr = PfnVoid (*)(VkInstanceHandle, const char*);
@@ -5282,21 +5284,6 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
     if (cfg_.force_cpu_fallback || !rt_ || !out_result || burst.empty() || !burst[0]) {
         return false;
     }
-    if (cfg.frame_ev_scales.size() == burst.size()) {
-        const float base_scale =
-            (std::isfinite(cfg.frame_ev_scales[0]) && cfg.frame_ev_scales[0] > 0.0f)
-                ? cfg.frame_ev_scales[0]
-                : 1.0f;
-        for (size_t i = 1; i < burst.size(); ++i) {
-            const float sc =
-                (std::isfinite(cfg.frame_ev_scales[i]) && cfg.frame_ev_scales[i] > 0.0f)
-                    ? cfg.frame_ev_scales[i]
-                    : base_scale;
-            if (std::fabs((sc / base_scale) - 1.0f) > 0.02f) {
-                return false;
-            }
-        }
-    }
     const RawImage& first = *burst[0];
     if (!first.valid() || (first.width & 1U) != 0U || (first.height & 1U) != 0U ||
         first.is_quad_bayer || first.width < 32U || first.height < 32U) {
@@ -5397,6 +5384,7 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
             chunk_alts = 1U;
         }
     }
+    chunk_alts = std::min(chunk_alts, 15U);
     const uint64_t alt_batch_bytes = plane_bytes * chunk_alts;
     const uint64_t pyr_batch_bytes = pyr_bytes * chunk_alts;
     const uint64_t raw_in_batch_bytes = raw_frame_bytes * (1ULL + chunk_alts);
@@ -5432,7 +5420,7 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
     if (cfg.ref_frame_index >= 0 && static_cast<size_t>(cfg.ref_frame_index) < burst.size()) {
         ref_idx = static_cast<uint32_t>(cfg.ref_frame_index);
     } else {
-        ref_idx = selectSharpestReferenceFrame(burst);
+        ref_idx = selectSharpestReferenceFrame(burst, cfg.frame_ev_scales);
     }
 
     const RawImage& ref_raw = *burst[ref_idx];
@@ -5444,12 +5432,13 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
     };
     const float max_dn_f =
         static_cast<float>(std::clamp(static_cast<long>(std::lround(ref_raw.white_level)), 1L, 65535L));
+    HdrDctBasisUbo basis{};
     {
-        HdrDctBasisUbo basis{};
         constexpr double kPi = 3.14159265358979323846;
         for (uint32_t i = 0; i < 16U; ++i) {
             basis.hann_win[i] = static_cast<float>(
                 0.5 - 0.5 * std::cos(2.0 * kPi * (static_cast<double>(i) + 0.5) / 16.0));
+            basis.frame_ev_scale[i] = 1.0f;
         }
         for (uint32_t c = 0; c < 4U; ++c) {
             const float bl = ref_raw.black_level[cfa_map[c]];
@@ -5462,6 +5451,23 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
         std::memcpy(rt_->buf_hdr_basis.mapped, &basis, sizeof(HdrDctBasisUbo));
         rt_->flushBuffer(rt_->buf_hdr_basis, sizeof(HdrDctBasisUbo));
     }
+
+    const bool has_ev_scales = (cfg.frame_ev_scales.size() == nframes_all);
+    const float ref_ev_scale =
+        (has_ev_scales && std::isfinite(cfg.frame_ev_scales[ref_idx]) &&
+         cfg.frame_ev_scales[ref_idx] > 0.0f)
+            ? cfg.frame_ev_scales[ref_idx]
+            : 1.0f;
+    auto frameRelEvScale = [&](uint32_t burst_idx) -> float {
+        if (!has_ev_scales || burst_idx == ref_idx) {
+            return 1.0f;
+        }
+        const float sc = cfg.frame_ev_scales[burst_idx];
+        if (!std::isfinite(sc) || sc <= 0.0f) {
+            return 1.0f;
+        }
+        return std::clamp(sc / ref_ev_scale, 0.25f, 4.0f);
+    };
 
     const size_t nframes = burst.size();
     const float wiener_c = std::max(cfg.wiener_c, 0.5f);
@@ -5640,12 +5646,25 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
         }
     }
 
+    auto uploadChunkEvScales = [&](uint32_t base, uint32_t alts) {
+        basis.frame_ev_scale[0] = 1.0f;
+        for (uint32_t a = 0; a < alts && (a + 1U) < 16U; ++a) {
+            basis.frame_ev_scale[a + 1U] = frameRelEvScale(alt_order[base + a]);
+        }
+        for (uint32_t i = alts + 1U; i < 16U; ++i) {
+            basis.frame_ev_scale[i] = 1.0f;
+        }
+        std::memcpy(rt_->buf_hdr_basis.mapped, &basis, sizeof(HdrDctBasisUbo));
+        rt_->flushBuffer(rt_->buf_hdr_basis, sizeof(HdrDctBasisUbo));
+    };
+
     std::vector<float> all_shifts(static_cast<size_t>(ntiles) * 2U * num_alts_total, 0.0f);
     rt_->parallelMemcpy(rt_->buf_hdr_raw_in.mapped, ref_raw.pixels.data(),
                         static_cast<size_t>(raw_frame_bytes));
 
     const bool single_chunk = (num_alts_total <= chunk_alts);
     if (single_chunk) {
+        uploadChunkEvScales(0U, num_alts_total);
         for (uint32_t a = 0; a < num_alts_total; ++a) {
             rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
                                     static_cast<size_t>(a + 1U) * raw_frame_bytes,
@@ -5683,6 +5702,7 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
         rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_bytes);
         for (uint32_t base = 0; base < num_alts_total; base += chunk_alts) {
             const uint32_t alts = std::min(chunk_alts, num_alts_total - base);
+            uploadChunkEvScales(base, alts);
             for (uint32_t a = 0; a < alts; ++a) {
                 rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
                                         static_cast<size_t>(a + 1U) * raw_frame_bytes,
@@ -5709,6 +5729,7 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
             bool first_chunk = true;
             for (uint32_t base = 0; base < num_alts_total; base += chunk_alts) {
                 const uint32_t alts = std::min(chunk_alts, num_alts_total - base);
+                uploadChunkEvScales(base, alts);
                 for (uint32_t a = 0; a < alts; ++a) {
                     rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
                                             static_cast<size_t>(a + 1U) * raw_frame_bytes,

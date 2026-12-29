@@ -471,6 +471,9 @@ class MockMindOneKernelDriver : public V4l2FdOps {
     uint32_t dqbuf_calls_ = 0;
     uint32_t pdaf_dqbuf_calls_ = 0;
     uint32_t pdaf_poll_count_ = 0;
+    bool fail_next_video_streamon_ = false;
+    uint32_t raw_seq_offset_ = 0;
+    std::deque<suseconds_t> pdaf_ts_queue_us_;
     uint32_t dqevent_calls_ = 0;
     uint32_t reqbufs_zero_calls_ = 0;
     uint32_t last_sensor_w_ = 0;
@@ -866,6 +869,11 @@ class MockMindOneKernelDriver : public V4l2FdOps {
             return 0;
         }
         if (request == VIDIOC_STREAMON) {
+            if (!is_meta && fail_next_video_streamon_) {
+                fail_next_video_streamon_ = false;
+                last_errno_ = EIO;
+                return -1;
+            }
             if (is_cama && raw_state_.streaming) {
                 last_errno_ = EBUSY;
                 return -1;
@@ -902,11 +910,16 @@ class MockMindOneKernelDriver : public V4l2FdOps {
             const uint32_t hw_seq = st->sequence;
             st->sequence++;
             b->index = idx;
-            b->sequence = hw_seq;
+            b->sequence = is_meta ? hw_seq : (hw_seq + raw_seq_offset_);
             b->bytesused = st->sizeimage;
             b->flags = buf_timestamp_flags_;
             b->timestamp.tv_sec = 10;
-            b->timestamp.tv_usec = static_cast<suseconds_t>(st->sequence * 33333U);
+            if (is_meta && !pdaf_ts_queue_us_.empty()) {
+                b->timestamp.tv_usec = pdaf_ts_queue_us_.front();
+                pdaf_ts_queue_us_.pop_front();
+            } else {
+                b->timestamp.tv_usec = static_cast<suseconds_t>(st->sequence * 33333U);
+            }
             if (!is_meta && inject_buf_flag_error_) {
                 inject_buf_flag_error_ = false;
                 b->flags |= V4L2_BUF_FLAG_ERROR;
@@ -2644,6 +2657,40 @@ void testAsyncStillWorkerNonBlockingPreviewAndFlush() {
     async_sess.close();
 }
 
+void testPdafStreamonRollbackRetryAndTimestampMatch() {
+    auto profile = createImx766MindOneProfile();
+    auto mock = std::make_shared<MockMindOneKernelDriver>();
+
+    V4l2DevicePaths paths;
+    paths.buffer_count = 4;
+    paths.memory_mode = V4l2MemoryMode::Mmap;
+    paths.subscribe_frame_sync = false;
+
+    V4l2CaptureBackend backend(paths, mock);
+    CHECK(backend.open(profile).ok());
+    SensorMode mode12 = profile.modes[0];
+    mode12.width = 64;
+    mode12.height = 48;
+    mode12.pdaf_width_bytes = 64;
+    mode12.pdaf_height_lines = 16;
+    CHECK(backend.configureMode(mode12).ok());
+
+    mock->fail_next_video_streamon_ = true;
+    CHECK(!backend.startStreaming().ok());
+    CHECK(backend.startStreaming().ok());
+
+    mock->raw_seq_offset_ = 5U;
+    mock->pdaf_ts_queue_us_.push_back(1000);
+    mock->pdaf_ts_queue_us_.push_back(33333);
+    CapturedFrame frame{};
+    CHECK(backend.dequeueFrame(&frame).ok());
+    CHECK(frame.pdaf.valid());
+    CHECK(mock->pdaf_dqbuf_calls_ == 2U);
+
+    CHECK(backend.stopStreaming().ok());
+    backend.close();
+}
+
 }
 
 int main() {
@@ -2658,6 +2705,7 @@ int main() {
     testOfflineTorchAndAsyncProviderCallbacks();
     testAsyncSessionNonBlockingFlushErrorsAndFences();
     testAsyncStillWorkerNonBlockingPreviewAndFlush();
+    testPdafStreamonRollbackRetryAndTimestampMatch();
     testFastFlipWarmStandbySkipsReopenAndReinit();
     testWarmStandbyHardPowerOffAfterIdleTimeout();
     testWarmStandbyDestructorAndTorchFlush();

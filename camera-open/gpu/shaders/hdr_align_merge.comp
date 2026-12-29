@@ -40,6 +40,7 @@ layout(std140, set = 0, binding = 7) uniform HdrBasisUbo {
     vec4 inv_span;
     vec4 span_arr;
     vec4 max_dn_pad;
+    vec4 frame_ev_scale[4];
 } b;
 
 layout(std430, set = 0, binding = 8) buffer RawMergedOutBuf {
@@ -322,6 +323,8 @@ void main() {
         uint f_stride = pc.width * pc.height * 2u;
         uint base = f * f_stride;
         uint ch = pc.level;
+        float ev_sc = (f < 16u) ? b.frame_ev_scale[f >> 2u][f & 3u] : 1.0;
+        bool apply_ev = abs(ev_sc - 1.0) > 1e-4;
         float val;
         if (ch == 4u) {
             uint w0 = raw_in[base + (y * 2u) * pc.width + x];
@@ -330,6 +333,12 @@ void main() {
             float v1 = (float(w0 >> 16u) - b.bl_arr.y) * b.inv_span.y;
             float v2 = (float(w1 & 0xFFFFu) - b.bl_arr.z) * b.inv_span.z;
             float v3 = (float(w1 >> 16u) - b.bl_arr.w) * b.inv_span.w;
+            if (apply_ev) {
+                v0 = (ev_sc < 1.0 && v0 >= 0.96) ? 1.0 : clamp(v0 * ev_sc, -0.25, 1.5);
+                v1 = (ev_sc < 1.0 && v1 >= 0.96) ? 1.0 : clamp(v1 * ev_sc, -0.25, 1.5);
+                v2 = (ev_sc < 1.0 && v2 >= 0.96) ? 1.0 : clamp(v2 * ev_sc, -0.25, 1.5);
+                v3 = (ev_sc < 1.0 && v3 >= 0.96) ? 1.0 : clamp(v3 * ev_sc, -0.25, 1.5);
+            }
             val = 0.25 * (v0 + v1 + v2 + v3);
         } else {
             uint row = (ch < 2u) ? (y * 2u) : (y * 2u + 1u);
@@ -341,6 +350,9 @@ void main() {
                 (ch == 0u) ? b.inv_span.x
                            : ((ch == 1u) ? b.inv_span.y : ((ch == 2u) ? b.inv_span.z : b.inv_span.w));
             val = (raw_v - bl) * inv_s;
+            if (apply_ev) {
+                val = (ev_sc < 1.0 && val >= 0.96) ? 1.0 : clamp(val * ev_sc, -0.25, 1.5);
+            }
         }
         uint idx = y * pc.width + x;
         if (f == 0u) {

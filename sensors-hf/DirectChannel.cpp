@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <thread>
 
 namespace mindone {
 namespace sensors {
@@ -31,23 +32,19 @@ int64_t directRatePeriodNs(DirectRateLevel rate) {
     }
 }
 
-int64_t directRateDecimationThresholdNs(DirectRateLevel rate) {
-    switch (rate) {
-        case DirectRateLevel::Normal:
-            return 17000000LL;
-        case DirectRateLevel::Fast:
-            return 4250000LL;
-        case DirectRateLevel::VeryFast:
-            return 1000000LL;
-        case DirectRateLevel::Stop:
-        default:
-            return 0;
-    }
-}
-
 DirectChannelManager::DirectChannelManager() {
     for (auto& flag : sensorActive_) {
         flag.store(false, std::memory_order_relaxed);
+    }
+    for (auto& slot : slots_) {
+        slot.active.store(false, std::memory_order_relaxed);
+        slot.readers.store(0, std::memory_order_relaxed);
+        for (size_t i = 0; i < kSensorSlots; ++i) {
+            slot.rateBySensor[i].store(0, std::memory_order_relaxed);
+            slot.genBySensor[i].store(0, std::memory_order_relaxed);
+            slot.nextDueNs[i] = 0;
+            slot.seenGen[i] = 0;
+        }
     }
 }
 
@@ -55,21 +52,39 @@ DirectChannelManager::~DirectChannelManager() {
     clearAllChannels();
 }
 
-void DirectChannelManager::releaseChannelResources(Channel& ch) {
-    if (ch.base != nullptr && ch.size > 0) {
-        ::munmap(ch.base, ch.size);
-        ch.base = nullptr;
+void DirectChannelManager::releaseDetached(DetachedResource& res) {
+    if (res.base != nullptr && res.size > 0) {
+        ::munmap(res.base, res.size);
+        res.base = nullptr;
     }
-    if (ch.fd >= 0) {
-        ::close(ch.fd);
-        ch.fd = -1;
+    if (res.fd >= 0) {
+        ::close(res.fd);
+        res.fd = -1;
     }
-    ch.size = 0;
-    ch.capacity = 0;
+    res.size = 0;
+}
+
+void DirectChannelManager::waitReadersDrain(ChannelSlot& slot) {
+    while (slot.readers.load(std::memory_order_seq_cst) != 0u) {
+        std::this_thread::yield();
+    }
+}
+
+int DirectChannelManager::findSlotByHandleLocked(int32_t channelHandle) const {
+    if (channelHandle <= 0) {
+        return -1;
+    }
+    for (size_t i = 0; i < kMaxDirectChannels; ++i) {
+        if (slots_[i].handle == channelHandle &&
+            slots_[i].active.load(std::memory_order_relaxed)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
 }
 
 int32_t DirectChannelManager::allocateHandleLocked() {
-    for (size_t attempts = 0; attempts <= channels_.size(); ++attempts) {
+    for (size_t attempts = 0; attempts <= kMaxDirectChannels; ++attempts) {
         if (nextChannelHandle_ <= 0) {
             nextChannelHandle_ = 1;
         }
@@ -77,7 +92,7 @@ int32_t DirectChannelManager::allocateHandleLocked() {
         nextChannelHandle_ = (nextChannelHandle_ == std::numeric_limits<int32_t>::max())
                                      ? 1
                                      : (nextChannelHandle_ + 1);
-        if (channels_.find(candidate) == channels_.end()) {
+        if (findSlotByHandleLocked(candidate) < 0) {
             return candidate;
         }
     }
@@ -85,18 +100,20 @@ int32_t DirectChannelManager::allocateHandleLocked() {
 }
 
 void DirectChannelManager::recomputeActiveFlagsLocked() {
-    std::array<bool, ::mindone::hf::SENSOR_TYPE_SENSOR_MAX> active{};
+    std::array<bool, kSensorSlots> active{};
     bool any = false;
-    for (const auto& chEntry : channels_) {
-        for (const auto& rep : chEntry.second.reports) {
-            const int32_t h = rep.first;
-            if (h > 0 && h < static_cast<int32_t>(active.size())) {
-                active[static_cast<size_t>(h)] = true;
+    for (const auto& slot : slots_) {
+        if (!slot.active.load(std::memory_order_relaxed)) {
+            continue;
+        }
+        for (size_t h = 1; h < kSensorSlots; ++h) {
+            if (slot.rateBySensor[h].load(std::memory_order_relaxed) != 0u) {
+                active[h] = true;
                 any = true;
             }
         }
     }
-    for (size_t i = 0; i < active.size(); ++i) {
+    for (size_t i = 0; i < kSensorSlots; ++i) {
         sensorActive_[i].store(active[i], std::memory_order_release);
     }
     hasAnyActive_.store(any, std::memory_order_release);
@@ -135,28 +152,39 @@ DirectChannelManager::RegisterResult DirectChannelManager::registerAshmemChannel
     }
     std::memset(base, 0, size);
 
-    Channel ch{};
-    ch.fd = dupFd;
-    ch.base = base;
-    ch.size = size;
-    ch.capacity = size / sizeof(DirectSensorEvent);
-    ch.writeIndex = 0;
-    ch.nextCounter = 1;
-
     bool inserted = false;
     {
-        std::lock_guard<std::mutex> guard(lock_);
-        if (channels_.size() < kMaxDirectChannels) {
-            const int32_t handle = allocateHandleLocked();
-            if (handle > 0) {
-                channels_.emplace(handle, std::move(ch));
+        std::lock_guard<std::mutex> guard(controlLock_);
+        for (auto& slot : slots_) {
+            if (!slot.active.load(std::memory_order_relaxed)) {
+                waitReadersDrain(slot);
+                const int32_t handle = allocateHandleLocked();
+                if (handle <= 0) {
+                    break;
+                }
+                slot.handle = handle;
+                slot.fd = dupFd;
+                slot.base = base;
+                slot.size = size;
+                slot.capacity = size / sizeof(DirectSensorEvent);
+                slot.writeIndex = 0;
+                slot.nextCounter = 1;
+                for (size_t i = 0; i < kSensorSlots; ++i) {
+                    slot.rateBySensor[i].store(0, std::memory_order_relaxed);
+                    slot.genBySensor[i].store(0, std::memory_order_relaxed);
+                    slot.nextDueNs[i] = 0;
+                    slot.seenGen[i] = 0;
+                }
+                slot.active.store(true, std::memory_order_release);
                 *outChannelHandle = handle;
                 inserted = true;
+                break;
             }
         }
     }
     if (!inserted) {
-        releaseChannelResources(ch);
+        DetachedResource res{dupFd, base, size};
+        releaseDetached(res);
         return RegisterResult::NoMemory;
     }
     return RegisterResult::Ok;
@@ -164,48 +192,73 @@ DirectChannelManager::RegisterResult DirectChannelManager::registerAshmemChannel
 
 std::vector<int32_t> DirectChannelManager::unregisterChannel(int32_t channelHandle) {
     std::vector<int32_t> affected;
-    Channel removed{};
-    bool found = false;
+    DetachedResource detached{};
     {
-        std::lock_guard<std::mutex> guard(lock_);
-        auto it = channels_.find(channelHandle);
-        if (it == channels_.end()) {
+        std::lock_guard<std::mutex> guard(controlLock_);
+        const int idx = findSlotByHandleLocked(channelHandle);
+        if (idx < 0) {
             return affected;
         }
-        affected.reserve(it->second.reports.size());
-        for (const auto& rep : it->second.reports) {
-            affected.push_back(rep.first);
+        ChannelSlot& slot = slots_[static_cast<size_t>(idx)];
+        slot.active.store(false, std::memory_order_seq_cst);
+        for (size_t h = 1; h < kSensorSlots; ++h) {
+            if (slot.rateBySensor[h].exchange(0, std::memory_order_acq_rel) != 0u) {
+                affected.push_back(static_cast<int32_t>(h));
+            }
         }
-        removed = std::move(it->second);
-        channels_.erase(it);
         recomputeActiveFlagsLocked();
-        found = true;
+        waitReadersDrain(slot);
+        detached.fd = slot.fd;
+        detached.base = slot.base;
+        detached.size = slot.size;
+        slot.handle = -1;
+        slot.fd = -1;
+        slot.base = nullptr;
+        slot.size = 0;
+        slot.capacity = 0;
+        slot.writeIndex = 0;
+        slot.nextCounter = 1;
     }
-    if (found) {
-        releaseChannelResources(removed);
-    }
+    releaseDetached(detached);
     return affected;
 }
 
 std::vector<int32_t> DirectChannelManager::clearAllChannels() {
     std::vector<int32_t> affected;
-    std::vector<Channel> removed;
+    std::vector<DetachedResource> detachedList;
     {
-        std::lock_guard<std::mutex> guard(lock_);
-        removed.reserve(channels_.size());
-        for (auto& entry : channels_) {
-            for (const auto& rep : entry.second.reports) {
-                if (std::find(affected.begin(), affected.end(), rep.first) == affected.end()) {
-                    affected.push_back(rep.first);
+        std::lock_guard<std::mutex> guard(controlLock_);
+        for (auto& slot : slots_) {
+            if (!slot.active.load(std::memory_order_relaxed)) {
+                continue;
+            }
+            slot.active.store(false, std::memory_order_seq_cst);
+            for (size_t h = 1; h < kSensorSlots; ++h) {
+                if (slot.rateBySensor[h].exchange(0, std::memory_order_acq_rel) != 0u) {
+                    const int32_t sh = static_cast<int32_t>(h);
+                    if (std::find(affected.begin(), affected.end(), sh) == affected.end()) {
+                        affected.push_back(sh);
+                    }
                 }
             }
-            removed.push_back(std::move(entry.second));
         }
-        channels_.clear();
         recomputeActiveFlagsLocked();
+        for (auto& slot : slots_) {
+            waitReadersDrain(slot);
+            if (slot.base != nullptr || slot.fd >= 0) {
+                detachedList.push_back(DetachedResource{slot.fd, slot.base, slot.size});
+                slot.handle = -1;
+                slot.fd = -1;
+                slot.base = nullptr;
+                slot.size = 0;
+                slot.capacity = 0;
+                slot.writeIndex = 0;
+                slot.nextCounter = 1;
+            }
+        }
     }
-    for (auto& ch : removed) {
-        releaseChannelResources(ch);
+    for (auto& res : detachedList) {
+        releaseDetached(res);
     }
     return affected;
 }
@@ -226,44 +279,47 @@ bool DirectChannelManager::configReport(int32_t channelHandle, int32_t sensorHan
         outAffectedHandles->clear();
     }
 
-    std::lock_guard<std::mutex> guard(lock_);
-    auto it = channels_.find(channelHandle);
-    if (it == channels_.end()) {
+    std::lock_guard<std::mutex> guard(controlLock_);
+    const int idx = findSlotByHandleLocked(channelHandle);
+    if (idx < 0) {
         return false;
     }
-    Channel& ch = it->second;
+    ChannelSlot& slot = slots_[static_cast<size_t>(idx)];
 
     if (sensorHandle == -1) {
         if (rate != DirectRateLevel::Stop) {
             return false;
         }
-        if (outAffectedHandles != nullptr) {
-            outAffectedHandles->reserve(ch.reports.size());
-            for (const auto& rep : ch.reports) {
-                outAffectedHandles->push_back(rep.first);
+        for (size_t h = 1; h < kSensorSlots; ++h) {
+            if (slot.rateBySensor[h].exchange(0, std::memory_order_acq_rel) != 0u) {
+                slot.genBySensor[h].fetch_add(1u, std::memory_order_release);
+                if (outAffectedHandles != nullptr) {
+                    outAffectedHandles->push_back(static_cast<int32_t>(h));
+                }
             }
         }
-        ch.reports.clear();
         recomputeActiveFlagsLocked();
         *outReportToken = 0;
         return true;
     }
 
-    if (sensorHandle <= 0 || sensorHandle >= static_cast<int32_t>(sensorActive_.size())) {
+    if (sensorHandle <= 0 || sensorHandle >= static_cast<int32_t>(kSensorSlots)) {
         return false;
     }
     if (maxSupportedRate == DirectRateLevel::Stop) {
         return false;
     }
 
-    auto repIt = ch.reports.find(sensorHandle);
-    if (outPreviousRate != nullptr && repIt != ch.reports.end()) {
-        *outPreviousRate = repIt->second.rate;
+    const size_t sh = static_cast<size_t>(sensorHandle);
+    const uint8_t prevRaw = slot.rateBySensor[sh].load(std::memory_order_relaxed);
+    if (outPreviousRate != nullptr) {
+        *outPreviousRate = static_cast<DirectRateLevel>(prevRaw);
     }
 
     if (rate == DirectRateLevel::Stop) {
-        if (repIt != ch.reports.end()) {
-            ch.reports.erase(repIt);
+        if (prevRaw != 0u) {
+            slot.rateBySensor[sh].store(0u, std::memory_order_release);
+            slot.genBySensor[sh].fetch_add(1u, std::memory_order_release);
             recomputeActiveFlagsLocked();
             if (outAffectedHandles != nullptr) {
                 outAffectedHandles->push_back(sensorHandle);
@@ -279,7 +335,8 @@ bool DirectChannelManager::configReport(int32_t channelHandle, int32_t sensorHan
         return false;
     }
 
-    ch.reports[sensorHandle] = ReportConfig{rate, 0};
+    slot.genBySensor[sh].fetch_add(1u, std::memory_order_release);
+    slot.rateBySensor[sh].store(static_cast<uint8_t>(rateVal), std::memory_order_release);
     recomputeActiveFlagsLocked();
     if (outAffectedHandles != nullptr) {
         outAffectedHandles->push_back(sensorHandle);
@@ -291,16 +348,20 @@ bool DirectChannelManager::configReport(int32_t channelHandle, int32_t sensorHan
 DirectChannelManager::EffectiveRequest DirectChannelManager::effectiveRequest(
         int32_t sensorHandle) const {
     EffectiveRequest req{};
-    if (sensorHandle <= 0 || sensorHandle >= static_cast<int32_t>(sensorActive_.size())) {
+    if (sensorHandle <= 0 || sensorHandle >= static_cast<int32_t>(kSensorSlots)) {
         return req;
     }
-    std::lock_guard<std::mutex> guard(lock_);
-    for (const auto& entry : channels_) {
-        auto it = entry.second.reports.find(sensorHandle);
-        if (it == entry.second.reports.end()) {
+    const size_t sh = static_cast<size_t>(sensorHandle);
+    std::lock_guard<std::mutex> guard(controlLock_);
+    for (const auto& slot : slots_) {
+        if (!slot.active.load(std::memory_order_relaxed)) {
             continue;
         }
-        const int64_t period = directRatePeriodNs(it->second.rate);
+        const uint8_t rawRate = slot.rateBySensor[sh].load(std::memory_order_relaxed);
+        if (rawRate == 0u) {
+            continue;
+        }
+        const int64_t period = directRatePeriodNs(static_cast<DirectRateLevel>(rawRate));
         if (period <= 0) {
             continue;
         }
@@ -313,7 +374,7 @@ DirectChannelManager::EffectiveRequest DirectChannelManager::effectiveRequest(
 }
 
 bool DirectChannelManager::isSensorDirectActive(int32_t sensorHandle) const {
-    if (sensorHandle <= 0 || sensorHandle >= static_cast<int32_t>(sensorActive_.size())) {
+    if (sensorHandle <= 0 || sensorHandle >= static_cast<int32_t>(kSensorSlots)) {
         return false;
     }
     return sensorActive_[static_cast<size_t>(sensorHandle)].load(std::memory_order_acquire);
@@ -324,38 +385,56 @@ void DirectChannelManager::publishEvent(int32_t sensorHandle, int32_t aidlSensor
     if (!isSensorDirectActive(sensorHandle) || data == nullptr) {
         return;
     }
-    std::lock_guard<std::mutex> guard(lock_);
-    for (auto& entry : channels_) {
-        Channel& ch = entry.second;
-        if (ch.base == nullptr || ch.capacity == 0) {
+    const size_t sh = static_cast<size_t>(sensorHandle);
+    for (auto& slot : slots_) {
+        if (!slot.active.load(std::memory_order_acquire)) {
             continue;
         }
-        auto repIt = ch.reports.find(sensorHandle);
-        if (repIt == ch.reports.end()) {
+        slot.readers.fetch_add(1u, std::memory_order_seq_cst);
+        if (!slot.active.load(std::memory_order_seq_cst)) {
+            slot.readers.fetch_sub(1u, std::memory_order_release);
             continue;
         }
-        ReportConfig& cfg = repIt->second;
-        const int64_t minInterval = directRateDecimationThresholdNs(cfg.rate);
-        if (cfg.lastSentTsNs != 0 && timestampNs > cfg.lastSentTsNs &&
-            (timestampNs - cfg.lastSentTsNs) < minInterval) {
-            continue;
+        const uint8_t rawRate = slot.rateBySensor[sh].load(std::memory_order_acquire);
+        if (rawRate != 0u && slot.base != nullptr && slot.capacity > 0u) {
+            const uint32_t gen = slot.genBySensor[sh].load(std::memory_order_acquire);
+            if (gen != slot.seenGen[sh]) {
+                slot.nextDueNs[sh] = 0;
+                slot.seenGen[sh] = gen;
+            }
+            const auto rate = static_cast<DirectRateLevel>(rawRate);
+            const int64_t periodNs = directRatePeriodNs(rate);
+            const int64_t jitterSlackNs = periodNs / 5;
+            bool shouldEmit = false;
+            if (slot.nextDueNs[sh] == 0 || timestampNs + periodNs * 2 < slot.nextDueNs[sh]) {
+                shouldEmit = true;
+                slot.nextDueNs[sh] = timestampNs + periodNs;
+            } else if (timestampNs + jitterSlackNs >= slot.nextDueNs[sh]) {
+                shouldEmit = true;
+                const int64_t stepped = slot.nextDueNs[sh] + periodNs;
+                slot.nextDueNs[sh] =
+                        (timestampNs > stepped) ? (timestampNs + periodNs) : stepped;
+            }
+            if (shouldEmit) {
+                auto* ring = static_cast<DirectSensorEvent*>(slot.base);
+                DirectSensorEvent* dst = &ring[slot.writeIndex];
+                __atomic_store_n(&dst->atomicCounter, 0u, __ATOMIC_RELAXED);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                dst->size = static_cast<int32_t>(sizeof(DirectSensorEvent));
+                dst->reportToken = sensorHandle;
+                dst->type = aidlSensorType;
+                dst->timestamp = timestampNs;
+                std::memcpy(dst->data, data, sizeof(dst->data));
+                std::memset(dst->reserved, 0, sizeof(dst->reserved));
+                const uint32_t counter = slot.nextCounter;
+                __atomic_store_n(&dst->atomicCounter, counter, __ATOMIC_RELEASE);
+                slot.nextCounter = (counter == std::numeric_limits<uint32_t>::max())
+                                           ? 1u
+                                           : (counter + 1u);
+                slot.writeIndex = (slot.writeIndex + 1u) % slot.capacity;
+            }
         }
-        cfg.lastSentTsNs = timestampNs;
-
-        auto* slots = static_cast<DirectSensorEvent*>(ch.base);
-        DirectSensorEvent* slot = &slots[ch.writeIndex];
-        __atomic_store_n(&slot->atomicCounter, 0u, __ATOMIC_RELAXED);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        slot->size = static_cast<int32_t>(sizeof(DirectSensorEvent));
-        slot->reportToken = sensorHandle;
-        slot->type = aidlSensorType;
-        slot->timestamp = timestampNs;
-        std::memcpy(slot->data, data, sizeof(slot->data));
-        std::memset(slot->reserved, 0, sizeof(slot->reserved));
-        const uint32_t counter = ch.nextCounter;
-        __atomic_store_n(&slot->atomicCounter, counter, __ATOMIC_RELEASE);
-        ch.nextCounter = (counter == std::numeric_limits<uint32_t>::max()) ? 1u : (counter + 1u);
-        ch.writeIndex = (ch.writeIndex + 1u) % ch.capacity;
+        slot.readers.fetch_sub(1u, std::memory_order_release);
     }
 }
 

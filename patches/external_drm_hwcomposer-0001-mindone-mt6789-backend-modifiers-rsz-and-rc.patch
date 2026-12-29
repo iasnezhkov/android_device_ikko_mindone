@@ -935,7 +935,7 @@ new file mode 100644
 index 0000000..9c45939
 --- /dev/null
 +++ b/backend/MediatekMdpBlitter.cpp
-@@ -0,0 +1,1703 @@
+@@ -0,0 +1,1827 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
@@ -945,6 +945,7 @@ index 0000000..9c45939
 +#include <fcntl.h>
 +#include <poll.h>
 +#include <sys/ioctl.h>
++#include <sys/stat.h>
 +#include <time.h>
 +#include <unistd.h>
 +
@@ -970,6 +971,7 @@ index 0000000..9c45939
 +
 +constexpr size_t kMaxPoolGeometries = 4;
 +constexpr size_t kMaxSlotsPerGeometry = 6;
++constexpr size_t kMaxSrcIovaCache = 24;
 +constexpr uint32_t kMinMdpDim = 16;
 +constexpr uint32_t kMaxMdpDim = 4096;
 +constexpr uint32_t kMaxScaleFactor = 16;
@@ -1074,13 +1076,27 @@ index 0000000..9c45939
 +  uint32_t mdp_mmpath_string_size;
 +};
 +
++struct MdpIovaUnmap {
++  int32_t fd;
++};
++
++struct MdpIovaCacheCtl {
++  int32_t enable;
++};
++
 +static_assert(sizeof(MdpSubmit) == 336);
 +static_assert(sizeof(MdpWait) == 48);
++static_assert(sizeof(MdpIovaUnmap) == 4);
++static_assert(sizeof(MdpIovaCacheCtl) == 4);
 +
 +constexpr unsigned int kMdpIoctlExec = static_cast<unsigned int>(
 +    _IOW('x', 20, MdpSubmit));
 +constexpr unsigned int kMdpIoctlWait = static_cast<unsigned int>(
 +    _IOR('x', 21, MdpWait));
++constexpr unsigned int kMdpIoctlIovaUnmap = static_cast<unsigned int>(
++    _IOW('x', 26, MdpIovaUnmap));
++constexpr unsigned int kMdpIoctlIovaCache = static_cast<unsigned int>(
++    _IOW('x', 27, MdpIovaCacheCtl));
 +
 +enum MdpEngine : uint16_t {
 +  kEngMmsys = 0,
@@ -1407,8 +1423,8 @@ index 0000000..9c45939
 +
 +UniqueFd OpenDmaHeap() {
 +  static constexpr const char* kHeapPaths[] = {
-+      "/dev/dma_heap/system",
 +      "/dev/dma_heap/mtk_mm-uncached",
++      "/dev/dma_heap/system",
 +      "/dev/dma_heap/mtk_mm",
 +  };
 +  for (const char* path : kHeapPaths) {
@@ -2140,10 +2156,80 @@ index 0000000..9c45939
 +      mdp_fd_(std::move(mdp_fd)),
 +      heap_fd_(std::move(heap_fd)) {
 +  scratch_ops_.reserve(512);
++  if (mdp_fd_ && *mdp_fd_ >= 0) {
++    MdpIovaUnmap probe{-1};
++    int rc = 0;
++    do {
++      rc = ioctl(*mdp_fd_, kMdpIoctlIovaUnmap, &probe);
++    } while (rc < 0 && errno == EINTR);
++    if (rc == 0 || errno == EINVAL) {
++      MdpIovaCacheCtl ctl{1};
++      do {
++        rc = ioctl(*mdp_fd_, kMdpIoctlIovaCache, &ctl);
++      } while (rc < 0 && errno == EINTR);
++      iova_cache_enabled_ = (rc == 0);
++    }
++  }
 +}
 +
 +MediatekMdpBlitter::~MediatekMdpBlitter() {
 +  ReleaseBuffers();
++  std::lock_guard<std::mutex> lock(mutex_);
++  for (auto& e : src_iova_lru_) {
++    UnmapIovaFdLocked(*e.dup_fd);
++  }
++  src_iova_lru_.clear();
++  if (iova_cache_enabled_ && mdp_fd_ && *mdp_fd_ >= 0) {
++    MdpIovaCacheCtl ctl{0};
++    int rc = 0;
++    do {
++      rc = ioctl(*mdp_fd_, kMdpIoctlIovaCache, &ctl);
++    } while (rc < 0 && errno == EINTR);
++    iova_cache_enabled_ = false;
++  }
++}
++
++void MediatekMdpBlitter::UnmapIovaFdLocked(int fd) {
++  if (!iova_cache_enabled_ || !mdp_fd_ || *mdp_fd_ < 0 || fd <= 0) {
++    return;
++  }
++  MdpIovaUnmap req{fd};
++  int rc = 0;
++  do {
++    rc = ioctl(*mdp_fd_, kMdpIoctlIovaUnmap, &req);
++  } while (rc < 0 && errno == EINTR);
++}
++
++void MediatekMdpBlitter::TrackSrcIovaLocked(int src_fd) {
++  if (!iova_cache_enabled_ || src_fd <= 0) {
++    return;
++  }
++  struct stat st {};
++  if (fstat(src_fd, &st) != 0) {
++    return;
++  }
++  for (auto& e : src_iova_lru_) {
++    if (e.dev == st.st_dev && e.ino == st.st_ino) {
++      e.last_used_seq = ++use_seq_;
++      return;
++    }
++  }
++  if (src_iova_lru_.size() >= kMaxSrcIovaCache) {
++    auto oldest = std::min_element(
++        src_iova_lru_.begin(), src_iova_lru_.end(),
++        [](const SrcIovaEntry& a, const SrcIovaEntry& b) {
++          return a.last_used_seq < b.last_used_seq;
++        });
++    if (oldest != src_iova_lru_.end()) {
++      UnmapIovaFdLocked(*oldest->dup_fd);
++      src_iova_lru_.erase(oldest);
++    }
++  }
++  int dup_fd = fcntl(src_fd, F_DUPFD_CLOEXEC, 0);
++  if (dup_fd >= 0) {
++    src_iova_lru_.push_back(
++        SrcIovaEntry{st.st_dev, st.st_ino, MakeUniqueFd(dup_fd), ++use_seq_});
++  }
 +}
 +
 +bool MediatekMdpBlitter::IsAvailable() const {
@@ -2228,6 +2314,9 @@ index 0000000..9c45939
 +    }
 +    if (victim == pool_.end()) {
 +      break;
++    }
++    for (const auto& s : victim->second.slots) {
++      UnmapIovaFdLocked(s.bi.prime_fds[0]);
 +    }
 +    pool_.erase(victim);
 +  }
@@ -2564,6 +2653,26 @@ index 0000000..9c45939
 +    return std::nullopt;
 +  }
 +
++  const int track_planes = IsTriPlanarYuv420(req.src_format)
++                               ? 3
++                               : (IsSemiPlanarYuv420(req.src_format) ? 2 : 1);
++  for (int i = 0; i < track_planes; ++i) {
++    const int fd = req.src_fds[i];
++    if (fd <= 0) {
++      continue;
++    }
++    bool seen = false;
++    for (int j = 0; j < i; ++j) {
++      if (req.src_fds[j] == fd) {
++        seen = true;
++        break;
++      }
++    }
++    if (!seen) {
++      TrackSrcIovaLocked(fd);
++    }
++  }
++
 +  uint64_t job_id = 0ULL;
 +  if (!SubmitBlitAsyncLocked(req, scratch_ops_, engine_flag, &job_id)) {
 +    return std::nullopt;
@@ -2621,20 +2730,35 @@ index 0000000..9c45939
 +
 +void MediatekMdpBlitter::ReleaseBuffers() {
 +  std::lock_guard<std::mutex> lock(mutex_);
++  bool any_in_flight = false;
 +  for (auto it = pool_.begin(); it != pool_.end();) {
 +    auto& slots = it->second.slots;
 +    slots.erase(
 +        std::remove_if(slots.begin(), slots.end(),
-+                       [](const PoolSlot& s) {
-+                         return !s.in_flight &&
-+                                (!s.fb || s.fb.use_count() == 1);
++                       [this](const PoolSlot& s) {
++                         if (!s.in_flight && (!s.fb || s.fb.use_count() == 1)) {
++                           UnmapIovaFdLocked(s.bi.prime_fds[0]);
++                           return true;
++                         }
++                         return false;
 +                       }),
 +        slots.end());
++    for (const auto& s : slots) {
++      if (s.in_flight) {
++        any_in_flight = true;
++      }
++    }
 +    if (slots.empty()) {
 +      it = pool_.erase(it);
 +    } else {
 +      ++it;
 +    }
++  }
++  if (!any_in_flight) {
++    for (auto& e : src_iova_lru_) {
++      UnmapIovaFdLocked(*e.dup_fd);
++    }
++    src_iova_lru_.clear();
 +  }
 +}
 +
@@ -2644,12 +2768,13 @@ new file mode 100644
 index 0000000..d322a20
 --- /dev/null
 +++ b/backend/MediatekMdpBlitter.h
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,224 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
 +#pragma once
 +
++#include <sys/types.h>
 +#include <cstdint>
 +#include <map>
 +#include <memory>
@@ -2826,9 +2951,18 @@ index 0000000..d322a20
 +    uint64_t last_used_seq = 0;
 +  };
 +
++  struct SrcIovaEntry {
++    dev_t dev = 0;
++    ino_t ino = 0;
++    UniqueFd dup_fd;
++    uint64_t last_used_seq = 0;
++  };
++
 +  MediatekMdpBlitter(DrmFbImporter* importer, UniqueFd mdp_fd,
 +                     UniqueFd heap_fd);
 +
++  void UnmapIovaFdLocked(int fd);
++  void TrackSrcIovaLocked(int src_fd);
 +  PoolSlot* FindCachedSlotLocked(const PoolKey& key,
 +                                 const BlitCacheKey& cache_key);
 +  PoolSlot* FindSlotByIdLocked(uint64_t slot_id);
@@ -2848,9 +2982,11 @@ index 0000000..d322a20
 +  DrmFbImporter* const importer_;
 +  UniqueFd mdp_fd_;
 +  UniqueFd heap_fd_;
++  bool iova_cache_enabled_ = false;
 +
 +  std::mutex mutex_;
 +  std::map<PoolKey, PoolBucket> pool_;
++  std::vector<SrcIovaEntry> src_iova_lru_;
 +  std::vector<MdpOpMeta> scratch_ops_;
 +  uint64_t use_seq_ = 0;
 +  uint64_t next_slot_id_ = 1;

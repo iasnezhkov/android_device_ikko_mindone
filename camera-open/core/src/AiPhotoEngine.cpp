@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <shared_mutex>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -329,7 +330,13 @@ float estimateCctFromWb(const SensorProfile& profile, const std::array<float, 3>
 }
 
 struct AiPhotoEngine::Impl {
-    mutable std::mutex mu;
+    mutable std::shared_mutex lifecycle_mu;
+    mutable std::mutex stats_mu;
+    mutable std::mutex pmrid_mu;
+    mutable std::mutex lut_mu;
+    mutable std::mutex c5_mu;
+    mutable std::mutex sci_mu;
+    mutable std::mutex selfie_mu;
     TileWorkerPool pool{0};
     AiPhotoStats stats{};
     uint32_t lut_num = 0;
@@ -735,7 +742,8 @@ AiPhotoEngine::AiPhotoEngine() : impl_(std::make_unique<Impl>()) {}
 AiPhotoEngine::~AiPhotoEngine() { shutdown(); }
 
 Status AiPhotoEngine::initialize(const AiPhotoConfig& cfg) {
-    std::lock_guard<std::mutex> lock(impl_->mu);
+    std::unique_lock<std::shared_mutex> lock(impl_->lifecycle_mu);
+    std::lock_guard<std::mutex> stats_lock(impl_->stats_mu);
     impl_->pmrid.reset();
     impl_->ia3dlut.reset();
     impl_->c5_awb.reset();
@@ -803,7 +811,8 @@ Status AiPhotoEngine::initialize(const AiPhotoConfig& cfg) {
 
 void AiPhotoEngine::shutdown() {
     if (!impl_) return;
-    std::lock_guard<std::mutex> lock(impl_->mu);
+    std::unique_lock<std::shared_mutex> lock(impl_->lifecycle_mu);
+    std::lock_guard<std::mutex> stats_lock(impl_->stats_mu);
     impl_->pmrid.reset();
     impl_->ia3dlut.reset();
     impl_->c5_awb.reset();
@@ -816,18 +825,19 @@ void AiPhotoEngine::shutdown() {
 }
 
 AiPhotoConfig AiPhotoEngine::config() const {
-    std::lock_guard<std::mutex> lock(impl_->mu);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mu);
     return cfg_;
 }
 
 AiPhotoStats AiPhotoEngine::stats() const {
-    std::lock_guard<std::mutex> lock(impl_->mu);
+    std::shared_lock<std::shared_mutex> life_lock(impl_->lifecycle_mu);
+    std::lock_guard<std::mutex> stats_lock(impl_->stats_mu);
     return impl_->stats;
 }
 
 bool AiPhotoEngine::shouldRunPmrid(uint32_t width, uint32_t height, float analog_gain,
                                    bool night_mode) const {
-    std::lock_guard<std::mutex> lock(impl_->mu);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mu);
     if (!cfg_.enable_pmrid || !impl_->stats.pmrid_loaded) {
         return false;
     }
@@ -1337,7 +1347,8 @@ Status AiPhotoEngine::denoiseBayerPmrid(RawImage* raw, const SensorProfile& prof
         return Status::Error(ErrorCode::InvalidArgument, "non-finite ISO for PMRID");
     }
 
-    std::lock_guard<std::mutex> lock(impl_->mu);
+    std::shared_lock<std::shared_mutex> life_lock(impl_->lifecycle_mu);
+    std::lock_guard<std::mutex> lock(impl_->pmrid_mu);
     const float str = (std::isfinite(strength) && strength >= 0.0f)
                           ? std::clamp(strength, 0.0f, 1.0f)
                           : std::clamp(cfg_.pmrid_strength, 0.0f, 1.0f);
@@ -1698,7 +1709,10 @@ Status AiPhotoEngine::denoiseBayerPmrid(RawImage* raw, const SensorProfile& prof
     }
 
     auto t1 = std::chrono::steady_clock::now();
-    impl_->stats.last_pmrid_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    {
+        std::lock_guard<std::mutex> stats_lock(impl_->stats_mu);
+        impl_->stats.last_pmrid_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
     return Status::Ok();
 }
 
@@ -1707,7 +1721,8 @@ Status AiPhotoEngine::predictAdaptiveLut(const RgbImageU8& srgb_preview, const L
     if (!srgb_preview.valid() || !out_lut) {
         return Status::Error(ErrorCode::InvalidArgument, "invalid input for predictAdaptiveLut");
     }
-    std::lock_guard<std::mutex> lock(impl_->mu);
+    std::shared_lock<std::shared_mutex> life_lock(impl_->lifecycle_mu);
+    std::lock_guard<std::mutex> lock(impl_->lut_mu);
     if (!impl_->stats.ia3dlut_loaded || !impl_->ia3dlut.isLoaded() || impl_->lut_basis.empty()) {
         return Status::Error(ErrorCode::UnsupportedFormat, "IA-3DLUT model not loaded");
     }
@@ -1735,7 +1750,10 @@ Status AiPhotoEngine::predictAdaptiveLut(const RgbImageU8& srgb_preview, const L
     anchorAndBlendPredictedLut(impl_->lut_basis.data(), n_out, impl_->lut_dim, weights.data(),
                                base_lut, b_eff, out_lut);
     auto t1 = std::chrono::steady_clock::now();
-    impl_->stats.last_ia3dlut_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    {
+        std::lock_guard<std::mutex> stats_lock(impl_->stats_mu);
+        impl_->stats.last_ia3dlut_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
     return Status::Ok();
 }
 
@@ -1744,7 +1762,8 @@ Status AiPhotoEngine::estimateNeuralAwb(const RawImage& raw, const SensorProfile
     if (!raw.valid() || !out_wb) {
         return Status::Error(ErrorCode::InvalidArgument, "invalid input for estimateNeuralAwb");
     }
-    std::lock_guard<std::mutex> lock(impl_->mu);
+    std::shared_lock<std::shared_mutex> life_lock(impl_->lifecycle_mu);
+    std::lock_guard<std::mutex> lock(impl_->c5_mu);
     if (!impl_->stats.c5_awb_loaded || !impl_->c5_awb.isLoaded()) {
         return Status::Error(ErrorCode::UnsupportedFormat, "C5 AWB model not loaded");
     }
@@ -1784,7 +1803,10 @@ Status AiPhotoEngine::estimateNeuralAwb(const RawImage& raw, const SensorProfile
         *out_cct = estimateCctFromWb(profile, *out_wb);
     }
     auto t1 = std::chrono::steady_clock::now();
-    impl_->stats.last_c5_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    {
+        std::lock_guard<std::mutex> stats_lock(impl_->stats_mu);
+        impl_->stats.last_c5_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
     return Status::Ok();
 }
 
@@ -1792,15 +1814,11 @@ Status AiPhotoEngine::enhanceLowLightSci(RgbImageU8* srgb, float strength) {
     if (!srgb || !srgb->valid()) {
         return Status::Error(ErrorCode::InvalidArgument, "invalid srgb for enhanceLowLightSci");
     }
-    float str = 0.0f;
-    float min_illum = 0.22f;
-    {
-        std::lock_guard<std::mutex> lock(impl_->mu);
-        str = (std::isfinite(strength) && strength >= 0.0f)
-                  ? std::clamp(strength, 0.0f, 1.0f)
-                  : std::clamp(cfg_.sci_max_strength, 0.0f, 1.0f);
-        min_illum = cfg_.sci_min_illum;
-    }
+    std::shared_lock<std::shared_mutex> life_lock(impl_->lifecycle_mu);
+    const float str = (std::isfinite(strength) && strength >= 0.0f)
+                          ? std::clamp(strength, 0.0f, 1.0f)
+                          : std::clamp(cfg_.sci_max_strength, 0.0f, 1.0f);
+    const float min_illum = cfg_.sci_min_illum;
     if (str <= 1e-4f) {
         return Status::Ok();
     }
@@ -1809,7 +1827,7 @@ Status AiPhotoEngine::enhanceLowLightSci(RgbImageU8* srgb, float strength) {
     bool used_mnn = false;
 
     {
-        std::lock_guard<std::mutex> lock(impl_->mu);
+        std::lock_guard<std::mutex> lock(impl_->sci_mu);
         if (impl_->stats.sci_loaded && impl_->sci.isLoaded()) {
             std::vector<float> nchw;
             downsampleRgbBilinear(*srgb, 256U, 256U, &nchw);
@@ -2040,8 +2058,10 @@ Status AiPhotoEngine::enhanceLowLightSci(RgbImageU8* srgb, float strength) {
         }
     });
     auto t1 = std::chrono::steady_clock::now();
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    impl_->stats.last_sci_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    {
+        std::lock_guard<std::mutex> stats_lock(impl_->stats_mu);
+        impl_->stats.last_sci_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
     return Status::Ok();
 }
 
@@ -2050,7 +2070,8 @@ Status AiPhotoEngine::segmentSelfieMask(const RgbImageU8& srgb_preview,
     if (!srgb_preview.valid() || !out_mask_256) {
         return Status::Error(ErrorCode::InvalidArgument, "invalid input for segmentSelfieMask");
     }
-    std::lock_guard<std::mutex> lock(impl_->mu);
+    std::shared_lock<std::shared_mutex> life_lock(impl_->lifecycle_mu);
+    std::lock_guard<std::mutex> lock(impl_->selfie_mu);
     if (!impl_->stats.selfie_loaded || !impl_->selfie.isLoaded()) {
         return Status::Error(ErrorCode::UnsupportedFormat, "selfie segmenter not loaded");
     }
@@ -2082,7 +2103,10 @@ Status AiPhotoEngine::segmentSelfieMask(const RgbImageU8& srgb_preview,
         return Status::Error(ErrorCode::HardwareError, "selfie segmenter MNN inference failed");
     }
     auto t1 = std::chrono::steady_clock::now();
-    impl_->stats.last_selfie_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    {
+        std::lock_guard<std::mutex> stats_lock(impl_->stats_mu);
+        impl_->stats.last_selfie_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
     return Status::Ok();
 }
 
