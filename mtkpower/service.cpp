@@ -20,6 +20,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
@@ -626,11 +627,38 @@ class Power : public mtk::V1_2::IMtkPower {
     Locks& mLocks;
 };
 
+static bool waitForHwServiceManager() {
+    uint32_t serial = __system_property_area_serial();
+    for (;;) {
+        if (android::base::GetBoolProperty("hwservicemanager.disabled", false)) {
+            return false;
+        }
+        if (android::base::GetBoolProperty("hwservicemanager.ready", false)) {
+            return true;
+        }
+        if (!__system_property_wait(nullptr, serial, &serial, nullptr)) {
+            return !android::base::GetBoolProperty("hwservicemanager.disabled", false);
+        }
+    }
+}
+
+static int idleUntilSignal() {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGINT);
+    pthread_sigmask(SIG_BLOCK, &mask, nullptr);
+    int sig = 0;
+    while (sigwait(&mask, &sig) == EINTR) {
+    }
+    return EXIT_SUCCESS;
+}
+
 int main() {
     android::base::SetDefaultTag("mtkpower-mindone");
-    if (android::base::GetBoolProperty("hwservicemanager.disabled", false)) {
-        LOG(INFO) << "hwservicemanager disabled; skipping HIDL registration";
-        return EXIT_SUCCESS;
+    if (!waitForHwServiceManager()) {
+        LOG(INFO) << "hwservicemanager disabled; idling without HIDL registration";
+        return idleUntilSignal();
     }
     if (!ABinderProcess_setThreadPoolMaxThreadCount(1)) return EXIT_FAILURE;
     ABinderProcess_startThreadPool();
@@ -639,7 +667,15 @@ int main() {
     android::sp<Perf> perf = new Perf(locks);
     android::sp<Power> powerService = new Power(locks);
     if (perf->registerAsService() != android::OK ||
-        powerService->registerAsService() != android::OK) return EXIT_FAILURE;
+        powerService->registerAsService() != android::OK) {
+        if (android::base::GetBoolProperty("hwservicemanager.disabled", false)) {
+            LOG(INFO) << "hwservicemanager disabled during startup; idling";
+            for (;;) {
+                pause();
+            }
+        }
+        return EXIT_FAILURE;
+    }
     android::hardware::joinRpcThreadpool();
     return EXIT_FAILURE;
 }

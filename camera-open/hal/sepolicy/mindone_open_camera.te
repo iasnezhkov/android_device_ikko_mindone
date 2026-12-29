@@ -13,5 +13,5 @@ allow mtk_hal_camera gpu_device:chr_file { rw_file_perms map };
 allow mtk_hal_camera dmabuf_system_heap_device:chr_file r_file_perms;
 allow mtk_hal_camera mindone_open_camera_data_file:dir create_dir_perms;
 allow mtk_hal_camera mindone_open_camera_data_file:file { create_file_perms map };
-get_prop(mtk_hal_camera, mindone_open_camera_prop)
-set_prop(vendor_init, mindone_open_camera_prop)
+get_prop(mtk_hal_camera, vendor_mindone_open_camera_prop)
+set_prop(vendor_init, vendor_mindone_open_camera_prop)

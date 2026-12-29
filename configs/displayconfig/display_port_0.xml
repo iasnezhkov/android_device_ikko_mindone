@@ -15,7 +15,7 @@
         </point>
     </screenBrightnessMap>
     <refreshRate>
-        <defaultRefreshRate>60</defaultRefreshRate>
+        <defaultRefreshRate>0</defaultRefreshRate>
         <defaultPeakRefreshRate>96</defaultPeakRefreshRate>
     </refreshRate>
     <thermalThrottling>
