@@ -2768,7 +2768,7 @@ new file mode 100644
 index 0000000..d322a20
 --- /dev/null
 +++ b/backend/MediatekMdpBlitter.h
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,226 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
@@ -2839,6 +2839,45 @@ index 0000000..d322a20
 +  bool flip_h = false;
 +};
 +
++struct MdpBlitCacheKey {
++  uint64_t layer_uid = 0;
++  uint64_t buffer_gen = 0;
++  uint32_t src_format = 0;
++  uint32_t src_width = 0;
++  uint32_t src_height = 0;
++  uint32_t crop_x = 0;
++  uint32_t crop_y = 0;
++  uint32_t crop_w = 0;
++  uint32_t crop_h = 0;
++  int32_t dst_left = 0;
++  int32_t dst_top = 0;
++  int32_t dst_right = 0;
++  int32_t dst_bottom = 0;
++  uint32_t rot_deg = 0;
++  bool flip_h = false;
++  BufferColorEncoding color_encoding = BufferColorEncoding::kUndefined;
++  BufferSampleRange sample_range = BufferSampleRange::kUndefined;
++  Colorspace colorspace = Colorspace::kDefault;
++  TransferFunction transfer_func = TransferFunction::kUnknown;
++
++  bool IsValid() const {
++    return layer_uid != 0ULL && buffer_gen != 0ULL;
++  }
++
++  bool operator==(const MdpBlitCacheKey& o) const {
++    return layer_uid == o.layer_uid && buffer_gen == o.buffer_gen &&
++           src_format == o.src_format && src_width == o.src_width &&
++           src_height == o.src_height && crop_x == o.crop_x &&
++           crop_y == o.crop_y && crop_w == o.crop_w && crop_h == o.crop_h &&
++           dst_left == o.dst_left && dst_top == o.dst_top &&
++           dst_right == o.dst_right && dst_bottom == o.dst_bottom &&
++           rot_deg == o.rot_deg && flip_h == o.flip_h &&
++           color_encoding == o.color_encoding &&
++           sample_range == o.sample_range && colorspace == o.colorspace &&
++           transfer_func == o.transfer_func;
++  }
++};
++
 +class MediatekMdpBlitter : public LayerPreprocessor {
 + public:
 +  static constexpr uint64_t kEngFlagDirect = (1ULL << 8) | (1ULL << 14);
@@ -2896,44 +2935,7 @@ index 0000000..d322a20
 +    }
 +  };
 +
-+  struct BlitCacheKey {
-+    uint64_t layer_uid = 0;
-+    uint64_t buffer_gen = 0;
-+    uint32_t src_format = 0;
-+    uint32_t src_width = 0;
-+    uint32_t src_height = 0;
-+    uint32_t crop_x = 0;
-+    uint32_t crop_y = 0;
-+    uint32_t crop_w = 0;
-+    uint32_t crop_h = 0;
-+    int32_t dst_left = 0;
-+    int32_t dst_top = 0;
-+    int32_t dst_right = 0;
-+    int32_t dst_bottom = 0;
-+    uint32_t rot_deg = 0;
-+    bool flip_h = false;
-+    BufferColorEncoding color_encoding = BufferColorEncoding::kUndefined;
-+    BufferSampleRange sample_range = BufferSampleRange::kUndefined;
-+    Colorspace colorspace = Colorspace::kDefault;
-+    TransferFunction transfer_func = TransferFunction::kUnknown;
-+
-+    bool IsValid() const {
-+      return layer_uid != 0ULL && buffer_gen != 0ULL;
-+    }
-+
-+    bool operator==(const BlitCacheKey& o) const {
-+      return layer_uid == o.layer_uid && buffer_gen == o.buffer_gen &&
-+             src_format == o.src_format && src_width == o.src_width &&
-+             src_height == o.src_height && crop_x == o.crop_x &&
-+             crop_y == o.crop_y && crop_w == o.crop_w && crop_h == o.crop_h &&
-+             dst_left == o.dst_left && dst_top == o.dst_top &&
-+             dst_right == o.dst_right && dst_bottom == o.dst_bottom &&
-+             rot_deg == o.rot_deg && flip_h == o.flip_h &&
-+             color_encoding == o.color_encoding &&
-+             sample_range == o.sample_range && colorspace == o.colorspace &&
-+             transfer_func == o.transfer_func;
-+    }
-+  };
++  using BlitCacheKey = MdpBlitCacheKey;
 +
 +  struct PoolSlot {
 +    uint64_t slot_id = 0;
@@ -2942,8 +2944,8 @@ index 0000000..d322a20
 +    bool in_flight = false;
 +    bool cache_valid = false;
 +    uint64_t last_hit_seq = 0;
-+    BlitCacheKey cache_key{};
-+    BlitCacheKey pending_cache_key{};
++    BlitCacheKey cache_key;
++    BlitCacheKey pending_cache_key;
 +  };
 +
 +  struct PoolBucket {
@@ -3009,7 +3011,7 @@ index e7bcc63..b326bf8 100644
      // Whether the cursor plane was successfully validated, or |nullopt| if it
      // wasn't attempted.
      std::optional<bool> cursor_plane_validated = std::nullopt;
-+    std::set<const HwcLayer*> preprocessed_layers{};
++    std::set<const HwcLayer*> preprocessed_layers;
    };
  
    virtual ~CompositionPlanner() = default;
@@ -3055,7 +3057,7 @@ new file mode 100644
 index 0000000..34a9c09
 --- /dev/null
 +++ b/compositor/LayerPreprocessor.h
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,69 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
@@ -3069,23 +3071,26 @@ index 0000000..34a9c09
 +
 +namespace android::drm_hwcomposer {
 +
++struct LayerPreprocessorSourceCacheTag {
++  uint64_t layer_uid = 0;
++  uint64_t buffer_gen = 0;
++
++  bool IsValid() const {
++    return layer_uid != 0ULL && buffer_gen != 0ULL;
++  }
++};
++
++struct LayerPreprocessorPendingBlit {
++  LayerData output{};
++  uint64_t job_id = 0;
++  uint64_t slot_id = 0;
++  bool needs_wait = false;
++};
++
 +class LayerPreprocessor {
 + public:
-+  struct SourceCacheTag {
-+    uint64_t layer_uid = 0;
-+    uint64_t buffer_gen = 0;
-+
-+    bool IsValid() const {
-+      return layer_uid != 0ULL && buffer_gen != 0ULL;
-+    }
-+  };
-+
-+  struct PendingBlit {
-+    LayerData output{};
-+    uint64_t job_id = 0;
-+    uint64_t slot_id = 0;
-+    bool needs_wait = false;
-+  };
++  using SourceCacheTag = LayerPreprocessorSourceCacheTag;
++  using PendingBlit = LayerPreprocessorPendingBlit;
 +
 +  virtual ~LayerPreprocessor() = default;
 +
@@ -3143,7 +3148,7 @@ index 1bd58f1..ff4694d 100644
      std::shared_ptr<BindingOwner<DrmPlane>> plane;
      int z_pos;
 +    std::optional<LayerData> preprocessed_source;
-+    LayerPreprocessor::SourceCacheTag preprocessed_cache_tag{};
++    LayerPreprocessor::SourceCacheTag preprocessed_cache_tag;
    };
  
    std::vector<LayerToPlaneJoining> plan;

@@ -32,7 +32,9 @@ int main() {
     if (probe.recommended_backend == "legacy_mtk_isp6s") {
         backend = std::make_shared<mindone::cam::hal::MtkIsp6sLegacyBackend>();
     } else {
-        backend = std::make_shared<mindone::cam::hal::V4l2CaptureBackend>();
+        mindone::cam::hal::V4l2DevicePaths v4l2_paths;
+        v4l2_paths.exposure_pipeline_lag_frames = 2U;
+        backend = std::make_shared<mindone::cam::hal::V4l2CaptureBackend>(v4l2_paths);
     }
     auto core = std::make_shared<mindone::cam::hal::CameraProviderCore>(
         mindone::cam::SensorRegistry::createDefault(), backend);

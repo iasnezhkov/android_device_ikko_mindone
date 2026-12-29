@@ -251,8 +251,12 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             closeDevices();
             return Status::Error(ErrorCode::HardwareError, "MEDIA_IOC_DEVICE_INFO failed");
         }
+        minfo.driver[sizeof(minfo.driver) - 1U] = '\0';
         minfo.model[sizeof(minfo.model) - 1U] = '\0';
         topology_.media_model = minfo.model;
+        uses_mtk_raw10_packing_ =
+            containsSubstring(minfo.driver, "mtk-isp6s") ||
+            containsSubstring(minfo.model, "mtk-isp6s");
 
         Status est = discoverTopology();
         if (!est.ok()) {
@@ -754,8 +758,11 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             (void)fd_ops_->ioctl(sync_dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_start);
         }
         size_t payload = buf.bytesused > 0U ? std::min<size_t>(buf.bytesused, src_cap) : src_cap;
-        Status ust = unpackMipiRaw10(src_ptr, payload, negotiated_.width, negotiated_.height,
-                                     negotiated_.bytes_per_line, &out_frame->raw.pixels);
+        Status ust = uses_mtk_raw10_packing_
+                         ? unpackMtkRaw10(src_ptr, payload, negotiated_.width, negotiated_.height,
+                                          negotiated_.bytes_per_line, &out_frame->raw.pixels)
+                         : unpackMipiRaw10(src_ptr, payload, negotiated_.width, negotiated_.height,
+                                           negotiated_.bytes_per_line, &out_frame->raw.pixels);
         if (sync_dmabuf_fd >= 0) {
             struct dma_buf_sync sync_end{};
             sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
@@ -1559,6 +1566,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
     bool frame_sync_subscribed_ = false;
     bool warm_standby_ = false;
     bool resumed_from_warm_standby_ = false;
+    bool uses_mtk_raw10_packing_ = false;
     int media_fd_ = -1;
     int sensor_fd_ = -1;
     int seninf_fd_ = -1;

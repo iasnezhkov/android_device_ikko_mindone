@@ -92,7 +92,7 @@ void writeRaw10Pattern(uint8_t* dst, size_t dst_cap, uint32_t width, uint32_t he
         }
     }
     std::vector<uint8_t> packed;
-    CHECK(packMipiRaw10(pixels.data(), width, height, &packed).ok());
+    CHECK(packMtkRaw10(pixels.data(), width, height, &packed).ok());
     const uint32_t row_bytes = (width / 4U) * 5U;
     std::memset(dst, 0, dst_cap);
     for (uint32_t y = 0; y < height; ++y) {
