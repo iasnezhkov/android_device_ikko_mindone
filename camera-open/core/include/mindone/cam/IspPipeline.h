@@ -73,6 +73,12 @@ struct LinearIspConfig {
     float quad_gain_damp_high = 6.0f;
     uint32_t num_threads = 0;
     bool force_scalar = false;
+    bool use_custom_ccm = false;
+    Matrix3x3 custom_ccm;
+    bool use_custom_tonemap_curve = false;
+    std::vector<float> tonemap_curve_r;
+    std::vector<float> tonemap_curve_g;
+    std::vector<float> tonemap_curve_b;
     LscTable custom_lsc;
     Lut3D lut;
 };

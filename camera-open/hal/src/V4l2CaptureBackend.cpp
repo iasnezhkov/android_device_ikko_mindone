@@ -161,8 +161,9 @@ class PosixV4l2FdOps : public V4l2FdOps {
     }
 };
 
-void decodePdafMetaBuffer(const uint8_t* data, size_t bytes, uint32_t width_bytes,
-                          uint32_t height_lines, PdafRoiSamples* out_pdaf) {
+void decodePdafMetaBufferImpl(const uint8_t* data, size_t bytes, uint32_t width_bytes,
+                              uint32_t height_lines, const std::array<float, 4>& af_roi_norm,
+                              PdafRoiSamples* out_pdaf) {
     if (!data || !out_pdaf || bytes < 64U || width_bytes < 5U || height_lines < 4U) {
         return;
     }
@@ -179,8 +180,24 @@ void decodePdafMetaBuffer(const uint8_t* data, size_t bytes, uint32_t width_byte
     }
     const uint32_t roi_w = std::min<uint32_t>(64U, pairs_per_row);
     const uint32_t roi_h = std::min<uint32_t>(16U, rows);
-    const uint32_t y_start = (rows > roi_h) ? (rows - roi_h) / 2U : 0U;
-    const uint32_t x_pair_start = (pairs_per_row > roi_w) ? (pairs_per_row - roi_w) / 2U : 0U;
+    const float rx0 = std::isfinite(af_roi_norm[0]) ? std::clamp(af_roi_norm[0], 0.0f, 1.0f) : 0.30f;
+    const float ry0 = std::isfinite(af_roi_norm[1]) ? std::clamp(af_roi_norm[1], 0.0f, 1.0f) : 0.30f;
+    const float rx1 = std::isfinite(af_roi_norm[2]) ? std::clamp(af_roi_norm[2], rx0, 1.0f) : 0.70f;
+    const float ry1 = std::isfinite(af_roi_norm[3]) ? std::clamp(af_roi_norm[3], ry0, 1.0f) : 0.70f;
+    const float cx = 0.5f * (rx0 + rx1);
+    const float cy = 0.5f * (ry0 + ry1);
+    const uint32_t max_x_start = pairs_per_row - roi_w;
+    const uint32_t max_y_start = rows - roi_h;
+    const int32_t raw_x_start =
+        static_cast<int32_t>(std::lround(cx * static_cast<float>(pairs_per_row) -
+                                         0.5f * static_cast<float>(roi_w)));
+    const int32_t raw_y_start =
+        static_cast<int32_t>(std::lround(cy * static_cast<float>(rows) -
+                                         0.5f * static_cast<float>(roi_h)));
+    const uint32_t x_pair_start = static_cast<uint32_t>(
+        std::clamp(raw_x_start, 0, static_cast<int32_t>(max_x_start)));
+    const uint32_t y_start = static_cast<uint32_t>(
+        std::clamp(raw_y_start, 0, static_cast<int32_t>(max_y_start)));
     out_pdaf->width = roi_w;
     out_pdaf->height = roi_h;
     out_pdaf->dcc_coeff = 18.0f;
@@ -749,9 +766,15 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                     size_t plen = pbuf.bytesused > 0U
                                       ? std::min<size_t>(pbuf.bytesused, pdaf_bufs_[pbuf.index].len)
                                       : pdaf_bufs_[pbuf.index].len;
-                    decodePdafMetaBuffer(static_cast<const uint8_t*>(pdaf_bufs_[pbuf.index].addr),
-                                         plen, mode.pdaf_width_bytes, mode.pdaf_height_lines,
-                                         &out_frame->pdaf);
+                    std::array<float, 4> roi_copy;
+                    {
+                        std::lock_guard<std::mutex> rlk(pdaf_roi_mu_);
+                        roi_copy = pdaf_roi_norm_;
+                    }
+                    decodePdafMetaBufferImpl(
+                        static_cast<const uint8_t*>(pdaf_bufs_[pbuf.index].addr), plen,
+                        mode.pdaf_width_bytes, mode.pdaf_height_lines, roi_copy,
+                        &out_frame->pdaf);
                 }
                 pbuf.flags = 0;
                 (void)ioctlRetry(pdaf_fd_, VIDIOC_QBUF, &pbuf);
@@ -1050,7 +1073,14 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         links_.clear();
     }
 
+    void setPdafRoi(const std::array<float, 4>& roi_norm) override {
+        std::lock_guard<std::mutex> rlk(pdaf_roi_mu_);
+        pdaf_roi_norm_ = roi_norm;
+    }
+
   private:
+    std::mutex pdaf_roi_mu_;
+    std::array<float, 4> pdaf_roi_norm_ = {0.30f, 0.30f, 0.70f, 0.70f};
     int ioctlRetry(int fd, unsigned long req, void* arg) {
         int rc = -1;
         do {
@@ -1937,6 +1967,24 @@ Status V4l2CaptureBackend::readEeprom(uint32_t offset, uint32_t length,
     buf.resize(done);
     *out = std::move(buf);
     return Status::Ok();
+}
+
+void V4l2CaptureBackend::setPdafRoi(const std::array<float, 4>& roi_norm) {
+    std::shared_ptr<IV4l2Transport> tr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        tr = transport_;
+    }
+    if (tr) {
+        tr->setPdafRoi(roi_norm);
+    }
+}
+
+void V4l2CaptureBackend::decodePdafMetaBuffer(const uint8_t* data, size_t bytes,
+                                              uint32_t width_bytes, uint32_t height_lines,
+                                              const std::array<float, 4>& af_roi_norm,
+                                              PdafRoiSamples* out_pdaf) {
+    decodePdafMetaBufferImpl(data, bytes, width_bytes, height_lines, af_roi_norm, out_pdaf);
 }
 
 }

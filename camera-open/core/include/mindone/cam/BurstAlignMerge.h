@@ -39,6 +39,7 @@ struct BurstAlignConfig {
     int32_t ref_frame_index = -1;
     bool subpixel_refine = true;
     bool enable_spatial_wiener = true;
+    std::vector<float> frame_ev_scales;
 };
 
 struct BurstMergeResult {
@@ -50,11 +51,16 @@ struct BurstMergeResult {
     float estimated_snr_gain_db = 0.0f;
 };
 
+uint32_t selectSharpestReferenceFrame(const std::vector<const RawImage*>& burst,
+                                      const std::vector<float>& frame_ev_scales = {});
 uint32_t selectSharpestReferenceFrame(const std::vector<RawImage>& burst);
 
 Status alignFramePyramid(const std::vector<float>& ref_luma, const std::vector<float>& alt_luma,
                          uint32_t qw, uint32_t qh, const BurstAlignConfig& cfg,
                          TileMotionField* out_field);
+
+Status mergeHdrPlusBurst(const std::vector<const RawImage*>& burst, const SensorProfile& profile,
+                         const BurstAlignConfig& cfg, BurstMergeResult* out_result);
 
 Status mergeHdrPlusBurst(const std::vector<RawImage>& burst, const SensorProfile& profile,
                          const BurstAlignConfig& cfg, BurstMergeResult* out_result);

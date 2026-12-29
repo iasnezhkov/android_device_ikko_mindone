@@ -22,10 +22,14 @@ using ::aidl::android::hardware::sensors::SensorInfo;
 using ::aidl::android::hardware::sensors::SensorType;
 
 constexpr int32_t kFlagWakeUp = 0x1;
+constexpr int32_t kReportingModeMask = 0xE;
 constexpr int32_t kReportingModeContinuous = 0x0;
 constexpr int32_t kReportingModeOnChange = 0x2;
 constexpr int32_t kReportingModeOneShot = 0x4;
 constexpr int32_t kReportingModeSpecial = 0x6;
+constexpr int32_t kFlagDirectRateNormal = 1 << 7;
+constexpr int32_t kFlagDirectRateFast = 2 << 7;
+constexpr int32_t kFlagDirectChannelAshmem = 0x400;
 
 struct SensorTypeInfo {
     SensorType aidlType;

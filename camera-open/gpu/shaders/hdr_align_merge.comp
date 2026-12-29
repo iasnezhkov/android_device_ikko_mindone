@@ -785,10 +785,22 @@ void main() {
     uint ntiles = pc.grid_w * pc.grid_h;
     uint tile_idx = gy * pc.grid_w + gx;
     uint sx = min(tx + t, pc.width - 1u);
+    float local_max = 0.0;
     for (uint k = 0u; k < 8u; ++k) {
         uint r = ly * 8u + k;
         uint sy = min(ty + r, pc.height - 1u);
-        s_mem[r * 17u + t] = floatBitsToUint(ref_plane[sy * pc.width + sx]);
+        float rv = ref_plane[sy * pc.width + sx];
+        local_max = max(local_max, rv);
+        s_mem[r * 17u + t] = floatBitsToUint(rv);
+    }
+    s_mem[418u + ly * 16u + t] = floatBitsToUint(local_max);
+    barrier();
+    if (ly == 0u && t == 0u) {
+        float tile_max = 0.0;
+        for (uint m = 0u; m < 32u; ++m) {
+            tile_max = max(tile_max, uintBitsToFloat(s_mem[418u + m]));
+        }
+        s_mem[450u] = floatBitsToUint(tile_max);
     }
     barrier();
 
@@ -878,8 +890,9 @@ void main() {
 
     float dc_ref = uintBitsToFloat(s_mem[417u]);
     float mean_sig = max(dc_ref * 0.0625, 0.0);
+    float max_sig = uintBitsToFloat(s_mem[450u]);
     float cs2 = max(pc.read_noise_c + pc.shot_noise_c * mean_sig, 1e-7);
-    float hi_guard = (mean_sig > 0.94) ? 0.35 : 1.0;
+    float hi_guard = (max_sig > 0.94) ? 0.35 : 1.0;
 
     for (uint a = 0u; a < pc.num_alts; ++a) {
         uint ai = pc.alt_base + a;

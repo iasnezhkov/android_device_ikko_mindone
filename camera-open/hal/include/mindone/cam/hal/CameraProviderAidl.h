@@ -100,22 +100,41 @@ class AsyncCaptureSession {
     bool isClosed() const { return closed_.load(std::memory_order_acquire); }
 
   private:
+    struct QueuedStillJob {
+        uint32_t frame_number = 0;
+        std::unique_ptr<DeferredStillTask> task;
+        std::vector<AsyncBufferInput> buffers;
+    };
+
+    static constexpr size_t kMaxPendingStillJobs = 4U;
+
     void workerLoop();
+    void stillWorkerLoop();
+    void waitForStillDrain();
     void deliverRequestError(AsyncCaptureJob& job);
+    void deliverStillBufferErrors(QueuedStillJob& job);
 
     std::shared_ptr<CameraSessionCore> session_;
     NotifyFn on_notify_;
     ResultFn on_result_;
     FenceWaitFn fence_wait_;
+    mutable std::mutex cb_mu_;
     mutable std::mutex queue_mu_;
     std::condition_variable queue_cv_;
     std::condition_variable idle_cv_;
     std::deque<AsyncCaptureJob> pending_;
     bool worker_busy_ = false;
     bool stop_worker_ = false;
+    mutable std::mutex still_mu_;
+    std::condition_variable still_cv_;
+    std::condition_variable still_idle_cv_;
+    std::deque<QueuedStillJob> pending_still_;
+    bool still_busy_ = false;
+    bool stop_still_worker_ = false;
     std::atomic<bool> flushing_{false};
     std::atomic<bool> closed_{false};
     std::thread worker_;
+    std::thread still_worker_;
 };
 
 class OpenCameraProviderService {

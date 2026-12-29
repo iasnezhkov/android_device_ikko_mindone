@@ -31,6 +31,7 @@
 #include <v4l2_codec2/common/DmaBufHandleSelect.h>
 #include <v4l2_codec2/common/EncodeInputLayout.h>
 #include <v4l2_codec2/common/KeyFrameConfig.h>
+#include <v4l2_codec2/common/MtkColorDesc.h>
 #include <v4l2_codec2/common/P010Convert.h>
 #include <v4l2_codec2/common/VideoPixelFormat.h>
 #include <v4l2_codec2/common/VideoTypes.h>
@@ -1651,6 +1652,78 @@ void testEncodeInputLayoutClamping() {
                                               tight1240x1080Size, &bad));
 }
 
+void testDvfsColorDescCacheFlagsAndPoolSizing() {
+    static_assert(sizeof(android::MtkColorDesc) == 68u);
+    static_assert(offsetof(android::MtkColorDesc, isHdr) == 60u);
+    static_assert(offsetof(android::MtkColorDesc, fullRange) == 64u);
+
+    auto dvfsDefault = android::computeDecoderDvfsControls(0.0f, 0);
+    assert(dvfsDefault.operatingRate == 0 && dvfsDefault.realTimePriority == 0);
+    auto dvfs60 = android::computeDecoderDvfsControls(59.94f, 0);
+    assert(dvfs60.operatingRate == 60 && dvfs60.realTimePriority == 0);
+    auto dvfsBg = android::computeDecoderDvfsControls(120.0f, -1);
+    assert(dvfsBg.operatingRate == 120 && dvfsBg.realTimePriority == 1);
+    auto dvfsClamp = android::computeDecoderDvfsControls(32767.0f, 5);
+    assert(dvfsClamp.operatingRate == 4096 && dvfsClamp.realTimePriority == 0);
+    auto dvfsNan = android::computeDecoderDvfsControls(std::nanf(""), -3);
+    assert(dvfsNan.operatingRate == 0 && dvfsNan.realTimePriority == 1);
+
+    assert(android::computeEncoderOperatingRate(30u, 0.0f) == 30u);
+    assert(android::computeEncoderOperatingRate(30u, 120.0f) == 120u);
+    assert(android::computeEncoderOperatingRate(60u, 24.0f) == 60u);
+    assert(android::computeEncoderOperatingRate(30u, 9999.0f) == 2048u);
+    assert(android::shouldEnableEncoderHighQuality(30u));
+    assert(android::shouldEnableEncoderHighQuality(60u));
+    assert(!android::shouldEnableEncoderHighQuality(61u));
+
+    assert(android::computeDecoderOutputBufferCount(2u, 25u, false) == 9u);
+    assert(android::computeDecoderOutputBufferCount(1u, 25u, false) == 8u);
+    assert(android::computeDecoderOutputBufferCount(16u, 25u, false) == 23u);
+    assert(android::computeDecoderOutputBufferCount(2u, 25u, true) == 5u);
+    assert(android::computeDecoderOutputBufferCount(0u, 25u, true) == 8u);
+    assert(android::computeDecoderOutputBufferCount(0u, 25u, false) == 25u);
+
+    const uint32_t capFlags = android::computeCaptureQueueDmaBufFlags(false);
+    assert((capFlags & android::kV4l2BufFlagNoCacheClean) != 0u);
+    assert((capFlags & android::kV4l2BufFlagNoCacheInvalidate) != 0u);
+    assert(android::computeCaptureQueueDmaBufFlags(true) == 0u);
+    assert(android::computeEncodeInputDmaBufFlags(false) == android::kV4l2BufFlagNoCacheClean);
+    assert(android::computeEncodeInputDmaBufFlags(true) == 0u);
+
+    android::MtkColorDesc empty{};
+    assert(!android::hasValidIsoColorDesc(empty));
+    android::MtkColorDesc unspec{};
+    unspec.colorPrimaries = 2u;
+    unspec.transformCharacter = 2u;
+    unspec.matrixCoeffs = 2u;
+    assert(!android::hasValidIsoColorDesc(unspec));
+
+    android::MtkColorDesc fullRangeOnly{};
+    fullRangeOnly.colorPrimaries = 2u;
+    fullRangeOnly.transformCharacter = 2u;
+    fullRangeOnly.matrixCoeffs = 2u;
+    fullRangeOnly.fullRange = 1u;
+    assert(android::hasValidIsoColorDesc(fullRangeOnly));
+
+    android::MtkColorDesc defaults{};
+    defaults.colorPrimaries = 1u;
+    defaults.transformCharacter = 1u;
+    defaults.matrixCoeffs = 1u;
+    defaults.fullRange = 0u;
+
+    android::MtkColorDesc partial{};
+    partial.colorPrimaries = 9u;
+    partial.transformCharacter = 16u;
+    partial.matrixCoeffs = 2u;
+    partial.fullRange = 1u;
+    assert(android::hasValidIsoColorDesc(partial));
+    android::mergeMtkColorDescDefaults(defaults, &partial);
+    assert(partial.colorPrimaries == 9u);
+    assert(partial.transformCharacter == 16u);
+    assert(partial.matrixCoeffs == 1u);
+    assert(partial.fullRange == 1u);
+}
+
 }
 
 int main() {
@@ -1668,5 +1741,6 @@ int main() {
     testLinearP010Conversion();
     testDecoderPolicyAndTrackers();
     testEncodeInputLayoutClamping();
+    testDvfsColorDescCacheFlagsAndPoolSizing();
     return 0;
 }

@@ -48,12 +48,15 @@ public:
             uint32_t debugStreamId, const VideoCodec& codec, const size_t inputBufferSize,
             const size_t minNumOutputBuffers, GetPoolCB getPoolCB, OutputCB outputCb,
             ErrorCB errorCb, scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure,
-            uint32_t requestedPixelFormat);
+            uint32_t requestedPixelFormat, float operatingRate = 0.0f, int32_t realTimePriority = 0,
+            bool lowLatency = false, ColorDescCB colorDescCb = {});
     ~V4L2Decoder() override;
 
     void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) override;
     void drain(DecodeCB drainCb) override;
     void flush() override;
+    void setOperatingRate(float operatingRate) override;
+    void setRealTimePriority(int32_t realTimePriority) override;
 
 private:
     static constexpr size_t kNumInputBuffers = 16;
@@ -79,14 +82,18 @@ private:
     V4L2Decoder(uint32_t debugStreamId, scoped_refptr<::base::SequencedTaskRunner> taskRunner);
     bool start(const VideoCodec& codec, const size_t inputBufferSize,
                const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb,
-               ErrorCB errorCb, bool isSecure, uint32_t requestedPixelFormat);
+               ErrorCB errorCb, bool isSecure, uint32_t requestedPixelFormat, float operatingRate,
+               int32_t realTimePriority, bool lowLatency, ColorDescCB colorDescCb);
+    void applyDvfsControls();
+    void queryAndReportColorDesc();
     bool setupInputFormat(const uint32_t inputPixelFormat, const size_t inputBufferSize);
 
     bool setupInitialOutput();
 
     bool setupMinimalOutputFormat();
 
-    bool startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory);
+    bool startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory,
+                          bool isInitialMinimal);
 
     void pumpDecodeRequest();
     bool queueInputBuffer(V4L2WritableBufferRef inputBuffer,
@@ -100,7 +107,7 @@ private:
     void tryFetchVideoFrame();
     void onVideoFrameReady(std::unique_ptr<VideoFrame> frame);
 
-    std::optional<size_t> getNumOutputBuffers();
+    std::optional<size_t> getDriverMinOutputBuffers();
     std::optional<struct v4l2_format> getFormatInfo();
     Rect getVisibleRect(const ui::Size& codedSize);
     bool sendV4L2DecoderCmd(bool start);
@@ -136,8 +143,13 @@ private:
     size_t mMinNumOutputBuffers = 0;
     GetPoolCB mGetPoolCb;
     OutputCB mOutputCb;
+    ColorDescCB mColorDescCb;
     DecodeCB mDrainCb;
     ErrorCB mErrorCb;
+
+    float mOperatingRate = 0.0f;
+    int32_t mRealTimePriority = 0;
+    bool mLowLatency = false;
 
     ui::Size mCodedSize;
     Rect mVisibleRect;

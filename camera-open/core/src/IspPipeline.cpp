@@ -1153,6 +1153,59 @@ inline Vec3f sampleTetrahedralFast(const float* table, uint32_t size, float max_
     };
 }
 
+std::array<float, 1025> buildTonemapCurveLut(const std::vector<float>& curve) {
+    std::array<float, 1025> lut{};
+    if (curve.size() < 4U || (curve.size() & 1U) != 0U) {
+        for (size_t i = 0; i < lut.size(); ++i) {
+            lut[i] = srgbOetf(static_cast<float>(i) / 1024.0f);
+        }
+        return lut;
+    }
+    const size_t n = curve.size() / 2U;
+    std::vector<float> xs(n);
+    std::vector<float> ys(n);
+    float prev_x = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        float x = std::clamp(finiteOr(curve[i * 2U], 0.0f), 0.0f, 1.0f);
+        if (i > 0U && x < prev_x) {
+            x = prev_x;
+        }
+        prev_x = x;
+        xs[i] = x;
+        ys[i] = std::clamp(finiteOr(curve[i * 2U + 1U], x), 0.0f, 1.0f);
+    }
+    size_t seg = 0U;
+    for (size_t i = 0; i < lut.size(); ++i) {
+        const float x = static_cast<float>(i) / 1024.0f;
+        if (x <= xs.front()) {
+            lut[i] = ys.front();
+            continue;
+        }
+        if (x >= xs.back()) {
+            lut[i] = ys.back();
+            continue;
+        }
+        while (seg + 1U < n && xs[seg + 1U] < x) {
+            ++seg;
+        }
+        const float dx = xs[seg + 1U] - xs[seg];
+        if (dx <= 1e-6f) {
+            lut[i] = ys[seg + 1U];
+        } else {
+            const float t = std::clamp((x - xs[seg]) / dx, 0.0f, 1.0f);
+            lut[i] = std::clamp(ys[seg] * (1.0f - t) + ys[seg + 1U] * t, 0.0f, 1.0f);
+        }
+    }
+    return lut;
+}
+
+float sampleTonemapLut(const std::array<float, 1025>& lut, float x) {
+    const float fx = std::clamp(finiteOr(x, 0.0f), 0.0f, 1.0f) * 1024.0f;
+    const size_t idx = std::min<size_t>(static_cast<size_t>(fx), 1023U);
+    const float frac = fx - static_cast<float>(idx);
+    return lut[idx] * (1.0f - frac) + lut[idx + 1U] * frac;
+}
+
 Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const float* sat_ptr,
                               const SensorProfile& profile, const LinearIspConfig& cfg,
                               TileWorkerPool& pool, FastFloatBuf& scratch0, FastFloatBuf& scratch1,
@@ -1189,7 +1242,7 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
     const float safe_hi_rolloff = finiteOr(cfg.highlight_rolloff, 0.88f);
     const float safe_despill_luma = std::clamp(finiteOr(cfg.highlight_despill_luma, 190.0f / 255.0f), 0.10f, 0.99f);
 
-    const Matrix3x3 ccm = profile.interpolateCcm(safe_cct);
+    const Matrix3x3 ccm = cfg.use_custom_ccm ? cfg.custom_ccm : profile.interpolateCcm(safe_cct);
     const float hi_iso_t = smoothstep(0.85f, 4.0f, std::log2(safe_gain));
     const float iso_desat = 1.0f - 0.14f * smoothstep(16.0f, 64.0f, safe_gain);
     const float eff_sat = std::clamp(safe_sat, 0.0f, 2.0f) * iso_desat;
@@ -1212,7 +1265,12 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
     const float eff_lc_fine = std::max(safe_lc_fine, 0.0f) * (1.0f - 0.68f * hi_iso_t);
     const float eff_lc_mid = std::max(safe_lc_mid, 0.0f);
 
-    const bool do_ltm = cfg.enable_ltm;
+    const bool do_custom_tm =
+        cfg.use_custom_tonemap_curve && cfg.tonemap_curve_r.size() >= 4U &&
+        (cfg.tonemap_curve_r.size() & 1U) == 0U && cfg.tonemap_curve_g.size() >= 4U &&
+        (cfg.tonemap_curve_g.size() & 1U) == 0U && cfg.tonemap_curve_b.size() >= 4U &&
+        (cfg.tonemap_curve_b.size() & 1U) == 0U;
+    const bool do_ltm = cfg.enable_ltm && !do_custom_tm;
     const bool do_lc =
         cfg.enable_local_contrast && (eff_lc_fine > 0.0f || eff_lc_mid > 0.0f);
     const bool do_lut = cfg.enable_lut && cfg.lut.valid();
@@ -1608,6 +1666,19 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
                 if (lc_luma_ready) {
                     ltm_lum_data[i] = 0.2126f * or_v + 0.7152f * og_v + 0.0722f * ob_v;
                 }
+            }
+        });
+    } else if (do_custom_tm) {
+        const auto lut_r = buildTonemapCurveLut(cfg.tonemap_curve_r);
+        const auto lut_g = buildTonemapCurveLut(cfg.tonemap_curve_g);
+        const auto lut_b = buildTonemapCurveLut(cfg.tonemap_curve_b);
+        pool.parallelFor(0U, h, 32U, [&](uint32_t y0, uint32_t y1, uint32_t) {
+            const size_t begin = static_cast<size_t>(y0) * w;
+            const size_t end = static_cast<size_t>(y1) * w;
+            for (size_t i = begin; i < end; ++i) {
+                rgb_data[i * 3U + 0U] = sampleTonemapLut(lut_r, rgb_data[i * 3U + 0U]);
+                rgb_data[i * 3U + 1U] = sampleTonemapLut(lut_g, rgb_data[i * 3U + 1U]);
+                rgb_data[i * 3U + 2U] = sampleTonemapLut(lut_b, rgb_data[i * 3U + 2U]);
             }
         });
     } else {

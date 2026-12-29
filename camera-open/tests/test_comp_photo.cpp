@@ -1214,6 +1214,68 @@ void testDarkPedestalZeroMagentaBias() {
     CHECK(std::abs(m.mean_b - m.mean_g) < 3.0f);
 }
 
+void testWaveG3ZeroCopyZslAndEvNormalizedBurst() {
+    auto profile = createImx766MindOneProfile();
+    ZslRingBuffer zsl(4);
+    auto f1 = std::make_shared<CapturedFrame>();
+    f1->sequence = 1;
+    f1->exposure_ns = 10000000ULL;
+    f1->analog_gain = 2.0f;
+    f1->raw.width = 64;
+    f1->raw.height = 64;
+    f1->raw.bit_depth = 10;
+    f1->raw.cfa = CfaPattern::Rggb;
+    f1->raw.black_level = profile.black_level;
+    f1->raw.white_level = 1023.0f;
+    f1->raw.pixels.assign(64U * 64U, 400U);
+    const uint16_t* orig_ptr = f1->raw.pixels.data();
+    zsl.push(f1);
+    auto snap = zsl.snapshotBurstShared(4);
+    CHECK(snap.size() == 1U);
+    CHECK(snap[0].get() == f1.get());
+    CHECK(snap[0]->raw.pixels.data() == orig_ptr);
+
+    RawImage ref_raw = f1->raw;
+    RawImage dark_raw = f1->raw;
+    for (uint32_t y = 0; y < 64U; ++y) {
+        for (uint32_t x = 0; x < 64U; ++x) {
+            const float sig = (x >= 32U) ? 0.50f : 0.20f;
+            ref_raw.pixels[y * 64U + x] = static_cast<uint16_t>(64.0f + sig * 959.0f);
+            dark_raw.pixels[y * 64U + x] = static_cast<uint16_t>(64.0f + (sig * 0.5f) * 959.0f);
+        }
+    }
+    std::vector<const RawImage*> ptrs = {&ref_raw, &dark_raw};
+    BurstAlignConfig bcfg;
+    bcfg.ref_frame_index = 0;
+    bcfg.frame_ev_scales = {1.0f, 2.0f};
+    BurstMergeResult mres;
+    CHECK(mergeHdrPlusBurst(ptrs, profile, bcfg, &mres).ok());
+    CHECK(mres.merged_raw.valid());
+    const float left_val =
+        (static_cast<float>(mres.merged_raw.pixels[32U * 64U + 16U]) - 64.0f) / 959.0f;
+    const float right_val =
+        (static_cast<float>(mres.merged_raw.pixels[32U * 64U + 48U]) - 64.0f) / 959.0f;
+    CHECK(std::abs(left_val - 0.20f) < 0.03f);
+    CHECK(std::abs(right_val - 0.50f) < 0.03f);
+
+    RawImage bright_blurry = f1->raw;
+    RawImage normal_sharp = f1->raw;
+    for (uint32_t y = 0; y < 64U; ++y) {
+        for (uint32_t x = 0; x < 64U; ++x) {
+            const float sharp_sig = ((x & 2U) == 0U) ? 0.22f : 0.14f;
+            const float blurry_sig = 0.72f + 0.05f * std::sin(static_cast<float>(x) * 0.2f);
+            normal_sharp.pixels[y * 64U + x] = static_cast<uint16_t>(64.0f + sharp_sig * 959.0f);
+            bright_blurry.pixels[y * 64U + x] =
+                static_cast<uint16_t>(std::clamp(64.0f + blurry_sig * 959.0f, 0.0f, 1023.0f));
+        }
+    }
+    std::vector<const RawImage*> ev_ptrs = {&bright_blurry, &normal_sharp};
+    const uint32_t chosen_ref = selectSharpestReferenceFrame(ev_ptrs, {0.25f, 1.0f});
+    CHECK(chosen_ref == 1U);
+
+    std::cout << "Wave G3 zero-copy ZSL and EV-normalized burst merge: PASS\n";
+}
+
 }
 
 int main() {
@@ -1229,6 +1291,7 @@ int main() {
     testLegacyMtkBackendAndMrawContainer();
     testMultiSensorJsonAndLookPresetsAndPng();
     testAdversarialSecurityAndContractRegressions();
+    testWaveG3ZeroCopyZslAndEvNormalizedBurst();
     std::cout << "test_comp_photo: ALL PASSED\n";
     return 0;
 }

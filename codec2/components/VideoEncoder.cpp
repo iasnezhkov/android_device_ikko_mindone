@@ -8,11 +8,12 @@ namespace android {
 VideoEncoder::InputFrame::InputFrame(std::vector<int>&& fds,
                                      const std::vector<VideoFramePlane>& planes,
                                      VideoPixelFormat pixelFormat, uint64_t index,
-                                     int64_t timestamp)
+                                     int64_t timestamp, bool swWrite)
       : mFds(std::move(fds)),
         mPlanes(planes),
         mPixelFormat(pixelFormat),
         mIndex(index),
-        mTimestamp(timestamp) {}
+        mTimestamp(timestamp),
+        mSwWrite(swWrite) {}
 
 }

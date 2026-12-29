@@ -92,7 +92,7 @@ protected:
 
     void scheduleNextEncodeTask();
 
-    bool encode(C2ConstGraphicBlock block, uint64_t index, int64_t timestamp);
+    bool encode(C2ConstGraphicBlock block, uint64_t index, int64_t timestamp, bool swWrite);
 
     void flush();
 
@@ -144,6 +144,8 @@ protected:
     C2Config::bitrate_mode_t mBitrateMode = C2Config::BITRATE_CONST;
 
     uint32_t mFramerate = 0;
+
+    float mOperatingRate = 0.0f;
 
     uint32_t mKeyFramePeriod = 0;
 

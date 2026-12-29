@@ -652,7 +652,7 @@ inline float sampleBilinearClamped(const std::vector<float>& plane, uint32_t w, 
 }
 
 void splitBayerSubplanes(const RawImage& raw, std::array<std::vector<float>, 4>* planes,
-                         std::vector<float>* luma, TileWorkerPool& pool) {
+                         std::vector<float>* luma, TileWorkerPool& pool, float ev_scale = 1.0f) {
     uint32_t qw = raw.width / 2U;
     uint32_t qh = raw.height / 2U;
     size_t qn = static_cast<size_t>(qw) * qh;
@@ -670,6 +670,17 @@ void splitBayerSubplanes(const RawImage& raw, std::array<std::vector<float>, 4>*
     for (uint32_t c = 0; c < 4U; ++c) {
         inv_span[c] = 1.0f / std::max(raw.white_level - raw.black_level[cfa_map[c]], 1.0f);
     }
+    const bool apply_ev =
+        std::isfinite(ev_scale) && ev_scale > 0.0f && std::fabs(ev_scale - 1.0f) > 1e-4f;
+    auto scaleNorm = [apply_ev, ev_scale](float v) -> float {
+        if (!apply_ev) {
+            return v;
+        }
+        if (ev_scale < 1.0f && v >= 0.96f) {
+            return 1.0f;
+        }
+        return std::clamp(v * ev_scale, -0.25f, 1.5f);
+    };
     pool.parallelFor(0U, qh, 32U, [&](uint32_t y0, uint32_t y1, uint32_t) {
         for (uint32_t y = y0; y < y1; ++y) {
             size_t r0 = static_cast<size_t>(y * 2U) * raw.width;
@@ -677,18 +688,18 @@ void splitBayerSubplanes(const RawImage& raw, std::array<std::vector<float>, 4>*
             size_t qo = static_cast<size_t>(y) * qw;
             for (uint32_t x = 0; x < qw; ++x) {
                 uint32_t bx = x * 2U;
-                float p0 = (static_cast<float>(raw.pixels[r0 + bx]) -
-                            raw.black_level[cfa_map[0]]) *
-                           inv_span[0];
-                float p1 = (static_cast<float>(raw.pixels[r0 + bx + 1U]) -
-                            raw.black_level[cfa_map[1]]) *
-                           inv_span[1];
-                float p2 = (static_cast<float>(raw.pixels[r1 + bx]) -
-                            raw.black_level[cfa_map[2]]) *
-                           inv_span[2];
-                float p3 = (static_cast<float>(raw.pixels[r1 + bx + 1U]) -
-                            raw.black_level[cfa_map[3]]) *
-                           inv_span[3];
+                float p0 = scaleNorm((static_cast<float>(raw.pixels[r0 + bx]) -
+                                      raw.black_level[cfa_map[0]]) *
+                                     inv_span[0]);
+                float p1 = scaleNorm((static_cast<float>(raw.pixels[r0 + bx + 1U]) -
+                                      raw.black_level[cfa_map[1]]) *
+                                     inv_span[1]);
+                float p2 = scaleNorm((static_cast<float>(raw.pixels[r1 + bx]) -
+                                      raw.black_level[cfa_map[2]]) *
+                                     inv_span[2]);
+                float p3 = scaleNorm((static_cast<float>(raw.pixels[r1 + bx + 1U]) -
+                                      raw.black_level[cfa_map[3]]) *
+                                     inv_span[3]);
                 (*planes)[0][qo + x] = p0;
                 (*planes)[1][qo + x] = p1;
                 (*planes)[2][qo + x] = p2;
@@ -862,17 +873,24 @@ TileShift TileMotionField::sampleBilinear(float qx, float qy) const {
     return out;
 }
 
-uint32_t selectSharpestReferenceFrame(const std::vector<RawImage>& burst) {
+uint32_t selectSharpestReferenceFrame(const std::vector<const RawImage*>& burst,
+                                      const std::vector<float>& frame_ev_scales) {
     if (burst.size() <= 1) {
         return 0;
     }
+    const bool has_scales = (frame_ev_scales.size() == burst.size());
     uint32_t best_idx = 0;
     double best_score = -1.0;
     for (uint32_t i = 0; i < burst.size(); ++i) {
-        const auto& r = burst[i];
-        if (!r.valid()) {
+        if (!burst[i] || !burst[i]->valid()) {
             continue;
         }
+        const auto& r = *burst[i];
+        const float ev_scale =
+            (has_scales && std::isfinite(frame_ev_scales[i]) && frame_ev_scales[i] > 0.0f)
+                ? std::clamp(frame_ev_scales[i], 0.25f, 4.0f)
+                : 1.0f;
+        const float clip_dn = r.white_level * 0.94f;
         uint32_t x0 = r.width / 4U;
         uint32_t x1 = std::max(x0 + 4U, (r.width * 3U) / 4U);
         uint32_t y0 = r.height / 4U;
@@ -882,9 +900,14 @@ uint32_t selectSharpestReferenceFrame(const std::vector<RawImage>& burst) {
         for (uint32_t y = y0; y + 2U < y1; y += 2U) {
             size_t row = static_cast<size_t>(y) * r.width;
             for (uint32_t x = x0; x + 2U < x1; x += 2U) {
-                float c = static_cast<float>(r.pixels[row + x]);
-                float gx = static_cast<float>(r.pixels[row + x + 2U]) - c;
-                float gy = static_cast<float>(r.pixels[row + 2U * r.width + x]) - c;
+                const float c = static_cast<float>(r.pixels[row + x]);
+                const float rx = static_cast<float>(r.pixels[row + x + 2U]);
+                const float ry = static_cast<float>(r.pixels[row + 2U * r.width + x]);
+                if (has_scales && (c >= clip_dn || rx >= clip_dn || ry >= clip_dn)) {
+                    continue;
+                }
+                const float gx = (rx - c) * ev_scale;
+                const float gy = (ry - c) * ev_scale;
                 energy += static_cast<double>(gx * gx + gy * gy);
                 cnt++;
             }
@@ -896,6 +919,15 @@ uint32_t selectSharpestReferenceFrame(const std::vector<RawImage>& burst) {
         }
     }
     return best_idx;
+}
+
+uint32_t selectSharpestReferenceFrame(const std::vector<RawImage>& burst) {
+    std::vector<const RawImage*> ptrs;
+    ptrs.reserve(burst.size());
+    for (const auto& img : burst) {
+        ptrs.push_back(&img);
+    }
+    return selectSharpestReferenceFrame(ptrs);
 }
 
 Status alignFramePyramid(const std::vector<float>& ref_luma, const std::vector<float>& alt_luma,
@@ -913,18 +945,28 @@ Status alignFramePyramid(const std::vector<float>& ref_luma, const std::vector<f
 
 Status mergeHdrPlusBurst(const std::vector<RawImage>& burst, const SensorProfile& profile,
                          const BurstAlignConfig& cfg, BurstMergeResult* out_result) {
-    if (!out_result || burst.empty()) {
+    std::vector<const RawImage*> ptrs;
+    ptrs.reserve(burst.size());
+    for (const auto& img : burst) {
+        ptrs.push_back(&img);
+    }
+    return mergeHdrPlusBurst(ptrs, profile, cfg, out_result);
+}
+
+Status mergeHdrPlusBurst(const std::vector<const RawImage*>& burst, const SensorProfile& profile,
+                         const BurstAlignConfig& cfg, BurstMergeResult* out_result) {
+    if (!out_result || burst.empty() || !burst[0]) {
         return Status::Error(ErrorCode::InvalidArgument, "empty burst or null output");
     }
-    const RawImage& first = burst[0];
+    const RawImage& first = *burst[0];
     if (!first.valid() || (first.width & 1U) != 0 || (first.height & 1U) != 0 ||
         first.is_quad_bayer) {
         return Status::Error(ErrorCode::InvalidArgument,
                              "invalid burst frame dimensions or unsupported quad-bayer burst");
     }
     for (size_t i = 1; i < burst.size(); ++i) {
-        if (!burst[i].valid() || burst[i].width != first.width || burst[i].height != first.height ||
-            burst[i].is_quad_bayer) {
+        if (!burst[i] || !burst[i]->valid() || burst[i]->width != first.width ||
+            burst[i]->height != first.height || burst[i]->is_quad_bayer) {
             return Status::Error(ErrorCode::InvalidArgument, "mismatched burst frame dimensions");
         }
     }
@@ -933,11 +975,11 @@ Status mergeHdrPlusBurst(const std::vector<RawImage>& burst, const SensorProfile
     if (cfg.ref_frame_index >= 0 && static_cast<size_t>(cfg.ref_frame_index) < burst.size()) {
         ref_idx = static_cast<uint32_t>(cfg.ref_frame_index);
     } else {
-        ref_idx = selectSharpestReferenceFrame(burst);
+        ref_idx = selectSharpestReferenceFrame(burst, cfg.frame_ev_scales);
     }
 
     if (burst.size() == 1) {
-        out_result->merged_raw = burst[0];
+        out_result->merged_raw = *burst[0];
         out_result->reference_index = 0;
         out_result->motion_fields.clear();
         out_result->mean_abs_shift_px = 0.0f;
@@ -956,8 +998,19 @@ Status mergeHdrPlusBurst(const std::vector<RawImage>& burst, const SensorProfile
     TileWorkerPool& pool = sharedBurstPool();
     std::vector<std::array<std::vector<float>, 4>> subplanes(nframes);
     std::vector<std::vector<float>> lumas(nframes);
+    const bool has_ev_scales = (cfg.frame_ev_scales.size() == nframes);
+    const float ref_scale =
+        (has_ev_scales && std::isfinite(cfg.frame_ev_scales[ref_idx]) &&
+         cfg.frame_ev_scales[ref_idx] > 0.0f)
+            ? cfg.frame_ev_scales[ref_idx]
+            : 1.0f;
     for (size_t i = 0; i < nframes; ++i) {
-        splitBayerSubplanes(burst[i], &subplanes[i], &lumas[i], pool);
+        float ev_scale = 1.0f;
+        if (has_ev_scales && i != ref_idx && std::isfinite(cfg.frame_ev_scales[i]) &&
+            cfg.frame_ev_scales[i] > 0.0f) {
+            ev_scale = std::clamp(cfg.frame_ev_scales[i] / ref_scale, 0.25f, 4.0f);
+        }
+        splitBayerSubplanes(*burst[i], &subplanes[i], &lumas[i], pool, ev_scale);
     }
 
     std::vector<TileMotionField> fields(nframes);
@@ -1247,7 +1300,7 @@ Status mergeHdrPlusBurst(const std::vector<RawImage>& burst, const SensorProfile
         eff_weight_cnt += acc.eff_weight_cnt;
     }
 
-    RawImage merged = burst[ref_idx];
+    RawImage merged = *burst[ref_idx];
     merged.pixels.resize(static_cast<size_t>(w) * h);
     std::array<uint8_t, 4> cfa_map = {
         cfaChannelAt(merged.cfa, 0, 0),

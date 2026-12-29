@@ -6,6 +6,7 @@
 #ifndef MINDONE_SENSORS_H_
 #define MINDONE_SENSORS_H_
 
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <optional>
@@ -23,6 +24,7 @@
 #include <utils/SystemClock.h>
 
 #include "CalibrationStore.h"
+#include "DirectChannel.h"
 #include "HfManagerClient.h"
 #include "MagCalibrator.h"
 #include "SensorTypeMap.h"
@@ -97,6 +99,12 @@ class Sensors : public BnSensors {
     void translateRawMag(const ::mindone::hf::hf_manager_event& ke, std::vector<Event>* out);
     bool enableSensorLocked(int32_t handle, bool nextActive, int64_t nextPeriodNs,
                             int64_t nextLatencyNs);
+    bool syncDirectSensorLocked(int32_t handle);
+    void onOneShotTriggered(int32_t handle);
+    bool isNormalActive(int32_t handle) const;
+    bool isOneShotSensor(int32_t handle) const;
+    DirectRateLevel maxDirectRateLevelLocked(int32_t handle) const;
+    void publishEventToDirectChannel(const Event& ev);
     void rearmMagRawMode(int64_t timestampNs);
     void recordGyroSample(int64_t timestampNs, float wx, float wy, float wz);
     void postEvents(const std::vector<Event>& events);
@@ -151,6 +159,9 @@ class Sensors : public BnSensors {
     std::atomic<bool> stopReader_{false};
     std::atomic<bool> magActive_{false};
     std::atomic<bool> uncalMagActive_{false};
+    std::array<std::atomic<bool>, ::mindone::hf::SENSOR_TYPE_SENSOR_MAX> normalActive_{};
+    std::array<std::atomic<bool>, ::mindone::hf::SENSOR_TYPE_SENSOR_MAX> oneShotByHandle_{};
+    DirectChannelManager directChannels_;
     int64_t lastMagRearmNs_ = 0;
 
     static constexpr const char* kWakeLockName = "SensorsHAL_WAKEUP";

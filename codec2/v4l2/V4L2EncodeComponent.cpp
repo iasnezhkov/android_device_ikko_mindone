@@ -11,10 +11,14 @@
 #include <base/bind.h>
 #include <base/bind_helpers.h>
 
+#include <Codec2Mapper.h>
 #include <cutils/properties.h>
+#include <media/hardware/VideoAPI.h>
+#include <media/stagefright/foundation/ColorUtils.h>
 
 #include <v4l2_codec2/common/Common.h>
 #include <v4l2_codec2/common/H264.h>
+#include <v4l2_codec2/common/MtkColorDesc.h>
 #include <v4l2_codec2/components/BitstreamBuffer.h>
 #include <v4l2_codec2/components/EncodeInterface.h>
 #include <v4l2_codec2/v4l2/V4L2Device.h>
@@ -96,6 +100,31 @@ bool V4L2EncodeComponent::initializeEncoder() {
 
     mBitrate = mInterface->getBitrate();
     mKeyFramePeriod = mInterface->getKeyFramePeriod();
+    mOperatingRate = mInterface->getOperatingRate();
+
+    std::optional<MtkColorDesc> configuredColorDesc;
+    if (auto c2Aspects = mInterface->getColorAspects()) {
+        ColorAspects aspects{};
+        C2Mapper::map(c2Aspects->range, &aspects.mRange);
+        C2Mapper::map(c2Aspects->primaries, &aspects.mPrimaries);
+        C2Mapper::map(c2Aspects->transfer, &aspects.mTransfer);
+        C2Mapper::map(c2Aspects->matrix, &aspects.mMatrixCoeffs);
+        if (aspects.mPrimaries != ColorAspects::PrimariesUnspecified ||
+            aspects.mTransfer != ColorAspects::TransferUnspecified ||
+            aspects.mMatrixCoeffs != ColorAspects::MatrixUnspecified ||
+            aspects.mRange != ColorAspects::RangeUnspecified) {
+            int32_t primaries = 0, transfer = 0, coeffs = 0;
+            bool fullRange = false;
+            ColorUtils::convertCodecColorAspectsToIsoAspects(aspects, &primaries, &transfer,
+                                                             &coeffs, &fullRange);
+            MtkColorDesc desc{};
+            desc.colorPrimaries = static_cast<uint32_t>(primaries);
+            desc.transformCharacter = static_cast<uint32_t>(transfer);
+            desc.matrixCoeffs = static_cast<uint32_t>(coeffs);
+            desc.fullRange = fullRange ? 1u : 0u;
+            configuredColorDesc = desc;
+        }
+    }
 
     mEncoder = V4L2Encoder::create(
             outputProfile, outputLevel, mInterface->getInputVisibleSize(), *stride,
@@ -106,7 +135,7 @@ bool V4L2EncodeComponent::initializeEncoder() {
             ::base::BindRepeating(&V4L2EncodeComponent::onOutputBufferDone, mWeakThis),
             ::base::BindRepeating(&V4L2EncodeComponent::onDrainDone, mWeakThis),
             ::base::BindRepeating(&V4L2EncodeComponent::reportError, mWeakThis, C2_CORRUPTED),
-            mEncoderTaskRunner);
+            mEncoderTaskRunner, configuredColorDesc, mOperatingRate);
     if (!mEncoder) {
         ALOGE("Failed to create V4L2Encoder (profile: %s)", profileToString(outputProfile));
         return false;

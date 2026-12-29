@@ -76,6 +76,7 @@ protected:
     void detectNoShowFrameWorksAndReportIfFinished(const C2WorkOrdinalStruct& currOrdinal);
 
     void onOutputFrameReady(std::unique_ptr<VideoFrame> frame);
+    void onVcuColorDesc(const MtkColorDesc& desc);
     void onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStatus status);
     void onDrainDone(VideoDecoder::DecodeStatus status);
     void onFlushDone();
@@ -122,6 +123,10 @@ protected:
     bool mHasCodedColorAspects = false;
 
     C2StreamColorAspectsInfo::input mLastCodedColorAspects = {0u};
+
+    float mLastOperatingRate = 0.0f;
+
+    int32_t mLastPriority = 0;
 
     ::base::Thread mDecoderThread{"DecodeComponentDecoderThread"};
     scoped_refptr<::base::SequencedTaskRunner> mDecoderTaskRunner;

@@ -30,8 +30,6 @@
 namespace android {
 namespace {
 
-constexpr size_t kNumExtraOutputBuffers = 4;
-
 bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
     C2ReadView view = input.map().get();
     if (view.capacity() == 0) {
@@ -76,12 +74,13 @@ std::unique_ptr<VideoDecoder> V4L2Decoder::Create(
         uint32_t debugStreamId, const VideoCodec& codec, const size_t inputBufferSize,
         const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb, ErrorCB errorCb,
         scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure,
-        uint32_t requestedPixelFormat) {
+        uint32_t requestedPixelFormat, float operatingRate, int32_t realTimePriority,
+        bool lowLatency, ColorDescCB colorDescCb) {
     std::unique_ptr<V4L2Decoder> decoder =
             ::base::WrapUnique<V4L2Decoder>(new V4L2Decoder(debugStreamId, taskRunner));
     if (!decoder->start(codec, inputBufferSize, minNumOutputBuffers, std::move(getPoolCb),
-                        std::move(outputCb), std::move(errorCb), isSecure,
-                        requestedPixelFormat)) {
+                        std::move(outputCb), std::move(errorCb), isSecure, requestedPixelFormat,
+                        operatingRate, realTimePriority, lowLatency, std::move(colorDescCb))) {
         return nullptr;
     }
     return decoder;
@@ -127,7 +126,9 @@ V4L2Decoder::~V4L2Decoder() {
 
 bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
                         const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb,
-                        ErrorCB errorCb, bool isSecure, uint32_t requestedPixelFormat) {
+                        ErrorCB errorCb, bool isSecure, uint32_t requestedPixelFormat,
+                        float operatingRate, int32_t realTimePriority, bool lowLatency,
+                        ColorDescCB colorDescCb) {
     ATRACE_CALL();
     ALOGV("%s(codec=%s, inputBufferSize=%zu, minNumOutputBuffers=%zu)", __func__,
           VideoCodecToString(codec), inputBufferSize, minNumOutputBuffers);
@@ -136,10 +137,14 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
     mMinNumOutputBuffers = minNumOutputBuffers;
     mGetPoolCb = std::move(getPoolCb);
     mOutputCb = std::move(outputCb);
+    mColorDescCb = std::move(colorDescCb);
     mErrorCb = std::move(errorCb);
     mCodec = codec;
     mIsSecure = isSecure;
     mRequestedPixelFormat = requestedPixelFormat;
+    mOperatingRate = operatingRate;
+    mRealTimePriority = realTimePriority;
+    mLowLatency = lowLatency;
 
     if (mState == State::Error) {
         ALOGE("Ignore due to error state.");
@@ -185,6 +190,14 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
         ALOGE("Failed to create V4L2 queue.");
         return false;
     }
+
+    applyDvfsControls();
+    if (mLowLatency && mDevice->isCtrlExposed(kV4l2CidMtkDecodeMode)) {
+        (void)mDevice->setExtCtrls(
+                V4L2_CTRL_CLASS_MPEG,
+                {V4L2ExtCtrl(kV4l2CidMtkDecodeMode, kMtkDecodeModeLowLatency)});
+    }
+
     if (!setupInputFormat(inputPixelFormat, inputBufferSize)) {
         ALOGE("Failed to setup input format.");
         return false;
@@ -203,6 +216,47 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
 
     setState(State::Idle);
     return true;
+}
+
+void V4L2Decoder::applyDvfsControls() {
+    if (!mDevice) {
+        return;
+    }
+    const MtkDvfsControls dvfs = computeDecoderDvfsControls(mOperatingRate, mRealTimePriority);
+    if (mDevice->isCtrlExposed(kV4l2CidMtkRealTimePriority)) {
+        (void)mDevice->setExtCtrls(
+                V4L2_CTRL_CLASS_MPEG,
+                {V4L2ExtCtrl(kV4l2CidMtkRealTimePriority, dvfs.realTimePriority)});
+    }
+    if (mDevice->isCtrlExposed(kV4l2CidMtkOperatingRate)) {
+        (void)mDevice->setExtCtrls(
+                V4L2_CTRL_CLASS_MPEG,
+                {V4L2ExtCtrl(kV4l2CidMtkOperatingRate, dvfs.operatingRate)});
+    }
+}
+
+void V4L2Decoder::setOperatingRate(float operatingRate) {
+    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+    mOperatingRate = operatingRate;
+    applyDvfsControls();
+}
+
+void V4L2Decoder::setRealTimePriority(int32_t realTimePriority) {
+    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+    mRealTimePriority = realTimePriority;
+    applyDvfsControls();
+}
+
+void V4L2Decoder::queryAndReportColorDesc() {
+    if (!mDevice || !mColorDescCb || !mDevice->isCtrlExposed(kV4l2CidMtkColorDesc)) {
+        return;
+    }
+    MtkColorDesc desc{};
+    std::vector<V4L2ExtCtrl> ctrls;
+    ctrls.emplace_back(kV4l2CidMtkColorDesc, &desc, static_cast<uint32_t>(sizeof(desc)));
+    if (mDevice->getExtCtrls(V4L2_CTRL_CLASS_MPEG, &ctrls) && hasValidIsoColorDesc(desc)) {
+        mColorDescCb.Run(desc);
+    }
 }
 
 bool V4L2Decoder::setupInputFormat(const uint32_t inputPixelFormat, const size_t inputBufferSize) {
@@ -249,7 +303,7 @@ bool V4L2Decoder::setupInitialOutput() {
         return false;
     }
 
-    if (!startOutputQueue(1, V4L2_MEMORY_DMABUF)) {
+    if (!startOutputQueue(1, V4L2_MEMORY_DMABUF, true)) {
         ALOGE("Failed to start initialy output queue");
         return false;
     }
@@ -267,7 +321,7 @@ bool V4L2Decoder::setupInitialOutput() {
     }
 
     std::vector<int> fds = {tiledBuffer->fd()};
-    if (!std::move(*eosBuffer).queueDMABuf(fds)) {
+    if (!std::move(*eosBuffer).queueDMABuf(fds, computeCaptureQueueDmaBufFlags(false))) {
         ALOGE("Failed to queue initial EOS buffer");
         return false;
     }
@@ -301,16 +355,22 @@ bool V4L2Decoder::setupMinimalOutputFormat() {
     return false;
 }
 
-bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory) {
+bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory,
+                                   bool isInitialMinimal) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
     const std::optional<struct v4l2_format> format = getFormatInfo();
-    std::optional<size_t> numOutputBuffers = getNumOutputBuffers();
-    if (!format || !numOutputBuffers) {
+    std::optional<size_t> driverMin = getDriverMinOutputBuffers();
+    if (!format || !driverMin) {
         return false;
     }
-    *numOutputBuffers = std::max(*numOutputBuffers, minOutputBuffersCount);
+    const size_t numOutputBuffersValue =
+            isInitialMinimal
+                    ? std::max(*driverMin, minOutputBuffersCount)
+                    : computeDecoderOutputBufferCount(*driverMin, minOutputBuffersCount,
+                                                      mLowLatency);
+    std::optional<size_t> numOutputBuffers = numOutputBuffersValue;
 
     if (mOutputQueue->isStreaming()) {
         mOutputQueue->streamoff();
@@ -716,7 +776,8 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
                 return false;
             }
             std::vector<int> recycledFds = {recycledTiled->fd()};
-            if (!std::move(*outputBuffer).queueDMABuf(recycledFds)) {
+            if (!std::move(*outputBuffer)
+                         .queueDMABuf(recycledFds, computeCaptureQueueDmaBufFlags(false))) {
                 ALOGE("%s(): Failed to recycle buffer to output queue.", __func__);
                 return false;
             }
@@ -913,11 +974,13 @@ bool V4L2Decoder::changeResolution() {
     mInitialEosPending = false;
     mMdpFallback.resetForResolutionChange();
     mCaptureErrorTracker.reset();
+    applyDvfsControls();
 
-    if (!startOutputQueue(mMinNumOutputBuffers, V4L2_MEMORY_DMABUF)) {
+    if (!startOutputQueue(mMinNumOutputBuffers, V4L2_MEMORY_DMABUF, false)) {
         ALOGE("Failed to start output queue during DRC.");
         return false;
     }
+    queryAndReportColorDesc();
 
     if (!mDecodeRequests.empty() && mDecodeRequests.front().buffer == nullptr) {
         mTaskRunner->PostTask(FROM_HERE,
@@ -1040,7 +1103,7 @@ void V4L2Decoder::onVideoFrameReady(std::unique_ptr<VideoFrame> frame) {
         return;
     }
     std::vector<int> tiledFds = {tiledBuffer->fd()};
-    if (!std::move(*outputBuffer).queueDMABuf(tiledFds)) {
+    if (!std::move(*outputBuffer).queueDMABuf(tiledFds, computeCaptureQueueDmaBufFlags(false))) {
         ALOGE("%s(): Failed to QBUF to output queue, V4L2Id=%u", __func__, v4l2Id);
         onError();
         return;
@@ -1055,7 +1118,7 @@ void V4L2Decoder::onVideoFrameReady(std::unique_ptr<VideoFrame> frame) {
     tryFetchVideoFrame();
 }
 
-std::optional<size_t> V4L2Decoder::getNumOutputBuffers() {
+std::optional<size_t> V4L2Decoder::getDriverMinOutputBuffers() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
@@ -1066,9 +1129,9 @@ std::optional<size_t> V4L2Decoder::getNumOutputBuffers() {
         ALOGE("ioctl() failed: VIDIOC_G_CTRL");
         return std::nullopt;
     }
-    ALOGV("%s() V4L2_CID_MIN_BUFFERS_FOR_CAPTURE returns %u", __func__, ctrl.value);
+    ALOGV("%s() V4L2_CID_MIN_BUFFERS_FOR_CAPTURE returns %d", __func__, ctrl.value);
 
-    return ctrl.value + kNumExtraOutputBuffers;
+    return ctrl.value > 0 ? static_cast<size_t>(ctrl.value) : size_t{0u};
 }
 
 std::optional<struct v4l2_format> V4L2Decoder::getFormatInfo() {

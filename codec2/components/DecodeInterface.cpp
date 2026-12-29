@@ -440,28 +440,25 @@ DecodeInterface::DecodeInterface(const std::string& name,
                     .withSetter(DefaultColorAspectsSetter)
                     .build());
 
-    if ((mVideoCodec == VideoCodec::H264 && !secureMode) || mVideoCodec == VideoCodec::HEVC ||
-        mVideoCodec == VideoCodec::VP9) {
-        addParameter(DefineParam(mColorAspects, C2_PARAMKEY_COLOR_ASPECTS)
-                             .withDefault(new C2StreamColorAspectsInfo::output(
-                                     0u, C2Color::RANGE_UNSPECIFIED, C2Color::PRIMARIES_UNSPECIFIED,
-                                     C2Color::TRANSFER_UNSPECIFIED, C2Color::MATRIX_UNSPECIFIED))
-                             .withFields({C2F(mColorAspects, range)
-                                                  .inRange(C2Color::RANGE_UNSPECIFIED,
-                                                           C2Color::RANGE_OTHER),
-                                          C2F(mColorAspects, primaries)
-                                                  .inRange(C2Color::PRIMARIES_UNSPECIFIED,
-                                                           C2Color::PRIMARIES_OTHER),
-                                          C2F(mColorAspects, transfer)
-                                                  .inRange(C2Color::TRANSFER_UNSPECIFIED,
-                                                           C2Color::TRANSFER_OTHER),
-                                          C2F(mColorAspects, matrix)
-                                                  .inRange(C2Color::MATRIX_UNSPECIFIED,
-                                                           C2Color::MATRIX_OTHER)})
-                             .withSetter(MergedColorAspectsSetter, mDefaultColorAspects,
-                                         mCodedColorAspects)
-                             .build());
-    }
+    addParameter(DefineParam(mColorAspects, C2_PARAMKEY_COLOR_ASPECTS)
+                         .withDefault(new C2StreamColorAspectsInfo::output(
+                                 0u, C2Color::RANGE_UNSPECIFIED, C2Color::PRIMARIES_UNSPECIFIED,
+                                 C2Color::TRANSFER_UNSPECIFIED, C2Color::MATRIX_UNSPECIFIED))
+                         .withFields({C2F(mColorAspects, range)
+                                              .inRange(C2Color::RANGE_UNSPECIFIED,
+                                                       C2Color::RANGE_OTHER),
+                                      C2F(mColorAspects, primaries)
+                                              .inRange(C2Color::PRIMARIES_UNSPECIFIED,
+                                                       C2Color::PRIMARIES_OTHER),
+                                      C2F(mColorAspects, transfer)
+                                              .inRange(C2Color::TRANSFER_UNSPECIFIED,
+                                                       C2Color::TRANSFER_OTHER),
+                                      C2F(mColorAspects, matrix)
+                                              .inRange(C2Color::MATRIX_UNSPECIFIED,
+                                                       C2Color::MATRIX_OTHER)})
+                         .withSetter(MergedColorAspectsSetter, mDefaultColorAspects,
+                                     mCodedColorAspects)
+                         .build());
 
     std::vector<uint32_t> pixelFormats = {
             static_cast<uint32_t>(HalPixelFormat::YCBCR_420_888),
@@ -475,6 +472,24 @@ DecodeInterface::DecodeInterface(const std::string& name,
                                  0u, static_cast<uint32_t>(HalPixelFormat::YCBCR_420_888)))
                          .withFields({C2F(mPixelFormat, value).oneOf(pixelFormats)})
                          .withSetter(Setter<decltype(*mPixelFormat)>::StrictValueWithNoDeps)
+                         .build());
+
+    addParameter(DefineParam(mOperatingRate, C2_PARAMKEY_OPERATING_RATE)
+                         .withDefault(new C2OperatingRateTuning(0.0f))
+                         .withFields({C2F(mOperatingRate, value).any()})
+                         .withSetter(Setter<decltype(*mOperatingRate)>::NonStrictValueWithNoDeps)
+                         .build());
+
+    addParameter(DefineParam(mPriority, C2_PARAMKEY_PRIORITY)
+                         .withDefault(new C2RealTimePriorityTuning(0))
+                         .withFields({C2F(mPriority, value).any()})
+                         .withSetter(Setter<decltype(*mPriority)>::NonStrictValueWithNoDeps)
+                         .build());
+
+    addParameter(DefineParam(mLowLatency, C2_PARAMKEY_LOW_LATENCY_MODE)
+                         .withDefault(new C2GlobalLowLatencyModeTuning(C2_FALSE))
+                         .withFields({C2F(mLowLatency, value).oneOf({C2_FALSE, C2_TRUE})})
+                         .withSetter(Setter<decltype(*mLowLatency)>::StrictValueWithNoDeps)
                          .build());
 }
 

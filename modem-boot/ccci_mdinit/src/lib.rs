@@ -11,7 +11,8 @@ pub mod time_sync;
 #[cfg(test)]
 mod tests {
     use crate::boot::{
-        build_boot_data, execute_boot_sequence, md_starttime_prop_key, md_status_prop_key,
+        boot_or_attach_modem, build_boot_data, execute_boot_sequence, md_starttime_prop_key,
+        md_status_prop_key,
         start_and_wait_md_ready, BootConfig, BootError, BootPlatform, PROP_BUILD_TYPE,
         PROP_CTL_START, PROP_MIPC_SUPPORT, PROP_NVRAM_RESTORE, PROP_PRJ_SBP_CODE, PROP_RAT_CONFIG,
         PROP_SBP_SUB_ID, PROP_USP_SBP_CODE, SERVICE_GSM0710MUXD,
@@ -606,6 +607,43 @@ mod tests {
         let bd = build_boot_data(7, 1, MD_DBG_DUMP_INVALID, Some("Lf/Lt/W/G"));
         assert_eq!(bd[MD_CFG_DUMP_FLAG], MD_DBG_DUMP_INVALID);
         assert_eq!(&bd[MD_CFG_RAT_STR0].to_le_bytes(), b"Lf/L");
+    }
+
+    #[test]
+    fn boot_or_attach_skips_restart_when_modem_already_ready() {
+        let mut plat = MockBootPlatform::new();
+        plat.md_states = VecDeque::from([MD_STATE_READY]);
+        plat.props
+            .insert(PROP_USP_SBP_CODE.to_string(), "42".to_string());
+        let cfg = BootConfig {
+            md_id: 0,
+            nvram_wait_retries: 2,
+            nvram_poll_interval: Duration::ZERO,
+            ready_wait_retries: 2,
+            ready_poll_interval: Duration::ZERO,
+        };
+        let report = boot_or_attach_modem(&mut plat, &ReadOnlySysenv::default(), &cfg).unwrap();
+        assert_eq!(report.final_md_state, MD_STATE_READY);
+        assert_eq!(report.sbp_code, 42);
+        assert!(report.mux_started);
+        assert_eq!(
+            plat.props.get(&md_status_prop_key(0)).map(String::as_str),
+            Some("ready")
+        );
+        assert!(!plat.events.iter().any(|e| e == "ioctl:DO_START_MD"));
+        assert!(!plat
+            .events
+            .iter()
+            .any(|e| e == "prop:vendor.mtk.md1.status=invalid"));
+
+        let mut cold = MockBootPlatform::new();
+        cold.md_states = VecDeque::from([0, MD_STATE_READY]);
+        cold.props
+            .insert(PROP_NVRAM_RESTORE.to_string(), "Ready".to_string());
+        let cold_report =
+            boot_or_attach_modem(&mut cold, &ReadOnlySysenv::default(), &cfg).unwrap();
+        assert_eq!(cold_report.final_md_state, MD_STATE_READY);
+        assert!(cold.events.iter().any(|e| e == "ioctl:DO_START_MD"));
     }
 
     #[test]

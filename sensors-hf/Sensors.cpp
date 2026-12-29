@@ -10,6 +10,7 @@
 #include "HfRustCore.h"
 #endif
 
+#include <aidl/android/hardware/common/NativeHandle.h>
 #include <android/binder_ibinder.h>
 #include <android/binder_status.h>
 #include <cinttypes>
@@ -119,6 +120,9 @@ void Sensors::onClientDied(uint64_t generation) {
 }
 
 void Sensors::deactivateAllSensorsLocked() {
+    const auto directHandles = directChannels_.clearAllChannels();
+    std::vector<int32_t> disabledHandles;
+    disabledHandles.reserve(state_.size());
     for (auto& entry : state_) {
         const int32_t handle = entry.first;
         SensorState& st = entry.second;
@@ -126,14 +130,28 @@ void Sensors::deactivateAllSensorsLocked() {
         if (isTouchProximityHandle(handle)) {
             touchProx_.setEnabled(false);
             st.active = false;
+            disabledHandles.push_back(handle);
             continue;
         }
         if (hf_.isOpen()) {
             enableSensorLocked(handle, false, st.samplingPeriodNs, st.maxReportLatencyNs);
         }
         st.active = false;
+        disabledHandles.push_back(handle);
     }
     state_.clear();
+    for (int32_t handle : directHandles) {
+        if (std::find(disabledHandles.begin(), disabledHandles.end(), handle) !=
+            disabledHandles.end()) {
+            continue;
+        }
+        if (!isTouchProximityHandle(handle) && hf_.isOpen()) {
+            enableSensorLocked(handle, false, 200000000, 0);
+        }
+    }
+    for (auto& flag : normalActive_) {
+        flag.store(false, std::memory_order_release);
+    }
     magActive_.store(false, std::memory_order_release);
     uncalMagActive_.store(false, std::memory_order_release);
 }
@@ -155,6 +173,9 @@ void Sensors::ensureEnumeratedLocked() {
     sensorList_.clear();
     gainByHandle_.clear();
     wakeUpByHandle_.clear();
+    for (auto& flag : oneShotByHandle_) {
+        flag.store(false, std::memory_order_release);
+    }
 
     for (int t = 1; t < ::mindone::hf::SENSOR_TYPE_SENSOR_MAX; ++t) {
         auto typeInfo = ::mindone::hf::lookupSensorTypeInfo(static_cast<uint8_t>(t));
@@ -183,6 +204,9 @@ void Sensors::ensureEnumeratedLocked() {
         sensorList_.push_back(info);
         gainByHandle_[t] = raw.gain ? raw.gain : 1;
         wakeUpByHandle_[t] = (typeInfo->flags & ::mindone::hf::kFlagWakeUp) != 0;
+        const bool isOneShot = (typeInfo->flags & ::mindone::hf::kReportingModeMask) ==
+                               ::mindone::hf::kReportingModeOneShot;
+        oneShotByHandle_[static_cast<size_t>(t)].store(isOneShot, std::memory_order_release);
         if (!typeInfo->verified) {
             ALOGW("sensor %s (type=%d handle=%d): SensorInfo numeric fields are "
                   "PLACEHOLDERS, not verified against the real chip - see plan doc",
@@ -507,7 +531,19 @@ void Sensors::readerLoop() {
                 continue;
             }
             auto e = translateEvent(ke);
-            if (e) aidlEvents.push_back(std::move(*e));
+            if (!e) continue;
+            if (ke.action == ::mindone::hf::DATA_ACTION &&
+                directChannels_.isSensorDirectActive(ke.sensor_type)) {
+                publishEventToDirectChannel(*e);
+            }
+            const bool deliverNormal = (ke.action == ::mindone::hf::FLUSH_ACTION) ||
+                                       isNormalActive(ke.sensor_type);
+            if (ke.action == ::mindone::hf::DATA_ACTION && isOneShotSensor(ke.sensor_type)) {
+                onOneShotTriggered(ke.sensor_type);
+            }
+            if (deliverNormal) {
+                aidlEvents.push_back(std::move(*e));
+            }
         }
         if (!aidlEvents.empty()) postEvents(aidlEvents);
     }
@@ -611,10 +647,14 @@ std::optional<Event> Sensors::translateEvent(const hf_manager_event& ke) {
 }
 
 void Sensors::translateRawMag(const hf_manager_event& ke, std::vector<Event>* out) {
+    constexpr int32_t kMag = ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD;
+    constexpr int32_t kUncal = ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD_UNCALIBRATED;
     const bool magOn = magActive_.load(std::memory_order_acquire);
     const bool uncalOn = uncalMagActive_.load(std::memory_order_acquire);
-    if (!magOn && !uncalOn) return;
-    auto gainIt = gainByHandle_.find(::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD);
+    const bool magDirect = directChannels_.isSensorDirectActive(kMag);
+    const bool uncalDirect = directChannels_.isSensorDirectActive(kUncal);
+    if (!magOn && !uncalOn && !magDirect && !uncalDirect) return;
+    auto gainIt = gainByHandle_.find(kMag);
     const float gain = (gainIt != gainByHandle_.end() && gainIt->second != 0)
                                 ? static_cast<float>(gainIt->second)
                                 : 1.0f;
@@ -622,10 +662,32 @@ void Sensors::translateRawMag(const hf_manager_event& ke, std::vector<Event>* ou
     const float rawY = -static_cast<float>(ke.word[1]) / gain;
     const float rawZ = -static_cast<float>(ke.word[2]) / gain;
     const auto sample = magCalibrator_.onRawMag(ke.timestamp, rawX, rawY, rawZ);
+    if (magDirect) {
+        float data[16]{};
+        data[0] = sample.calX;
+        data[1] = sample.calY;
+        data[2] = sample.calZ;
+        const int32_t statusWord = static_cast<int8_t>(sample.status);
+        std::memcpy(&data[3], &statusWord, sizeof(statusWord));
+        directChannels_.publishEvent(kMag, static_cast<int32_t>(SensorType::MAGNETIC_FIELD),
+                                     ke.timestamp, data);
+    }
+    if (uncalDirect) {
+        float data[16]{};
+        data[0] = rawX;
+        data[1] = rawY;
+        data[2] = rawZ;
+        data[3] = sample.biasX;
+        data[4] = sample.biasY;
+        data[5] = sample.biasZ;
+        directChannels_.publishEvent(
+                kUncal, static_cast<int32_t>(SensorType::MAGNETIC_FIELD_UNCALIBRATED),
+                ke.timestamp, data);
+    }
     if (magOn) {
         Event e{};
         e.timestamp = ke.timestamp;
-        e.sensorHandle = ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD;
+        e.sensorHandle = kMag;
         e.sensorType = SensorType::MAGNETIC_FIELD;
         EventPayload::Vec3 v3{};
         v3.x = sample.calX;
@@ -638,7 +700,7 @@ void Sensors::translateRawMag(const hf_manager_event& ke, std::vector<Event>* ou
     if (uncalOn) {
         Event e{};
         e.timestamp = ke.timestamp;
-        e.sensorHandle = ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD_UNCALIBRATED;
+        e.sensorHandle = kUncal;
         e.sensorType = SensorType::MAGNETIC_FIELD_UNCALIBRATED;
         EventPayload::Uncal u{};
         u.x = rawX;
@@ -656,16 +718,33 @@ bool Sensors::enableSensorLocked(int32_t handle, bool nextActive, int64_t nextPe
                                  int64_t nextLatencyNs) {
     constexpr int32_t kMag = ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD;
     constexpr int32_t kUncal = ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD_UNCALIBRATED;
+    auto combineWithDirect = [&](int32_t h, const SensorState& normal) -> SensorState {
+        const auto direct = directChannels_.effectiveRequest(h);
+        if (!direct.active) return normal;
+        if (!normal.active) return SensorState{true, direct.minPeriodNs, 0};
+        return SensorState{true, std::min(normal.samplingPeriodNs, direct.minPeriodNs), 0};
+    };
+    auto setNormalFlag = [&](int32_t h, bool active) {
+        if (h > 0 && h < static_cast<int32_t>(normalActive_.size())) {
+            normalActive_[static_cast<size_t>(h)].store(active, std::memory_order_release);
+        }
+    };
     if (handle != kMag && handle != kUncal) {
-        return hf_.setEnable(static_cast<uint8_t>(handle), nextActive, nextPeriodNs, nextLatencyNs);
+        const SensorState eff = combineWithDirect(handle, {nextActive, nextPeriodNs, nextLatencyNs});
+        if (!hf_.setEnable(static_cast<uint8_t>(handle), eff.active, eff.samplingPeriodNs,
+                           eff.maxReportLatencyNs)) {
+            return false;
+        }
+        setNormalFlag(handle, nextActive);
+        return true;
     }
     auto stOf = [&](int32_t h) {
         if (h == handle) return SensorState{nextActive, nextPeriodNs, nextLatencyNs};
         auto it = state_.find(h);
         return it == state_.end() ? SensorState{} : it->second;
     };
-    const SensorState magSt = stOf(kMag);
-    const SensorState uncalSt = stOf(kUncal);
+    const SensorState magSt = combineWithDirect(kMag, stOf(kMag));
+    const SensorState uncalSt = combineWithDirect(kUncal, stOf(kUncal));
     const bool needRaw = magSt.active || uncalSt.active;
     int64_t effPeriod = nextPeriodNs;
     int64_t effLatency = nextLatencyNs;
@@ -682,8 +761,10 @@ bool Sensors::enableSensorLocked(int32_t handle, bool nextActive, int64_t nextPe
     SensorState prevUncal{};
     if (handle == kUncal) {
         auto it = state_.find(kUncal);
-        if (it != state_.end()) prevUncal = it->second;
-        if (!hf_.setEnable(static_cast<uint8_t>(kUncal), nextActive, nextPeriodNs, nextLatencyNs)) {
+        if (it != state_.end()) prevUncal = combineWithDirect(kUncal, it->second);
+        else prevUncal = combineWithDirect(kUncal, SensorState{});
+        if (!hf_.setEnable(static_cast<uint8_t>(kUncal), uncalSt.active, uncalSt.samplingPeriodNs,
+                           uncalSt.maxReportLatencyNs)) {
             return false;
         }
     }
@@ -694,7 +775,125 @@ bool Sensors::enableSensorLocked(int32_t handle, bool nextActive, int64_t nextPe
         }
         return false;
     }
+    setNormalFlag(handle, nextActive);
     return true;
+}
+
+bool Sensors::syncDirectSensorLocked(int32_t handle) {
+    if (!hf_.isOpen() || isTouchProximityHandle(handle)) {
+        return false;
+    }
+    auto it = state_.find(handle);
+    const SensorState st = (it != state_.end()) ? it->second : SensorState{};
+    return enableSensorLocked(handle, st.active, st.samplingPeriodNs, st.maxReportLatencyNs);
+}
+
+void Sensors::onOneShotTriggered(int32_t handle) {
+    if (handle <= 0 || handle >= static_cast<int32_t>(normalActive_.size())) {
+        return;
+    }
+    while (!stopReader_.load(std::memory_order_acquire)) {
+        if (mutex_.try_lock()) {
+            std::lock_guard<std::mutex> lock(mutex_, std::adopt_lock);
+            auto it = state_.find(handle);
+            if (it != state_.end() && it->second.active) {
+                it->second.active = false;
+                normalActive_[static_cast<size_t>(handle)].store(false, std::memory_order_release);
+                if (hf_.isOpen()) {
+                    enableSensorLocked(handle, false, it->second.samplingPeriodNs,
+                                       it->second.maxReportLatencyNs);
+                }
+            }
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+}
+
+bool Sensors::isNormalActive(int32_t handle) const {
+    if (handle <= 0 || handle >= static_cast<int32_t>(normalActive_.size())) {
+        return false;
+    }
+    return normalActive_[static_cast<size_t>(handle)].load(std::memory_order_acquire);
+}
+
+bool Sensors::isOneShotSensor(int32_t handle) const {
+    if (handle <= 0 || handle >= static_cast<int32_t>(oneShotByHandle_.size())) {
+        return false;
+    }
+    return oneShotByHandle_[static_cast<size_t>(handle)].load(std::memory_order_acquire);
+}
+
+DirectRateLevel Sensors::maxDirectRateLevelLocked(int32_t handle) const {
+    if (isTouchProximityHandle(handle) || gainByHandle_.find(handle) == gainByHandle_.end()) {
+        return DirectRateLevel::Stop;
+    }
+    for (const auto& si : sensorList_) {
+        if (si.sensorHandle != handle) continue;
+        if ((si.flags & SensorInfo::SENSOR_FLAG_BITS_DIRECT_CHANNEL_ASHMEM) == 0) {
+            return DirectRateLevel::Stop;
+        }
+        const int32_t rateBits = (si.flags & SensorInfo::SENSOR_FLAG_BITS_MASK_DIRECT_REPORT) >>
+                                 SensorInfo::SENSOR_FLAG_SHIFT_DIRECT_REPORT;
+        switch (rateBits) {
+            case 1:
+                return DirectRateLevel::Normal;
+            case 2:
+                return DirectRateLevel::Fast;
+            case 3:
+                return DirectRateLevel::VeryFast;
+            default:
+                return DirectRateLevel::Stop;
+        }
+    }
+    return DirectRateLevel::Stop;
+}
+
+void Sensors::publishEventToDirectChannel(const Event& ev) {
+    float data[16]{};
+    switch (ev.payload.getTag()) {
+        case EventPayload::vec3: {
+            const auto& v = ev.payload.get<EventPayload::vec3>();
+            data[0] = v.x;
+            data[1] = v.y;
+            data[2] = v.z;
+            const int32_t statusWord = static_cast<int8_t>(v.status);
+            std::memcpy(&data[3], &statusWord, sizeof(statusWord));
+            break;
+        }
+        case EventPayload::uncal: {
+            const auto& u = ev.payload.get<EventPayload::uncal>();
+            data[0] = u.x;
+            data[1] = u.y;
+            data[2] = u.z;
+            data[3] = u.xBias;
+            data[4] = u.yBias;
+            data[5] = u.zBias;
+            break;
+        }
+        case EventPayload::vec4: {
+            const auto& v = ev.payload.get<EventPayload::vec4>();
+            data[0] = v.x;
+            data[1] = v.y;
+            data[2] = v.z;
+            data[3] = v.w;
+            break;
+        }
+        case EventPayload::data: {
+            const auto& d = ev.payload.get<EventPayload::data>();
+            for (size_t i = 0; i < 16 && i < d.values.size(); ++i) {
+                data[i] = d.values[i];
+            }
+            break;
+        }
+        case EventPayload::scalar:
+            data[0] = ev.payload.get<EventPayload::scalar>();
+            break;
+        default:
+            return;
+    }
+    directChannels_.publishEvent(ev.sensorHandle, static_cast<int32_t>(ev.sensorType),
+                                 ev.timestamp, data);
 }
 
 void Sensors::rearmMagRawMode(int64_t timestampNs) {
@@ -1083,22 +1282,97 @@ void Sensors::updateWakeLockLocked(int32_t eventsWritten, int32_t eventsHandled)
     return ::ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
 }
 
-::ndk::ScopedAStatus Sensors::registerDirectChannel(const ISensors::SharedMemInfo& ,
+::ndk::ScopedAStatus Sensors::registerDirectChannel(const ISensors::SharedMemInfo& in_mem,
                                                      int32_t* _aidl_return) {
+    ensureEnumerated();
     *_aidl_return = -1;
-    return ::ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+    if (in_mem.format != ISensors::SharedMemInfo::SharedMemFormat::SENSORS_EVENT ||
+        in_mem.type != ISensors::SharedMemInfo::SharedMemType::ASHMEM ||
+        in_mem.size < static_cast<int32_t>(sizeof(DirectSensorEvent)) ||
+        static_cast<size_t>(in_mem.size) > kMaxDirectChannelBytes ||
+        in_mem.memoryHandle.fds.size() != 1) {
+        return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
+    const int fd = in_mem.memoryHandle.fds[0].get();
+    const auto res = directChannels_.registerAshmemChannel(
+            fd, static_cast<size_t>(in_mem.size), _aidl_return);
+    switch (res) {
+        case DirectChannelManager::RegisterResult::Ok:
+            return ::ndk::ScopedAStatus::ok();
+        case DirectChannelManager::RegisterResult::InvalidArgument:
+            return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        case DirectChannelManager::RegisterResult::NoMemory:
+            return ::ndk::ScopedAStatus::fromServiceSpecificError(ISensors::ERROR_NO_MEMORY);
+    }
+    return ::ndk::ScopedAStatus::fromServiceSpecificError(ISensors::ERROR_NO_MEMORY);
 }
 
-::ndk::ScopedAStatus Sensors::unregisterDirectChannel(int32_t ) {
-    return ::ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+::ndk::ScopedAStatus Sensors::unregisterDirectChannel(int32_t in_channelHandle) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto affected = directChannels_.unregisterChannel(in_channelHandle);
+    for (int32_t handle : affected) {
+        syncDirectSensorLocked(handle);
+    }
+    return ::ndk::ScopedAStatus::ok();
 }
 
-::ndk::ScopedAStatus Sensors::configDirectReport(int32_t ,
-                                                  int32_t ,
-                                                  ISensors::RateLevel ,
+::ndk::ScopedAStatus Sensors::configDirectReport(int32_t in_sensorHandle,
+                                                  int32_t in_channelHandle,
+                                                  ISensors::RateLevel in_rate,
                                                   int32_t* _aidl_return) {
-    *_aidl_return = -1;
-    return ::ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+    ensureEnumerated();
+    *_aidl_return = 0;
+
+    DirectRateLevel rate = DirectRateLevel::Stop;
+    switch (in_rate) {
+        case ISensors::RateLevel::STOP:
+            rate = DirectRateLevel::Stop;
+            break;
+        case ISensors::RateLevel::NORMAL:
+            rate = DirectRateLevel::Normal;
+            break;
+        case ISensors::RateLevel::FAST:
+            rate = DirectRateLevel::Fast;
+            break;
+        case ISensors::RateLevel::VERY_FAST:
+            rate = DirectRateLevel::VeryFast;
+            break;
+        default:
+            return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    DirectRateLevel maxRate = DirectRateLevel::Stop;
+    if (in_sensorHandle != -1) {
+        maxRate = maxDirectRateLevelLocked(in_sensorHandle);
+        if (maxRate == DirectRateLevel::Stop) {
+            return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        }
+    }
+
+    std::vector<int32_t> affected;
+    DirectRateLevel prevRate = DirectRateLevel::Stop;
+    int32_t token = 0;
+    if (!directChannels_.configReport(in_channelHandle, in_sensorHandle, rate, maxRate, &token,
+                                      &affected, &prevRate)) {
+        return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
+
+    bool ok = true;
+    for (int32_t handle : affected) {
+        if (!syncDirectSensorLocked(handle)) {
+            ok = false;
+        }
+    }
+    if (!ok && in_sensorHandle != -1) {
+        int32_t ignoredToken = 0;
+        directChannels_.configReport(in_channelHandle, in_sensorHandle, prevRate, maxRate,
+                                     &ignoredToken, nullptr, nullptr);
+        syncDirectSensorLocked(in_sensorHandle);
+        return ::ndk::ScopedAStatus::fromServiceSpecificError(EIO);
+    }
+    *_aidl_return = token;
+    return ::ndk::ScopedAStatus::ok();
 }
 
 }

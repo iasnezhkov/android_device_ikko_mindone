@@ -2,6 +2,8 @@
  * SPDX-FileCopyrightText: 2026 The LineageOS Project
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -25,6 +27,7 @@ namespace mindone::hf {
 constexpr int32_t SENSOR_TYPE_MAGNETIC_FIELD = 2;
 constexpr int32_t SENSOR_TYPE_MAGNETIC_FIELD_UNCALIBRATED = 14;
 constexpr int32_t SENSOR_TYPE_PROXIMITY = 8;
+constexpr uint8_t SENSOR_TYPE_SENSOR_MAX = 78;
 }
 
 namespace android {
@@ -112,6 +115,27 @@ struct FakeHf {
     }
 };
 
+struct FakeDirectChannels {
+    struct EffectiveRequest {
+        bool active = false;
+        int64_t minPeriodNs = 0;
+    };
+    std::unordered_map<int32_t, int64_t> activeDirect;
+    int clearCalls = 0;
+    EffectiveRequest effectiveRequest(int32_t h) const {
+        auto it = activeDirect.find(h);
+        if (it == activeDirect.end()) return {};
+        return {true, it->second};
+    }
+    std::vector<int32_t> clearAllChannels() {
+        ++clearCalls;
+        std::vector<int32_t> handles;
+        for (const auto& entry : activeDirect) handles.push_back(entry.first);
+        activeDirect.clear();
+        return handles;
+    }
+};
+
 namespace mindone::sensors {
 
 class Sensors {
@@ -135,8 +159,11 @@ class Sensors {
     std::mutex writeLock_;
     std::mutex wakeLockLock_;
     std::unordered_map<int32_t, SensorState> state_;
+    std::atomic<bool> stopReader_{false};
     std::atomic<bool> magActive_{false};
     std::atomic<bool> uncalMagActive_{false};
+    std::array<std::atomic<bool>, ::mindone::hf::SENSOR_TYPE_SENSOR_MAX> normalActive_{};
+    FakeDirectChannels directChannels_;
     std::atomic<bool> readWakeLockQueueRun_{false};
     std::thread wakeLockThread_;
     EventFlag* wakeLockQueueFlag_ = nullptr;
@@ -174,6 +201,7 @@ class Sensors {
     bool enableSensorLocked(int32_t handle, bool nextActive, int64_t nextPeriodNs,
                             int64_t nextLatencyNs);
     void deactivateAllSensorsLocked();
+    void onOneShotTriggered(int32_t handle);
     void stopWakeLockThreadLocked();
     void readWakeLockFMQ();
     void onClientDied(uint64_t generation);
@@ -201,22 +229,29 @@ int main() {
         s.state_[::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD] = {true, 20000000, 0};
         s.state_[::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD_UNCALIBRATED] = {true, 20000000, 0};
         s.state_[::mindone::hf::SENSOR_TYPE_PROXIMITY] = {true, 200000000, 0};
+        s.directChannels_.activeDirect[4] = 5000000;
         s.magActive_.store(true);
         s.uncalMagActive_.store(true);
+        s.normalActive_[1].store(true);
 
         {
             std::lock_guard<std::mutex> lock(s.mutex_);
             s.deactivateAllSensorsLocked();
         }
         expect(s.state_.empty(), "state cleared after deactivateAllSensorsLocked");
+        expect(s.directChannels_.clearCalls >= 1 && s.directChannels_.activeDirect.empty(),
+               "direct channels cleared after deactivateAllSensorsLocked");
+        expect(!s.normalActive_[1].load(), "normalActive cleared");
         expect(!s.magActive_.load() && !s.uncalMagActive_.load(), "mag flags cleared");
         expect(s.touchProx_.calls.size() == 1 && !s.touchProx_.calls[0], "proximity disabled");
 
         bool accelDisabled = false;
+        bool gyroDirectDisabled = false;
         bool magDisabled = false;
         bool uncalDisabled = false;
         for (const auto& c : s.hf_.calls) {
             if (c.handle == 1 && !c.enabled) accelDisabled = true;
+            if (c.handle == 4 && !c.enabled) gyroDirectDisabled = true;
             if (c.handle == ::mindone::hf::SENSOR_TYPE_MAGNETIC_FIELD && !c.enabled) {
                 magDisabled = true;
             }
@@ -225,6 +260,7 @@ int main() {
             }
         }
         expect(accelDisabled, "accel disabled");
+        expect(gyroDirectDisabled, "direct-only gyro disabled on teardown");
         expect(uncalDisabled, "uncal mag disabled");
         expect(magDisabled, "raw mag disabled even when both mag and uncal mag were active");
     }
@@ -285,6 +321,27 @@ int main() {
         Sensors::onCallbackBinderUnlinked(afterDestroy);
     }
 
-    std::printf("PASS sensors lifecycle checks (re-init deactivation, instant wakeLock stop, binder death)\n");
+    {
+        Sensors s;
+        s.state_[17] = {true, 200000000, 0};
+        s.normalActive_[17].store(true, std::memory_order_release);
+        s.onOneShotTriggered(17);
+        expect(!s.state_[17].active, "one-shot auto-deactivates state on trigger");
+        expect(!s.normalActive_[17].load(), "one-shot clears normalActive on trigger");
+        expect(s.hf_.calls.size() == 1 && s.hf_.calls[0].handle == 17 && !s.hf_.calls[0].enabled,
+               "one-shot disarms hf_manager on trigger");
+
+        s.state_[17] = {true, 200000000, 0};
+        s.normalActive_[17].store(true, std::memory_order_release);
+        std::unique_lock<std::mutex> hold(s.mutex_);
+        std::thread reader([&] { s.onOneShotTriggered(17); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        s.stopReader_.store(true, std::memory_order_release);
+        reader.join();
+        hold.unlock();
+        expect(s.state_[17].active, "onOneShotTriggered exits cleanly without deadlock on stopReader");
+    }
+
+    std::printf("PASS sensors lifecycle checks (re-init deactivation, instant wakeLock stop, binder death, one-shot)\n");
     return 0;
 }

@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+allow nvram_daemon protect_f_data_file:dir r_dir_perms;
+allow nvram_daemon protect_s_data_file:dir r_dir_perms;
+allow nvram_daemon nvcfg_file:dir r_dir_perms;

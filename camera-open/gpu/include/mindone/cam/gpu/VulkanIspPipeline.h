@@ -115,9 +115,18 @@ class VulkanIspPipeline : public IIspPipeline {
     void clearImportedBuffers();
     size_t importedBufferCount() const;
 
+    Status mergeHdrPlusBurstRaw(const std::vector<const RawImage*>& burst,
+                                const SensorProfile& profile, const BurstAlignConfig& burst_cfg,
+                                BurstMergeResult* out_merge, bool* out_used_gpu = nullptr);
+
     Status mergeHdrPlusBurstRaw(const std::vector<RawImage>& burst, const SensorProfile& profile,
                                 const BurstAlignConfig& burst_cfg, BurstMergeResult* out_merge,
                                 bool* out_used_gpu = nullptr);
+
+    Status processHdrPlusBurst(const std::vector<const RawImage*>& burst,
+                               const SensorProfile& profile, const BurstAlignConfig& burst_cfg,
+                               const LinearIspConfig& isp_cfg, RgbImageF32* out_linear,
+                               RgbImageU8* out_srgb, BurstMergeResult* out_merge = nullptr);
 
     Status processHdrPlusBurst(const std::vector<RawImage>& burst, const SensorProfile& profile,
                                const BurstAlignConfig& burst_cfg, const LinearIspConfig& isp_cfg,
@@ -159,10 +168,10 @@ class VulkanIspPipeline : public IIspPipeline {
                                 const LinearIspConfig& cfg, const RollingShutterMesh& eis_mesh,
                                 uint32_t out_w, uint32_t out_h, YuvColorStandard standard,
                                 YuvRange range, Nv12Image* out_nv12);
-    bool mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst, const SensorProfile& profile,
-                              const BurstAlignConfig& cfg, BurstMergeResult* out_result,
-                              double* out_merge_ms);
-    bool mergeHdrPlusBurstGpuLocked(const std::vector<RawImage>& burst,
+    bool mergeHdrPlusBurstGpu(const std::vector<const RawImage*>& burst,
+                              const SensorProfile& profile, const BurstAlignConfig& cfg,
+                              BurstMergeResult* out_result, double* out_merge_ms);
+    bool mergeHdrPlusBurstGpuLocked(const std::vector<const RawImage*>& burst,
                                     const SensorProfile& profile, const BurstAlignConfig& cfg,
                                     BurstMergeResult* out_result, double* out_merge_ms,
                                     bool readback_raw = true);

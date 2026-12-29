@@ -75,7 +75,7 @@ public:
 
     bool queueUserPtr(const std::vector<void*>& ptrs) &&;
 
-    bool queueDMABuf(const std::vector<int>& fds) &&;
+    bool queueDMABuf(const std::vector<int>& fds, uint32_t extraFlags = 0u) &&;
 
     size_t planesCount() const;
 
@@ -323,6 +323,8 @@ public:
     bool isCtrlExposed(uint32_t ctrlId);
 
     bool setExtCtrls(uint32_t ctrlClass, std::vector<V4L2ExtCtrl> ctrls);
+
+    bool getExtCtrls(uint32_t ctrlClass, std::vector<V4L2ExtCtrl>* ctrls);
 
     bool isCommandSupported(uint32_t commandId);
 

@@ -12,6 +12,7 @@
 #include <ui/Size.h>
 
 #include <v4l2_codec2/common/Common.h>
+#include <v4l2_codec2/common/MtkColorDesc.h>
 #include <v4l2_codec2/common/VideoPixelFormat.h>
 #include <v4l2_codec2/common/VideoTypes.h>
 
@@ -31,7 +32,8 @@ public:
     class InputFrame {
     public:
         InputFrame(std::vector<int>&& fds, const std::vector<VideoFramePlane>& planes,
-                   VideoPixelFormat pixelFormat, uint64_t index, int64_t timestamp);
+                   VideoPixelFormat pixelFormat, uint64_t index, int64_t timestamp,
+                   bool swWrite = true);
         ~InputFrame() = default;
 
         const std::vector<int>& fds() const { return mFds; }
@@ -39,6 +41,7 @@ public:
         VideoPixelFormat pixelFormat() const { return mPixelFormat; }
         uint64_t index() const { return mIndex; }
         int64_t timestamp() const { return mTimestamp; }
+        bool swWrite() const { return mSwWrite; }
 
     private:
         const std::vector<int> mFds;
@@ -46,6 +49,7 @@ public:
         VideoPixelFormat mPixelFormat;
         uint64_t mIndex = 0;
         int64_t mTimestamp = 0;
+        bool mSwWrite = true;
     };
 
     using FetchOutputBufferCB =
@@ -70,6 +74,8 @@ public:
     virtual bool setPeakBitrate(uint32_t peakBitrate) = 0;
 
     virtual bool setFramerate(uint32_t framerate) = 0;
+
+    virtual bool setOperatingRate(float) { return true; }
 
     virtual void setKeyFramePeriod(uint32_t keyFramePeriod) = 0;
 

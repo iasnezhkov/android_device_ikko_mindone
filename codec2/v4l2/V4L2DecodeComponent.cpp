@@ -83,25 +83,28 @@ void V4L2DecodeComponent::startTask(c2_status_t* status, ::base::WaitableEvent* 
     }
     const size_t inputBufferSize = mIntfImpl->getInputBufferSize();
     const size_t minNumOutputBuffers = getMinNumOutputBuffers(*codec);
+    mLastOperatingRate = mIntfImpl->getOperatingRate();
+    mLastPriority = mIntfImpl->getPriority();
+    const bool lowLatency = mIntfImpl->getLowLatency();
 
-    mDecoder = V4L2Decoder::Create(mDebugStreamId, *codec, inputBufferSize, minNumOutputBuffers,
-                                   ::base::BindRepeating(&V4L2DecodeComponent::getVideoFramePool,
-                                                         ::base::Unretained(this)),
-                                   ::base::BindRepeating(&V4L2DecodeComponent::onOutputFrameReady,
-                                                         ::base::Unretained(this)),
-                                   ::base::BindRepeating(&V4L2DecodeComponent::reportError,
-                                                         ::base::Unretained(this), C2_CORRUPTED),
-                                   mDecoderTaskRunner, mIsSecure, mIntfImpl->getPixelFormat());
+    mDecoder = V4L2Decoder::Create(
+            mDebugStreamId, *codec, inputBufferSize, minNumOutputBuffers,
+            ::base::BindRepeating(&V4L2DecodeComponent::getVideoFramePool,
+                                  ::base::Unretained(this)),
+            ::base::BindRepeating(&V4L2DecodeComponent::onOutputFrameReady,
+                                  ::base::Unretained(this)),
+            ::base::BindRepeating(&V4L2DecodeComponent::reportError, ::base::Unretained(this),
+                                  C2_CORRUPTED),
+            mDecoderTaskRunner, mIsSecure, mIntfImpl->getPixelFormat(), mLastOperatingRate,
+            mLastPriority, lowLatency,
+            ::base::BindRepeating(&V4L2DecodeComponent::onVcuColorDesc, ::base::Unretained(this)));
     if (!mDecoder) {
         ALOGE("Failed to create V4L2Decoder for %s", VideoCodecToString(*codec));
         return;
     }
 
-    if ((!mIsSecure && *codec == VideoCodec::H264) || *codec == VideoCodec::HEVC ||
-        *codec == VideoCodec::VP9) {
-        if (mIntfImpl->queryColorAspects(&mCurrentColorAspects) != C2_OK) return;
-        mPendingColorAspectsChange = false;
-    }
+    if (mIntfImpl->queryColorAspects(&mCurrentColorAspects) != C2_OK) return;
+    mPendingColorAspectsChange = false;
 
     *status = C2_OK;
 }

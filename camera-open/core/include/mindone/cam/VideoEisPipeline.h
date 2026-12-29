@@ -95,6 +95,7 @@ class VideoEisPipeline {
     std::deque<OisTelemetrySample> ois_history_;
     Quaternion smooth_q_;
     bool smooth_initialized_ = false;
+    uint64_t last_sof_ns_ = 0;
     uint64_t last_gyro_ts_ = 0;
     Quaternion integrated_q_;
 };

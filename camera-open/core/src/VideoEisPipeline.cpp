@@ -136,6 +136,7 @@ void VideoEisPipeline::reset(VideoEisConfig cfg) {
     ois_history_.clear();
     smooth_q_ = {};
     smooth_initialized_ = false;
+    last_sof_ns_ = 0;
     last_gyro_ts_ = 0;
     integrated_q_ = {};
 }
@@ -290,8 +291,17 @@ Status VideoEisPipeline::computeFrameMesh(uint64_t sof_boottime_ns, uint64_t exp
         smooth_q_ = q_mid;
         smooth_initialized_ = true;
     } else {
-        smooth_q_ = Quaternion::slerp(smooth_q_, q_mid, cfg_.smooth_alpha);
+        float alpha_eff = cfg_.smooth_alpha;
+        if (sof_boottime_ns > last_sof_ns_ && last_sof_ns_ > 0ULL) {
+            const double dt_s = std::clamp(
+                static_cast<double>(sof_boottime_ns - last_sof_ns_) * 1e-9, 1e-3, 0.25);
+            const double base_alpha = std::clamp(static_cast<double>(cfg_.smooth_alpha), 1e-3, 0.999);
+            const double tau = -(1.0 / 30.0) / std::log(1.0 - base_alpha);
+            alpha_eff = static_cast<float>(std::clamp(1.0 - std::exp(-dt_s / tau), 1e-3, 0.999));
+        }
+        smooth_q_ = Quaternion::slerp(smooth_q_, q_mid, alpha_eff);
     }
+    last_sof_ns_ = sof_boottime_ns;
 
     float max_angle_rad =
         std::atan2(0.45f * cfg_.crop_margin * static_cast<float>(std::min(cfg_.frame_width, cfg_.frame_height)),

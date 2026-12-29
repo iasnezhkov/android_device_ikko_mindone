@@ -10,6 +10,7 @@
 #include <linux/videodev2.h>
 #include <stdint.h>
 
+#include <cmath>
 #include <memory>
 
 #include <C2.h>
@@ -401,6 +402,20 @@ void DecodeComponent::queueTask(std::unique_ptr<C2Work> work) {
         work->input.buffers.emplace_back(nullptr);
     }
 
+    const float rawOpRate = mIntfImpl->getOperatingRate();
+    const float opRate = (std::isfinite(rawOpRate) && rawOpRate > 0.0f) ? rawOpRate : 0.0f;
+    const int32_t priority = mIntfImpl->getPriority();
+    if (mDecoder) {
+        if (opRate != mLastOperatingRate) {
+            mDecoder->setOperatingRate(opRate);
+            mLastOperatingRate = opRate;
+        }
+        if (priority != mLastPriority) {
+            mDecoder->setRealTimePriority(priority);
+            mLastPriority = priority;
+        }
+    }
+
     mPendingWorks.push(std::move(work));
     pumpPendingWorks();
 }
@@ -557,6 +572,54 @@ void DecodeComponent::onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStat
 
         pumpReportWork();
         return;
+    }
+}
+
+void DecodeComponent::onVcuColorDesc(const MtkColorDesc& desc) {
+    ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
+    if (!hasValidIsoColorDesc(desc)) {
+        return;
+    }
+    ColorAspects colorAspects{};
+    ColorUtils::convertIsoColorAspectsToCodecAspects(
+            static_cast<int32_t>(desc.colorPrimaries),
+            static_cast<int32_t>(desc.transformCharacter),
+            static_cast<int32_t>(desc.matrixCoeffs),
+            desc.fullRange != 0u, colorAspects);
+
+    C2StreamColorAspectsInfo::input codedAspects = {0u};
+    if (!C2Mapper::map(colorAspects.mPrimaries, &codedAspects.primaries)) {
+        codedAspects.primaries = C2Color::PRIMARIES_UNSPECIFIED;
+    }
+    if (!C2Mapper::map(colorAspects.mRange, &codedAspects.range)) {
+        codedAspects.range = C2Color::RANGE_UNSPECIFIED;
+    }
+    if (!C2Mapper::map(colorAspects.mMatrixCoeffs, &codedAspects.matrix)) {
+        codedAspects.matrix = C2Color::MATRIX_UNSPECIFIED;
+    }
+    if (!C2Mapper::map(colorAspects.mTransfer, &codedAspects.transfer)) {
+        codedAspects.transfer = C2Color::TRANSFER_UNSPECIFIED;
+    }
+    if (mHasCodedColorAspects) {
+        if (codedAspects.primaries == C2Color::PRIMARIES_UNSPECIFIED) {
+            codedAspects.primaries = mLastCodedColorAspects.primaries;
+        }
+        if (codedAspects.transfer == C2Color::TRANSFER_UNSPECIFIED) {
+            codedAspects.transfer = mLastCodedColorAspects.transfer;
+        }
+        if (codedAspects.matrix == C2Color::MATRIX_UNSPECIFIED) {
+            codedAspects.matrix = mLastCodedColorAspects.matrix;
+        }
+        if (codedAspects.range == C2Color::RANGE_UNSPECIFIED) {
+            codedAspects.range = mLastCodedColorAspects.range;
+        }
+    }
+    std::vector<std::unique_ptr<C2SettingResult>> failures;
+    if (mIntfImpl->config({&codedAspects}, C2_MAY_BLOCK, &failures) == C2_OK) {
+        mHasCodedColorAspects = true;
+        mLastCodedColorAspects = codedAspects;
+        mIntfImpl->queryColorAspects(&mCurrentColorAspects);
+        mPendingColorAspectsChange = false;
     }
 }
 

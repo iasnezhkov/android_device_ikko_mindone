@@ -28,6 +28,7 @@ def main():
     methods = "\n\n".join(extract(cpp_src, sig) for sig in (
         "bool Sensors::enableSensorLocked(",
         "void Sensors::deactivateAllSensorsLocked(",
+        "void Sensors::onOneShotTriggered(",
         "void Sensors::stopWakeLockThreadLocked(",
         "void Sensors::readWakeLockFMQ(",
         "void Sensors::onClientDied(",

@@ -849,6 +849,213 @@ void testWaveD1VideoRangeExifAndThreeACaps() {
     sess.close();
 }
 
+void testWaveG3ThreeAStabilityPdafRoiAndFpsInvariantEis() {
+    auto profile = createImx766MindOneProfile();
+
+    {
+        OpenThreeAEngine ta(profile);
+        ThreeAInput in;
+        in.af_mode = AfMode::Off;
+        in.antiflicker_hz = 50;
+        in.current_exposure_ns = 10000000ULL;
+        in.current_analog_gain = 1.0f;
+        in.stats.cols = 16;
+        in.stats.rows = 12;
+        in.stats.linear_rgb.assign(192, {0.18f, 0.18f, 0.18f});
+        in.stats.sharpness.assign(192, 0.1f);
+        float prev_ev = 0.0f;
+        for (int i = 0; i < 18; ++i) {
+            in.sof_boottime_ns = 1000000000ULL + static_cast<uint64_t>(i) * 33333333ULL;
+            in.stats.highlight_clipped_fraction = 0.008f + static_cast<float>(i) * 0.001f;
+            auto out = ta.process(in);
+            if (i > 0) {
+                CHECK(std::fabs(out.exposure_ev_compensation - prev_ev) < 0.12f);
+            }
+            prev_ev = out.exposure_ev_compensation;
+        }
+        CHECK(prev_ev < -0.05f);
+    }
+
+    {
+        OpenThreeAEngine ta(profile);
+        ThreeAInput in;
+        in.af_mode = AfMode::Off;
+        in.antiflicker_hz = 50;
+        in.current_exposure_ns = 10000000ULL;
+        in.current_analog_gain = 1.5f;
+        in.stats.cols = 16;
+        in.stats.rows = 12;
+        in.stats.linear_rgb.assign(192, {0.18f, 0.18f, 0.18f});
+        in.stats.sharpness.assign(192, 0.1f);
+        in.sof_boottime_ns = 1000000000ULL;
+        auto out0 = ta.process(in);
+        CHECK(out0.ae_state == AeState::Converged);
+        const uint64_t settled_exp = out0.target_exposure_ns;
+        const float settled_gain = out0.target_analog_gain;
+        in.current_exposure_ns = settled_exp;
+        in.current_analog_gain = settled_gain;
+        for (int i = 1; i <= 10; ++i) {
+            in.sof_boottime_ns = 1000000000ULL + static_cast<uint64_t>(i) * 33333333ULL;
+            const float jitter = (i % 2 == 0) ? 0.184f : 0.176f;
+            in.stats.linear_rgb.assign(192, {jitter, jitter, jitter});
+            auto out = ta.process(in);
+            CHECK(out.ae_state == AeState::Converged);
+            CHECK(out.target_exposure_ns == settled_exp);
+            CHECK(std::fabs(out.target_analog_gain - settled_gain) < 1e-5f);
+        }
+        in.antiflicker_hz = 60;
+        in.sof_boottime_ns += 33333333ULL;
+        in.stats.linear_rgb.assign(192, {0.18f, 0.18f, 0.18f});
+        auto out_60 = ta.process(in);
+        CHECK(out_60.target_exposure_ns == 16666666ULL);
+
+        in.ae_lock = true;
+        in.user_ev_compensation = 1.0f;
+        in.sof_boottime_ns += 33333333ULL;
+        auto out_locked = ta.process(in);
+        CHECK(out_locked.ae_state == AeState::Locked);
+        const uint64_t locked_exp = out_locked.target_exposure_ns;
+        const float locked_gain = out_locked.target_analog_gain;
+        in.ae_lock = false;
+        in.current_exposure_ns = locked_exp;
+        in.current_analog_gain = locked_gain;
+        in.stats.linear_rgb.assign(192, {0.36f, 0.36f, 0.36f});
+        in.sof_boottime_ns += 33333333ULL;
+        auto out_unlocked = ta.process(in);
+        CHECK(std::fabs(static_cast<double>(out_unlocked.target_exposure_ns) *
+                            static_cast<double>(out_unlocked.target_analog_gain) -
+                        static_cast<double>(locked_exp) * static_cast<double>(locked_gain)) <
+              static_cast<double>(locked_exp) * static_cast<double>(locked_gain) * 0.05);
+    }
+
+    {
+        OpenThreeAEngine ta(profile);
+        ThreeAInput in;
+        in.af_mode = AfMode::ContinuousPicture;
+        in.stats.cols = 16;
+        in.stats.rows = 12;
+        in.stats.linear_rgb.assign(192, {0.18f, 0.18f, 0.18f});
+        uint16_t cur_code = profile.vcm_gravity.infinity_code_horiz;
+        bool locked = false;
+        for (int f = 0; f < 40; ++f) {
+            in.sof_boottime_ns = 1000000000ULL + static_cast<uint64_t>(f) * 33333333ULL;
+            in.current_vcm_code = cur_code;
+            const float dist = static_cast<float>(static_cast<int32_t>(cur_code) - 420);
+            const float sharp = 1.0f / (1.0f + (dist * dist) / 2500.0f);
+            in.stats.sharpness.assign(192, sharp);
+            auto out = ta.process(in);
+            cur_code = out.uncompensated_vcm_code;
+            if (out.af_state == AfState::PassiveFocused) {
+                locked = true;
+                break;
+            }
+        }
+        CHECK(locked);
+        const uint16_t locked_code = cur_code;
+        for (int f = 0; f < 2; ++f) {
+            in.sof_boottime_ns += 33333333ULL;
+            in.current_vcm_code = cur_code;
+            in.stats.sharpness.assign(192, 0.2f);
+            auto out = ta.process(in);
+            CHECK(out.af_state == AfState::PassiveFocused);
+            CHECK(out.uncompensated_vcm_code == locked_code);
+        }
+        in.sof_boottime_ns += 33333333ULL;
+        in.stats.sharpness.assign(192, 0.2f);
+        auto out_retrig = ta.process(in);
+        CHECK(out_retrig.af_state == AfState::PassiveScan);
+        CHECK(std::abs(static_cast<int32_t>(out_retrig.uncompensated_vcm_code) -
+                       static_cast<int32_t>(locked_code)) <= 64);
+
+        cur_code = out_retrig.uncompensated_vcm_code;
+        bool relocked_far = false;
+        for (int f = 0; f < 60; ++f) {
+            in.sof_boottime_ns += 33333333ULL;
+            in.current_vcm_code = cur_code;
+            const float dist = static_cast<float>(static_cast<int32_t>(cur_code) - 700);
+            const float sharp = 2.0f / (1.0f + (dist * dist) / 2500.0f);
+            in.stats.sharpness.assign(192, sharp);
+            auto out = ta.process(in);
+            cur_code = out.uncompensated_vcm_code;
+            if (out.af_state == AfState::PassiveFocused) {
+                relocked_far = true;
+                break;
+            }
+        }
+        CHECK(relocked_far);
+        CHECK(std::abs(static_cast<int32_t>(cur_code) - 700) <= 32);
+    }
+
+    {
+        constexpr uint32_t kPairsPerRow = 128U;
+        constexpr uint32_t kRawPxPerRow = kPairsPerRow * 2U;
+        constexpr uint32_t kWidthBytes = (kRawPxPerRow / 4U) * 5U;
+        constexpr uint32_t kRows = 64U;
+        std::vector<uint8_t> pdaf_buf(static_cast<size_t>(kWidthBytes) * kRows, 0U);
+        auto packRaw10 = [&](uint32_t y, uint32_t px, uint16_t val) {
+            const uint32_t g = px >> 2U;
+            const uint32_t sub = px & 3U;
+            uint8_t* row = pdaf_buf.data() + static_cast<size_t>(y) * kWidthBytes;
+            row[g * 5U + sub] = static_cast<uint8_t>((val >> 2U) & 0xFFU);
+            row[g * 5U + 4U] &= static_cast<uint8_t>(~(3U << (sub * 2U)));
+            row[g * 5U + 4U] |= static_cast<uint8_t>((val & 3U) << (sub * 2U));
+        };
+        for (uint32_t y = 0; y < kRows; ++y) {
+            for (uint32_t p = 0; p < kPairsPerRow; ++p) {
+                const bool right_half = (p >= 64U);
+                const float x = static_cast<float>(p);
+                const float shift = right_half ? 3.0f : -2.0f;
+                const uint16_t lv = static_cast<uint16_t>(
+                    std::clamp(512.0f + 300.0f * std::sin(x * 0.45f), 0.0f, 1023.0f));
+                const uint16_t rv = static_cast<uint16_t>(
+                    std::clamp(512.0f + 300.0f * std::sin((x - shift) * 0.45f), 0.0f, 1023.0f));
+                packRaw10(y, p * 2U, lv);
+                packRaw10(y, p * 2U + 1U, rv);
+            }
+        }
+        PdafRoiSamples pdaf_left{};
+        PdafRoiSamples pdaf_right{};
+        V4l2CaptureBackend::decodePdafMetaBuffer(pdaf_buf.data(), pdaf_buf.size(), kWidthBytes,
+                                                 kRows, {0.05f, 0.25f, 0.35f, 0.55f}, &pdaf_left);
+        V4l2CaptureBackend::decodePdafMetaBuffer(pdaf_buf.data(), pdaf_buf.size(), kWidthBytes,
+                                                 kRows, {0.70f, 0.25f, 0.95f, 0.55f}, &pdaf_right);
+        const auto res_l = OpenThreeAEngine::solvePdafPhase(pdaf_left);
+        const auto res_r = OpenThreeAEngine::solvePdafPhase(pdaf_right);
+        CHECK(res_l.valid && res_r.valid);
+        CHECK(res_l.phase_shift_px < -1.0f);
+        CHECK(res_r.phase_shift_px > 1.5f);
+    }
+
+    {
+        auto runStepAtFps = [](uint32_t fps) -> float {
+            VideoEisConfig cfg;
+            cfg.smooth_alpha = 0.15f;
+            cfg.crop_margin = 0.25f;
+            cfg.enable_ois_fusion = false;
+            VideoEisPipeline eis(cfg);
+            const uint64_t step_ns = 1000000000ULL / fps;
+            const uint64_t t0 = 1000000000ULL;
+            eis.pushGyroSample({t0, {0.0f, 0.0f, 0.0f}});
+            for (uint64_t t = t0 + 2500000ULL; t <= t0 + 600000000ULL; t += 2500000ULL) {
+                const float omega = (t < t0 + 50000000ULL) ? 1.5f : 0.0f;
+                eis.pushGyroSample({t, {0.0f, omega, 0.0f}});
+            }
+            RollingShutterMesh mesh;
+            for (uint64_t t = t0; t <= t0 + 400000000ULL; t += step_ns) {
+                CHECK(eis.computeFrameMesh(t, 5000000ULL, &mesh).ok());
+            }
+            return mesh.residual_angle_deg;
+        };
+        const float deg30 = runStepAtFps(30U);
+        const float deg60 = runStepAtFps(60U);
+        const float deg120 = runStepAtFps(120U);
+        CHECK(std::fabs(deg60 - deg30) < 0.8f);
+        CHECK(std::fabs(deg120 - deg30) < 0.8f);
+    }
+
+    std::cout << "Wave G3 3A stability, off-center PDAF ROI, and FPS-invariant EIS: PASS\n";
+}
+
 }
 
 int main() {
@@ -860,6 +1067,7 @@ int main() {
     testRound2ThreeAAndSessionRegressions();
     testAfRegionAndAeCompensation();
     testWaveD1VideoRangeExifAndThreeACaps();
+    testWaveG3ThreeAStabilityPdafRoiAndFpsInvariantEis();
     std::cout << "test_hal_and_3a: ALL PASSED\n";
     return 0;
 }

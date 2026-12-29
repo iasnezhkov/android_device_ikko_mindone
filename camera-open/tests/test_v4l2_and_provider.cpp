@@ -2488,6 +2488,162 @@ void testHfImuPollerAndHybridVideoEis() {
     }
 }
 
+void testAsyncStillWorkerNonBlockingPreviewAndFlush() {
+    SensorProfile profile = createImx766MindOneProfile();
+    for (auto& m : profile.modes) {
+        m.width = 64;
+        m.height = 48;
+        m.is_quad_bayer = false;
+        m.has_pdaf = false;
+    }
+
+    auto mock = std::make_shared<MockMindOneKernelDriver>();
+    V4l2DevicePaths paths;
+    paths.subscribe_frame_sync = false;
+    auto backend = std::make_shared<V4l2CaptureBackend>(paths, mock);
+    LogicalCameraInfo rear{"0", profile.sensor_id, false, 90, true};
+    auto core_sess = std::make_shared<CameraSessionCore>(profile, rear, backend);
+    CHECK(core_sess->open().ok());
+    std::vector<StreamConfig> streams = {
+        {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+        {3, 64, 48, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
+    };
+    CHECK(core_sess->configureStreams(streams).ok());
+
+    std::mutex ev_mu;
+    std::condition_variable ev_cv;
+    std::vector<AsyncNotifyEvent> notifies;
+    std::vector<AsyncCaptureResultEvent> results;
+
+    AsyncCaptureSession async_sess(
+        core_sess,
+        [&](const AsyncNotifyEvent& ev) {
+            std::lock_guard<std::mutex> lock(ev_mu);
+            notifies.push_back(ev);
+            ev_cv.notify_all();
+        },
+        [&](AsyncCaptureResultEvent res) {
+            std::lock_guard<std::mutex> lock(ev_mu);
+            results.push_back(std::move(res));
+            ev_cv.notify_all();
+        });
+
+    for (uint32_t fn = 1; fn <= 3; ++fn) {
+        AsyncCaptureJob job;
+        job.request.frame_number = fn;
+        job.request.output_stream_ids = {1};
+        job.buffers.push_back({1, static_cast<int64_t>(fn), -1});
+        CHECK(async_sess.submitRequest(std::move(job)).ok());
+    }
+    {
+        AsyncCaptureJob still_job;
+        still_job.request.frame_number = 4;
+        still_job.request.is_still_capture = true;
+        still_job.request.enable_hdr_plus = true;
+        still_job.request.hdr_burst_frames = 3;
+        still_job.request.output_stream_ids = {3};
+        still_job.buffers.push_back({3, 400, -1});
+        CHECK(async_sess.submitRequest(std::move(still_job)).ok());
+    }
+    for (uint32_t fn = 5; fn <= 7; ++fn) {
+        AsyncCaptureJob job;
+        job.request.frame_number = fn;
+        job.request.output_stream_ids = {1};
+        job.buffers.push_back({1, static_cast<int64_t>(fn), -1});
+        CHECK(async_sess.submitRequest(std::move(job)).ok());
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(ev_mu);
+        bool done = ev_cv.wait_for(lock, std::chrono::seconds(5), [&]() {
+            bool saw_still_buf = false;
+            bool saw_frame7 = false;
+            for (const auto& r : results) {
+                if (r.frame_number == 4U && r.partial_result == 0U && !r.buffers.empty()) {
+                    saw_still_buf = true;
+                }
+                if (r.frame_number == 7U && r.partial_result == 1U && !r.buffers.empty()) {
+                    saw_frame7 = true;
+                }
+            }
+            return saw_still_buf && saw_frame7;
+        });
+        CHECK(done);
+
+        std::vector<uint32_t> shutter_order;
+        for (const auto& n : notifies) {
+            if (n.kind == AsyncNotifyKind::Shutter) {
+                shutter_order.push_back(n.frame_number);
+            }
+        }
+        CHECK(shutter_order.size() == 7U);
+        for (size_t i = 0; i < shutter_order.size(); ++i) {
+            CHECK(shutter_order[i] == static_cast<uint32_t>(i + 1U));
+        }
+
+        bool saw_meta4 = false;
+        bool saw_buf4_jpeg = false;
+        for (const auto& r : results) {
+            if (r.frame_number == 4U && r.partial_result == 1U) {
+                saw_meta4 = true;
+                CHECK(r.buffers.empty());
+            }
+            if (r.frame_number == 4U && r.partial_result == 0U) {
+                saw_buf4_jpeg = true;
+                CHECK(r.buffers.size() == 1U && r.buffers[0].stream_id == 3 && r.buffers[0].ok);
+                CHECK(r.core_result.outputs.size() == 1U &&
+                      !r.core_result.outputs[0].jpeg_bytes.empty());
+            }
+        }
+        CHECK(saw_meta4 && saw_buf4_jpeg);
+    }
+
+    CHECK(async_sess.flush().ok());
+
+    {
+        std::lock_guard<std::mutex> lock(ev_mu);
+        notifies.clear();
+        results.clear();
+    }
+    mock->pauseVideoPoll(true);
+    {
+        AsyncCaptureJob req_a;
+        req_a.request.frame_number = 20;
+        req_a.request.is_still_capture = true;
+        req_a.request.output_stream_ids = {3};
+        req_a.buffers.push_back({3, 2000, -1});
+        CHECK(async_sess.submitRequest(std::move(req_a)).ok());
+        AsyncCaptureJob req_b;
+        req_b.request.frame_number = 21;
+        req_b.request.is_still_capture = true;
+        req_b.request.output_stream_ids = {3};
+        req_b.buffers.push_back({3, 2001, -1});
+        CHECK(async_sess.submitRequest(std::move(req_b)).ok());
+    }
+    CHECK(mock->waitUntilPollBlocked(2000));
+    std::thread unblock_flush([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        mock->pauseVideoPoll(false);
+    });
+    CHECK(async_sess.flush().ok());
+    unblock_flush.join();
+    {
+        std::lock_guard<std::mutex> lock(ev_mu);
+        std::vector<uint32_t> stream3_frames;
+        for (const auto& r : results) {
+            for (const auto& b : r.buffers) {
+                if (b.stream_id == 3) {
+                    stream3_frames.push_back(r.frame_number);
+                }
+            }
+        }
+        CHECK(stream3_frames.size() == 2U);
+        CHECK(stream3_frames[0] == 20U && stream3_frames[1] == 21U);
+    }
+
+    async_sess.close();
+}
+
 }
 
 int main() {
@@ -2501,6 +2657,7 @@ int main() {
     testV4l2AuditRegressions();
     testOfflineTorchAndAsyncProviderCallbacks();
     testAsyncSessionNonBlockingFlushErrorsAndFences();
+    testAsyncStillWorkerNonBlockingPreviewAndFlush();
     testFastFlipWarmStandbySkipsReopenAndReinit();
     testWarmStandbyHardPowerOffAfterIdleTimeout();
     testWarmStandbyDestructorAndTorchFlush();

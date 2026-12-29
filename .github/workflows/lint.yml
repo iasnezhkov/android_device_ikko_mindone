@@ -361,6 +361,7 @@ jobs:
           python3 -B sensors-hf/tests/batch_check.py
           python3 -B sensors-hf/tests/state_check.py
           python3 -B sensors-hf/tests/lifecycle_check.py
+          python3 -B sensors-hf/tests/direct_channel_check.py
           python3 -B volte_md_status/tests/check.py
           python3 -B ci/r2-release-check.py
 

@@ -47,15 +47,18 @@ class ZslRingBuffer {
     explicit ZslRingBuffer(size_t capacity = 8);
 
     void push(CapturedFrame frame);
+    void push(std::shared_ptr<const CapturedFrame> frame);
     const CapturedFrame* latest() const;
+    std::shared_ptr<const CapturedFrame> latestShared() const;
     std::vector<CapturedFrame> snapshotBurst(size_t max_frames) const;
+    std::vector<std::shared_ptr<const CapturedFrame>> snapshotBurstShared(size_t max_frames) const;
     void clear();
     size_t size() const { return ring_.size(); }
     size_t capacity() const { return capacity_; }
 
   private:
     size_t capacity_;
-    std::deque<CapturedFrame> ring_;
+    std::deque<std::shared_ptr<const CapturedFrame>> ring_;
 };
 
 class FlipSensorArbiter {
@@ -73,6 +76,30 @@ class FlipSensorArbiter {
     std::set<std::string> absent_;
 };
 
+struct DeferredStillTask {
+    uint32_t frame_number = 0;
+    uint64_t sensor_timestamp_ns = 0;
+    SensorProfile profile;
+    std::shared_ptr<const CapturedFrame> trigger_frame;
+    std::vector<std::shared_ptr<const CapturedFrame>> burst_holders;
+    std::vector<float> burst_scales;
+    int32_t ref_frame_index = -1;
+    bool want_hdr_burst = false;
+    bool want_pmrid = false;
+    bool night_scene = false;
+    bool need_linear = false;
+    uint8_t eff_nr_mode = 2;
+    float eff_zoom = 1.0f;
+    int32_t jpeg_orientation = 0;
+    uint8_t jpeg_quality = 92;
+    LinearIspConfig isp_cfg;
+    std::vector<StreamConfig> still_streams;
+    std::shared_ptr<IIspPipeline> isp;
+    std::shared_ptr<gpu::VulkanIspPipeline> vk_isp;
+    std::shared_ptr<AiPhotoEngine> ai_engine;
+    std::shared_ptr<std::atomic<bool>> flush_flag;
+};
+
 class CameraSessionCore {
   public:
     CameraSessionCore(SensorProfile profile, LogicalCameraInfo logical,
@@ -85,6 +112,11 @@ class CameraSessionCore {
     Status open();
     Status configureStreams(const std::vector<StreamConfig>& streams);
     Status processCaptureRequest(const CaptureRequest& request, CaptureResult* out_result);
+    Status processCaptureRequestSplit(const CaptureRequest& request,
+                                      CaptureResult* out_immediate_result,
+                                      std::unique_ptr<DeferredStillTask>* out_deferred_still);
+    static Status executeDeferredStillTask(const DeferredStillTask& task,
+                                           std::vector<OutputFrame>* out_frames);
     Status flush();
     void requestFlushAbort();
     void close();
@@ -133,6 +165,8 @@ class CameraSessionCore {
   private:
     const SensorMode* selectModeForStreams(const std::vector<StreamConfig>& streams,
                                            bool max_res) const;
+    Status processCaptureRequestInternal(const CaptureRequest& request, CaptureResult* out_result,
+                                         std::unique_ptr<DeferredStillTask>* out_deferred_still);
     void startImuPollingLocked();
     void stopImuPollingLocked();
     void startOisPollingLocked();
@@ -167,7 +201,7 @@ class CameraSessionCore {
     bool c5_has_cached_ = false;
     std::array<float, 3> c5_cached_wb_ = {1.96f, 1.0f, 1.56f};
     float c5_cached_cct_ = 5200.0f;
-    std::atomic<bool> flush_requested_{false};
+    std::shared_ptr<std::atomic<bool>> flush_flag_ = std::make_shared<std::atomic<bool>>(false);
     std::atomic<bool> has_external_imu_{false};
     TileWorkerPool pool_{0};
     mutable std::mutex eis_mu_;

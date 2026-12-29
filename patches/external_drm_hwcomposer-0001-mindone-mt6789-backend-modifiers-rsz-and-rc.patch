@@ -1,4 +1,4 @@
-From 82cbe75bf19a8a2ee83fbecc1c18dc5a55c3b1dc Mon Sep 17 00:00:00 2001
+From f3c2c6ac035b7d61e795d5f9629357414fa57acf Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Sun, 20 Dec 2026 17:10:12 +1000
 Subject: [PATCH] drm_hwcomposer: add MT6789 backend, MDP blitter, IN_FORMATS,
@@ -50,16 +50,16 @@ blitter, and composition planner for MT6789 standard atomic KMS
   ProcessCapacityHigh HighPerformance for 96 Hz scheduling stability.
 ---
  Android.bp                             |    2 +
- backend/MediatekBackend.cpp            |  784 ++++++++++++
+ backend/MediatekBackend.cpp            |  786 +++++++++++
  backend/MediatekBackend.h              |   37 +
- backend/MediatekMdpBlitter.cpp         | 1523 ++++++++++++++++++++++++
- backend/MediatekMdpBlitter.h           |  153 +++
+ backend/MediatekMdpBlitter.cpp         | 1703 ++++++++++++++++++++++++
+ backend/MediatekMdpBlitter.h           |  212 +++
  compositor/CompositionPlanner.h        |    2 +
  compositor/GenericCompositionPlanner.h |    2 +-
  compositor/ICompositorDisplay.h        |    5 +
- compositor/LayerPreprocessor.h         |   33 +
- compositor/LayerToPlaneJoiningPlan.h   |    2 +
- drm/DrmAtomicStateManager.cpp          |   55 +-
+ compositor/LayerPreprocessor.h         |   66 +
+ compositor/LayerToPlaneJoiningPlan.h   |    4 +
+ drm/DrmAtomicStateManager.cpp          |   91 +-
  drm/DrmAtomicStateManager.h            |    5 +-
  drm/DrmDisplayPipeline.cpp             |   13 +
  drm/DrmDisplayPipeline.h               |    5 +
@@ -67,14 +67,15 @@ blitter, and composition planner for MT6789 standard atomic KMS
  drm/DrmPlane.h                         |    4 +
  drm/VSyncWorker.cpp                    |    2 +-
  drm/VSyncWorker.h                      |    2 +-
- hwc/HwcDisplay.cpp                     |  156 ++-
+ hwc/HwcDisplay.cpp                     |  193 ++-
  hwc/HwcDisplay.h                       |    6 +-
- hwc/HwcLayer.h                         |   10 +
+ hwc/HwcLayer.cpp                       |   13 +-
+ hwc/HwcLayer.h                         |   18 +
  hwc3/ComposerClient.cpp                |   40 +-
  hwc3/hwc3-drm.rc                       |    2 +-
  utils/properties.cpp                   |    4 +
  utils/properties.h                     |    1 +
- 25 files changed, 2858 insertions(+), 75 deletions(-)
+ 26 files changed, 3211 insertions(+), 92 deletions(-)
  create mode 100644 backend/MediatekBackend.cpp
  create mode 100644 backend/MediatekBackend.h
  create mode 100644 backend/MediatekMdpBlitter.cpp
@@ -96,7 +97,7 @@ index 4183e34..d09bcb6 100644
          "hwc/HwcDisplay.cpp",
 diff --git a/backend/MediatekBackend.cpp b/backend/MediatekBackend.cpp
 new file mode 100644
-index 0000000..4aec066
+index 0000000..ade7e4a
 --- /dev/null
 +++ b/backend/MediatekBackend.cpp
 @@ -0,0 +1,786 @@
@@ -931,10 +932,10 @@ index 0000000..b7fd791
 +}
 diff --git a/backend/MediatekMdpBlitter.cpp b/backend/MediatekMdpBlitter.cpp
 new file mode 100644
-index 0000000..334094e
+index 0000000..9c45939
 --- /dev/null
 +++ b/backend/MediatekMdpBlitter.cpp
-@@ -0,0 +1,1552 @@
+@@ -0,0 +1,1703 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
@@ -968,7 +969,7 @@ index 0000000..334094e
 +namespace {
 +
 +constexpr size_t kMaxPoolGeometries = 4;
-+constexpr size_t kMaxSlotsPerGeometry = 4;
++constexpr size_t kMaxSlotsPerGeometry = 6;
 +constexpr uint32_t kMinMdpDim = 16;
 +constexpr uint32_t kMaxMdpDim = 4096;
 +constexpr uint32_t kMaxScaleFactor = 16;
@@ -2182,6 +2183,7 @@ index 0000000..334094e
 +      MakeUniqueFd(static_cast<int>(alloc.fd)));
 +
 +  PoolSlot slot{};
++  slot.slot_id = next_slot_id_++;
 +  slot.bi.width = key.width;
 +  slot.bi.height = key.height;
 +  slot.bi.format = key.format;
@@ -2213,7 +2215,9 @@ index 0000000..334094e
 +      }
 +      const bool all_idle = std::all_of(
 +          it->second.slots.begin(), it->second.slots.end(),
-+          [](const PoolSlot& s) { return !s.fb || s.fb.use_count() == 1; });
++          [](const PoolSlot& s) {
++            return !s.in_flight && (!s.fb || s.fb.use_count() == 1);
++          });
 +      if (!all_idle) {
 +        continue;
 +      }
@@ -2229,16 +2233,107 @@ index 0000000..334094e
 +  }
 +}
 +
++MediatekMdpBlitter::BlitCacheKey MediatekMdpBlitter::MakeBlitCacheKey(
++    const LayerData& src_layer, const MdpGeometry& geom,
++    const SourceCacheTag& cache_tag) {
++  BlitCacheKey key{};
++  if (!cache_tag.IsValid() || !src_layer.bi) {
++    return key;
++  }
++  const auto& sbi = *src_layer.bi;
++  key.layer_uid = cache_tag.layer_uid;
++  key.buffer_gen = cache_tag.buffer_gen;
++  key.src_format = sbi.format;
++  key.src_width = sbi.width;
++  key.src_height = sbi.height;
++  key.crop_x = geom.crop_x;
++  key.crop_y = geom.crop_y;
++  key.crop_w = geom.crop_w;
++  key.crop_h = geom.crop_h;
++  key.dst_left = geom.dst_rect.left;
++  key.dst_top = geom.dst_rect.top;
++  key.dst_right = geom.dst_rect.right;
++  key.dst_bottom = geom.dst_rect.bottom;
++  key.rot_deg = geom.rot_deg;
++  key.flip_h = geom.flip_h;
++  key.color_encoding = sbi.color_encoding;
++  key.sample_range = sbi.sample_range;
++  key.colorspace = src_layer.colorspace;
++  key.transfer_func = src_layer.transfer_func;
++  return key;
++}
++
++MediatekMdpBlitter::PoolSlot* MediatekMdpBlitter::FindCachedSlotLocked(
++    const PoolKey& key, const BlitCacheKey& cache_key) {
++  if (!cache_key.IsValid()) {
++    return nullptr;
++  }
++  auto it = pool_.find(key);
++  if (it == pool_.end()) {
++    return nullptr;
++  }
++  for (auto& slot : it->second.slots) {
++    if (slot.fb && !slot.in_flight && slot.cache_valid &&
++        slot.cache_key == cache_key) {
++      it->second.last_used_seq = ++use_seq_;
++      slot.last_hit_seq = use_seq_;
++      return &slot;
++    }
++  }
++  return nullptr;
++}
++
++MediatekMdpBlitter::PoolSlot* MediatekMdpBlitter::FindSlotByIdLocked(
++    uint64_t slot_id) {
++  for (auto& [_, bucket] : pool_) {
++    for (auto& slot : bucket.slots) {
++      if (slot.slot_id == slot_id) {
++        return &slot;
++      }
++    }
++  }
++  return nullptr;
++}
++
 +MediatekMdpBlitter::PoolSlot* MediatekMdpBlitter::AcquireSlotLocked(
 +    const PoolKey& key, bool require_idle) {
 +  auto& bucket = pool_[key];
 +  bucket.last_used_seq = ++use_seq_;
 +  EvictLruBucketsLocked(key);
 +
-+  for (auto& slot : bucket.slots) {
-+    if (slot.fb && (!require_idle || slot.fb.use_count() == 1)) {
-+      return &slot;
++  if (!require_idle) {
++    for (auto& slot : bucket.slots) {
++      if (slot.fb) {
++        return &slot;
++      }
 +    }
++  } else {
++    PoolSlot* best = nullptr;
++    for (auto& slot : bucket.slots) {
++      if (!slot.fb || slot.in_flight || slot.fb.use_count() != 1) {
++        continue;
++      }
++      if (!slot.cache_valid) {
++        return &slot;
++      }
++      if (best == nullptr || slot.last_hit_seq < best->last_hit_seq) {
++        best = &slot;
++      }
++    }
++    if (bucket.slots.size() < kMaxSlotsPerGeometry) {
++      auto created = AllocateSlotLocked(key);
++      if (created) {
++        bucket.slots.emplace_back(std::move(*created));
++        return &bucket.slots.back();
++      }
++    }
++    if (best != nullptr) {
++      return best;
++    }
++    if (bucket.slots.empty()) {
++      pool_.erase(key);
++    }
++    return nullptr;
 +  }
 +
 +  if (bucket.slots.size() < kMaxSlotsPerGeometry) {
@@ -2306,9 +2401,9 @@ index 0000000..334094e
 +  return BuildOutputLayerData(src_layer, *slot, geom);
 +}
 +
-+bool MediatekMdpBlitter::SubmitBlitLocked(const MdpBlitRequest& req,
-+                                          const std::vector<MdpOpMeta>& ops,
-+                                          uint64_t engine_flag) {
++bool MediatekMdpBlitter::SubmitBlitAsyncLocked(
++    const MdpBlitRequest& req, const std::vector<MdpOpMeta>& ops,
++    uint64_t engine_flag, uint64_t* out_job_id) {
 +  const uint32_t src_pixels = req.crop_w * req.crop_h;
 +  const uint32_t dst_pixels = req.dst_width * req.dst_height;
 +  const uint32_t total_pixels = std::max(src_pixels, dst_pixels);
@@ -2355,24 +2450,33 @@ index 0000000..334094e
 +    return false;
 +  }
 +
-+  MdpWait wait{};
-+  wait.job_id = submit.job_id;
-+  do {
-+    rc = ioctl(*mdp_fd_, kMdpIoctlWait, &wait);
-+  } while (rc < 0 && errno == EINTR);
-+  if (rc < 0) {
-+    ALOGE("MediatekMdpBlitter: CMDQ_IOCTL_ASYNC_WAIT failed (errno=%d)", errno);
-+    return false;
-+  }
++  *out_job_id = submit.job_id;
 +  return true;
 +}
 +
-+std::optional<LayerData> MediatekMdpBlitter::Execute(const LayerData& src_layer,
-+                                                     uint32_t display_width,
-+                                                     uint32_t display_height) {
++std::optional<LayerPreprocessor::PendingBlit> MediatekMdpBlitter::SubmitAsync(
++    const LayerData& src_layer, uint32_t display_width, uint32_t display_height,
++    const SourceCacheTag& cache_tag) {
 +  MdpGeometry geom{};
 +  if (!CanBlitLayer(src_layer, display_width, display_height, &geom)) {
 +    return std::nullopt;
++  }
++
++  const PoolKey key{static_cast<uint32_t>(geom.dst_rect.Width()),
++                    static_cast<uint32_t>(geom.dst_rect.Height()),
++                    DRM_FORMAT_XBGR8888};
++  const BlitCacheKey cache_key = MakeBlitCacheKey(src_layer, geom, cache_tag);
++
++  if (cache_key.IsValid()) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!IsAvailable()) {
++      return std::nullopt;
++    }
++    if (PoolSlot* cached = FindCachedSlotLocked(key, cache_key);
++        cached != nullptr) {
++      return PendingBlit{BuildOutputLayerData(src_layer, *cached, geom), 0ULL,
++                         cached->slot_id, false};
++    }
 +  }
 +
 +  if (src_layer.acquire_fence && *src_layer.acquire_fence >= 0) {
@@ -2410,10 +2514,6 @@ index 0000000..334094e
 +    }
 +  }
 +
-+  const PoolKey key{static_cast<uint32_t>(geom.dst_rect.Width()),
-+                    static_cast<uint32_t>(geom.dst_rect.Height()),
-+                    DRM_FORMAT_XBGR8888};
-+
 +  std::lock_guard<std::mutex> lock(mutex_);
 +  if (!IsAvailable()) {
 +    return std::nullopt;
@@ -2425,6 +2525,9 @@ index 0000000..334094e
 +          key.height);
 +    return std::nullopt;
 +  }
++
++  slot->cache_valid = false;
++  slot->pending_cache_key = BlitCacheKey{};
 +
 +  const auto& sbi = *src_layer.bi;
 +  MdpBlitRequest req{};
@@ -2461,11 +2564,59 @@ index 0000000..334094e
 +    return std::nullopt;
 +  }
 +
-+  if (!SubmitBlitLocked(req, scratch_ops_, engine_flag)) {
++  uint64_t job_id = 0ULL;
++  if (!SubmitBlitAsyncLocked(req, scratch_ops_, engine_flag, &job_id)) {
 +    return std::nullopt;
 +  }
 +
-+  return BuildOutputLayerData(src_layer, *slot, geom);
++  slot->in_flight = true;
++  slot->pending_cache_key = cache_key;
++  slot->last_hit_seq = ++use_seq_;
++  return PendingBlit{BuildOutputLayerData(src_layer, *slot, geom), job_id,
++                     slot->slot_id, true};
++}
++
++bool MediatekMdpBlitter::WaitAsync(const PendingBlit& pending) {
++  if (!pending.needs_wait) {
++    return true;
++  }
++  int rc = -1;
++  if (mdp_fd_ && *mdp_fd_ >= 0) {
++    MdpWait wait{};
++    wait.job_id = pending.job_id;
++    do {
++      rc = ioctl(*mdp_fd_, kMdpIoctlWait, &wait);
++    } while (rc < 0 && errno == EINTR);
++    if (rc < 0) {
++      ALOGE("MediatekMdpBlitter: CMDQ_IOCTL_ASYNC_WAIT failed (errno=%d)",
++            errno);
++    }
++  }
++  std::lock_guard<std::mutex> lock(mutex_);
++  if (PoolSlot* slot = FindSlotByIdLocked(pending.slot_id); slot != nullptr) {
++    slot->in_flight = false;
++    if (rc == 0 && slot->pending_cache_key.IsValid()) {
++      slot->cache_key = slot->pending_cache_key;
++      slot->cache_valid = true;
++    } else {
++      slot->cache_valid = false;
++    }
++    slot->pending_cache_key = BlitCacheKey{};
++  }
++  return rc == 0;
++}
++
++std::optional<LayerData> MediatekMdpBlitter::Execute(const LayerData& src_layer,
++                                                     uint32_t display_width,
++                                                     uint32_t display_height) {
++  auto pending = SubmitAsync(src_layer, display_width, display_height);
++  if (!pending) {
++    return std::nullopt;
++  }
++  if (!WaitAsync(*pending)) {
++    return std::nullopt;
++  }
++  return std::move(pending->output);
 +}
 +
 +void MediatekMdpBlitter::ReleaseBuffers() {
@@ -2475,7 +2626,8 @@ index 0000000..334094e
 +    slots.erase(
 +        std::remove_if(slots.begin(), slots.end(),
 +                       [](const PoolSlot& s) {
-+                         return !s.fb || s.fb.use_count() == 1;
++                         return !s.in_flight &&
++                                (!s.fb || s.fb.use_count() == 1);
 +                       }),
 +        slots.end());
 +    if (slots.empty()) {
@@ -2489,10 +2641,10 @@ index 0000000..334094e
 +}
 diff --git a/backend/MediatekMdpBlitter.h b/backend/MediatekMdpBlitter.h
 new file mode 100644
-index 0000000..5894084
+index 0000000..d322a20
 --- /dev/null
 +++ b/backend/MediatekMdpBlitter.h
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,212 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
@@ -2597,6 +2749,13 @@ index 0000000..5894084
 +                                   uint32_t display_width,
 +                                   uint32_t display_height) override;
 +
++  std::optional<PendingBlit> SubmitAsync(
++      const LayerData& src_layer, uint32_t display_width,
++      uint32_t display_height,
++      const SourceCacheTag& cache_tag = {}) override;
++
++  bool WaitAsync(const PendingBlit& pending) override;
++
 +  void ReleaseBuffers() override;
 +
 + private:
@@ -2612,9 +2771,54 @@ index 0000000..5894084
 +    }
 +  };
 +
++  struct BlitCacheKey {
++    uint64_t layer_uid = 0;
++    uint64_t buffer_gen = 0;
++    uint32_t src_format = 0;
++    uint32_t src_width = 0;
++    uint32_t src_height = 0;
++    uint32_t crop_x = 0;
++    uint32_t crop_y = 0;
++    uint32_t crop_w = 0;
++    uint32_t crop_h = 0;
++    int32_t dst_left = 0;
++    int32_t dst_top = 0;
++    int32_t dst_right = 0;
++    int32_t dst_bottom = 0;
++    uint32_t rot_deg = 0;
++    bool flip_h = false;
++    BufferColorEncoding color_encoding = BufferColorEncoding::kUndefined;
++    BufferSampleRange sample_range = BufferSampleRange::kUndefined;
++    Colorspace colorspace = Colorspace::kDefault;
++    TransferFunction transfer_func = TransferFunction::kUnknown;
++
++    bool IsValid() const {
++      return layer_uid != 0ULL && buffer_gen != 0ULL;
++    }
++
++    bool operator==(const BlitCacheKey& o) const {
++      return layer_uid == o.layer_uid && buffer_gen == o.buffer_gen &&
++             src_format == o.src_format && src_width == o.src_width &&
++             src_height == o.src_height && crop_x == o.crop_x &&
++             crop_y == o.crop_y && crop_w == o.crop_w && crop_h == o.crop_h &&
++             dst_left == o.dst_left && dst_top == o.dst_top &&
++             dst_right == o.dst_right && dst_bottom == o.dst_bottom &&
++             rot_deg == o.rot_deg && flip_h == o.flip_h &&
++             color_encoding == o.color_encoding &&
++             sample_range == o.sample_range && colorspace == o.colorspace &&
++             transfer_func == o.transfer_func;
++    }
++  };
++
 +  struct PoolSlot {
++    uint64_t slot_id = 0;
 +    BufferInfo bi{};
 +    std::shared_ptr<DrmFbIdHandle> fb;
++    bool in_flight = false;
++    bool cache_valid = false;
++    uint64_t last_hit_seq = 0;
++    BlitCacheKey cache_key{};
++    BlitCacheKey pending_cache_key{};
 +  };
 +
 +  struct PoolBucket {
@@ -2625,12 +2829,18 @@ index 0000000..5894084
 +  MediatekMdpBlitter(DrmFbImporter* importer, UniqueFd mdp_fd,
 +                     UniqueFd heap_fd);
 +
++  PoolSlot* FindCachedSlotLocked(const PoolKey& key,
++                                 const BlitCacheKey& cache_key);
++  PoolSlot* FindSlotByIdLocked(uint64_t slot_id);
 +  PoolSlot* AcquireSlotLocked(const PoolKey& key, bool require_idle);
 +  std::optional<PoolSlot> AllocateSlotLocked(const PoolKey& key);
 +  void EvictLruBucketsLocked(const PoolKey& keep_key);
-+  bool SubmitBlitLocked(const MdpBlitRequest& req,
-+                        const std::vector<MdpOpMeta>& ops,
-+                        uint64_t engine_flag);
++  bool SubmitBlitAsyncLocked(const MdpBlitRequest& req,
++                             const std::vector<MdpOpMeta>& ops,
++                             uint64_t engine_flag, uint64_t* out_job_id);
++  static BlitCacheKey MakeBlitCacheKey(const LayerData& src_layer,
++                                       const MdpGeometry& geom,
++                                       const SourceCacheTag& cache_tag);
 +  static LayerData BuildOutputLayerData(const LayerData& src_layer,
 +                                        const PoolSlot& slot,
 +                                        const MdpGeometry& geom);
@@ -2643,6 +2853,7 @@ index 0000000..5894084
 +  std::map<PoolKey, PoolBucket> pool_;
 +  std::vector<MdpOpMeta> scratch_ops_;
 +  uint64_t use_seq_ = 0;
++  uint64_t next_slot_id_ = 1;
 +};
 +
 +}
@@ -2705,10 +2916,10 @@ index 0e6df24..131b87a 100644
 \ No newline at end of file
 diff --git a/compositor/LayerPreprocessor.h b/compositor/LayerPreprocessor.h
 new file mode 100644
-index 0000000..95cb4b1
+index 0000000..34a9c09
 --- /dev/null
 +++ b/compositor/LayerPreprocessor.h
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,66 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
@@ -2716,6 +2927,7 @@ index 0000000..95cb4b1
 +
 +#include <cstdint>
 +#include <optional>
++#include <utility>
 +
 +#include "compositor/LayerData.h"
 +
@@ -2723,6 +2935,22 @@ index 0000000..95cb4b1
 +
 +class LayerPreprocessor {
 + public:
++  struct SourceCacheTag {
++    uint64_t layer_uid = 0;
++    uint64_t buffer_gen = 0;
++
++    bool IsValid() const {
++      return layer_uid != 0ULL && buffer_gen != 0ULL;
++    }
++  };
++
++  struct PendingBlit {
++    LayerData output{};
++    uint64_t job_id = 0;
++    uint64_t slot_id = 0;
++    bool needs_wait = false;
++  };
++
 +  virtual ~LayerPreprocessor() = default;
 +
 +  virtual bool IsAvailable() const = 0;
@@ -2738,15 +2966,31 @@ index 0000000..95cb4b1
 +                                           uint32_t display_width,
 +                                           uint32_t display_height) = 0;
 +
++  virtual std::optional<PendingBlit> SubmitAsync(
++      const LayerData& src_layer, uint32_t display_width,
++      uint32_t display_height, const SourceCacheTag& cache_tag = {}) {
++    (void)cache_tag;
++    auto out = Execute(src_layer, display_width, display_height);
++    if (!out) {
++      return std::nullopt;
++    }
++    return PendingBlit{std::move(*out), 0ULL, 0ULL, false};
++  }
++
++  virtual bool WaitAsync(const PendingBlit& pending) {
++    (void)pending;
++    return true;
++  }
++
 +  virtual void ReleaseBuffers() = 0;
 +};
 +
 +}
 diff --git a/compositor/LayerToPlaneJoiningPlan.h b/compositor/LayerToPlaneJoiningPlan.h
-index 1bd58f1..7c85530 100644
+index 1bd58f1..ff4694d 100644
 --- a/compositor/LayerToPlaneJoiningPlan.h
 +++ b/compositor/LayerToPlaneJoiningPlan.h
-@@ -17,6 +17,7 @@
+@@ -17,9 +17,11 @@
  #pragma once
  
  #include <memory>
@@ -2754,27 +2998,36 @@ index 1bd58f1..7c85530 100644
  #include <vector>
  
  #include "LayerData.h"
-@@ -33,6 +34,7 @@ struct LayerToPlaneJoiningPlan {
++#include "LayerPreprocessor.h"
+ 
+ namespace android::drm_hwcomposer {
+ 
+@@ -33,6 +35,8 @@ struct LayerToPlaneJoiningPlan {
      LayerData layer;
      std::shared_ptr<BindingOwner<DrmPlane>> plane;
      int z_pos;
 +    std::optional<LayerData> preprocessed_source;
++    LayerPreprocessor::SourceCacheTag preprocessed_cache_tag{};
    };
  
    std::vector<LayerToPlaneJoining> plan;
 diff --git a/drm/DrmAtomicStateManager.cpp b/drm/DrmAtomicStateManager.cpp
-index 99d646f..5558d79 100644
+index 99d646f..19db6b5 100644
 --- a/drm/DrmAtomicStateManager.cpp
 +++ b/drm/DrmAtomicStateManager.cpp
-@@ -28,6 +28,7 @@
+@@ -26,8 +26,11 @@
+ 
+ #include <algorithm>
  #include <cassert>
++#include <utility>
++#include <vector>
  
  #include "compositor/LayerData.h"
 +#include "compositor/LayerPreprocessor.h"
  #include "compositor/LayerToPlaneJoiningPlan.h"
  #include "drm/DrmConnector.h"
  #include "drm/DrmCrtc.h"
-@@ -98,7 +99,7 @@ void DrmAtomicStateManager::CleanFailedCommit() {
+@@ -98,7 +101,7 @@ void DrmAtomicStateManager::CleanFailedCommit() {
  
  // NOLINTNEXTLINE (readability-function-cognitive-complexity): Fixme
  std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
@@ -2783,7 +3036,7 @@ index 99d646f..5558d79 100644
    // NOLINTNEXTLINE(misc-const-correctness)
    ATRACE_CALL();
  
-@@ -111,11 +112,46 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+@@ -111,11 +114,80 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
    }
  
    if (!committed_frame_state_.crtc_active_state) {
@@ -2793,7 +3046,9 @@ index 99d646f..5558d79 100644
    }
  
 +  if (!test_only) {
-+    WaitLastFrame();
++    std::vector<std::pair<size_t, LayerPreprocessor::PendingBlit>> pending_blits;
++    bool submit_failed = false;
++    bool waited_last_frame = false;
 +    if (args.composition && pipe_->layer_preprocessor) {
 +      uint32_t disp_w = 0U;
 +      uint32_t disp_h = 0U;
@@ -2810,29 +3065,61 @@ index 99d646f..5558d79 100644
 +          joining.layer.fb.reset();
 +        }
 +      }
-+      for (auto &joining : args.composition->plan) {
++      for (size_t i = 0; i < args.composition->plan.size(); ++i) {
++        auto &joining = args.composition->plan[i];
 +        if (!joining.preprocessed_source.has_value()) {
 +          continue;
 +        }
-+        auto blitted = pipe_->layer_preprocessor->Execute(
-+            *joining.preprocessed_source, disp_w, disp_h);
-+        if (!blitted) {
-+          ALOGE("Failed to preprocess layer for commit");
-+          if (preprocess_failed != nullptr) {
-+            *preprocess_failed = true;
-+          }
-+          return std::nullopt;
++        auto pending = pipe_->layer_preprocessor->SubmitAsync(
++            *joining.preprocessed_source, disp_w, disp_h,
++            joining.preprocessed_cache_tag);
++        if (!pending && !waited_last_frame) {
++          WaitLastFrame();
++          waited_last_frame = true;
++          pending = pipe_->layer_preprocessor->SubmitAsync(
++              *joining.preprocessed_source, disp_w, disp_h,
++              joining.preprocessed_cache_tag);
 +        }
-+        joining.layer = std::move(*blitted);
-+        joining.preprocessed_source.reset();
++        if (!pending) {
++          ALOGE("Failed to preprocess layer for commit");
++          submit_failed = true;
++          break;
++        }
++        pending_blits.emplace_back(i, std::move(*pending));
 +      }
++    }
++
++    if (!waited_last_frame) {
++      WaitLastFrame();
++    }
++
++    bool wait_failed = false;
++    if (pipe_->layer_preprocessor) {
++      for (auto &[plan_idx, pending] : pending_blits) {
++        if (!pipe_->layer_preprocessor->WaitAsync(pending)) {
++          ALOGE("Failed to wait on layer preprocess for commit");
++          wait_failed = true;
++          continue;
++        }
++        if (!submit_failed && !wait_failed) {
++          args.composition->plan[plan_idx].layer = std::move(pending.output);
++          args.composition->plan[plan_idx].preprocessed_source.reset();
++        }
++      }
++    }
++
++    if (submit_failed || wait_failed) {
++      if (preprocess_failed != nullptr) {
++        *preprocess_failed = true;
++      }
++      return std::nullopt;
 +    }
 +  }
 +
    auto atomic_request = GetAtomicModeReqForArgs(args);
    if (!atomic_request) {
      ALOGE("Failed to get property set");
-@@ -200,6 +236,12 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+@@ -200,6 +272,12 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
      frame_objects_.emplace(std::move(atomic_request->used_kms_objects));
    }
  
@@ -2845,7 +3132,7 @@ index 99d646f..5558d79 100644
    return result;
  }
  
-@@ -667,14 +709,17 @@ bool DrmAtomicStateManager::TestAtomicCommit(AtomicCommitArgs &args) {
+@@ -667,14 +745,17 @@ bool DrmAtomicStateManager::TestAtomicCommit(AtomicCommitArgs &args) {
  
  std::optional<AtomicCommitResult> DrmAtomicStateManager::ExecuteAtomicCommit(
      AtomicCommitArgs &args) {
@@ -3131,7 +3418,7 @@ index 9ab3480..f25ae74 100644
    void AddLastPresentFence(SharedFd &fence);
  
 diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
-index 7f3b7ee..8239d91 100644
+index 7f3b7ee..8c22cc0 100644
 --- a/hwc/HwcDisplay.cpp
 +++ b/hwc/HwcDisplay.cpp
 @@ -31,6 +31,7 @@
@@ -3328,11 +3615,12 @@ index 7f3b7ee..8239d91 100644
        return nullptr;
      }
    }
-@@ -1173,21 +1180,46 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+@@ -1173,21 +1180,51 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
    ALOGW_IF(z_map.empty() && !cursor_layer.has_value(), "Empty composition");
  
    std::vector<LayerData> composition_layers;
 +  std::vector<std::optional<LayerData>> preprocessed_sources;
++  std::vector<LayerPreprocessor::SourceCacheTag> preprocessed_cache_tags;
 +  std::optional<int> client_plan_index;
 +  const auto [disp_w, disp_h] = GetSize();
  
@@ -3350,6 +3638,8 @@ index 7f3b7ee..8239d91 100644
 +      }
 +      composition_layers.emplace_back(std::move(*preview));
 +      preprocessed_sources.emplace_back(src_data);
++      preprocessed_cache_tags.push_back(
++          {layer->GetLayerUid(), layer->GetBufferGen()});
 +      continue;
 +    }
      if (!layer->IsLayerUsableAsDevice()) {
@@ -3360,6 +3650,7 @@ index 7f3b7ee..8239d91 100644
 +    }
      composition_layers.emplace_back(layer->GetLayerData());
 +    preprocessed_sources.emplace_back(std::nullopt);
++    preprocessed_cache_tags.push_back({});
 +  }
 +  auto plan = LayerToPlaneJoiningPlan::CreateLayerToPlaneJoiningPlan(
 +      GetPipe(), std::move(composition_layers), cursor_layer);
@@ -3369,6 +3660,7 @@ index 7f3b7ee..8239d91 100644
 +         ++i) {
 +      if (preprocessed_sources[i].has_value()) {
 +        plan->plan[i].preprocessed_source = std::move(preprocessed_sources[i]);
++        plan->plan[i].preprocessed_cache_tag = preprocessed_cache_tags[i];
 +      }
 +    }
    }
@@ -3383,7 +3675,7 @@ index 7f3b7ee..8239d91 100644
  }
  
  bool HwcDisplay::CommitStagedComposition(SharedFd &out_present_fence) {
-@@ -1231,7 +1263,7 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args,
+@@ -1231,7 +1268,7 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args,
      // Get the vsync period before updating active_config_id.
      uint32_t prev_vperiod_ns = GetCurrentVsyncPeriodNs();
      vsync_worker_->SetVsyncTimestampTracking(false);
@@ -3392,7 +3684,7 @@ index 7f3b7ee..8239d91 100644
      if (last_vsync_ts != 0) {
        hwc_->SendVsyncPeriodTimingChangedEventToClient(handle_,
                                                        last_vsync_ts +
-@@ -1482,6 +1514,68 @@ std::pair<uint32_t, uint32_t> HwcDisplay::GetSize() const {
+@@ -1482,6 +1519,68 @@ std::pair<uint32_t, uint32_t> HwcDisplay::GetSize() const {
                          config->mode.GetRawMode().vdisplay);
  }
  
@@ -3485,21 +3777,73 @@ index efbeb49..33ebaef 100644
  
    bool CommitStagedComposition(SharedFd &out_present_fence);
  
+diff --git a/hwc/HwcLayer.cpp b/hwc/HwcLayer.cpp
+index ed4a076..a9a1159 100644
+--- a/hwc/HwcLayer.cpp
++++ b/hwc/HwcLayer.cpp
+@@ -16,6 +16,8 @@
+ 
+ #include "HwcLayer.h"
+ 
++#include <atomic>
++
+ #include "compositor/ICompositorDisplay.h"
+ #include "drm/DrmDevice.h"
+ #include "drm/DrmDisplayPipeline.h"
+@@ -24,13 +26,21 @@
+ 
+ namespace android::drm_hwcomposer {
+ 
++namespace {
++
++std::atomic<uint64_t> g_next_hwc_layer_uid{1};
++
++}
++
+ HwcLayer::HwcLayer(ICompositorDisplay* parent_display)
+-    : parent_(parent_display) {
++    : parent_(parent_display),
++      layer_uid_(g_next_hwc_layer_uid.fetch_add(1, std::memory_order_relaxed)) {
+ }
+ 
+ void HwcLayer::SetLayerProperties(const LayerProperties& layer_properties) {
+   if (layer_properties.buffer) {
+     has_buffer_set_ = true;
++    ++buffer_gen_;
+     layer_data_.bi = layer_properties.buffer->bi;
+     layer_data_.fb = layer_properties.buffer->fb;
+     layer_data_.acquire_fence = layer_properties.buffer->fence;
+@@ -102,6 +112,7 @@ void HwcLayer::PopulateLayerData() {
+ 
+ void HwcLayer::InvalidateBuffer() {
+   has_buffer_set_ = false;
++  ++buffer_gen_;
+ }
+ 
+ /* Check that the layer has an active slot set, and there is a valid
 diff --git a/hwc/HwcLayer.h b/hwc/HwcLayer.h
-index 4f17b1c..d49cd6d 100644
+index 4f17b1c..342144a 100644
 --- a/hwc/HwcLayer.h
 +++ b/hwc/HwcLayer.h
-@@ -142,10 +142,20 @@ class HwcLayer {
+@@ -142,10 +142,28 @@ class HwcLayer {
    std::shared_ptr<FrontendLayerBase> frontend_private_data_;
  
    bool has_buffer_set_ = false;
 +  bool needs_preprocessing_ = false;
++  uint64_t layer_uid_ = 0;
++  uint64_t buffer_gen_ = 0;
  
   public:
    void InvalidateBuffer();
    bool IsLayerUsableAsDevice() const;
 +  bool HasBufferInfo() const {
 +    return has_buffer_set_ && layer_data_.bi.has_value();
++  }
++  uint64_t GetLayerUid() const {
++    return layer_uid_;
++  }
++  uint64_t GetBufferGen() const {
++    return has_buffer_set_ ? buffer_gen_ : 0ULL;
 +  }
 +  void SetNeedsPreprocessing(bool needs) {
 +    needs_preprocessing_ = needs;

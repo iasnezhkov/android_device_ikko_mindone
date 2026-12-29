@@ -24,7 +24,9 @@
 #include <v4l2_codec2/common/EncodeInputLayout.h>
 #include <v4l2_codec2/common/Fourcc.h>
 #include <v4l2_codec2/common/KeyFrameConfig.h>
+#include <v4l2_codec2/common/MtkColorDesc.h>
 #include <v4l2_codec2/components/BitstreamBuffer.h>
+#include <v4l2_codec2/v4l2/DecoderPolicy.h>
 #include <v4l2_codec2/v4l2/V4L2Device.h>
 
 namespace android {
@@ -59,22 +61,6 @@ size_t GetMaxOutputBufferSize(const ui::Size& size) {
 #define V4L2_CID_MPEG_MTK_ENCODE_ENABLE_HIGHQUALITY (V4L2_CTRL_CLASS_MPEG | 0x202D)
 #endif
 
-struct MtkColorDesc {
-    uint32_t colorPrimaries;
-    uint32_t transformCharacter;
-    uint32_t matrixCoeffs;
-    uint32_t displayPrimariesX[3];
-    uint32_t displayPrimariesY[3];
-    uint32_t whitePointX;
-    uint32_t whitePointY;
-    uint32_t maxDisplayMasteringLuminance;
-    uint32_t minDisplayMasteringLuminance;
-    uint32_t maxContentLightLevel;
-    uint32_t maxPicLightLevel;
-    uint32_t isHdr;
-    uint32_t fullRange;
-};
-
 void fillDefaultMtkColorDesc(const ui::Size& visibleSize, MtkColorDesc* desc) {
     memset(desc, 0, sizeof(*desc));
 
@@ -102,14 +88,15 @@ std::unique_ptr<VideoEncoder> V4L2Encoder::create(
         C2Config::bitrate_mode_t bitrateMode, uint32_t bitrate, std::optional<uint32_t> peakBitrate,
         FetchOutputBufferCB fetchOutputBufferCb, InputBufferDoneCB inputBufferDoneCb,
         OutputBufferDoneCB outputBufferDoneCb, DrainDoneCB drainDoneCb, ErrorCB errorCb,
-        scoped_refptr<::base::SequencedTaskRunner> taskRunner) {
+        scoped_refptr<::base::SequencedTaskRunner> taskRunner,
+        std::optional<MtkColorDesc> colorDesc, float operatingRate) {
     ALOGV("%s()", __func__);
 
     std::unique_ptr<V4L2Encoder> encoder = ::base::WrapUnique<V4L2Encoder>(new V4L2Encoder(
             std::move(taskRunner), std::move(fetchOutputBufferCb), std::move(inputBufferDoneCb),
             std::move(outputBufferDoneCb), std::move(drainDoneCb), std::move(errorCb)));
     if (!encoder->initialize(outputProfile, level, visibleSize, stride, keyFramePeriod, bitrateMode,
-                             bitrate, peakBitrate)) {
+                             bitrate, peakBitrate, std::move(colorDesc), operatingRate)) {
         return nullptr;
     }
     return encoder;
@@ -212,6 +199,25 @@ bool V4L2Encoder::setPeakBitrate(uint32_t peakBitrate) {
     return true;
 }
 
+void V4L2Encoder::applyOperatingRate() {
+    if (!mDevice) {
+        return;
+    }
+    const uint32_t effectiveRate = computeEncoderOperatingRate(mFramerate, mOperatingRate);
+    if (mDevice->isCtrlExposed(V4L2_CID_MPEG_MTK_ENCODE_OPERATION_RATE)) {
+        (void)mDevice->setExtCtrls(
+                V4L2_CTRL_CLASS_MPEG,
+                {V4L2ExtCtrl(V4L2_CID_MPEG_MTK_ENCODE_OPERATION_RATE,
+                             static_cast<int32_t>(effectiveRate))});
+    }
+    if (mDevice->isCtrlExposed(V4L2_CID_MPEG_MTK_ENCODE_ENABLE_HIGHQUALITY)) {
+        (void)mDevice->setExtCtrls(
+                V4L2_CTRL_CLASS_MPEG,
+                {V4L2ExtCtrl(V4L2_CID_MPEG_MTK_ENCODE_ENABLE_HIGHQUALITY,
+                             shouldEnableEncoderHighQuality(effectiveRate) ? 1 : 0)});
+    }
+}
+
 bool V4L2Encoder::setFramerate(uint32_t framerate) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
@@ -230,18 +236,16 @@ bool V4L2Encoder::setFramerate(uint32_t framerate) {
         ALOGE("Setting framerate to %u failed", framerate);
         return false;
     }
-    if (mDevice->isCtrlExposed(V4L2_CID_MPEG_MTK_ENCODE_OPERATION_RATE)) {
-        (void)mDevice->setExtCtrls(
-                V4L2_CTRL_CLASS_MPEG,
-                {V4L2ExtCtrl(V4L2_CID_MPEG_MTK_ENCODE_OPERATION_RATE,
-                             static_cast<int32_t>(framerate))});
-    }
-    if (mDevice->isCtrlExposed(V4L2_CID_MPEG_MTK_ENCODE_ENABLE_HIGHQUALITY)) {
-        (void)mDevice->setExtCtrls(
-                V4L2_CTRL_CLASS_MPEG,
-                {V4L2ExtCtrl(V4L2_CID_MPEG_MTK_ENCODE_ENABLE_HIGHQUALITY,
-                             framerate <= 60U ? 1 : 0)});
-    }
+    mFramerate = framerate;
+    applyOperatingRate();
+    return true;
+}
+
+bool V4L2Encoder::setOperatingRate(float operatingRate) {
+    ALOGV("%s(%.2f)", __func__, operatingRate);
+    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+    mOperatingRate = operatingRate;
+    applyOperatingRate();
     return true;
 }
 
@@ -276,13 +280,16 @@ VideoPixelFormat V4L2Encoder::inputFormat() const {
 bool V4L2Encoder::initialize(C2Config::profile_t outputProfile, std::optional<uint8_t> level,
                              const ui::Size& visibleSize, uint32_t stride, uint32_t keyFramePeriod,
                              C2Config::bitrate_mode_t bitrateMode, uint32_t bitrate,
-                             std::optional<uint32_t> peakBitrate) {
+                             std::optional<uint32_t> peakBitrate,
+                             std::optional<MtkColorDesc> colorDesc, float operatingRate) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
     mVisibleSize = visibleSize;
     mKeyFramePeriod = keyFramePeriod;
     mKeyFrameCounter = 0;
+    mConfiguredColorDesc = std::move(colorDesc);
+    mOperatingRate = operatingRate;
 
     uint32_t outputPixelFormat = V4L2Device::c2ProfileToV4L2PixFmt(outputProfile, false);
     if (!outputPixelFormat) {
@@ -700,19 +707,17 @@ bool V4L2Encoder::configureDevice(C2Config::profile_t outputProfile,
                          {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_HEADER_MODE,
                                       V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME)});
 
-    MtkColorDesc colorDesc;
-    fillDefaultMtkColorDesc(mVisibleSize, &colorDesc);
+    MtkColorDesc defaultDesc{};
+    fillDefaultMtkColorDesc(mVisibleSize, &defaultDesc);
+    MtkColorDesc colorDesc = mConfiguredColorDesc.value_or(defaultDesc);
+    mergeMtkColorDescDefaults(defaultDesc, &colorDesc);
     if (!mDevice->setExtCtrls(
                 V4L2_CTRL_CLASS_MPEG,
                 {V4L2ExtCtrl(V4L2_CID_MPEG_MTK_COLOR_DESC, &colorDesc, sizeof(colorDesc))})) {
-        ALOGW("Failed setting default colour description");
+        ALOGW("Failed setting colour description");
     }
 
-    if (mDevice->isCtrlExposed(V4L2_CID_MPEG_MTK_ENCODE_ENABLE_HIGHQUALITY)) {
-        (void)mDevice->setExtCtrls(
-                V4L2_CTRL_CLASS_MPEG,
-                {V4L2ExtCtrl(V4L2_CID_MPEG_MTK_ENCODE_ENABLE_HIGHQUALITY, 1)});
-    }
+    applyOperatingRate();
 
     if (outputProfile >= C2Config::PROFILE_AVC_BASELINE &&
         outputProfile <= C2Config::PROFILE_AVC_ENHANCED_MULTIVIEW_DEPTH_HIGH) {
@@ -926,7 +931,7 @@ bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
             if (!computeEncodePlaneSubmit(planes[i].mOffset, mInputLayout->mPlanes[i].mSize,
                                           codedBytesUsed, visibleBytes, queryFdSize(fds[i]),
                                           &submit)) {
-                ALOGE("Input DMA-BUF plane %zu too small for visible frame (offset=%u)", i,
+                ALOGE("Input DMA-BUF plane %zu too small for visible frame (offset=%zu)", i,
                       planes[i].mOffset);
                 onError();
                 return false;
@@ -951,7 +956,7 @@ bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
         EncodePlaneSubmit submit{};
         if (!computeEncodePlaneSubmit(planes[0].mOffset, codedPlaneSize, codedBytesUsed,
                                       visibleBytes, queryFdSize(fds[0]), &submit)) {
-            ALOGE("Input DMA-BUF too small for single-planar visible frame (offset=%u)",
+            ALOGE("Input DMA-BUF too small for single-planar visible frame (offset=%zu)",
                   planes[0].mOffset);
             onError();
             return false;
@@ -963,7 +968,8 @@ bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
         fds.resize(1);
     }
 
-    if (!std::move(*buffer).queueDMABuf(fds)) {
+    const uint32_t dmaFlags = computeEncodeInputDmaBufFlags(frame->swWrite());
+    if (!std::move(*buffer).queueDMABuf(fds, dmaFlags)) {
         ALOGE("Failed to queue input buffer using QueueDMABuf");
         onError();
         return false;

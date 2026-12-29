@@ -458,7 +458,7 @@ bool V4L2WritableBufferRef::queueUserPtr(const std::vector<void*>& ptrs) && {
     return std::move(self).doQueue();
 }
 
-bool V4L2WritableBufferRef::queueDMABuf(const std::vector<int>& fds) && {
+bool V4L2WritableBufferRef::queueDMABuf(const std::vector<int>& fds, uint32_t extraFlags) && {
     DCHECK_CALLED_ON_VALID_SEQUENCE(mSequenceChecker);
     ALOG_ASSERT(mBufferData);
 
@@ -473,6 +473,7 @@ bool V4L2WritableBufferRef::queueDMABuf(const std::vector<int>& fds) && {
 
     size_t numPlanes = self.planesCount();
     for (size_t i = 0; i < numPlanes; i++) self.mBufferData->mV4l2Buffer.m.planes[i].m.fd = fds[i];
+    self.mBufferData->mV4l2Buffer.flags |= extraFlags;
 
     return std::move(self).doQueue();
 }
@@ -2492,6 +2493,19 @@ bool V4L2Device::setExtCtrls(uint32_t ctrlClass, std::vector<V4L2ExtCtrl> ctrls)
     extCtrls.count = ctrls.size();
     extCtrls.controls = &ctrls[0].ctrl;
     return ioctl(VIDIOC_S_EXT_CTRLS, &extCtrls) == 0;
+}
+
+bool V4L2Device::getExtCtrls(uint32_t ctrlClass, std::vector<V4L2ExtCtrl>* ctrls) {
+    DCHECK_CALLED_ON_VALID_SEQUENCE(mClientSequenceChecker);
+
+    if (!ctrls || ctrls->empty()) return true;
+
+    struct v4l2_ext_controls extCtrls;
+    memset(&extCtrls, 0, sizeof(extCtrls));
+    extCtrls.ctrl_class = ctrlClass;
+    extCtrls.count = ctrls->size();
+    extCtrls.controls = &(*ctrls)[0].ctrl;
+    return ioctl(VIDIOC_G_EXT_CTRLS, &extCtrls) == 0;
 }
 
 bool V4L2Device::isCommandSupported(uint32_t commandId) {

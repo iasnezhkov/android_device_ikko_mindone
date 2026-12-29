@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <utility>
 
@@ -75,14 +76,15 @@ std::vector<int> getInputBlockFds(const C2ConstGraphicBlock& block) {
 
 std::unique_ptr<VideoEncoder::InputFrame> createInputFrame(
         const C2ConstGraphicBlock& block, VideoPixelFormat format,
-        const std::vector<VideoFramePlane>& planes, uint64_t index, int64_t timestamp) {
+        const std::vector<VideoFramePlane>& planes, uint64_t index, int64_t timestamp,
+        bool swWrite) {
     std::vector<int> fds = getInputBlockFds(block);
     if (fds.empty()) {
         return nullptr;
     }
 
     return std::make_unique<VideoEncoder::InputFrame>(std::move(fds), planes, format, index,
-                                                      timestamp);
+                                                      timestamp, swWrite);
 }
 }
 
@@ -424,6 +426,7 @@ void EncodeComponent::stopTask(::base::WaitableEvent* done) {
     mInputPixelFormat = VideoPixelFormat::UNKNOWN;
     mInputLayout.clear();
     mKeyFramePeriod = 0;
+    mOperatingRate = 0.0f;
 
     mEncoder.reset();
     mOutputBlockPool.reset();
@@ -512,6 +515,7 @@ void EncodeComponent::queueTask(std::unique_ptr<C2Work> work) {
     if (!work->input.buffers.empty()) {
         C2ConstGraphicBlock inputBlock =
                 work->input.buffers.front()->data().graphicBlocks().front();
+        bool swWriteInput = true;
         if (mInputFormatConverter) {
             ALOGV("Converting input block (index: %" PRIu64 ")", index);
             c2_status_t status =
@@ -529,8 +533,9 @@ void EncodeComponent::queueTask(std::unique_ptr<C2Work> work) {
             uint64_t usage, igbpId;
             _UnwrapNativeCodec2GrallocMetadata(handle, &width, &height, &format, &usage, &stride,
                                                &generation, &igbpId, &igbpSlot);
+            swWriteInput = (usage & GRALLOC_USAGE_SW_WRITE_MASK) != 0;
             do {
-                if (!(usage & GRALLOC_USAGE_SW_WRITE_MASK)) break;
+                if (!swWriteInput) break;
                 native_handle_t* gralloc_handle = UnwrapNativeCodec2GrallocHandle(handle);
                 if (nullptr == gralloc_handle) break;
                 sp<GraphicBuffer> buffer =
@@ -542,7 +547,7 @@ void EncodeComponent::queueTask(std::unique_ptr<C2Work> work) {
                 buffer->unlock();
             } while (0);
         }
-        if (!encode(inputBlock, index, timestamp)) {
+        if (!encode(inputBlock, index, timestamp, swWriteInput)) {
             if (mInputFormatConverter) {
                 mInputFormatConverter->returnBlock(index);
             }
@@ -673,6 +678,14 @@ bool EncodeComponent::updateEncodingParameters() {
         mFramerate = framerate;
     }
 
+    const float rawOperatingRate = mInterface->getOperatingRate();
+    const float operatingRate =
+            (std::isfinite(rawOperatingRate) && rawOperatingRate > 0.0f) ? rawOperatingRate : 0.0f;
+    if (mOperatingRate != operatingRate) {
+        mEncoder->setOperatingRate(operatingRate);
+        mOperatingRate = operatingRate;
+    }
+
     const uint32_t keyFramePeriod = mInterface->getKeyFramePeriod();
     if (mKeyFramePeriod != keyFramePeriod) {
         mEncoder->setKeyFramePeriod(keyFramePeriod);
@@ -708,7 +721,8 @@ bool EncodeComponent::updateEncodingParameters() {
     return true;
 }
 
-bool EncodeComponent::encode(C2ConstGraphicBlock block, uint64_t index, int64_t timestamp) {
+bool EncodeComponent::encode(C2ConstGraphicBlock block, uint64_t index, int64_t timestamp,
+                             bool swWrite) {
     ATRACE_CALL();
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mEncoderTaskRunner->RunsTasksInCurrentSequence());
@@ -768,7 +782,7 @@ bool EncodeComponent::encode(C2ConstGraphicBlock block, uint64_t index, int64_t 
     if (!updateEncodingParameters()) return false;
 
     std::unique_ptr<VideoEncoder::InputFrame> frame =
-            createInputFrame(block, mInputPixelFormat, mInputLayout, index, timestamp);
+            createInputFrame(block, mInputPixelFormat, mInputLayout, index, timestamp, swWrite);
     if (!frame) {
         ALOGE("Failed to create video frame from input block (index: %" PRIu64
               ", timestamp: %" PRId64 ")",

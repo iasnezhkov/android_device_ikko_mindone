@@ -1269,7 +1269,7 @@ float sampleRawSubplaneBilinear(const RawImage& raw, uint32_t qw, uint32_t qh, f
            (p01 * (1.0f - tx) + p11 * tx) * ty;
 }
 
-void estimateHdrMergeMetricsSampled(const std::vector<RawImage>& burst,
+void estimateHdrMergeMetricsSampled(const std::vector<const RawImage*>& burst,
                                     const std::vector<TileMotionField>& fields, uint32_t ref_idx,
                                     uint32_t qw, uint32_t qh, uint32_t grid_w, uint32_t grid_h,
                                     uint32_t stride, float read_noise_c, float shot_noise_c,
@@ -1285,7 +1285,7 @@ void estimateHdrMergeMetricsSampled(const std::vector<RawImage>& burst,
     const uint32_t step_y = std::max(1U, grid_h / 8U);
     const uint32_t max_tx = qw > 16U ? (qw - 16U) : 0U;
     const uint32_t max_ty = qh > 16U ? (qh - 16U) : 0U;
-    const RawImage& rraw = burst[ref_idx];
+    const RawImage& rraw = *burst[ref_idx];
     const uint8_t ch1_cfa = cfaChannelAt(rraw.cfa, 1U, 0U);
     const float rbl = rraw.black_level[ch1_cfa];
     const float rinv = 1.0f / std::max(rraw.white_level - rbl, 1.0f);
@@ -1301,6 +1301,7 @@ void estimateHdrMergeMetricsSampled(const std::vector<RawImage>& burst,
             const uint32_t tx = std::min(gx * stride, max_tx);
             const size_t tidx = static_cast<size_t>(gy) * grid_w + gx;
             float mean_sig = 0.0f;
+            float max_sig = 0.0f;
             float ref_patch[64];
             uint32_t pi = 0;
             for (uint32_t r = 0; r < 16U; r += 2U) {
@@ -1311,11 +1312,12 @@ void estimateHdrMergeMetricsSampled(const std::vector<RawImage>& burst,
                     float v = (static_cast<float>(row[sx * 2U + 1U]) - rbl) * rinv;
                     ref_patch[pi++] = v;
                     mean_sig += v;
+                    max_sig = std::max(max_sig, v);
                 }
             }
             mean_sig *= (1.0f / 64.0f);
             const float cs2 = std::max(read_noise_c + shot_noise_c * std::max(mean_sig, 0.0f), 1e-7f);
-            const float hi_guard = mean_sig > 0.94f ? 0.35f : 1.0f;
+            const float hi_guard = max_sig > 0.94f ? 0.35f : 1.0f;
 
             double ref_w = static_cast<double>(inv_n);
             double alt_w_sq = 0.0;
@@ -1324,7 +1326,7 @@ void estimateHdrMergeMetricsSampled(const std::vector<RawImage>& burst,
                     continue;
                 }
                 const TileShift& sh = fields[i].shifts[tidx];
-                const RawImage& araw = burst[i];
+                const RawImage& araw = *burst[i];
                 const float abl = araw.black_level[cfaChannelAt(araw.cfa, 1U, 0U)];
                 const float ainv = 1.0f / std::max(araw.white_level - abl, 1.0f);
                 float alt_mean = 0.0f;
@@ -3716,7 +3718,7 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
     if (cfg_.force_cpu_fallback || !rt_) {
         return false;
     }
-    if (!rt_->compute_ready) {
+    if (!rt_->compute_ready || cfg.use_custom_tonemap_curve) {
         return false;
     }
 
@@ -3884,7 +3886,7 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
         rt_->flushBuffer(rt_->buf_lut, lut_entries * 4ULL * sizeof(float));
     }
 
-    const Matrix3x3 ccm = profile.interpolateCcm(safe_cct);
+    const Matrix3x3 ccm = cfg.use_custom_ccm ? cfg.custom_ccm : profile.interpolateCcm(safe_cct);
     const float sat_clamped = std::clamp(safe_sat, 0.0f, 2.0f);
     const float iso_desat = 1.0f - 0.14f * smoothstepf(16.0f, 64.0f, safe_gain);
     const float eff_sat = sat_clamped * iso_desat;
@@ -4531,6 +4533,10 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
         return fail(ErrorCode::UnsupportedFormat,
                     "no Vulkan compute device is available for the video ISP path");
     }
+    if (cfg.use_custom_tonemap_curve) {
+        return fail(ErrorCode::UnsupportedFormat,
+                    "custom tonemap curve uses CPU fallback");
+    }
     if (raw.width < min_raw_dim || raw.height < min_raw_dim ||
         (raw.width & raw_dim_mask) != 0U || (raw.height & raw_dim_mask) != 0U || out_w < 2U ||
         out_h < 2U || (out_w & 1U) != 0U || (out_h & 1U) != 0U) {
@@ -4656,7 +4662,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     std::memcpy(rt_->buf_vid_homog.mapped, homog_vec4.data(), static_cast<size_t>(homog_bytes));
     rt_->flushBuffer(rt_->buf_vid_homog, homog_bytes);
 
-    const Matrix3x3 ccm = profile.interpolateCcm(cfg.cct_kelvin);
+    const Matrix3x3 ccm =
+        cfg.use_custom_ccm ? cfg.custom_ccm : profile.interpolateCcm(cfg.cct_kelvin);
     const float sat_clamped = std::clamp(cfg.saturation, 0.0f, 2.0f);
     const float iso_desat = 1.0f - 0.14f * smoothstepf(16.0f, 64.0f, cfg.analog_gain);
     const float eff_sat = sat_clamped * iso_desat;
@@ -4867,9 +4874,43 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const Sensor
                                                const RollingShutterMesh& eis_mesh, uint32_t out_w,
                                                uint32_t out_h, YuvColorStandard standard,
                                                YuvRange range, Nv12Image* out_nv12) {
+    if (cfg.use_custom_tonemap_curve) {
+        RgbImageU8 full_srgb;
+        Status st = cpu_fallback_.process(raw, profile, cfg, nullptr, &full_srgb);
+        if (!st.ok()) {
+            return st;
+        }
+        RgbImageU8 scaled;
+        scaled.width = out_w;
+        scaled.height = out_h;
+        scaled.rgb.resize(static_cast<size_t>(out_w) * out_h * 3U);
+        const float sx =
+            out_w > 1U ? static_cast<float>(full_srgb.width - 1U) / static_cast<float>(out_w - 1U)
+                       : 0.0f;
+        const float sy =
+            out_h > 1U ? static_cast<float>(full_srgb.height - 1U) / static_cast<float>(out_h - 1U)
+                       : 0.0f;
+        for (uint32_t y = 0; y < out_h; ++y) {
+            const uint32_t src_y =
+                std::min(static_cast<uint32_t>(std::lround(static_cast<float>(y) * sy)),
+                         full_srgb.height - 1U);
+            for (uint32_t x = 0; x < out_w; ++x) {
+                const uint32_t src_x =
+                    std::min(static_cast<uint32_t>(std::lround(static_cast<float>(x) * sx)),
+                             full_srgb.width - 1U);
+                const size_t si = (static_cast<size_t>(src_y) * full_srgb.width + src_x) * 3U;
+                const size_t di = (static_cast<size_t>(y) * out_w + x) * 3U;
+                scaled.rgb[di + 0U] = full_srgb.rgb[si + 0U];
+                scaled.rgb[di + 1U] = full_srgb.rgb[si + 1U];
+                scaled.rgb[di + 2U] = full_srgb.rgb[si + 2U];
+            }
+        }
+        return encodeRgbToNv12(scaled, standard, range, out_nv12);
+    }
     const LscTable& lsc = cfg.custom_lsc.valid() ? cfg.custom_lsc : profile.default_lsc;
     const bool do_lsc = cfg.enable_lsc && lsc.valid();
-    const Matrix3x3 ccm = profile.interpolateCcm(cfg.cct_kelvin);
+    const Matrix3x3 ccm =
+        cfg.use_custom_ccm ? cfg.custom_ccm : profile.interpolateCcm(cfg.cct_kelvin);
     const float sat_clamped = std::clamp(cfg.saturation, 0.0f, 2.0f);
     const float iso_desat = 1.0f - 0.14f * smoothstepf(16.0f, 64.0f, cfg.analog_gain);
     const float eff_sat = sat_clamped * iso_desat;
@@ -5222,7 +5263,7 @@ size_t VulkanIspPipeline::importedBufferCount() const {
     return rt_->ahb_slots.size();
 }
 
-bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst,
+bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<const RawImage*>& burst,
                                              const SensorProfile& profile,
                                              const BurstAlignConfig& cfg,
                                              BurstMergeResult* out_result, double* out_merge_ms) {
@@ -5233,24 +5274,39 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<RawImage>& burst,
     return mergeHdrPlusBurstGpuLocked(burst, profile, cfg, out_result, out_merge_ms, true);
 }
 
-bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<RawImage>& burst,
+bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawImage*>& burst,
                                                    const SensorProfile& profile,
                                                    const BurstAlignConfig& cfg,
                                                    BurstMergeResult* out_result,
                                                    double* out_merge_ms, bool readback_raw) {
-    if (cfg_.force_cpu_fallback || !rt_ || !out_result || burst.empty()) {
+    if (cfg_.force_cpu_fallback || !rt_ || !out_result || burst.empty() || !burst[0]) {
         return false;
     }
-    const RawImage& first = burst[0];
+    if (cfg.frame_ev_scales.size() == burst.size()) {
+        const float base_scale =
+            (std::isfinite(cfg.frame_ev_scales[0]) && cfg.frame_ev_scales[0] > 0.0f)
+                ? cfg.frame_ev_scales[0]
+                : 1.0f;
+        for (size_t i = 1; i < burst.size(); ++i) {
+            const float sc =
+                (std::isfinite(cfg.frame_ev_scales[i]) && cfg.frame_ev_scales[i] > 0.0f)
+                    ? cfg.frame_ev_scales[i]
+                    : base_scale;
+            if (std::fabs((sc / base_scale) - 1.0f) > 0.02f) {
+                return false;
+            }
+        }
+    }
+    const RawImage& first = *burst[0];
     if (!first.valid() || (first.width & 1U) != 0U || (first.height & 1U) != 0U ||
         first.is_quad_bayer || first.width < 32U || first.height < 32U) {
         return false;
     }
     for (size_t i = 1; i < burst.size(); ++i) {
-        if (!burst[i].valid() || burst[i].width != first.width || burst[i].height != first.height ||
-            burst[i].is_quad_bayer || burst[i].cfa != first.cfa ||
-            burst[i].black_level != first.black_level ||
-            burst[i].white_level != first.white_level) {
+        if (!burst[i] || !burst[i]->valid() || burst[i]->width != first.width ||
+            burst[i]->height != first.height || burst[i]->is_quad_bayer ||
+            burst[i]->cfa != first.cfa || burst[i]->black_level != first.black_level ||
+            burst[i]->white_level != first.white_level) {
             return false;
         }
     }
@@ -5258,7 +5314,7 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<RawImage>& 
     auto t0 = std::chrono::steady_clock::now();
     if (burst.size() == 1U) {
         if (readback_raw) {
-            out_result->merged_raw = burst[0];
+            out_result->merged_raw = *burst[0];
         }
         out_result->reference_index = 0U;
         out_result->motion_fields.clear();
@@ -5379,7 +5435,7 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<RawImage>& 
         ref_idx = selectSharpestReferenceFrame(burst);
     }
 
-    const RawImage& ref_raw = burst[ref_idx];
+    const RawImage& ref_raw = *burst[ref_idx];
     const std::array<uint8_t, 4> cfa_map = {
         cfaChannelAt(ref_raw.cfa, 0U, 0U),
         cfaChannelAt(ref_raw.cfa, 1U, 0U),
@@ -5593,7 +5649,7 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<RawImage>& 
         for (uint32_t a = 0; a < num_alts_total; ++a) {
             rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
                                     static_cast<size_t>(a + 1U) * raw_frame_bytes,
-                                burst[alt_order[a]].pixels.data(),
+                                burst[alt_order[a]]->pixels.data(),
                                 static_cast<size_t>(raw_frame_bytes));
         }
         rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_bytes * (1ULL + num_alts_total));
@@ -5630,7 +5686,7 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<RawImage>& 
             for (uint32_t a = 0; a < alts; ++a) {
                 rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
                                         static_cast<size_t>(a + 1U) * raw_frame_bytes,
-                                    burst[alt_order[base + a]].pixels.data(),
+                                    burst[alt_order[base + a]]->pixels.data(),
                                     static_cast<size_t>(raw_frame_bytes));
             }
             rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_bytes * (1ULL + alts));
@@ -5656,7 +5712,7 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<RawImage>& 
                 for (uint32_t a = 0; a < alts; ++a) {
                     rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
                                             static_cast<size_t>(a + 1U) * raw_frame_bytes,
-                                        burst[alt_order[base + a]].pixels.data(),
+                                        burst[alt_order[base + a]]->pixels.data(),
                                         static_cast<size_t>(raw_frame_bytes));
                 }
                 rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_bytes * (1ULL + alts));
@@ -5732,7 +5788,7 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<RawImage>& 
     }
 
     if (readback_raw) {
-        RawImage merged = burst[ref_idx];
+        RawImage merged = *burst[ref_idx];
         merged.pixels.resize(static_cast<size_t>(w) * h);
         rt_->invalidateBuffer(rt_->buf_hdr_raw_out);
         rt_->parallelMemcpy(merged.pixels.data(), rt_->buf_hdr_raw_out.mapped,
@@ -5762,6 +5818,18 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<RawImage>& 
 }
 
 Status VulkanIspPipeline::mergeHdrPlusBurstRaw(const std::vector<RawImage>& burst,
+                                               const SensorProfile& profile,
+                                               const BurstAlignConfig& burst_cfg,
+                                               BurstMergeResult* out_merge, bool* out_used_gpu) {
+    std::vector<const RawImage*> ptrs;
+    ptrs.reserve(burst.size());
+    for (const auto& img : burst) {
+        ptrs.push_back(&img);
+    }
+    return mergeHdrPlusBurstRaw(ptrs, profile, burst_cfg, out_merge, out_used_gpu);
+}
+
+Status VulkanIspPipeline::mergeHdrPlusBurstRaw(const std::vector<const RawImage*>& burst,
                                                const SensorProfile& profile,
                                                const BurstAlignConfig& burst_cfg,
                                                BurstMergeResult* out_merge, bool* out_used_gpu) {
@@ -5806,6 +5874,20 @@ Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<RawImage>& burst
                                               const LinearIspConfig& isp_cfg,
                                               RgbImageF32* out_linear, RgbImageU8* out_srgb,
                                               BurstMergeResult* out_merge) {
+    std::vector<const RawImage*> ptrs;
+    ptrs.reserve(burst.size());
+    for (const auto& img : burst) {
+        ptrs.push_back(&img);
+    }
+    return processHdrPlusBurst(ptrs, profile, burst_cfg, isp_cfg, out_linear, out_srgb, out_merge);
+}
+
+Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<const RawImage*>& burst,
+                                              const SensorProfile& profile,
+                                              const BurstAlignConfig& burst_cfg,
+                                              const LinearIspConfig& isp_cfg,
+                                              RgbImageF32* out_linear, RgbImageU8* out_srgb,
+                                              BurstMergeResult* out_merge) {
     if (!initialized_.load(std::memory_order_acquire)) {
         Status ist = initialize();
         if (!ist.ok()) {
@@ -5817,7 +5899,7 @@ Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<RawImage>& burst
     double hdr_merge_ms = 0.0;
     const bool want_merge_raw = (out_merge != nullptr);
     const bool can_skip_readback =
-        !want_merge_raw && (burst.size() > 1U) && ((burst[0].width & 31U) == 0U);
+        !want_merge_raw && (burst.size() > 1U) && burst[0] && ((burst[0]->width & 31U) == 0U);
     auto buildPostCfg = [&](const BurstMergeResult& m) -> LinearIspConfig {
         LinearIspConfig post_cfg = isp_cfg;
         if (burst.size() > 1U && m.estimated_snr_gain_db > 0.5f) {
@@ -5845,12 +5927,12 @@ Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<RawImage>& burst
             const LinearIspConfig post_cfg = buildPostCfg(merged);
             const bool use_gpu_hdr_out = (burst.size() > 1U) && (rt_->buf_hdr_raw_out.buffer != 0);
             const RawImage& isp_in =
-                merged.merged_raw.valid() ? merged.merged_raw : burst[merged.reference_index];
+                merged.merged_raw.valid() ? merged.merged_raw : *burst[merged.reference_index];
             gpu_isp_done = processGpuLocked(isp_in, profile, post_cfg, out_linear, out_srgb,
                                             &isp_timings, use_gpu_hdr_out);
             if (!gpu_isp_done && !merged.merged_raw.valid() && burst.size() > 1U &&
                 rt_->buf_hdr_raw_out.mapped) {
-                const RawImage& ref = burst[merged.reference_index];
+                const RawImage& ref = *burst[merged.reference_index];
                 RawImage fallback_raw = ref;
                 const size_t raw_bytes =
                     static_cast<size_t>(ref.width) * ref.height * sizeof(uint16_t);

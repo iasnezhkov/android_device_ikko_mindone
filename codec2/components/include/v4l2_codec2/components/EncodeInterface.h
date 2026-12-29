@@ -46,6 +46,12 @@ public:
 
     void setFramerate(uint32_t framerate) { mFrameRate->value = framerate; }
 
+    float getOperatingRate() const { return mOperatingRate->value; }
+
+    std::shared_ptr<C2StreamColorAspectsInfo::input> getColorAspects() const {
+        return mColorAspects;
+    }
+
 protected:
     void Initialize(const C2String& name, const SupportedCapabilities& caps);
 
@@ -66,6 +72,8 @@ protected:
 
     static C2R IntraRefreshPeriodSetter(bool mayBlock,
                                         C2P<C2StreamIntraRefreshTuning::output>& period);
+
+    static C2R ColorAspectsSetter(bool mayBlock, C2P<C2StreamColorAspectsInfo::input>& me);
 
     std::shared_ptr<C2ComponentKindSetting> mKind;
 
@@ -100,6 +108,10 @@ protected:
     std::shared_ptr<C2StreamRequestSyncFrameTuning::output> mRequestKeyFrame;
 
     std::shared_ptr<C2StreamIntraRefreshTuning::output> mIntraRefreshPeriod;
+
+    std::shared_ptr<C2OperatingRateTuning> mOperatingRate;
+
+    std::shared_ptr<C2StreamColorAspectsInfo::input> mColorAspects;
 
     c2_status_t mInitStatus = C2_NO_INIT;
 };

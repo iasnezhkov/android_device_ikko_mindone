@@ -28,6 +28,9 @@ public:
     C2BlockPool::local_id_t getBlockPoolId() const { return mOutputBlockPoolIds->m.values[0]; }
     std::optional<VideoCodec> getVideoCodec() const { return mVideoCodec; }
     uint32_t getPixelFormat() const { return mPixelFormat->value; }
+    float getOperatingRate() const { return mOperatingRate->value; }
+    int32_t getPriority() const { return mPriority->value; }
+    bool getLowLatency() const { return mLowLatency->value == C2_TRUE; }
 
     static uint32_t getOutputDelay(VideoCodec codec);
 
@@ -88,6 +91,9 @@ private:
 
     std::shared_ptr<C2StreamColorAspectsInfo::output> mColorAspects;
     std::shared_ptr<C2StreamPixelFormatInfo::output> mPixelFormat;
+    std::shared_ptr<C2OperatingRateTuning> mOperatingRate;
+    std::shared_ptr<C2RealTimePriorityTuning> mPriority;
+    std::shared_ptr<C2GlobalLowLatencyModeTuning> mLowLatency;
 
     c2_status_t mInitStatus;
     std::optional<VideoCodec> mVideoCodec;

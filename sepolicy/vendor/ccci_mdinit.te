@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+allow ccci_mdinit mnt_vendor_file:dir getattr;
+allow ccci_mdinit vendor_data_file:dir getattr;

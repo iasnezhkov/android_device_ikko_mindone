@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use mindone_ccci_mdinit_core::boot::{
-    execute_boot_sequence, md_status_prop_key, start_and_wait_md_ready, BootConfig, BootPlatform,
+    boot_or_attach_modem, md_status_prop_key, start_and_wait_md_ready, BootConfig, BootPlatform,
 };
 use mindone_ccci_mdinit_core::fsd::{
     run_fsd_loop, FsCharDevice, FsDeviceError, FsService, PosixReadOnlyOtp, SandboxConfig,
@@ -161,6 +161,7 @@ impl FsCharDevice for PosixFsDevice {
 
 struct PosixTimeSyncPort {
     fd: OwnedFd,
+    last_tz: i32,
 }
 
 impl PosixTimeSyncPort {
@@ -170,7 +171,12 @@ impl PosixTimeSyncPort {
                 return None;
             }
             match open_fd(path, libc::O_RDWR) {
-                Ok(fd) => return Some(Self { fd }),
+                Ok(fd) => {
+                    return Some(Self {
+                        fd,
+                        last_tz: PosixTimezone.current_tz_minutes_west(),
+                    });
+                }
                 Err(err) if err == libc::ENOENT || err == libc::EAGAIN => {
                     thread::sleep(Duration::from_millis(50));
                 }
@@ -178,6 +184,116 @@ impl PosixTimeSyncPort {
             }
         }
         None
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    fn wait_time_update_timerfd(&mut self) -> Result<(), TimeSyncError> {
+        const TFD_TIMER_ABSTIME: libc::c_int = 1;
+        const TFD_TIMER_CANCEL_ON_SET: libc::c_int = 2;
+        const TZ_RECHECK_SECS: libc::time_t = 60;
+
+        let tfd_raw = unsafe {
+            libc::timerfd_create(
+                libc::CLOCK_REALTIME,
+                libc::TFD_CLOEXEC | libc::TFD_NONBLOCK,
+            )
+        };
+        if tfd_raw < 0 {
+            return self.wait_time_update_ioctl();
+        }
+        let tfd = unsafe { OwnedFd::from_raw_fd(tfd_raw) };
+        loop {
+            if STOP_REQUESTED.load(Ordering::SeqCst) {
+                return Err(TimeSyncError::Interrupted);
+            }
+            let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+            if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut now) } != 0 {
+                return Err(TimeSyncError::Os(last_errno()));
+            }
+            let its = libc::itimerspec {
+                it_interval: libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                },
+                it_value: libc::timespec {
+                    tv_sec: now.tv_sec.saturating_add(TZ_RECHECK_SECS),
+                    tv_nsec: now.tv_nsec,
+                },
+            };
+            let rc = unsafe {
+                libc::timerfd_settime(
+                    tfd.as_raw_fd(),
+                    TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET,
+                    &raw const its,
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc < 0 {
+                let err = last_errno();
+                if err == libc::ECANCELED {
+                    return Ok(());
+                }
+                return Err(TimeSyncError::Os(err));
+            }
+            loop {
+                if STOP_REQUESTED.load(Ordering::SeqCst) {
+                    return Err(TimeSyncError::Interrupted);
+                }
+                let mut pfd = libc::pollfd {
+                    fd: tfd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let prc = unsafe { libc::poll(&raw mut pfd, 1, 1000) };
+                if prc < 0 {
+                    let err = last_errno();
+                    if err == libc::EINTR {
+                        continue;
+                    }
+                    return Err(TimeSyncError::Os(err));
+                }
+                if prc == 0 {
+                    continue;
+                }
+                let mut expirations: u64 = 0;
+                let n = unsafe {
+                    libc::read(
+                        tfd.as_raw_fd(),
+                        (&raw mut expirations).cast::<libc::c_void>(),
+                        std::mem::size_of::<u64>(),
+                    )
+                };
+                if n < 0 {
+                    let err = last_errno();
+                    if err == libc::ECANCELED {
+                        return Ok(());
+                    }
+                    if err == libc::EAGAIN || err == libc::EINTR {
+                        continue;
+                    }
+                    return Err(TimeSyncError::Os(err));
+                }
+                let current_tz = PosixTimezone.current_tz_minutes_west();
+                if current_tz != self.last_tz {
+                    return Ok(());
+                }
+                break;
+            }
+        }
+    }
+
+    fn wait_time_update_ioctl(&mut self) -> Result<(), TimeSyncError> {
+        let rc = unsafe { raw_ioctl_val(self.fd.as_raw_fd(), CCCI_IPC_WAIT_TIME_UPDATE, 0) };
+        if rc < 0 {
+            let err = last_errno();
+            if err == libc::EINTR {
+                Err(TimeSyncError::Interrupted)
+            } else {
+                Err(TimeSyncError::Os(err))
+            }
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -207,6 +323,7 @@ impl TimeSyncPort for PosixTimeSyncPort {
         if rc < 0 {
             Err(TimeSyncError::Os(last_errno()))
         } else {
+            self.last_tz = tz_minutes_west;
             Ok(())
         }
     }
@@ -222,21 +339,19 @@ impl TimeSyncPort for PosixTimeSyncPort {
         if rc < 0 {
             Err(TimeSyncError::Os(last_errno()))
         } else {
+            self.last_tz = tz_minutes_west;
             Ok(())
         }
     }
 
     fn wait_time_update(&mut self) -> Result<(), TimeSyncError> {
-        let rc = unsafe { raw_ioctl_val(self.fd.as_raw_fd(), CCCI_IPC_WAIT_TIME_UPDATE, 0) };
-        if rc < 0 {
-            let err = last_errno();
-            if err == libc::EINTR {
-                Err(TimeSyncError::Interrupted)
-            } else {
-                Err(TimeSyncError::Os(err))
-            }
-        } else {
-            Ok(())
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            self.wait_time_update_timerfd()
+        }
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        {
+            self.wait_time_update_ioctl()
         }
     }
 }
@@ -655,7 +770,12 @@ fn main() -> ExitCode {
         ..BootConfig::default()
     };
 
-    let boot_ok = match execute_boot_sequence(&mut platform, &sysenv, &boot_cfg) {
+    if let Some(mut pre_tz) = PosixTimeSyncPort::open_with_retry(CCCI_DEV_IPC_5, 5) {
+        let tz = PosixTimezone.current_tz_minutes_west();
+        let _ = pre_tz.update_timezone(tz);
+    }
+
+    let boot_ok = match boot_or_attach_modem(&mut platform, &sysenv, &boot_cfg) {
         Ok(report) => {
             log_msg(4, &format!("md{md_id} boot ready: {report:?}"));
             true

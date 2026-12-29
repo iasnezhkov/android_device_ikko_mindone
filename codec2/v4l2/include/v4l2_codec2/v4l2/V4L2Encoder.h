@@ -32,7 +32,8 @@ public:
             uint32_t bitrate, std::optional<uint32_t> peakBitrate,
             FetchOutputBufferCB fetchOutputBufferCb, InputBufferDoneCB inputBufferDoneCb,
             OutputBufferDoneCB outputBufferDoneCb, DrainDoneCB drainDoneCb, ErrorCB errorCb,
-            scoped_refptr<::base::SequencedTaskRunner> taskRunner);
+            scoped_refptr<::base::SequencedTaskRunner> taskRunner,
+            std::optional<MtkColorDesc> colorDesc = std::nullopt, float operatingRate = 0.0f);
     ~V4L2Encoder() override;
 
     bool encode(std::unique_ptr<InputFrame> frame) override;
@@ -42,6 +43,7 @@ public:
     bool setBitrate(uint32_t bitrate) override;
     bool setPeakBitrate(uint32_t peakBitrate) override;
     bool setFramerate(uint32_t framerate) override;
+    bool setOperatingRate(float operatingRate) override;
     void setKeyFramePeriod(uint32_t keyFramePeriod) override;
     void requestKeyframe() override;
 
@@ -81,7 +83,10 @@ private:
     bool initialize(C2Config::profile_t outputProfile, std::optional<uint8_t> level,
                     const ui::Size& visibleSize, uint32_t stride, uint32_t keyFramePeriod,
                     C2Config::bitrate_mode_t bitrateMode, uint32_t bitrate,
-                    std::optional<uint32_t> peakBitrate);
+                    std::optional<uint32_t> peakBitrate, std::optional<MtkColorDesc> colorDesc,
+                    float operatingRate);
+
+    void applyOperatingRate();
 
     void handleEncodeRequest();
 
@@ -149,6 +154,12 @@ private:
     uint32_t mKeyFramePeriod = 0;
 
     uint32_t mKeyFrameCounter = 0;
+
+    uint32_t mFramerate = 30u;
+
+    float mOperatingRate = 0.0f;
+
+    std::optional<MtkColorDesc> mConfiguredColorDesc;
 
     bool mInjectParamsBeforeIDR = false;
 

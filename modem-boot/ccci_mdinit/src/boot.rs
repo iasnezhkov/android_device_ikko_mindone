@@ -324,6 +324,46 @@ pub fn execute_boot_sequence<P: BootPlatform>(
     })
 }
 
+pub fn boot_or_attach_modem<P: BootPlatform>(
+    platform: &mut P,
+    sysenv: &ReadOnlySysenv,
+    cfg: &BootConfig,
+) -> Result<BootReport, BootError> {
+    if matches!(platform.ioctl_get_md_state(), Ok(MD_STATE_READY)) {
+        platform
+            .set_process_name(CCCI_MDINIT_COMM)
+            .map_err(BootError::SetCommFailed)?;
+        let status_key = md_status_prop_key(cfg.md_id);
+        platform.set_property(&status_key, "ready");
+        let sbp_code = resolve_sbp_code(platform, sysenv);
+        let sbp_sub_id = platform
+            .get_property(PROP_SBP_SUB_ID)
+            .and_then(|s| parse_u32_auto(&s))
+            .unwrap_or(0);
+        let mipc_enabled = platform
+            .get_property(PROP_MIPC_SUPPORT)
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let mux_started = if !mipc_enabled {
+            platform.set_property(PROP_CTL_START, SERVICE_GSM0710MUXD)
+        } else {
+            false
+        };
+        return Ok(BootReport {
+            nvram_ready_waited: 0,
+            sbp_code,
+            sbp_sub_id,
+            ccb_configs_found: 0,
+            ccb_users_probed: 0,
+            img_exist_count: 0,
+            eng_build: false,
+            mux_started,
+            final_md_state: MD_STATE_READY,
+        });
+    }
+    execute_boot_sequence(platform, sysenv, cfg)
+}
+
 pub fn start_and_wait_md_ready<P: BootPlatform, F: FnMut() -> bool>(
     platform: &mut P,
     cfg: &BootConfig,

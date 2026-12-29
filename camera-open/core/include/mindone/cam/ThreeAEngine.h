@@ -38,6 +38,7 @@ enum class AeState : uint8_t {
     Converged = 2,
     Locked = 3,
     FlashRequired = 4,
+    Precapture = 5,
 };
 
 enum class AwbState : uint8_t {
@@ -103,6 +104,8 @@ struct ThreeAInput {
     std::array<float, 4> ae_roi_norm = {0.25f, 0.25f, 0.75f, 0.75f};
     uint8_t vcm_pipeline_lag_frames = 0;
     bool ae_lock = false;
+    bool ae_precapture_start = false;
+    bool ae_precapture_cancel = false;
     float user_ev_compensation = 0.0f;
     bool awb_lock = false;
     bool flipped_front = false;
@@ -159,6 +162,9 @@ class OpenThreeAEngine : public IThreeAEngine {
     float cdaf_best_sharpness_ = -1.0f;
     uint16_t cdaf_best_code_ = 240;
     bool cdaf_coarse_sweep_ = false;
+    bool cdaf_local_search_ = false;
+    uint16_t cdaf_local_anchor_ = 240;
+    uint32_t cdaf_defocus_frames_ = 0;
     float cdaf_locked_sharpness_ = 0.0f;
     float cdaf_locked_luma_ = 0.0f;
     uint8_t vcm_settle_skip_ = 0;
@@ -166,8 +172,17 @@ class OpenThreeAEngine : public IThreeAEngine {
     float smooth_log_rg_ = 0.67f;
     float smooth_log_bg_ = 0.44f;
     bool awb_initialized_ = false;
+    uint64_t last_sof_ns_ = 0;
     float smooth_ev_ = 0.0f;
+    float smooth_ettr_ev_ = 0.0f;
+    bool ettr_initialized_ = false;
     bool ae_initialized_ = false;
+    bool ae_converged_ = false;
+    bool ae_precapture_active_ = false;
+    uint32_t ae_precapture_frames_ = 0;
+    uint32_t ae_last_antiflicker_hz_ = 50;
+    uint64_t ae_last_exp_ns_ = 10000000ULL;
+    float ae_last_gain_ = 1.0f;
     float last_user_ev_ = 0.0f;
     bool ae_was_locked_ = false;
     double ae_locked_base_total_ = 0.0;

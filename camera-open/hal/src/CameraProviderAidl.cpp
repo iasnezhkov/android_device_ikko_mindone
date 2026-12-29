@@ -55,6 +55,7 @@ AsyncCaptureSession::AsyncCaptureSession(std::shared_ptr<CameraSessionCore> sess
       on_notify_(std::move(on_notify)),
       on_result_(std::move(on_result)),
       fence_wait_(std::move(fence_wait)) {
+    still_worker_ = std::thread(&AsyncCaptureSession::stillWorkerLoop, this);
     worker_ = std::thread(&AsyncCaptureSession::workerLoop, this);
 }
 
@@ -84,26 +85,38 @@ Status AsyncCaptureSession::flush() {
     if (closed_.load(std::memory_order_acquire)) {
         return Status::Ok();
     }
-    flushing_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> slock(still_mu_);
+        flushing_.store(true, std::memory_order_release);
+    }
     if (session_) {
         session_->requestFlushAbort();
     }
+    still_idle_cv_.notify_all();
     for (;;) {
         std::deque<AsyncCaptureJob> drained;
         {
             std::unique_lock<std::mutex> lock(queue_mu_);
             drained.swap(pending_);
             idle_cv_.wait(lock, [this]() { return !worker_busy_; });
-            if (drained.empty() && pending_.empty()) {
-                break;
-            }
             while (!pending_.empty()) {
                 drained.push_back(std::move(pending_.front()));
                 pending_.pop_front();
             }
         }
+        waitForStillDrain();
         for (auto& job : drained) {
             deliverRequestError(job);
+        }
+
+        bool done = false;
+        {
+            std::lock_guard<std::mutex> qlock(queue_mu_);
+            std::lock_guard<std::mutex> slock(still_mu_);
+            done = pending_.empty() && !worker_busy_ && pending_still_.empty() && !still_busy_;
+        }
+        if (done) {
+            break;
         }
     }
     Status st = session_ ? session_->flush() : Status::Ok();
@@ -115,7 +128,10 @@ void AsyncCaptureSession::close() {
     if (closed_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    flushing_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> slock(still_mu_);
+        flushing_.store(true, std::memory_order_release);
+    }
     if (session_) {
         session_->requestFlushAbort();
     }
@@ -127,11 +143,25 @@ void AsyncCaptureSession::close() {
     }
     queue_cv_.notify_all();
     idle_cv_.notify_all();
+    still_idle_cv_.notify_all();
     if (worker_.joinable()) {
         if (worker_.get_id() == std::this_thread::get_id()) {
             worker_.detach();
         } else {
             worker_.join();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> slock(still_mu_);
+        stop_still_worker_ = true;
+    }
+    still_cv_.notify_all();
+    still_idle_cv_.notify_all();
+    if (still_worker_.joinable()) {
+        if (still_worker_.get_id() == std::this_thread::get_id()) {
+            still_worker_.detach();
+        } else {
+            still_worker_.join();
         }
     }
     for (auto& job : drained) {
@@ -144,10 +174,12 @@ void AsyncCaptureSession::close() {
 
 size_t AsyncCaptureSession::pendingCount() const {
     std::lock_guard<std::mutex> lock(queue_mu_);
-    return pending_.size();
+    std::lock_guard<std::mutex> slock(still_mu_);
+    return pending_.size() + pending_still_.size();
 }
 
 void AsyncCaptureSession::deliverRequestError(AsyncCaptureJob& job) {
+    std::lock_guard<std::mutex> cblock(cb_mu_);
     if (on_notify_) {
         AsyncNotifyEvent ev;
         ev.kind = AsyncNotifyKind::ErrorRequest;
@@ -175,44 +207,71 @@ void AsyncCaptureSession::deliverRequestError(AsyncCaptureJob& job) {
     }
 }
 
-void AsyncCaptureSession::workerLoop() {
+void AsyncCaptureSession::deliverStillBufferErrors(QueuedStillJob& job) {
+    std::lock_guard<std::mutex> cblock(cb_mu_);
+    if (on_notify_) {
+        for (const auto& b : job.buffers) {
+            AsyncNotifyEvent berr;
+            berr.kind = AsyncNotifyKind::ErrorBuffer;
+            berr.frame_number = job.frame_number;
+            berr.error_stream_id = b.stream_id;
+            on_notify_(berr);
+        }
+    }
+    if (on_result_) {
+        AsyncCaptureResultEvent res;
+        res.frame_number = job.frame_number;
+        res.input_stream_id = -1;
+        res.input_buffer_id = 0;
+        res.partial_result = 0;
+        res.buffers.reserve(job.buffers.size());
+        for (auto& b : job.buffers) {
+            AsyncBufferResult br;
+            br.stream_id = b.stream_id;
+            br.buffer_id = b.buffer_id;
+            br.ok = false;
+            br.release_fence_fd = b.acquire_fence_fd;
+            b.acquire_fence_fd = -1;
+            res.buffers.push_back(br);
+        }
+        on_result_(std::move(res));
+    }
+}
+
+void AsyncCaptureSession::stillWorkerLoop() {
     for (;;) {
-        AsyncCaptureJob job;
+        QueuedStillJob job;
         {
-            std::unique_lock<std::mutex> lock(queue_mu_);
-            queue_cv_.wait(lock, [this]() { return stop_worker_ || !pending_.empty(); });
-            if (stop_worker_ && pending_.empty()) {
+            std::unique_lock<std::mutex> slock(still_mu_);
+            still_cv_.wait(slock, [this]() { return stop_still_worker_ || !pending_still_.empty(); });
+            if (stop_still_worker_ && pending_still_.empty()) {
                 return;
             }
-            job = std::move(pending_.front());
-            pending_.pop_front();
-            worker_busy_ = true;
+            job = std::move(pending_still_.front());
+            pending_still_.pop_front();
+            still_busy_ = true;
         }
+        still_idle_cv_.notify_all();
 
-        if (flushing_.load(std::memory_order_acquire) || closed_.load(std::memory_order_acquire)) {
-            deliverRequestError(job);
+        if (flushing_.load(std::memory_order_acquire) || closed_.load(std::memory_order_acquire) ||
+            !job.task) {
+            deliverStillBufferErrors(job);
         } else {
-            CaptureResult core_res;
-            Status st = session_ ? session_->processCaptureRequest(job.request, &core_res)
-                                 : Status::Error(ErrorCode::InvalidState, "session null");
+            std::vector<OutputFrame> still_outputs;
+            Status st = CameraSessionCore::executeDeferredStillTask(*job.task, &still_outputs);
             if (!st.ok() || flushing_.load(std::memory_order_acquire) ||
                 closed_.load(std::memory_order_acquire)) {
-                deliverRequestError(job);
+                deliverStillBufferErrors(job);
             } else {
-                if (on_notify_) {
-                    AsyncNotifyEvent shutter;
-                    shutter.kind = AsyncNotifyKind::Shutter;
-                    shutter.frame_number = job.request.frame_number;
-                    shutter.timestamp_ns = core_res.sensor_timestamp_ns;
-                    shutter.error_stream_id = -1;
-                    on_notify_(shutter);
-                }
                 AsyncCaptureResultEvent res;
-                res.frame_number = job.request.frame_number;
+                res.frame_number = job.frame_number;
                 res.input_stream_id = -1;
                 res.input_buffer_id = 0;
-                res.partial_result = 1;
-                res.core_result = std::move(core_res);
+                res.partial_result = 0;
+                res.core_result.frame_number = job.frame_number;
+                res.core_result.sensor_timestamp_ns = job.task->sensor_timestamp_ns;
+                res.core_result.status = Status::Ok();
+                res.core_result.outputs = std::move(still_outputs);
                 res.buffers.reserve(job.buffers.size());
                 for (auto& b : job.buffers) {
                     AsyncBufferResult br;
@@ -228,8 +287,9 @@ void AsyncCaptureSession::workerLoop() {
                             if (on_notify_) {
                                 AsyncNotifyEvent berr;
                                 berr.kind = AsyncNotifyKind::ErrorBuffer;
-                                berr.frame_number = job.request.frame_number;
+                                berr.frame_number = job.frame_number;
                                 berr.error_stream_id = b.stream_id;
+                                std::lock_guard<std::mutex> cblock(cb_mu_);
                                 on_notify_(berr);
                             }
                             res.buffers.push_back(br);
@@ -250,7 +310,177 @@ void AsyncCaptureSession::workerLoop() {
                     res.buffers.push_back(br);
                 }
                 if (on_result_) {
+                    std::lock_guard<std::mutex> cblock(cb_mu_);
                     on_result_(std::move(res));
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> slock(still_mu_);
+            still_busy_ = false;
+        }
+        still_idle_cv_.notify_all();
+    }
+}
+
+void AsyncCaptureSession::waitForStillDrain() {
+    std::unique_lock<std::mutex> slock(still_mu_);
+    still_idle_cv_.wait(slock, [this]() { return pending_still_.empty() && !still_busy_; });
+}
+
+void AsyncCaptureSession::workerLoop() {
+    for (;;) {
+        AsyncCaptureJob job;
+        {
+            std::unique_lock<std::mutex> lock(queue_mu_);
+            queue_cv_.wait(lock, [this]() { return stop_worker_ || !pending_.empty(); });
+            if (stop_worker_ && pending_.empty()) {
+                return;
+            }
+            job = std::move(pending_.front());
+            pending_.pop_front();
+            worker_busy_ = true;
+        }
+
+        if (flushing_.load(std::memory_order_acquire) || closed_.load(std::memory_order_acquire)) {
+            waitForStillDrain();
+            deliverRequestError(job);
+        } else {
+            {
+                std::unique_lock<std::mutex> slock(still_mu_);
+                still_idle_cv_.wait(slock, [this]() {
+                    return pending_still_.size() < kMaxPendingStillJobs ||
+                           flushing_.load(std::memory_order_acquire) ||
+                           closed_.load(std::memory_order_acquire);
+                });
+            }
+            if (flushing_.load(std::memory_order_acquire) ||
+                closed_.load(std::memory_order_acquire)) {
+                waitForStillDrain();
+                deliverRequestError(job);
+            } else {
+                CaptureResult core_res;
+                std::unique_ptr<DeferredStillTask> deferred_still;
+                Status st =
+                    session_ ? session_->processCaptureRequestSplit(job.request, &core_res,
+                                                                    &deferred_still)
+                             : Status::Error(ErrorCode::InvalidState, "session null");
+                if (!st.ok() || flushing_.load(std::memory_order_acquire) ||
+                    closed_.load(std::memory_order_acquire)) {
+                    waitForStillDrain();
+                    deliverRequestError(job);
+                } else {
+                    bool aborted_during_wait = false;
+                    if (!deferred_still) {
+                        bool has_sync_still = false;
+                        for (const auto& of : core_res.outputs) {
+                            if (of.format == StreamFormat::Blob ||
+                                of.format == StreamFormat::JpegR) {
+                                has_sync_still = true;
+                                break;
+                            }
+                        }
+                        if (has_sync_still) {
+                            waitForStillDrain();
+                            if (flushing_.load(std::memory_order_acquire) ||
+                                closed_.load(std::memory_order_acquire)) {
+                                deliverRequestError(job);
+                                aborted_during_wait = true;
+                            }
+                        }
+                    }
+
+                    if (!aborted_during_wait) {
+                    std::vector<AsyncBufferInput> immediate_bufs;
+                    std::vector<AsyncBufferInput> deferred_bufs;
+                    if (deferred_still) {
+                        for (auto& b : job.buffers) {
+                            bool is_still = false;
+                            for (const auto& sc : deferred_still->still_streams) {
+                                if (sc.stream_id == b.stream_id) {
+                                    is_still = true;
+                                    break;
+                                }
+                            }
+                            if (is_still) {
+                                deferred_bufs.push_back(b);
+                            } else {
+                                immediate_bufs.push_back(b);
+                            }
+                        }
+                    } else {
+                        immediate_bufs = std::move(job.buffers);
+                    }
+
+                    if (on_notify_) {
+                        AsyncNotifyEvent shutter;
+                        shutter.kind = AsyncNotifyKind::Shutter;
+                        shutter.frame_number = job.request.frame_number;
+                        shutter.timestamp_ns = core_res.sensor_timestamp_ns;
+                        shutter.error_stream_id = -1;
+                        std::lock_guard<std::mutex> cblock(cb_mu_);
+                        on_notify_(shutter);
+                    }
+                    AsyncCaptureResultEvent res;
+                    res.frame_number = job.request.frame_number;
+                    res.input_stream_id = -1;
+                    res.input_buffer_id = 0;
+                    res.partial_result = 1;
+                    res.core_result = std::move(core_res);
+                    res.buffers.reserve(immediate_bufs.size());
+                    for (auto& b : immediate_bufs) {
+                        AsyncBufferResult br;
+                        br.stream_id = b.stream_id;
+                        br.buffer_id = b.buffer_id;
+                        br.ok = true;
+                        br.release_fence_fd = -1;
+                        if (b.acquire_fence_fd >= 0 && fence_wait_) {
+                            if (fence_wait_(b.acquire_fence_fd, 3000) != 0) {
+                                br.ok = false;
+                                br.release_fence_fd = b.acquire_fence_fd;
+                                b.acquire_fence_fd = -1;
+                                if (on_notify_) {
+                                    AsyncNotifyEvent berr;
+                                    berr.kind = AsyncNotifyKind::ErrorBuffer;
+                                    berr.frame_number = job.request.frame_number;
+                                    berr.error_stream_id = b.stream_id;
+                                    std::lock_guard<std::mutex> cblock(cb_mu_);
+                                    on_notify_(berr);
+                                }
+                                res.buffers.push_back(br);
+                                continue;
+                            }
+                            b.acquire_fence_fd = -1;
+                        }
+                        bool found_stream = false;
+                        for (const auto& of : res.core_result.outputs) {
+                            if (of.stream_id == b.stream_id) {
+                                found_stream = true;
+                                break;
+                            }
+                        }
+                        if (!found_stream) {
+                            br.ok = false;
+                        }
+                        res.buffers.push_back(br);
+                    }
+                    if (on_result_) {
+                        std::lock_guard<std::mutex> cblock(cb_mu_);
+                        on_result_(std::move(res));
+                    }
+                    if (deferred_still) {
+                        QueuedStillJob sjob;
+                        sjob.frame_number = job.request.frame_number;
+                        sjob.task = std::move(deferred_still);
+                        sjob.buffers = std::move(deferred_bufs);
+                        {
+                            std::lock_guard<std::mutex> slock(still_mu_);
+                            pending_still_.push_back(std::move(sjob));
+                        }
+                        still_cv_.notify_one();
+                    }
+                    }
                 }
             }
         }
@@ -782,6 +1012,8 @@ uint8_t mapAeStateToAndroid(AeState s) {
             return ANDROID_CONTROL_AE_STATE_LOCKED;
         case AeState::FlashRequired:
             return ANDROID_CONTROL_AE_STATE_FLASH_REQUIRED;
+        case AeState::Precapture:
+            return ANDROID_CONTROL_AE_STATE_PRECAPTURE;
         default:
             return ANDROID_CONTROL_AE_STATE_INACTIVE;
     }
@@ -935,6 +1167,9 @@ void serializeDefaultTemplate(const CaptureRequest& defaults, ad::RequestTemplat
     uint8_t awb_lock = ANDROID_CONTROL_AWB_LOCK_OFF;
     uint8_t fd_mode = ANDROID_STATISTICS_FACE_DETECT_MODE_OFF;
     uint8_t tm_mode = ANDROID_TONEMAP_MODE_HIGH_QUALITY;
+    uint8_t cc_mode = ANDROID_COLOR_CORRECTION_MODE_HIGH_QUALITY;
+    uint8_t ae_precapture = ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE;
+    float focus_dist = 0.0f;
     float zoom_ratio = 1.0f;
     int32_t fps_range[2] = {15, 30};
     uint8_t intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
@@ -968,6 +1203,7 @@ void serializeDefaultTemplate(const CaptureRequest& defaults, ad::RequestTemplat
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_ANTIBANDING_MODE, &antibanding, 1);
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, &ae_comp, 1);
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_LOCK, &ae_lock, 1);
+    add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER, &ae_precapture, 1);
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, fps_range, 2);
     int32_t af_region[5] = {0, 0, 0, 0, 0};
     add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_REGIONS, af_region, 5);
@@ -991,6 +1227,16 @@ void serializeDefaultTemplate(const CaptureRequest& defaults, ad::RequestTemplat
     }
     add_camera_metadata_entry(meta, ANDROID_STATISTICS_FACE_DETECT_MODE, &fd_mode, 1);
     add_camera_metadata_entry(meta, ANDROID_TONEMAP_MODE, &tm_mode, 1);
+    add_camera_metadata_entry(meta, ANDROID_COLOR_CORRECTION_MODE, &cc_mode, 1);
+    add_camera_metadata_entry(meta, ANDROID_LENS_FOCUS_DISTANCE, &focus_dist, 1);
+    if (tmpl == ad::RequestTemplate::MANUAL) {
+        int64_t def_exp_ns = 10000000LL;
+        int64_t def_dur_ns = 33333333LL;
+        int32_t def_iso = 100;
+        add_camera_metadata_entry(meta, ANDROID_SENSOR_EXPOSURE_TIME, &def_exp_ns, 1);
+        add_camera_metadata_entry(meta, ANDROID_SENSOR_FRAME_DURATION, &def_dur_ns, 1);
+        add_camera_metadata_entry(meta, ANDROID_SENSOR_SENSITIVITY, &def_iso, 1);
+    }
     add_camera_metadata_entry(meta, ANDROID_NOISE_REDUCTION_MODE, &nr_mode, 1);
     add_camera_metadata_entry(meta, ANDROID_EDGE_MODE, &edge_mode, 1);
     sort_camera_metadata(meta);
@@ -1331,6 +1577,7 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
         ANDROID_CONTROL_AE_ANTIBANDING_MODE,
         ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
         ANDROID_CONTROL_AE_LOCK,
+        ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER,
         ANDROID_CONTROL_AE_REGIONS,
         ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
         ANDROID_CONTROL_AF_MODE,
@@ -1340,14 +1587,22 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
         ANDROID_CONTROL_AWB_LOCK,
         ANDROID_CONTROL_VIDEO_STABILIZATION_MODE,
         ANDROID_CONTROL_ZOOM_RATIO,
+        ANDROID_SCALER_CROP_REGION,
         ANDROID_FLASH_MODE,
         ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
+        ANDROID_LENS_FOCUS_DISTANCE,
         ANDROID_SENSOR_EXPOSURE_TIME,
         ANDROID_SENSOR_FRAME_DURATION,
         ANDROID_SENSOR_SENSITIVITY,
         ANDROID_STATISTICS_FACE_DETECT_MODE,
         ANDROID_STATISTICS_LENS_SHADING_MAP_MODE,
         ANDROID_TONEMAP_MODE,
+        ANDROID_TONEMAP_CURVE_RED,
+        ANDROID_TONEMAP_CURVE_GREEN,
+        ANDROID_TONEMAP_CURVE_BLUE,
+        ANDROID_COLOR_CORRECTION_MODE,
+        ANDROID_COLOR_CORRECTION_TRANSFORM,
+        ANDROID_COLOR_CORRECTION_GAINS,
         ANDROID_NOISE_REDUCTION_MODE,
         ANDROID_EDGE_MODE,
         ANDROID_JPEG_ORIENTATION,
@@ -1363,18 +1618,24 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
         ANDROID_SENSOR_NOISE_PROFILE,
         ANDROID_SENSOR_DYNAMIC_BLACK_LEVEL,
         ANDROID_CONTROL_MODE,
+        ANDROID_CONTROL_CAPTURE_INTENT,
         ANDROID_CONTROL_AE_MODE,
         ANDROID_CONTROL_AE_ANTIBANDING_MODE,
         ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
+        ANDROID_CONTROL_AE_LOCK,
+        ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER,
         ANDROID_CONTROL_AE_REGIONS,
+        ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
         ANDROID_CONTROL_AE_STATE,
         ANDROID_CONTROL_AF_MODE,
         ANDROID_CONTROL_AF_REGIONS,
         ANDROID_CONTROL_AF_STATE,
         ANDROID_CONTROL_AWB_MODE,
+        ANDROID_CONTROL_AWB_LOCK,
         ANDROID_CONTROL_AWB_STATE,
         ANDROID_CONTROL_VIDEO_STABILIZATION_MODE,
         ANDROID_CONTROL_ZOOM_RATIO,
+        ANDROID_SCALER_CROP_REGION,
         ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
         ANDROID_LENS_FOCUS_DISTANCE,
         ANDROID_LENS_STATE,
@@ -1382,6 +1643,11 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
         ANDROID_FLASH_STATE,
         ANDROID_STATISTICS_LENS_SHADING_MAP_MODE,
         ANDROID_STATISTICS_LENS_SHADING_MAP,
+        ANDROID_TONEMAP_MODE,
+        ANDROID_TONEMAP_CURVE_RED,
+        ANDROID_TONEMAP_CURVE_GREEN,
+        ANDROID_TONEMAP_CURVE_BLUE,
+        ANDROID_COLOR_CORRECTION_MODE,
         ANDROID_COLOR_CORRECTION_TRANSFORM,
         ANDROID_COLOR_CORRECTION_GAINS,
         ANDROID_NOISE_REDUCTION_MODE,
@@ -1433,6 +1699,7 @@ void applyRequestMetadata(const std::vector<uint8_t>& raw_bytes, int32_t iso_bas
     if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_CAPTURE_INTENT, &entry) == 0 &&
         entry.type == TYPE_BYTE && entry.count >= 1) {
         uint8_t intent = entry.data.u8[0];
+        req->android_capture_intent = intent;
         req->is_still_capture = (intent == ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE ||
                                  intent == ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT);
     }
@@ -1536,6 +1803,13 @@ void applyRequestMetadata(const std::vector<uint8_t>& raw_bytes, int32_t iso_bas
         entry.type == TYPE_BYTE && entry.count >= 1) {
         req->ae_lock = (entry.data.u8[0] == ANDROID_CONTROL_AE_LOCK_ON);
     }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER, &entry) == 0 &&
+        entry.type == TYPE_BYTE && entry.count >= 1) {
+        req->android_ae_precapture_trigger = entry.data.u8[0];
+        req->ae_precapture_start = (entry.data.u8[0] == ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_START);
+        req->ae_precapture_cancel =
+            (entry.data.u8[0] == ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL);
+    }
     if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AWB_LOCK, &entry) == 0 &&
         entry.type == TYPE_BYTE && entry.count >= 1) {
         req->awb_lock = (entry.data.u8[0] == ANDROID_CONTROL_AWB_LOCK_ON);
@@ -1586,7 +1860,77 @@ void applyRequestMetadata(const std::vector<uint8_t>& raw_bytes, int32_t iso_bas
     if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_ZOOM_RATIO, &entry) == 0 &&
         entry.type == TYPE_FLOAT && entry.count >= 1 && std::isfinite(entry.data.f[0]) &&
         entry.data.f[0] >= 1.0f) {
+        req->has_zoom_ratio = true;
         req->zoom_ratio = std::clamp(entry.data.f[0], 1.0f, 16.0f);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_SCALER_CROP_REGION, &entry) == 0 &&
+        entry.type == TYPE_INT32 && entry.count >= 4 && entry.data.i32[2] > 0 &&
+        entry.data.i32[3] > 0) {
+        req->has_scaler_crop_region = true;
+        req->scaler_crop_region = {entry.data.i32[0], entry.data.i32[1], entry.data.i32[2],
+                                   entry.data.i32[3]};
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_LENS_FOCUS_DISTANCE, &entry) == 0 &&
+        entry.type == TYPE_FLOAT && entry.count >= 1 && std::isfinite(entry.data.f[0]) &&
+        entry.data.f[0] >= 0.0f) {
+        req->has_manual_focus_distance = true;
+        req->manual_focus_distance = entry.data.f[0];
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_TONEMAP_MODE, &entry) == 0 &&
+        entry.type == TYPE_BYTE && entry.count >= 1 && entry.data.u8[0] < 128U) {
+        req->android_tonemap_mode = static_cast<int8_t>(entry.data.u8[0]);
+    }
+    auto readTonemapCurve = [&](uint32_t tag, std::vector<float>* dst) {
+        camera_metadata_ro_entry_t ce{};
+        if (find_camera_metadata_ro_entry(meta, tag, &ce) == 0 && ce.type == TYPE_FLOAT &&
+            ce.count >= 4U && (ce.count & 1U) == 0U && ce.count <= 256U) {
+            dst->assign(ce.data.f, ce.data.f + ce.count);
+        }
+    };
+    readTonemapCurve(ANDROID_TONEMAP_CURVE_RED, &req->tonemap_curve_r);
+    readTonemapCurve(ANDROID_TONEMAP_CURVE_GREEN, &req->tonemap_curve_g);
+    readTonemapCurve(ANDROID_TONEMAP_CURVE_BLUE, &req->tonemap_curve_b);
+    if (find_camera_metadata_ro_entry(meta, ANDROID_COLOR_CORRECTION_MODE, &entry) == 0 &&
+        entry.type == TYPE_BYTE && entry.count >= 1 && entry.data.u8[0] < 128U) {
+        req->android_color_correction_mode = static_cast<int8_t>(entry.data.u8[0]);
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_COLOR_CORRECTION_TRANSFORM, &entry) == 0 &&
+        entry.type == TYPE_RATIONAL && entry.count >= 9U) {
+        Matrix3x3 m{};
+        bool valid_mat = true;
+        for (size_t i = 0; i < 9U; ++i) {
+            if (entry.data.r[i].denominator == 0) {
+                valid_mat = false;
+                break;
+            }
+            const float val = static_cast<float>(entry.data.r[i].numerator) /
+                              static_cast<float>(entry.data.r[i].denominator);
+            if (!std::isfinite(val)) {
+                valid_mat = false;
+                break;
+            }
+            m.m[i] = val;
+        }
+        if (valid_mat) {
+            req->has_custom_color_transform = true;
+            req->custom_color_transform = m;
+        }
+    }
+    if (find_camera_metadata_ro_entry(meta, ANDROID_COLOR_CORRECTION_GAINS, &entry) == 0 &&
+        entry.type == TYPE_FLOAT && entry.count >= 4U) {
+        bool valid_g = true;
+        std::array<float, 4> gains{};
+        for (size_t i = 0; i < 4U; ++i) {
+            if (!std::isfinite(entry.data.f[i]) || entry.data.f[i] <= 0.0f) {
+                valid_g = false;
+                break;
+            }
+            gains[i] = std::clamp(entry.data.f[i], 0.1f, 16.0f);
+        }
+        if (valid_g) {
+            req->has_custom_color_gains = true;
+            req->custom_color_gains = gains;
+        }
     }
     if (find_camera_metadata_ro_entry(meta, ANDROID_STATISTICS_LENS_SHADING_MAP_MODE, &entry) ==
             0 &&
@@ -1621,6 +1965,7 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
           req_queue_(1024 * 1024, false),
           res_queue_(1024 * 1024, false),
           chars_(session_ ? session_->characteristics() : StaticCameraCharacteristics{}) {
+        still_worker_ = std::thread(&OpenCameraDeviceSessionAidl::stillWorkerLoop, this);
         worker_ = std::thread(&OpenCameraDeviceSessionAidl::workerLoop, this);
     }
 
@@ -1630,7 +1975,10 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         if (closed_.exchange(true, std::memory_order_acq_rel)) {
             return ScopedAStatus::ok();
         }
-        flushing_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> slock(still_mu_);
+            flushing_.store(true, std::memory_order_release);
+        }
         std::shared_ptr<CameraSessionCore> sess_copy;
         {
             std::lock_guard<std::mutex> lock(state_mu_);
@@ -1647,11 +1995,25 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         }
         queue_cv_.notify_all();
         idle_cv_.notify_all();
+        still_idle_cv_.notify_all();
         if (worker_.joinable()) {
             if (worker_.get_id() == std::this_thread::get_id()) {
                 worker_.detach();
             } else {
                 worker_.join();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> slock(still_mu_);
+            stop_still_worker_ = true;
+        }
+        still_cv_.notify_all();
+        still_idle_cv_.notify_all();
+        if (still_worker_.joinable()) {
+            if (still_worker_.get_id() == std::this_thread::get_id()) {
+                still_worker_.detach();
+            } else {
+                still_worker_.join();
             }
         }
         for (auto& job : drained) {
@@ -1698,6 +2060,12 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
             configuring_ = true;
             idle_cv_.wait(qlock, [this]() {
                 return stop_worker_ || (pending_jobs_.empty() && !worker_busy_);
+            });
+        }
+        {
+            std::unique_lock<std::mutex> slock(still_mu_);
+            still_idle_cv_.wait(slock, [this]() {
+                return stop_still_worker_ || (pending_still_jobs_.empty() && !still_busy_);
             });
         }
         struct ConfiguringGuard {
@@ -1852,16 +2220,20 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
             }
         } flush_guard{this};
 
+    {
+        std::lock_guard<std::mutex> slock(still_mu_);
         flushing_.store(true, std::memory_order_release);
-        std::shared_ptr<CameraSessionCore> sess_copy;
-        {
-            std::lock_guard<std::mutex> lock(state_mu_);
-            sess_copy = session_;
-        }
-        if (!sess_copy) {
-            return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
-        }
-        sess_copy->requestFlushAbort();
+    }
+    std::shared_ptr<CameraSessionCore> sess_copy;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        sess_copy = session_;
+    }
+    if (!sess_copy) {
+        return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
+    }
+    sess_copy->requestFlushAbort();
+    still_idle_cv_.notify_all();
 
         for (;;) {
             std::deque<QueuedJob> drained;
@@ -1869,16 +2241,25 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                 std::unique_lock<std::mutex> qlock(queue_mu_);
                 drained.swap(pending_jobs_);
                 idle_cv_.wait(qlock, [this]() { return !worker_busy_; });
-                if (drained.empty() && pending_jobs_.empty()) {
-                    break;
-                }
                 while (!pending_jobs_.empty()) {
                     drained.push_back(std::move(pending_jobs_.front()));
                     pending_jobs_.pop_front();
                 }
             }
+            waitForStillDrain();
             for (auto& job : drained) {
                 deliverRequestError(job);
+            }
+
+            bool done = false;
+            {
+                std::lock_guard<std::mutex> qlock(queue_mu_);
+                std::lock_guard<std::mutex> slock(still_mu_);
+                done = pending_jobs_.empty() && !worker_busy_ && pending_still_jobs_.empty() &&
+                       !still_busy_;
+            }
+            if (done) {
+                break;
             }
         }
         Status st = sess_copy->flush();
@@ -2109,8 +2490,15 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         std::vector<QueuedOutputBuffer> output_buffers;
     };
 
+    struct QueuedStillJob {
+        int32_t frame_number = 0;
+        std::unique_ptr<DeferredStillTask> task;
+        std::vector<QueuedOutputBuffer> output_buffers;
+    };
+
     static constexpr size_t kMaxStreams = 8U;
     static constexpr size_t kMaxPendingJobs = 64U;
+    static constexpr size_t kMaxPendingStillJobs = 4U;
     static constexpr size_t kMaxBufferCacheEntries = 128U;
     static constexpr size_t kMaxFmqSettingsBytes = 1024U * 1024U;
 
@@ -2137,8 +2525,8 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         }
     };
 
-    static void releaseJobResources(QueuedJob& job) {
-        for (auto& qob : job.output_buffers) {
+    static void releaseOutputBuffers(std::vector<QueuedOutputBuffer>& buffers) {
+        for (auto& qob : buffers) {
             if (qob.acquire_fence_fd >= 0) {
                 ::close(qob.acquire_fence_fd);
                 qob.acquire_fence_fd = -1;
@@ -2147,6 +2535,154 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                 AHardwareBuffer_release(qob.ahwb);
                 qob.ahwb = nullptr;
             }
+        }
+    }
+
+    static void releaseJobResources(QueuedJob& job) {
+        releaseOutputBuffers(job.output_buffers);
+    }
+
+    void deliverStillBufferErrors(QueuedStillJob& job) {
+        if (callback_) {
+            std::vector<ad::NotifyMsg> errs;
+            errs.reserve(job.output_buffers.size());
+            ad::CaptureResult aidl_res = makeEmptyCaptureResult(job.frame_number);
+            aidl_res.outputBuffers.reserve(job.output_buffers.size());
+            for (auto& qob : job.output_buffers) {
+                ad::ErrorMsg berr;
+                berr.frameNumber = job.frame_number;
+                berr.errorStreamId = qob.stream_id;
+                berr.errorCode = ad::ErrorCode::ERROR_BUFFER;
+                errs.push_back(ad::NotifyMsg::make<ad::NotifyMsg::Tag::error>(berr));
+
+                ad::StreamBuffer sb;
+                sb.streamId = qob.stream_id;
+                sb.bufferId = qob.buffer_id;
+                sb.status = ad::BufferStatus::ERROR;
+                if (qob.acquire_fence_fd >= 0) {
+                    sb.releaseFence = dupFdToAidl(qob.acquire_fence_fd);
+                    ::close(qob.acquire_fence_fd);
+                    qob.acquire_fence_fd = -1;
+                }
+                aidl_res.outputBuffers.push_back(std::move(sb));
+            }
+            std::lock_guard<std::mutex> cblock(cb_mu_);
+            if (!errs.empty()) {
+                (void)callback_->notify(errs);
+            }
+            (void)callback_->processCaptureResult({std::move(aidl_res)});
+        }
+        releaseOutputBuffers(job.output_buffers);
+    }
+
+    void fillAidlOutputBuffers(int32_t frame_number, std::vector<QueuedOutputBuffer>& qobs,
+                               const std::vector<OutputFrame>& outputs,
+                               std::vector<ad::StreamBuffer>* out_sbs) {
+        out_sbs->reserve(qobs.size());
+        for (auto& qob : qobs) {
+            ad::StreamBuffer sb;
+            sb.streamId = qob.stream_id;
+            sb.bufferId = qob.buffer_id;
+            sb.status = ad::BufferStatus::OK;
+
+            if (qob.acquire_fence_fd >= 0) {
+                int sw_rc = sync_wait(qob.acquire_fence_fd, kAcquireFenceTimeoutMs);
+                if (sw_rc != 0) {
+                    sb.status = ad::BufferStatus::ERROR;
+                    sb.releaseFence = dupFdToAidl(qob.acquire_fence_fd);
+                    ::close(qob.acquire_fence_fd);
+                    qob.acquire_fence_fd = -1;
+                    ad::ErrorMsg berr;
+                    berr.frameNumber = frame_number;
+                    berr.errorStreamId = qob.stream_id;
+                    berr.errorCode = ad::ErrorCode::ERROR_BUFFER;
+                    ad::NotifyMsg bmsg = ad::NotifyMsg::make<ad::NotifyMsg::Tag::error>(berr);
+                    {
+                        std::lock_guard<std::mutex> cblock(cb_mu_);
+                        (void)callback_->notify({bmsg});
+                    }
+                    out_sbs->push_back(std::move(sb));
+                    continue;
+                }
+                ::close(qob.acquire_fence_fd);
+                qob.acquire_fence_fd = -1;
+            }
+
+            const OutputFrame* matched = nullptr;
+            for (const auto& of : outputs) {
+                if (of.stream_id == qob.stream_id) {
+                    matched = &of;
+                    break;
+                }
+            }
+
+            int32_t release_fence_fd = -1;
+            if (!writeOutputToHardwareBuffer(qob, matched, &release_fence_fd)) {
+                sb.status = ad::BufferStatus::ERROR;
+                ad::ErrorMsg berr;
+                berr.frameNumber = frame_number;
+                berr.errorStreamId = qob.stream_id;
+                berr.errorCode = ad::ErrorCode::ERROR_BUFFER;
+                ad::NotifyMsg bmsg = ad::NotifyMsg::make<ad::NotifyMsg::Tag::error>(berr);
+                {
+                    std::lock_guard<std::mutex> cblock(cb_mu_);
+                    (void)callback_->notify({bmsg});
+                }
+            }
+            if (release_fence_fd >= 0) {
+                sb.releaseFence = dupFdToAidl(release_fence_fd);
+                ::close(release_fence_fd);
+            }
+            out_sbs->push_back(std::move(sb));
+        }
+    }
+
+    void stillWorkerLoop() {
+        for (;;) {
+            QueuedStillJob job;
+            {
+                std::unique_lock<std::mutex> slock(still_mu_);
+                still_cv_.wait(slock, [this]() {
+                    return stop_still_worker_ || !pending_still_jobs_.empty();
+                });
+                if (stop_still_worker_ && pending_still_jobs_.empty()) {
+                    return;
+                }
+                job = std::move(pending_still_jobs_.front());
+                pending_still_jobs_.pop_front();
+                still_busy_ = true;
+            }
+            still_idle_cv_.notify_all();
+
+            if (flushing_.load(std::memory_order_acquire) ||
+                closed_.load(std::memory_order_acquire) || !job.task) {
+                deliverStillBufferErrors(job);
+            } else {
+                std::vector<OutputFrame> still_outputs;
+                Status st = CameraSessionCore::executeDeferredStillTask(*job.task, &still_outputs);
+                if (!st.ok() || flushing_.load(std::memory_order_acquire) ||
+                    closed_.load(std::memory_order_acquire)) {
+                    deliverStillBufferErrors(job);
+                } else if (callback_) {
+                    ad::CaptureResult aidl_res = makeEmptyCaptureResult(job.frame_number);
+                    aidl_res.partialResult = 0;
+                    fillAidlOutputBuffers(job.frame_number, job.output_buffers, still_outputs,
+                                          &aidl_res.outputBuffers);
+                    {
+                        std::lock_guard<std::mutex> cblock(cb_mu_);
+                        (void)callback_->processCaptureResult({std::move(aidl_res)});
+                    }
+                    releaseOutputBuffers(job.output_buffers);
+                } else {
+                    releaseOutputBuffers(job.output_buffers);
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> slock(still_mu_);
+                still_busy_ = false;
+            }
+            still_idle_cv_.notify_all();
         }
     }
 
@@ -2188,6 +2724,13 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         releaseJobResources(job);
     }
 
+    void waitForStillDrain() {
+        std::unique_lock<std::mutex> slock(still_mu_);
+        still_idle_cv_.wait(slock, [this]() {
+            return pending_still_jobs_.empty() && !still_busy_;
+        });
+    }
+
     void workerLoop() {
         for (;;) {
             QueuedJob job;
@@ -2204,101 +2747,118 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
 
             if (flushing_.load(std::memory_order_acquire) ||
                 closed_.load(std::memory_order_acquire)) {
+                waitForStillDrain();
                 deliverRequestError(job);
             } else {
-                std::shared_ptr<CameraSessionCore> sess_copy;
                 {
-                    std::lock_guard<std::mutex> lock(state_mu_);
-                    sess_copy = session_;
+                    std::unique_lock<std::mutex> slock(still_mu_);
+                    still_idle_cv_.wait(slock, [this]() {
+                        return pending_still_jobs_.size() < kMaxPendingStillJobs ||
+                               flushing_.load(std::memory_order_acquire) ||
+                               closed_.load(std::memory_order_acquire);
+                    });
                 }
-                CaptureResult res;
-                Status st = sess_copy ? sess_copy->processCaptureRequest(job.internal, &res)
-                                      : Status::Error(ErrorCode::Disconnected, "session closed");
-                if (!st.ok() || flushing_.load(std::memory_order_acquire) ||
+                if (flushing_.load(std::memory_order_acquire) ||
                     closed_.load(std::memory_order_acquire)) {
+                    waitForStillDrain();
                     deliverRequestError(job);
                 } else {
-                    if (callback_) {
-                        ad::ShutterMsg shutter;
-                        shutter.frameNumber = job.frame_number;
-                        shutter.timestamp = static_cast<int64_t>(res.sensor_timestamp_ns);
-                        shutter.readoutTimestamp = 0;
-                        ad::NotifyMsg shutter_msg =
-                            ad::NotifyMsg::make<ad::NotifyMsg::Tag::shutter>(shutter);
-                        {
-                            std::lock_guard<std::mutex> cblock(cb_mu_);
-                            (void)callback_->notify({shutter_msg});
-                        }
-
-                        ad::CaptureResult aidl_res = makeEmptyCaptureResult(job.frame_number);
-                        aidl_res.partialResult = 1;
-                        serializeResultMetadata(res, job.iso_base, &aidl_res);
-
-                        aidl_res.outputBuffers.reserve(job.output_buffers.size());
-                        for (auto& qob : job.output_buffers) {
-                            ad::StreamBuffer sb;
-                            sb.streamId = qob.stream_id;
-                            sb.bufferId = qob.buffer_id;
-                            sb.status = ad::BufferStatus::OK;
-
-                            if (qob.acquire_fence_fd >= 0) {
-                                int sw_rc = sync_wait(qob.acquire_fence_fd, kAcquireFenceTimeoutMs);
-                                if (sw_rc != 0) {
-                                    sb.status = ad::BufferStatus::ERROR;
-                                    sb.releaseFence = dupFdToAidl(qob.acquire_fence_fd);
-                                    ::close(qob.acquire_fence_fd);
-                                    qob.acquire_fence_fd = -1;
-                                    ad::ErrorMsg berr;
-                                    berr.frameNumber = job.frame_number;
-                                    berr.errorStreamId = qob.stream_id;
-                                    berr.errorCode = ad::ErrorCode::ERROR_BUFFER;
-                                    ad::NotifyMsg bmsg =
-                                        ad::NotifyMsg::make<ad::NotifyMsg::Tag::error>(berr);
-                                    {
-                                        std::lock_guard<std::mutex> cblock(cb_mu_);
-                                        (void)callback_->notify({bmsg});
-                                    }
-                                    aidl_res.outputBuffers.push_back(std::move(sb));
-                                    continue;
-                                }
-                                ::close(qob.acquire_fence_fd);
-                                qob.acquire_fence_fd = -1;
-                            }
-
-                            const OutputFrame* matched = nullptr;
+                    std::shared_ptr<CameraSessionCore> sess_copy;
+                    {
+                        std::lock_guard<std::mutex> lock(state_mu_);
+                        sess_copy = session_;
+                    }
+                    CaptureResult res;
+                    std::unique_ptr<DeferredStillTask> deferred_still;
+                    Status st =
+                        sess_copy
+                            ? sess_copy->processCaptureRequestSplit(job.internal, &res,
+                                                                    &deferred_still)
+                            : Status::Error(ErrorCode::Disconnected, "session closed");
+                    if (!st.ok() || flushing_.load(std::memory_order_acquire) ||
+                        closed_.load(std::memory_order_acquire)) {
+                        waitForStillDrain();
+                        deliverRequestError(job);
+                    } else {
+                        bool aborted_during_wait = false;
+                        if (!deferred_still) {
+                            bool has_sync_still = false;
                             for (const auto& of : res.outputs) {
-                                if (of.stream_id == qob.stream_id) {
-                                    matched = &of;
+                                if (of.format == StreamFormat::Blob ||
+                                    of.format == StreamFormat::JpegR) {
+                                    has_sync_still = true;
                                     break;
                                 }
                             }
-
-                            int32_t release_fence_fd = -1;
-                            if (!writeOutputToHardwareBuffer(qob, matched, &release_fence_fd)) {
-                                sb.status = ad::BufferStatus::ERROR;
-                                ad::ErrorMsg berr;
-                                berr.frameNumber = job.frame_number;
-                                berr.errorStreamId = qob.stream_id;
-                                berr.errorCode = ad::ErrorCode::ERROR_BUFFER;
-                                ad::NotifyMsg bmsg =
-                                    ad::NotifyMsg::make<ad::NotifyMsg::Tag::error>(berr);
-                                {
-                                    std::lock_guard<std::mutex> cblock(cb_mu_);
-                                    (void)callback_->notify({bmsg});
+                            if (has_sync_still) {
+                                waitForStillDrain();
+                                if (flushing_.load(std::memory_order_acquire) ||
+                                    closed_.load(std::memory_order_acquire)) {
+                                    deliverRequestError(job);
+                                    aborted_during_wait = true;
                                 }
                             }
-                            if (release_fence_fd >= 0) {
-                                sb.releaseFence = dupFdToAidl(release_fence_fd);
-                                ::close(release_fence_fd);
-                            }
-                            aidl_res.outputBuffers.push_back(std::move(sb));
                         }
-                        {
-                            std::lock_guard<std::mutex> cblock(cb_mu_);
-                            (void)callback_->processCaptureResult({std::move(aidl_res)});
+
+                        if (!aborted_during_wait) {
+                        std::vector<QueuedOutputBuffer> immediate_qobs;
+                        std::vector<QueuedOutputBuffer> deferred_qobs;
+                        if (deferred_still) {
+                            for (auto& qob : job.output_buffers) {
+                                bool is_still = false;
+                                for (const auto& sc : deferred_still->still_streams) {
+                                    if (sc.stream_id == qob.stream_id) {
+                                        is_still = true;
+                                        break;
+                                    }
+                                }
+                                if (is_still) {
+                                    deferred_qobs.push_back(std::move(qob));
+                                } else {
+                                    immediate_qobs.push_back(std::move(qob));
+                                }
+                            }
+                            job.output_buffers.clear();
+                        } else {
+                            immediate_qobs = std::move(job.output_buffers);
+                        }
+
+                        if (callback_) {
+                            ad::ShutterMsg shutter;
+                            shutter.frameNumber = job.frame_number;
+                            shutter.timestamp = static_cast<int64_t>(res.sensor_timestamp_ns);
+                            shutter.readoutTimestamp = 0;
+                            ad::NotifyMsg shutter_msg =
+                                ad::NotifyMsg::make<ad::NotifyMsg::Tag::shutter>(shutter);
+                            {
+                                std::lock_guard<std::mutex> cblock(cb_mu_);
+                                (void)callback_->notify({shutter_msg});
+                            }
+
+                            ad::CaptureResult aidl_res = makeEmptyCaptureResult(job.frame_number);
+                            aidl_res.partialResult = 1;
+                            serializeResultMetadata(res, job.iso_base, &aidl_res);
+                            fillAidlOutputBuffers(job.frame_number, immediate_qobs, res.outputs,
+                                                  &aidl_res.outputBuffers);
+                            {
+                                std::lock_guard<std::mutex> cblock(cb_mu_);
+                                (void)callback_->processCaptureResult({std::move(aidl_res)});
+                            }
+                        }
+                        releaseOutputBuffers(immediate_qobs);
+                        if (deferred_still) {
+                            QueuedStillJob sjob;
+                            sjob.frame_number = job.frame_number;
+                            sjob.task = std::move(deferred_still);
+                            sjob.output_buffers = std::move(deferred_qobs);
+                            {
+                                std::lock_guard<std::mutex> slock(still_mu_);
+                                pending_still_jobs_.push_back(std::move(sjob));
+                            }
+                            still_cv_.notify_one();
+                        }
                         }
                     }
-                    releaseJobResources(job);
                 }
             }
 
@@ -2312,7 +2872,11 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
 
     void serializeResultMetadata(const CaptureResult& res, int32_t iso_base,
                                  ad::CaptureResult* aidl_res) {
-        const size_t data_cap = 2048U + res.lens_shading_map.size() * sizeof(float);
+        const size_t curve_bytes =
+            (res.applied_tonemap_curve_r.size() + res.applied_tonemap_curve_g.size() +
+             res.applied_tonemap_curve_b.size()) *
+            sizeof(float);
+        const size_t data_cap = 2048U + res.lens_shading_map.size() * sizeof(float) + curve_bytes;
         camera_metadata_t* rmeta = allocate_camera_metadata(96, data_cap);
         if (!rmeta) {
             return;
@@ -2342,8 +2906,11 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                               ? ANDROID_FLASH_STATE_FIRED
                               : ANDROID_FLASH_STATE_READY;
         }
-        float focus_diopters =
-            static_cast<float>(res.applied_vcm_code) / 1023.0f * chars_.min_focus_distance;
+        float focus_diopters = res.applied_focus_distance;
+        uint8_t ae_lock_val =
+            res.applied_ae_lock ? ANDROID_CONTROL_AE_LOCK_ON : ANDROID_CONTROL_AE_LOCK_OFF;
+        uint8_t awb_lock_val =
+            res.applied_awb_lock ? ANDROID_CONTROL_AWB_LOCK_ON : ANDROID_CONTROL_AWB_LOCK_OFF;
 
         const float g_gain = std::max(res.three_a.wb_gains[1], 1e-4f);
         const float r_neutral = g_gain / std::max(res.three_a.wb_gains[0], 1e-4f);
@@ -2365,23 +2932,33 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         add_camera_metadata_entry(rmeta, ANDROID_SENSOR_DYNAMIC_BLACK_LEVEL,
                                   res.dynamic_black_level.data(), 4);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_MODE, &ctrl_mode, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_CAPTURE_INTENT,
+                                  &res.applied_capture_intent, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_MODE, &ae_mode, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_ANTIBANDING_MODE,
                                   &res.applied_antibanding_mode, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
                                   &res.applied_ae_exposure_compensation, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_LOCK, &ae_lock_val, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER,
+                                  &res.applied_ae_precapture_trigger, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_REGIONS,
                                   res.applied_ae_region.data(), 5);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
+                                  res.applied_ae_target_fps_range.data(), 2);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AE_STATE, &ae_st, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AF_MODE, &af_mode, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AF_REGIONS,
                                   res.applied_af_region.data(), 5);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AF_STATE, &af_st, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AWB_MODE, &awb_mode, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AWB_LOCK, &awb_lock_val, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_AWB_STATE, &awb_st, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_VIDEO_STABILIZATION_MODE,
                                   &res.applied_video_stabilization_mode, 1);
         add_camera_metadata_entry(rmeta, ANDROID_CONTROL_ZOOM_RATIO, &res.applied_zoom_ratio, 1);
+        add_camera_metadata_entry(rmeta, ANDROID_SCALER_CROP_REGION,
+                                  res.applied_scaler_crop_region.data(), 4);
         add_camera_metadata_entry(rmeta, ANDROID_LENS_OPTICAL_STABILIZATION_MODE, &ois_m, 1);
         add_camera_metadata_entry(rmeta, ANDROID_LENS_FOCUS_DISTANCE, &focus_diopters, 1);
         add_camera_metadata_entry(rmeta, ANDROID_LENS_STATE, &lens_state, 1);
@@ -2407,6 +2984,24 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
             add_camera_metadata_entry(rmeta, ANDROID_SENSOR_PIXEL_MODE, &pmode, 1);
         }
 
+        add_camera_metadata_entry(rmeta, ANDROID_TONEMAP_MODE, &res.applied_tonemap_mode, 1);
+        if (!res.applied_tonemap_curve_r.empty()) {
+            add_camera_metadata_entry(rmeta, ANDROID_TONEMAP_CURVE_RED,
+                                      res.applied_tonemap_curve_r.data(),
+                                      res.applied_tonemap_curve_r.size());
+        }
+        if (!res.applied_tonemap_curve_g.empty()) {
+            add_camera_metadata_entry(rmeta, ANDROID_TONEMAP_CURVE_GREEN,
+                                      res.applied_tonemap_curve_g.data(),
+                                      res.applied_tonemap_curve_g.size());
+        }
+        if (!res.applied_tonemap_curve_b.empty()) {
+            add_camera_metadata_entry(rmeta, ANDROID_TONEMAP_CURVE_BLUE,
+                                      res.applied_tonemap_curve_b.data(),
+                                      res.applied_tonemap_curve_b.size());
+        }
+        add_camera_metadata_entry(rmeta, ANDROID_COLOR_CORRECTION_MODE,
+                                  &res.applied_color_correction_mode, 1);
         camera_metadata_rational_t ccm_rat[9];
         toRationalMatrix3x3(res.color_correction_transform, ccm_rat);
         add_camera_metadata_entry(rmeta, ANDROID_COLOR_CORRECTION_TRANSFORM, ccm_rat, 9);
@@ -2736,11 +3331,18 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
     std::deque<QueuedJob> pending_jobs_;
     bool worker_busy_ = false;
     bool stop_worker_ = false;
+    std::mutex still_mu_;
+    std::condition_variable still_cv_;
+    std::condition_variable still_idle_cv_;
+    std::deque<QueuedStillJob> pending_still_jobs_;
+    bool still_busy_ = false;
+    bool stop_still_worker_ = false;
     bool configuring_ = false;
     uint32_t in_flight_flush_ = 0U;
     std::atomic<bool> flushing_{false};
     std::atomic<bool> closed_{false};
     std::thread worker_;
+    std::thread still_worker_;
 };
 
 class OpenCameraDeviceAidl : public ad::BnCameraDevice {

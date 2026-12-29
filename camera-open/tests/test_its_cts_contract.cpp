@@ -16,6 +16,7 @@
 #include "mindone/cam/hal/CameraProviderAidl.h"
 #include "mindone/cam/hal/CameraSessionCore.h"
 #include "mindone/cam/hal/HallFlipMonitor.h"
+#include "mindone/cam/hal/MtkIsp6sLegacyBackend.h"
 #include "mindone/cam/hal/OisController.h"
 #include "mindone/cam/hal/StaticMetadataBuilder.h"
 #include "mindone/cam/hal/V4l2CaptureBackend.h"
@@ -1353,6 +1354,134 @@ void runGroupHHallFlipAndNeonParity() {
     }
 }
 
+void runGroupIWaveG3Level3Compliance() {
+    auto profile = createImx766MindOneProfile();
+    auto synth = MtkIsp6sLegacyBackend::createSyntheticTransport(160, 120, 360);
+    auto backend = std::make_shared<MtkIsp6sLegacyBackend>(LegacyMtkDevicePaths{}, synth);
+    LogicalCameraInfo rear{"0", profile.sensor_id, false, 90, true};
+    auto sess = std::make_shared<CameraSessionCore>(profile, rear, backend);
+    CTS_REQUIRE("CTS_I01_MANUAL_FOCUS_AND_HONEST_EXPOSURE", sess->open().ok());
+    std::vector<StreamConfig> streams = {
+        {1, 160, 120, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+        {2, 160, 120, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
+    };
+    CTS_REQUIRE("CTS_I01_MANUAL_FOCUS_AND_HONEST_EXPOSURE", sess->configureStreams(streams).ok());
+
+    CaptureRequest mreq;
+    mreq.frame_number = 1;
+    mreq.af_mode = AfMode::Off;
+    mreq.has_manual_focus_distance = true;
+    mreq.manual_focus_distance = 5.0f;
+    mreq.ae_off = true;
+    mreq.manual_exposure_ns = 15000000ULL;
+    mreq.manual_analog_gain = 3.0f;
+    mreq.output_stream_ids = {1};
+    CaptureResult mres;
+    CTS_REQUIRE("CTS_I01_MANUAL_FOCUS_AND_HONEST_EXPOSURE",
+                sess->processCaptureRequest(mreq, &mres).ok());
+    CTS_REQUIRE("CTS_I01_MANUAL_FOCUS_AND_HONEST_EXPOSURE",
+                std::fabs(mres.applied_focus_distance - 5.0f) < 0.05f &&
+                    mres.applied_vcm_code > profile.vcm_gravity.infinity_code_horiz &&
+                    mres.applied_exposure_ns == 15000000ULL &&
+                    std::fabs(mres.applied_analog_gain - 3.0f) < 0.05f);
+    CTS_PASS("CTS_I01_MANUAL_FOCUS_AND_HONEST_EXPOSURE");
+
+    CaptureRequest cc_req;
+    cc_req.frame_number = 2;
+    cc_req.android_color_correction_mode = 0;
+    cc_req.has_custom_color_transform = true;
+    cc_req.custom_color_transform.m = {0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    cc_req.has_custom_color_gains = true;
+    cc_req.custom_color_gains = {1.0f, 1.0f, 1.0f, 1.0f};
+    cc_req.android_tonemap_mode = 0;
+    cc_req.tonemap_curve_r = {0.0f, 1.0f, 1.0f, 0.0f};
+    cc_req.tonemap_curve_g = {0.0f, 0.0f, 1.0f, 1.0f};
+    cc_req.tonemap_curve_b = {0.0f, 0.0f, 1.0f, 0.5f};
+    cc_req.android_noise_reduction_mode = 0;
+    cc_req.android_edge_mode = 0;
+    cc_req.output_stream_ids = {1};
+    CaptureResult cc_res;
+    CTS_REQUIRE("CTS_I02_MANUAL_TONEMAP_AND_COLOR_CORRECTION",
+                sess->processCaptureRequest(cc_req, &cc_res).ok());
+    CTS_REQUIRE("CTS_I02_MANUAL_TONEMAP_AND_COLOR_CORRECTION",
+                cc_res.applied_tonemap_mode == 0U && cc_res.applied_color_correction_mode == 0U &&
+                    std::fabs(cc_res.color_correction_transform.m[2] - 1.0f) < 1e-4f &&
+                    std::fabs(cc_res.color_correction_gains[0] - 1.0f) < 1e-4f &&
+                    !cc_res.outputs.empty() && cc_res.outputs[0].preview_or_still.valid());
+    auto inv_m = evaluateIqMetrics(cc_res.outputs[0].preview_or_still);
+    CTS_REQUIRE("CTS_I02_MANUAL_TONEMAP_AND_COLOR_CORRECTION",
+                inv_m.mean_r > 120.0f && inv_m.mean_b < 140.0f &&
+                    cc_res.applied_tonemap_curve_r == cc_req.tonemap_curve_r &&
+                    cc_res.applied_tonemap_curve_g == cc_req.tonemap_curve_g &&
+                    cc_res.applied_tonemap_curve_b == cc_req.tonemap_curve_b &&
+                    mres.applied_tonemap_curve_r.size() == 34U);
+    CTS_PASS("CTS_I02_MANUAL_TONEMAP_AND_COLOR_CORRECTION");
+
+    {
+        OpenThreeAEngine ta(profile);
+        ThreeAInput pin;
+        pin.af_mode = AfMode::Off;
+        pin.current_exposure_ns = 1000000ULL;
+        pin.current_analog_gain = 1.0f;
+        pin.ae_precapture_start = true;
+        pin.stats.cols = 16;
+        pin.stats.rows = 12;
+        pin.stats.linear_rgb.assign(192, {0.02f, 0.02f, 0.02f});
+        pin.stats.sharpness.assign(192, 0.1f);
+        pin.sof_boottime_ns = 1000000000ULL;
+        auto pout0 = ta.process(pin);
+        CTS_REQUIRE("CTS_I03_AE_PRECAPTURE_STATE_MACHINE",
+                    pout0.ae_state == AeState::Precapture);
+        pin.ae_precapture_start = false;
+        AeState last_st = pout0.ae_state;
+        for (int i = 1; i <= 6; ++i) {
+            pin.sof_boottime_ns += 33333333ULL;
+            last_st = ta.process(pin).ae_state;
+            if (last_st == AeState::Converged) {
+                break;
+            }
+        }
+        CTS_REQUIRE("CTS_I03_AE_PRECAPTURE_STATE_MACHINE", last_st == AeState::Converged);
+
+        pin.ae_precapture_start = true;
+        pin.sof_boottime_ns += 33333333ULL;
+        CTS_REQUIRE("CTS_I03_AE_PRECAPTURE_STATE_MACHINE",
+                    ta.process(pin).ae_state == AeState::Precapture);
+        pin.ae_precapture_start = false;
+        pin.ae_precapture_cancel = true;
+        pin.sof_boottime_ns += 33333333ULL;
+        CTS_REQUIRE("CTS_I03_AE_PRECAPTURE_STATE_MACHINE",
+                    ta.process(pin).ae_state != AeState::Precapture);
+        CTS_PASS("CTS_I03_AE_PRECAPTURE_STATE_MACHINE");
+    }
+
+    CaptureRequest crop_req;
+    crop_req.frame_number = 3;
+    crop_req.android_capture_intent = 2;
+    crop_req.ae_lock = true;
+    crop_req.awb_lock = true;
+    crop_req.target_fps_min = 30;
+    crop_req.target_fps_max = 30;
+    crop_req.has_zoom_ratio = true;
+    crop_req.zoom_ratio = 1.0f;
+    crop_req.has_scaler_crop_region = true;
+    crop_req.scaler_crop_region = {1024, 768, 2048, 1536};
+    crop_req.output_stream_ids = {1};
+    CaptureResult crop_res;
+    CTS_REQUIRE("CTS_I04_SCALER_CROP_AND_RESULT_ECHOES",
+                sess->processCaptureRequest(crop_req, &crop_res).ok());
+    const std::array<int32_t, 4> expected_crop = {1024, 768, 2048, 1536};
+    const std::array<int32_t, 2> expected_fps = {30, 30};
+    CTS_REQUIRE("CTS_I04_SCALER_CROP_AND_RESULT_ECHOES",
+                std::fabs(crop_res.applied_zoom_ratio - 2.0f) < 0.05f &&
+                    crop_res.applied_scaler_crop_region == expected_crop &&
+                    crop_res.applied_capture_intent == 2U && crop_res.applied_ae_lock &&
+                    crop_res.applied_awb_lock &&
+                    crop_res.applied_ae_target_fps_range == expected_fps);
+    CTS_PASS("CTS_I04_SCALER_CROP_AND_RESULT_ECHOES");
+    sess->close();
+}
+
 }
 
 int main() {
@@ -1364,6 +1493,7 @@ int main() {
     runGroupFNv12Colorimetry();
     runGroupGOisControllerAndEis();
     runGroupHHallFlipAndNeonParity();
+    runGroupIWaveG3Level3Compliance();
     std::cout << "test_its_cts_contract: ALL PASSED (" << g_checks_passed << " checks)\n";
     return 0;
 }
