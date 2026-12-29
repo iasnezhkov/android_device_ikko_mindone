@@ -251,12 +251,14 @@ void testConcurrentSeqlockReaderWriter() {
                             nullptr),
            "config accel Fast");
 
+    std::atomic<bool> readerStarted{false};
     std::atomic<bool> done{false};
     std::atomic<uint64_t> consistentReads{0};
     const auto* slots = static_cast<const DirectSensorEvent*>(view);
 
     std::thread reader([&] {
-        while (!done.load(std::memory_order_acquire)) {
+        readerStarted.store(true, std::memory_order_release);
+        auto scanSlots = [&] {
             for (size_t i = 0; i < 2; ++i) {
                 const uint32_t c1 = __atomic_load_n(&slots[i].atomicCounter, __ATOMIC_ACQUIRE);
                 if (c1 == 0) continue;
@@ -272,14 +274,24 @@ void testConcurrentSeqlockReaderWriter() {
                     consistentReads.fetch_add(1, std::memory_order_relaxed);
                 }
             }
+        };
+        while (!done.load(std::memory_order_acquire)) {
+            scanSlots();
         }
+        scanSlots();
     });
 
+    while (!readerStarted.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
     for (int i = 1; i <= 5000; ++i) {
         float data[16]{};
         data[0] = static_cast<float>(i);
         data[1] = static_cast<float>(i) * 2.0f;
         mgr.publishEvent(kAccel, 1, static_cast<int64_t>(i) * 5000000LL, data);
+        if ((i & 255) == 0) {
+            std::this_thread::yield();
+        }
     }
     done.store(true, std::memory_order_release);
     reader.join();
