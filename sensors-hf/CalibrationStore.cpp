@@ -81,8 +81,10 @@ const CalibrationStore::SensorLayout* CalibrationStore::layoutFor(uint8_t sensor
     return nullptr;
 }
 
-CalibrationStore::CalibrationStore(std::string baseDir)
-    : baseDir_(std::move(baseDir)), writer_(&CalibrationStore::persistenceLoop, this) {}
+CalibrationStore::CalibrationStore(std::string baseDir, bool asyncOnly)
+    : baseDir_(std::move(baseDir)),
+      asyncOnly_(asyncOnly),
+      writer_(&CalibrationStore::persistenceLoop, this) {}
 
 CalibrationStore::~CalibrationStore() {
     {
@@ -314,7 +316,7 @@ void CalibrationStore::persistRegion(const SensorLayout& layout, Region region,
     } else {
         cache.pending = !cache.havePersistedValue || cache.persistedValues != newValues;
     }
-    if (cache.pending && nowMs() - cache.lastAttemptMs >= kMinRewriteIntervalMs) {
+    if (!asyncOnly_ && cache.pending && nowMs() - cache.lastAttemptMs >= kMinRewriteIntervalMs) {
         writePending(layout, region, cache);
     }
     if (cache.pending != wasPending) changed_.notify_one();
@@ -347,27 +349,61 @@ void CalibrationStore::writePending(const SensorLayout& layout, Region region,
 void CalibrationStore::persistenceLoop() {
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
+        const bool stoppingPass = stopping_;
         int64_t next = std::numeric_limits<int64_t>::max();
+        bool didWork = false;
         for (const auto& layout : allLayouts()) {
             for (Region region : {Region::Bias, Region::Cali, Region::Temp}) {
                 auto& regions = cacheFor(region);
                 auto it = regions.find(layout.sensorType);
                 if (it == regions.end()) continue;
                 auto& cache = it->second;
-                if (stopping_) {
+                if (stoppingPass || stopping_) {
                     cache.pending = cache.haveValue && !allZero(cache.values) &&
                             (!cache.havePersistedValue || cache.values != cache.persistedValues);
                 }
                 if (!cache.pending) continue;
                 const int64_t due = cache.lastAttemptMs + kMinRewriteIntervalMs;
-                if (stopping_ || nowMs() >= due) {
-                    writePending(layout, region, cache);
+                if (stoppingPass || stopping_ || nowMs() >= due) {
+                    const std::string tempKey = std::string(layout.name) + "_temp";
+                    const std::string tempFile = tempKey + ".json";
+                    const char* file = region == Region::Bias ? layout.biasFile :
+                            region == Region::Cali ? layout.caliFile : tempFile.c_str();
+                    const char* key = region == Region::Bias ? layout.biasKey :
+                            region == Region::Cali ? layout.caliKey : tempKey.c_str();
+                    const char* what = region == Region::Bias ? "bias" :
+                            region == Region::Cali ? "cali" : "temp";
+                    cache.pending = false;
+                    cache.lastAttemptMs = nowMs();
+                    if (!file || !key) continue;
+                    const std::string path = baseDir_ + "/" + file;
+                    const std::string keyStr(key);
+                    const std::vector<int32_t> values = cache.values;
+                    lock.unlock();
+                    const bool ok = nvcfg_json::writeIntArray(path, keyStr, values);
+                    lock.lock();
+                    auto& refreshed = cacheFor(region)[layout.sensorType];
+                    if (ok) {
+                        refreshed.persistedValues = values;
+                        refreshed.havePersistedValue = true;
+                        if (refreshed.haveValue && !allZero(refreshed.values) &&
+                            refreshed.values != values) {
+                            refreshed.pending = true;
+                        }
+                        ALOGI("sensor_type=%u (%s): persisted runtime %s -> %s", layout.sensorType,
+                              layout.name, what, path.c_str());
+                    } else {
+                        ALOGE("sensor_type=%u (%s): failed to persist runtime %s to %s",
+                              layout.sensorType, layout.name, what, path.c_str());
+                    }
+                    didWork = true;
                 } else {
                     next = std::min(next, due);
                 }
             }
         }
-        if (stopping_) return;
+        if (stoppingPass) return;
+        if (didWork || stopping_) continue;
         if (next == std::numeric_limits<int64_t>::max()) {
             changed_.wait(lock);
         } else {

@@ -209,6 +209,10 @@ bool H264NalParser::findCodedColorAspects(ColorAspects* colorAspects) {
                     return false;
                 return true;
             }
+            colorAspects->primaries = 2;
+            colorAspects->transfer = 2;
+            colorAspects->coeffs = 2;
+            return true;
         }
     }
 

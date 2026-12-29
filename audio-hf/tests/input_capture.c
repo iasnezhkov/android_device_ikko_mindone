@@ -25,6 +25,7 @@
 
 #define PCM_CARD 0
 #define PCM_IN 1
+#define PCM_MONOTONIC 0x80000000u
 #define PCM_FORMAT_S16_LE 0
 #define PCM_DEVICE_CAPTURE_MAIN 9
 #define PCM_DEVICE_CAPTURE_VOICE 17
@@ -162,6 +163,8 @@ static unsigned int g_pcm_opens;
 static unsigned int g_pcm_closes;
 static unsigned int g_pcm_prepares;
 static unsigned int g_pcm_readi_calls;
+static unsigned int g_last_open_flags;
+static unsigned int g_sco_band_writes_at_open;
 static int g_inject_readi_err;
 static unsigned int g_inject_readi_count;
 static uint64_t g_fake_pcm_delay_frames;
@@ -209,7 +212,9 @@ static struct pcm *pcm_open(unsigned int card, unsigned int device, unsigned int
                             const struct pcm_config *config)
 {
     (void)card;
-    (void)flags;
+    g_last_open_flags = flags;
+    if (device == PCM_DEVICE_BTCVSD)
+        g_sco_band_writes_at_open = g_mixer.band_writes;
     g_pcm_opens++;
     g_pcm.alive = 1;
     g_pcm.dev_id = (int)device;
@@ -295,6 +300,8 @@ static void reset_device(struct mindone_audio_device *adev, struct audio_route *
     g_pcm_closes = 0;
     g_pcm_prepares = 0;
     g_pcm_readi_calls = 0;
+    g_last_open_flags = 0;
+    g_sco_band_writes_at_open = 0;
     g_inject_readi_err = 0;
     g_inject_readi_count = 0;
     g_fake_sco_rx_len = 0;
@@ -437,6 +444,9 @@ int main(void)
         assert(open_input_stream(&adev, 4, AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET, 0, &cfg, &in) == 0);
         int16_t sco_stereo[960 * 2] = {0};
         assert(in_read(in, sco_stereo, sizeof(sco_stereo)) == (ssize_t)sizeof(sco_stereo));
+        assert((g_last_open_flags & PCM_MONOTONIC) != 0);
+        assert(g_sco_band_writes_at_open == 1);
+        assert(strcmp(g_mixer.band_val, wb ? "WB" : "NB") == 0);
         int32_t peak = 0;
         for (size_t i = 0; i < 960; i++) {
             assert(sco_stereo[i * 2] == sco_stereo[i * 2 + 1]);

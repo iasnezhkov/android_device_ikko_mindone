@@ -602,6 +602,13 @@ bool V4L2ReadableBuffer::isLast() const {
     return mBufferData->mV4l2Buffer.flags & V4L2_BUF_FLAG_LAST;
 }
 
+bool V4L2ReadableBuffer::isError() const {
+    DCHECK_CALLED_ON_VALID_SEQUENCE(mSequenceChecker);
+    ALOG_ASSERT(mBufferData);
+
+    return (mBufferData->mV4l2Buffer.flags & V4L2_BUF_FLAG_ERROR) != 0;
+}
+
 bool V4L2ReadableBuffer::isKeyframe() const {
     DCHECK_CALLED_ON_VALID_SEQUENCE(mSequenceChecker);
     ALOG_ASSERT(mBufferData);

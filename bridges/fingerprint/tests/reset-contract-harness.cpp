@@ -49,6 +49,8 @@ class SessionBridge {
             std::make_shared<mindone::LockoutTracker>(0, std::getenv("MINDONE_FP_TEST_DATA"));
     std::unique_ptr<mindone::TkKeyMintHatVerifier> hatVerifier_;
     std::mutex hatVerifierLock_;
+    std::mutex authLock_;
+    bool lockedOut_ = false;
     std::atomic<bool> dead_{false};
     std::shared_ptr<Callback> cb_ = std::make_shared<Callback>();
     ndk::ScopedAStatus resetLockout(const HardwareAuthToken& hat);

@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+net_domain(xcap)
+allow xcap self:capability net_admin;
+allow xcap system_security_cacerts_file:dir r_dir_perms;
+allow xcap system_security_cacerts_file:file r_file_perms;
+allow xcap vendor_configs_file:dir r_dir_perms;
+allow xcap vendor_configs_file:{ file lnk_file } r_file_perms;

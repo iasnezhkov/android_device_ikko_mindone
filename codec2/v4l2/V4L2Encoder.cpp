@@ -6,6 +6,7 @@
 #include <v4l2_codec2/v4l2/V4L2Encoder.h>
 
 #include <stdint.h>
+#include <sys/stat.h>
 #include <optional>
 #include <vector>
 
@@ -20,6 +21,7 @@
 
 #include <v4l2_codec2/common/Common.h>
 #include <v4l2_codec2/common/EncodeHelpers.h>
+#include <v4l2_codec2/common/EncodeInputLayout.h>
 #include <v4l2_codec2/common/Fourcc.h>
 #include <v4l2_codec2/common/KeyFrameConfig.h>
 #include <v4l2_codec2/components/BitstreamBuffer.h>
@@ -248,6 +250,23 @@ void V4L2Encoder::requestKeyframe() {
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
     mKeyFrameCounter = 0;
+}
+
+void V4L2Encoder::setKeyFramePeriod(uint32_t keyFramePeriod) {
+    ALOGV("%s(keyFramePeriod=%u)", __func__, keyFramePeriod);
+    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+
+    mKeyFramePeriod = keyFramePeriod;
+    if (mKeyFramePeriod > 0 && mKeyFrameCounter >= mKeyFramePeriod) {
+        mKeyFrameCounter = 0;
+    }
+    if (mDevice) {
+        const int32_t gopSize = clampV4L2GopSize(mKeyFramePeriod);
+        if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
+                                  {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, gopSize)})) {
+            ALOGW("Setting GOP size to %d failed", gopSize);
+        }
+    }
 }
 
 VideoPixelFormat V4L2Encoder::inputFormat() const {
@@ -880,6 +899,14 @@ bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
              .tv_usec = static_cast<time_t>(timestamp % ::base::Time::kMicrosecondsPerSecond)});
     size_t bufferId = buffer->bufferId();
 
+    auto queryFdSize = [](int fd) -> size_t {
+        struct stat st {};
+        if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 0) {
+            return 0u;
+        }
+        return static_cast<size_t>(st.st_size);
+    };
+
     std::vector<int> fds = frame->fds();
     if (mInputLayout->mMultiPlanar) {
         if (fds.size() < planes.size()) {
@@ -887,26 +914,51 @@ bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
             fds.resize(planes.size(), fds[0]);
         }
 
+        const ui::Size visibleAligned(
+                std::max(mVisibleSize.width, static_cast<int32_t>(mInputLayout->mCodedSize.width)),
+                mVisibleSize.height);
         for (size_t i = 0; i < planes.size(); ++i) {
-            size_t bytesUsed = ::base::checked_cast<size_t>(
+            const size_t codedBytesUsed = ::base::checked_cast<size_t>(
                     getArea(planeSize(format, i, mInputLayout->mCodedSize)).value());
-
-            buffer->setPlaneDataOffset(i, planes[i].mOffset);
-            bytesUsed += planes[i].mOffset;
-
-            buffer->setPlaneSize(i, mInputLayout->mPlanes[i].mSize + planes[i].mOffset);
-            buffer->setPlaneBytesUsed(i, bytesUsed);
+            const size_t visibleBytes = ::base::checked_cast<size_t>(
+                    getArea(planeSize(format, i, visibleAligned)).value());
+            EncodePlaneSubmit submit{};
+            if (!computeEncodePlaneSubmit(planes[i].mOffset, mInputLayout->mPlanes[i].mSize,
+                                          codedBytesUsed, visibleBytes, queryFdSize(fds[i]),
+                                          &submit)) {
+                ALOGE("Input DMA-BUF plane %zu too small for visible frame (offset=%u)", i,
+                      planes[i].mOffset);
+                onError();
+                return false;
+            }
+            buffer->setPlaneDataOffset(i, submit.dataOffset);
+            buffer->setPlaneSize(i, submit.length);
+            buffer->setPlaneBytesUsed(i, submit.bytesUsed);
         }
     } else {
         ALOG_ASSERT(!planes.empty());
 
-        size_t bytesUsed = allocationSize(format, mInputLayout->mCodedSize);
-
-        buffer->setPlaneDataOffset(0, planes[0].mOffset);
-        bytesUsed += planes[0].mOffset;
-
-        buffer->setPlaneSize(0, bytesUsed);
-        buffer->setPlaneBytesUsed(0, bytesUsed);
+        const size_t codedBytesUsed = allocationSize(format, mInputLayout->mCodedSize);
+        const size_t codedPlaneSize =
+                mInputLayout->mPlanes.empty()
+                        ? codedBytesUsed
+                        : std::max(codedBytesUsed,
+                                   static_cast<size_t>(mInputLayout->mPlanes[0].mSize));
+        const ui::Size visibleAligned(
+                std::max(mVisibleSize.width, static_cast<int32_t>(mInputLayout->mCodedSize.width)),
+                mVisibleSize.height);
+        const size_t visibleBytes = allocationSize(format, visibleAligned);
+        EncodePlaneSubmit submit{};
+        if (!computeEncodePlaneSubmit(planes[0].mOffset, codedPlaneSize, codedBytesUsed,
+                                      visibleBytes, queryFdSize(fds[0]), &submit)) {
+            ALOGE("Input DMA-BUF too small for single-planar visible frame (offset=%u)",
+                  planes[0].mOffset);
+            onError();
+            return false;
+        }
+        buffer->setPlaneDataOffset(0, submit.dataOffset);
+        buffer->setPlaneSize(0, submit.length);
+        buffer->setPlaneBytesUsed(0, submit.bytesUsed);
 
         fds.resize(1);
     }

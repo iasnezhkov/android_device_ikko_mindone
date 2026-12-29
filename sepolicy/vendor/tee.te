@@ -1,0 +1,3 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+allowxperm tee teei_rpmb_device:chr_file ioctl { MINDONE_TK_RPMB_IOCTL_WRITE_DATA MINDONE_TK_RPMB_IOCTL_READ_DATA MINDONE_TK_RPMB_IOCTL_GET_WC MINDONE_TK_RPMB_IOCTL_GET_REL_WR_CNT MMC_IOCTLCMD MMC_IOC_MULTI_CMD };

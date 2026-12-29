@@ -47,7 +47,8 @@ constexpr uint32_t kEventQueueFlagBitsEventsRead =
 }
 
 Sensors::Sensors()
-    : deathGuard_(std::make_shared<DeathGuard>()),
+    : calibrationStore_("/mnt/vendor/nvcfg/sensor", true),
+      deathGuard_(std::make_shared<DeathGuard>()),
       deathRecipient_(AIBinder_DeathRecipient_new(&Sensors::onCallbackBinderDied)) {
     deathGuard_->self = this;
     if (deathRecipient_.get() != nullptr) {
@@ -975,6 +976,7 @@ void Sensors::updateWakeLockLocked(int32_t eventsWritten, int32_t eventsHandled)
 
 ::ndk::ScopedAStatus Sensors::batch(int32_t in_sensorHandle, int64_t in_samplingPeriodNs,
                                      int64_t in_maxReportLatencyNs) {
+    ensureEnumerated();
     std::lock_guard<std::mutex> lock(mutex_);
     if (isTouchProximityHandle(in_sensorHandle)) {
         return batchTouchProximityLocked(in_samplingPeriodNs, in_maxReportLatencyNs);
@@ -1017,6 +1019,7 @@ void Sensors::updateWakeLockLocked(int32_t eventsWritten, int32_t eventsHandled)
 }
 
 ::ndk::ScopedAStatus Sensors::flush(int32_t in_sensorHandle) {
+    ensureEnumerated();
     std::lock_guard<std::mutex> lock(mutex_);
     if (isTouchProximityHandle(in_sensorHandle)) {
         return flushTouchProximityLocked();

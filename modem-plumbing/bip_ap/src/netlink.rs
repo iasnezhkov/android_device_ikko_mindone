@@ -289,14 +289,76 @@ impl RtNetlinkMonitor {
             unsafe { libc::close(fd) };
             return Err(err);
         }
-        let mon = Self {
+        let mut mon = Self {
             fd,
             status: WlanStatus::new(ifname),
         };
-        let _ = mon.request_dump(RTM_GETLINK, 1);
-        let _ = mon.request_dump(RTM_GETADDR, 2);
-        let _ = mon.request_dump(RTM_GETROUTE, 3);
+        mon.dump_and_drain(RTM_GETLINK, 1);
+        mon.dump_and_drain(RTM_GETADDR, 2);
+        mon.dump_and_drain(RTM_GETROUTE, 3);
         Ok(mon)
+    }
+
+    pub fn raw_fd(&self) -> libc::c_int {
+        self.fd
+    }
+
+    fn dump_and_drain(&mut self, msg_type: u16, seq: u32) {
+        if self.request_dump(msg_type, seq).is_err() {
+            return;
+        }
+        let mut buf = [0u8; 8192];
+        for _ in 0..32 {
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let prc = unsafe { libc::poll(&raw mut pfd, 1, 250) };
+            if prc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if prc == 0 {
+                break;
+            }
+            let n = unsafe {
+                libc::recv(
+                    self.fd,
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                    0,
+                )
+            };
+            if n <= 0 {
+                let err = std::io::Error::last_os_error();
+                if n < 0 && err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            let pkt = &buf[..n as usize];
+            let _ = self.status.apply_netlink_packet(pkt);
+            let mut off = 0usize;
+            let mut done = false;
+            while off + NLMSG_HDR_LEN <= pkt.len() {
+                let len = u32::from_ne_bytes([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]])
+                    as usize;
+                let nltype = u16::from_ne_bytes([pkt[off + 4], pkt[off + 5]]);
+                if len < NLMSG_HDR_LEN || off + len > pkt.len() {
+                    break;
+                }
+                if nltype == libc::NLMSG_DONE as u16 || nltype == libc::NLMSG_ERROR as u16 {
+                    done = true;
+                }
+                off += (len + 3) & !3;
+            }
+            if done {
+                break;
+            }
+        }
     }
 
     fn request_dump(&self, msg_type: u16, seq: u32) -> std::io::Result<()> {

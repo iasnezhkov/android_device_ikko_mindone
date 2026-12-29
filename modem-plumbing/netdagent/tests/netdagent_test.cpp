@@ -111,7 +111,7 @@ void testSetAndClearFirewallExactRules() {
     CHECK(!handler.isVolteNsiotActive());
     CHECK(handler.dispatchCommand("netdagent firewall set_volte_nsiot_firewall ccmni0"));
     CHECK(handler.isVolteNsiotActive());
-    CHECK(runner->calls.size() == 5);
+    CHECK(runner->calls.size() == 6);
 
     const std::vector<std::string> expected_xcap_insert = {
         "-w", "-t", "filter", "-I", "oem_data", "-p", "udp", "--dport", "53",
@@ -135,13 +135,15 @@ void testSetAndClearFirewallExactRules() {
     CHECK(runner->calls[3].args == expected_bsf_insert);
     CHECK(runner->calls[4].executable == mindone::netdagent::kIptablesWrapperPath);
     CHECK(runner->calls[4].args == expected_iface_insert);
+    CHECK(runner->calls[5].executable == mindone::netdagent::kIp6tablesWrapperPath);
+    CHECK(runner->calls[5].args == expected_iface_insert);
 
     CHECK(handler.dispatchCommand("netdagent firewall set_volte_nsiot_firewall ccmni0"));
-    CHECK(runner->calls.size() == 5);
+    CHECK(runner->calls.size() == 6);
 
     CHECK(handler.dispatchCommand("netdagent firewall clear_volte_nsiot_firewall ccmni0"));
     CHECK(!handler.isVolteNsiotActive());
-    CHECK(runner->calls.size() == 10);
+    CHECK(runner->calls.size() == 12);
 
     const std::vector<std::string> expected_iface_delete = {
         "-w", "-t", "filter", "-D", "oem_data", "-o", "ccmni0", "-j", "ACCEPT",
@@ -155,19 +157,21 @@ void testSetAndClearFirewallExactRules() {
         "-m", "string", "--string", "bsf", "--algo", "bm", "-j", "ACCEPT",
     };
 
-    CHECK(runner->calls[5].executable == mindone::netdagent::kIptablesWrapperPath);
-    CHECK(runner->calls[5].args == expected_iface_delete);
     CHECK(runner->calls[6].executable == mindone::netdagent::kIptablesWrapperPath);
-    CHECK(runner->calls[6].args == expected_xcap_delete);
+    CHECK(runner->calls[6].args == expected_iface_delete);
     CHECK(runner->calls[7].executable == mindone::netdagent::kIp6tablesWrapperPath);
-    CHECK(runner->calls[7].args == expected_xcap_delete);
+    CHECK(runner->calls[7].args == expected_iface_delete);
     CHECK(runner->calls[8].executable == mindone::netdagent::kIptablesWrapperPath);
-    CHECK(runner->calls[8].args == expected_bsf_delete);
+    CHECK(runner->calls[8].args == expected_xcap_delete);
     CHECK(runner->calls[9].executable == mindone::netdagent::kIp6tablesWrapperPath);
-    CHECK(runner->calls[9].args == expected_bsf_delete);
+    CHECK(runner->calls[9].args == expected_xcap_delete);
+    CHECK(runner->calls[10].executable == mindone::netdagent::kIptablesWrapperPath);
+    CHECK(runner->calls[10].args == expected_bsf_delete);
+    CHECK(runner->calls[11].executable == mindone::netdagent::kIp6tablesWrapperPath);
+    CHECK(runner->calls[11].args == expected_bsf_delete);
 
     CHECK(handler.dispatchCommand("netdagent firewall clear_volte_nsiot_firewall ccmni0"));
-    CHECK(runner->calls.size() == 10);
+    CHECK(runner->calls.size() == 12);
 }
 
 void testUnsupportedAndFailurePaths() {

@@ -119,6 +119,8 @@ public:
 
     bool isLast() const;
 
+    bool isError() const;
+
     bool isKeyframe() const;
 
     struct timeval getTimeStamp() const;

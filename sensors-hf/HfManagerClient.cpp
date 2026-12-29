@@ -50,7 +50,7 @@ bool HfManagerClient::open() {
             }
             return true;
         }
-        if (errno != ENOENT) {
+        if (errno != ENOENT && errno != EACCES) {
             ALOGE("open(%s) failed: %s", kDevPath, strerror(errno));
             return false;
         }

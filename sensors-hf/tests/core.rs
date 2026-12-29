@@ -176,10 +176,12 @@ fn invalid_sensor_actions_and_data_accuracy_are_explicit_errors() {
         assert_eq!(decode_event(&event(1, action)), Err(Error::Action));
     }
     let mut raw = event(1, 0);
-    for accuracy in 4..=255 {
+    for accuracy in 4..=254 {
         raw[9] = accuracy;
         assert_eq!(decode_event(&raw), Err(Error::Accuracy));
     }
+    raw[9] = 0xff;
+    assert_eq!(decode_event(&raw).unwrap().accuracy, 0xff);
     raw[10] = 4;
     assert_eq!(decode_event(&raw).unwrap().accuracy, 255);
 }

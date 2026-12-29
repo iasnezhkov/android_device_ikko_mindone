@@ -27,6 +27,7 @@ pub const DEFAULT_EPDG_MTU: u32 = 1280;
 pub const DEFAULT_DPD_DELAY_SEC: u32 = 120;
 pub const DEFAULT_NATT_KEEPALIVE_SEC: u32 = 20;
 pub const IKE_NAT_T_PORT: u16 = 4500;
+pub const CHARON_NAT_T_LOCAL_PORT: u16 = 14500;
 pub const XFRM_IF_ID_BASE: u32 = 0x100;
 pub const XFRM_ROUTE_TABLE_BASE: u32 = 1000;
 pub const XFRM_RULE_PRIORITY_BASE: u32 = 11_000;
@@ -1324,7 +1325,7 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
                     enable: 1,
                     interval: DEFAULT_NATT_KEEPALIVE_SEC,
                     src_ip: local_host.to_string(),
-                    src_port: IKE_NAT_T_PORT,
+                    src_port: CHARON_NAT_T_LOCAL_PORT,
                     dst_ip: remote_host.to_string(),
                     dst_port: IKE_NAT_T_PORT,
                 },

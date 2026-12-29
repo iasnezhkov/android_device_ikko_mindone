@@ -42,6 +42,7 @@ public:
     bool setBitrate(uint32_t bitrate) override;
     bool setPeakBitrate(uint32_t peakBitrate) override;
     bool setFramerate(uint32_t framerate) override;
+    void setKeyFramePeriod(uint32_t keyFramePeriod) override;
     void requestKeyframe() override;
 
     bool reconfigureInputFormat(VideoPixelFormat format,

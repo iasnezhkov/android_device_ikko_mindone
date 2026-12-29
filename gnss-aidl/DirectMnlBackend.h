@@ -30,7 +30,7 @@ namespace mindone::gnss {
 
 struct DirectBackendOptions {
     double scheduleTimerScale = 1.0;
-    int32_t yearOfHw = 2020;
+    int32_t yearOfHw = 2022;
     std::string defaultGnssName = "MTK_MNLD_default,MNL_VER_default";
     bool sendHalRebootOnStart = true;
 };
@@ -199,7 +199,8 @@ class DirectMnlBackend {
     void clearVisibilityListener();
     bool enableNfwLocationAccess(std::span<const std::string> proxyApps);
 
-    bool setPowerListener(std::shared_ptr<PowerEventListener> listener);
+    bool setPowerListener(std::shared_ptr<PowerEventListener> listener,
+                          std::optional<int32_t>* outCachedCaps = nullptr);
     void clearPowerListener();
     bool requestPowerStats();
 
@@ -294,6 +295,7 @@ class DirectMnlBackend {
     std::map<std::string, std::string> cachedConfigs_;
     std::optional<std::array<uint64_t, mnl::kMaxBlacklistConstellations>> cachedBlacklist_;
     std::optional<std::string> cachedNfwApps_;
+    std::optional<int32_t> cachedPowerCapabilities_;
 
     std::shared_ptr<GnssEventListener> gnssListener_;
     std::shared_ptr<AGnssEventListener> agnssListener_;
@@ -319,6 +321,10 @@ class DirectMnlBackend {
     uint64_t timerGeneration_ = 0;
     uint64_t timerSessionGen_ = 0;
     std::chrono::steady_clock::time_point timerDeadline_{};
+#if defined(__linux__)
+    int timerFd_ = -1;
+    int timerWakeFd_ = -1;
+#endif
 
     std::atomic<uint64_t> malformedPackets_{0};
     std::atomic<uint64_t> mnldReboots_{0};

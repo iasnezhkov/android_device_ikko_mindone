@@ -4,14 +4,14 @@
 use std::ffi::CString;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mindone_bip_ap_core::channels::ChannelConfig;
 use mindone_bip_ap_core::engine::{BipEngine, BipTransport, EngineError};
 
 const CCCI_BIP_DEVICE: &str = "/dev/ccci_bip";
 const OPEN_RETRY_MS: u64 = 250;
-const LOOP_SLEEP_MS: u64 = 20;
+const POLL_IDLE_MS: libc::c_int = 250;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -103,6 +103,7 @@ impl BipTransport for CcciBipDevice {
     }
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(2000);
         let mut off = 0usize;
         while off < buf.len() {
             let n = unsafe {
@@ -116,6 +117,49 @@ impl BipTransport for CcciBipDevice {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
                     continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "ccci_bip write poll timeout",
+                        ));
+                    };
+                    if rem.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "ccci_bip write poll timeout",
+                        ));
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd: self.fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let poll_ms = rem.as_millis().min(i32::MAX as u128) as libc::c_int;
+                    let prc = unsafe { libc::poll(&raw mut pfd, 1, poll_ms) };
+                    if prc > 0 {
+                        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                            && (pfd.revents & libc::POLLOUT) == 0
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "ccci_bip closed",
+                            ));
+                        }
+                        continue;
+                    }
+                    if prc == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "ccci_bip write poll timeout",
+                        ));
+                    }
+                    let perr = io::Error::last_os_error();
+                    if perr.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(perr);
                 }
                 return Err(err);
             }
@@ -152,6 +196,10 @@ fn main() {
     let mut nl_monitor = mindone_bip_ap_core::netlink::RtNetlinkMonitor::open("wlan0").ok();
 
     let mut engine = BipEngine::new(ChannelConfig::default());
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    if let Some(mon) = nl_monitor.as_ref() {
+        engine.update_wlan_status(mon.status().clone());
+    }
     if let Err(e) = engine.send_handshake_req(&mut device) {
         log_info(&format!("handshake write failed: {e}"));
         std::process::exit(1);
@@ -165,7 +213,30 @@ fn main() {
             }
         }
         match engine.step(&mut device) {
-            Ok(0) => std::thread::sleep(Duration::from_millis(LOOP_SLEEP_MS)),
+            Ok(0) => {
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: device.fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: -1,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                #[cfg(any(target_os = "android", target_os = "linux"))]
+                let nfds: libc::nfds_t = if let Some(mon) = nl_monitor.as_ref() {
+                    pfds[1].fd = mon.raw_fd();
+                    2
+                } else {
+                    1
+                };
+                #[cfg(not(any(target_os = "android", target_os = "linux")))]
+                let nfds: libc::nfds_t = 1;
+                let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, POLL_IDLE_MS) };
+            }
             Ok(_) => {}
             Err(EngineError::Closed) => {
                 log_info("ccci_bip closed by modem, exiting");

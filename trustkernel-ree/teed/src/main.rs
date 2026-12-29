@@ -285,7 +285,7 @@ mod android_os {
                 thread::sleep(Duration::from_millis(100));
             }
             log_msg(1, &format!("timed out waiting for {}", self.fs_state_prop));
-            std::process::exit(1)
+            false
         }
 
         fn syncfs(&self, file: &File) -> std::io::Result<()> {
@@ -503,7 +503,7 @@ mod android_os {
     }
 
     fn wait_nonempty_prop(name: &str) -> Vec<u8> {
-        loop {
+        for _ in 0..150 {
             let val = prop_get(name);
             if !val.is_empty() {
                 let mut bytes = val.into_bytes();
@@ -512,10 +512,13 @@ mod android_os {
             }
             thread::sleep(Duration::from_millis(100));
         }
+        log_msg(1, &format!("timed out waiting for {name}"));
+        vec![0]
     }
 
     fn run_userinit_thread(
         tzdev: CString,
+        ready_prop: String,
         trigger: Arc<(Mutex<bool>, Condvar)>,
         userinit_done: Arc<AtomicBool>,
     ) {
@@ -531,6 +534,7 @@ mod android_os {
         let mut model = wait_nonempty_prop("ro.product.model");
         let mut platform = wait_nonempty_prop("ro.board.platform");
 
+        let mut userinit_ok = false;
         let mut ctx = TeecContext::default();
         let res = unsafe { TEEC_InitializeContext(tzdev.as_ptr(), &mut ctx) };
         if res == TEE_SUCCESS {
@@ -564,7 +568,9 @@ mod android_os {
                 op.params[2].words[0] = platform.as_mut_ptr() as usize as u64;
                 op.params[2].words[1] = platform.len() as u64;
                 let invoke_res = unsafe { TEEC_InvokeCommand(&mut sess, 0, &mut op, &mut origin) };
-                if invoke_res != TEE_SUCCESS {
+                if invoke_res == TEE_SUCCESS {
+                    userinit_ok = true;
+                } else {
                     log_msg(
                         1,
                         &format!("tkuinit invoke failed: 0x{invoke_res:08x} origin={origin}"),
@@ -587,6 +593,9 @@ mod android_os {
         }
 
         userinit_done.store(true, Ordering::Release);
+        if userinit_ok {
+            let _ = prop_set(&ready_prop, "true");
+        }
     }
 
     fn run_ta_mgmt_thread(
@@ -784,8 +793,9 @@ mod android_os {
         let trigger_clone = Arc::clone(&userinit_trigger);
         let done_clone = Arc::clone(&userinit_done);
         let userinit_tzdev = tz_cpath.clone();
+        let ready_prop = cfg.prop_name("ready");
         let userinit_handle = thread::spawn(move || {
-            run_userinit_thread(userinit_tzdev, trigger_clone, done_clone);
+            run_userinit_thread(userinit_tzdev, ready_prop, trigger_clone, done_clone);
         });
 
         let _log_handle = cfg.logpath.clone().map(|logpath| {
@@ -818,8 +828,6 @@ mod android_os {
             *ready = true;
             cvar.notify_all();
         }
-
-        let _ = prop_set(&cfg.prop_name("ready"), "true");
 
         let fs_env = AndroidFsEnv {
             fs_state_prop: cfg.prop_name("fs.state"),

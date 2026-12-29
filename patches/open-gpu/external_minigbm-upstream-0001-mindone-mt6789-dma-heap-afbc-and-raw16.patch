@@ -186,7 +186,7 @@ index c681d55..7812d29 100644
 +			       BO_USE_GPU_DATA_BUFFER | BO_USE_TEXTURE | BO_USE_RENDERING);
 +	drv_add_combination(drv, DRM_FORMAT_R16, &LINEAR_METADATA,
 +			    BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE | BO_USE_SW_MASK |
-+				BO_USE_LINEAR | BO_USE_GPU_DATA_BUFFER);
++				BO_USE_LINEAR | BO_USE_GPU_DATA_BUFFER | BO_USE_TEXTURE);
 +	drv_modify_combination(drv, DRM_FORMAT_ABGR8888, &metadata,
 +			       BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE | BO_USE_CURSOR);
 +	drv_modify_combination(drv, DRM_FORMAT_XBGR8888, &metadata,
@@ -233,7 +233,7 @@ index c681d55..7812d29 100644
  	if (priv->subdrv) {
  		drv_destroy(priv->subdrv);
  		close(priv->subdrv_fd);
-@@ -336,6 +414,347 @@ static void mediatek_close(struct driver *drv)
+@@ -336,6 +414,351 @@ static void mediatek_close(struct driver *drv)
  	drv->priv = NULL;
  }
  
@@ -317,9 +317,13 @@ index c681d55..7812d29 100644
 +	if (modifiers && count > 0) {
 +		const bool has_linear = drv_has_modifier(modifiers, count, DRM_FORMAT_MOD_LINEAR);
 +		const bool has_afbc = drv_has_modifier(modifiers, count, MTK_MT6789_AFBC_MOD);
++		const bool afbc_disallowed =
++		    (use_flags & ~(uint64_t)(BO_USE_RENDERING | BO_USE_TEXTURE |
++					     BO_USE_SCANOUT)) != 0;
 +
 +		allow_linear_fallback = has_linear;
-+		if (has_afbc && bo->drv->compression && mtk_mt6789_is_afbc_format(format)) {
++		if (has_afbc && !afbc_disallowed && bo->drv->compression &&
++		    mtk_mt6789_is_afbc_format(format)) {
 +			modifier = MTK_MT6789_AFBC_MOD;
 +		} else if (has_linear) {
 +			modifier = DRM_FORMAT_MOD_LINEAR;
@@ -581,7 +585,7 @@ index c681d55..7812d29 100644
  static bool bo_forward_to_subdrv(struct bo *bo)
  {
  	struct mediatek_private_drv_data *priv = bo->drv->priv;
-@@ -763,6 +1180,8 @@ static int mediatek_bo_flush(struct bo *bo, struct mapping *mapping)
+@@ -763,6 +1186,8 @@ static int mediatek_bo_flush(struct bo *bo, struct mapping *mapping)
  	return 0;
  }
  
@@ -590,7 +594,7 @@ index c681d55..7812d29 100644
  static void mediatek_resolve_format_and_use_flags(struct driver *drv, uint32_t format,
  						  uint64_t use_flags, uint32_t *out_format,
  						  uint64_t *out_use_flags)
-@@ -780,13 +1199,24 @@ static void mediatek_resolve_format_and_use_flags(struct driver *drv, uint32_t f
+@@ -780,13 +1205,24 @@ static void mediatek_resolve_format_and_use_flags(struct driver *drv, uint32_t f
  			break;
  		}
  #endif
@@ -615,7 +619,7 @@ index c681d55..7812d29 100644
  		*out_use_flags &= ~BO_USE_HW_VIDEO_ENCODER;
  		break;
  	case DRM_FORMAT_FLEX_YCbCr_420_888:
-@@ -817,12 +1247,28 @@ static void mediatek_resolve_format_and_use_flags(struct driver *drv, uint32_t f
+@@ -817,12 +1253,28 @@ static void mediatek_resolve_format_and_use_flags(struct driver *drv, uint32_t f
  	/* Mediatek doesn't support YUV overlays */
  	if (is_video_yuv_format(format))
  		*out_use_flags &= ~BO_USE_SCANOUT;
@@ -644,7 +648,7 @@ index c681d55..7812d29 100644
  	.bo_create = mediatek_bo_create,
  	.bo_create_with_modifiers = mediatek_bo_create_with_modifiers,
  	.bo_destroy = drv_gem_bo_destroy,
-@@ -832,6 +1278,7 @@ const struct backend backend_mediatek = {
+@@ -832,6 +1284,7 @@ const struct backend backend_mediatek = {
  	.bo_unmap = mediatek_bo_unmap,
  	.bo_invalidate = mediatek_bo_invalidate,
  	.bo_flush = mediatek_bo_flush,

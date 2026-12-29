@@ -339,6 +339,10 @@ ndk::ScopedAStatus DirectSession::resetLockout(const km::HardwareAuthToken& hat)
         cb_->onError(fp::Error::UNABLE_TO_PROCESS, 0);
         return ndk::ScopedAStatus::ok();
     }
+    {
+        std::lock_guard<std::mutex> guard(authLock_);
+        lockedOut_ = false;
+    }
     lockout_->reset(cb_);
     return ndk::ScopedAStatus::ok();
 }

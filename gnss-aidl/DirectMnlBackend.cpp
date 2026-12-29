@@ -10,6 +10,13 @@
 #include <ctime>
 #include <limits>
 #include <utility>
+#if defined(__linux__)
+#include <cerrno>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
+#endif
 
 namespace mindone::gnss {
 
@@ -144,6 +151,17 @@ void DirectMnlBackend::startTimerThread() {
     }
     timerStop_ = false;
     timerArmed_ = false;
+#if defined(__linux__)
+    if (timerFd_ < 0) {
+        timerFd_ = ::timerfd_create(CLOCK_BOOTTIME_ALARM, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (timerFd_ < 0) {
+            timerFd_ = ::timerfd_create(CLOCK_BOOTTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+        }
+    }
+    if (timerWakeFd_ < 0) {
+        timerWakeFd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    }
+#endif
     timerThread_ = std::thread(&DirectMnlBackend::timerLoop, this);
 }
 
@@ -154,12 +172,33 @@ void DirectMnlBackend::stopTimerThread() {
         timerStop_ = true;
         timerArmed_ = false;
         ++timerGeneration_;
+#if defined(__linux__)
+        if (timerFd_ >= 0) {
+            struct itimerspec disarm{};
+            (void)::timerfd_settime(timerFd_, 0, &disarm, nullptr);
+        }
+        if (timerWakeFd_ >= 0) {
+            uint64_t one = 1;
+            (void)::write(timerWakeFd_, &one, sizeof(one));
+        }
+#endif
         timerCv_.notify_all();
         thread = std::move(timerThread_);
     }
     if (thread.joinable()) {
         thread.join();
     }
+#if defined(__linux__)
+    std::lock_guard lock(timerMutex_);
+    if (timerFd_ >= 0) {
+        ::close(timerFd_);
+        timerFd_ = -1;
+    }
+    if (timerWakeFd_ >= 0) {
+        ::close(timerWakeFd_);
+        timerWakeFd_ = -1;
+    }
+#endif
 }
 
 void DirectMnlBackend::armScheduleTimerLocked(std::chrono::milliseconds delay,
@@ -172,6 +211,19 @@ void DirectMnlBackend::armScheduleTimerLocked(std::chrono::milliseconds delay,
     timerSessionGen_ = sessionGen;
     timerArmed_ = true;
     timerDeadline_ = std::chrono::steady_clock::now() + delay;
+#if defined(__linux__)
+    if (timerFd_ >= 0) {
+        const int64_t ms = std::max<int64_t>(1, delay.count());
+        struct itimerspec spec{};
+        spec.it_value.tv_sec = static_cast<time_t>(ms / 1000);
+        spec.it_value.tv_nsec = static_cast<long>((ms % 1000) * 1000000LL);
+        (void)::timerfd_settime(timerFd_, 0, &spec, nullptr);
+    }
+    if (timerWakeFd_ >= 0) {
+        uint64_t one = 1;
+        (void)::write(timerWakeFd_, &one, sizeof(one));
+    }
+#endif
     timerCv_.notify_all();
 }
 
@@ -179,10 +231,90 @@ void DirectMnlBackend::cancelScheduleTimerLocked() {
     std::lock_guard lock(timerMutex_);
     ++timerGeneration_;
     timerArmed_ = false;
+#if defined(__linux__)
+    if (timerFd_ >= 0) {
+        struct itimerspec disarm{};
+        (void)::timerfd_settime(timerFd_, 0, &disarm, nullptr);
+    }
+    if (timerWakeFd_ >= 0) {
+        uint64_t one = 1;
+        (void)::write(timerWakeFd_, &one, sizeof(one));
+    }
+#endif
     timerCv_.notify_all();
 }
 
 void DirectMnlBackend::timerLoop() {
+#if defined(__linux__)
+    int tfd = -1;
+    int wfd = -1;
+    {
+        std::lock_guard lock(timerMutex_);
+        tfd = timerFd_;
+        wfd = timerWakeFd_;
+    }
+    if (tfd >= 0 && wfd >= 0) {
+        for (;;) {
+            {
+                std::lock_guard lock(timerMutex_);
+                if (timerStop_) {
+                    break;
+                }
+            }
+            struct pollfd fds[2]{};
+            fds[0].fd = wfd;
+            fds[0].events = POLLIN;
+            fds[1].fd = tfd;
+            fds[1].events = POLLIN;
+            int rc = ::poll(fds, 2, -1);
+            if (rc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if ((fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 ||
+                (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                break;
+            }
+            if ((fds[0].revents & POLLIN) != 0) {
+                uint64_t drained = 0;
+                (void)::read(wfd, &drained, sizeof(drained));
+            }
+            uint64_t armedSessionGen = 0;
+            {
+                std::lock_guard lock(timerMutex_);
+                if (timerStop_) {
+                    break;
+                }
+                if ((fds[1].revents & POLLIN) == 0 || !timerArmed_) {
+                    continue;
+                }
+                uint64_t expirations = 0;
+                ssize_t n = ::read(tfd, &expirations, sizeof(expirations));
+                if (n != static_cast<ssize_t>(sizeof(expirations)) || expirations == 0) {
+                    continue;
+                }
+                timerArmed_ = false;
+                armedSessionGen = timerSessionGen_;
+            }
+            std::lock_guard cmdLock(cmdMutex_);
+            bool shouldRestart = false;
+            {
+                std::lock_guard lock(stateMutex_);
+                if (started_ && sessionOpen_ && locationActive_ && dutyCyclePaused_ &&
+                    sessionGen_ == armedSessionGen) {
+                    dutyCyclePaused_ = false;
+                    shouldRestart = true;
+                }
+            }
+            if (shouldRestart) {
+                static_cast<void>(sendEncoded(mnl::encodeGpsStart()));
+            }
+        }
+        return;
+    }
+#endif
     for (;;) {
         uint64_t armedSessionGen = 0;
         {
@@ -606,8 +738,25 @@ bool DirectMnlBackend::setMeasurementListener(std::shared_ptr<MeasurementEventLi
         std::unique_lock lock(stateMutex_);
         measurementListener_.reset();
         measActive_ = false;
+        measFullTracking_ = false;
         waitForCallbacksDrainedLocked(lock);
         return false;
+    }
+    if (enableFullTracking) {
+        std::lock_guard cmdLock(cmdMutex_);
+        bool shouldWake = false;
+        {
+            std::lock_guard lock(stateMutex_);
+            if (started_ && sessionOpen_ && locationActive_ && dutyCyclePaused_) {
+                cancelScheduleTimerLocked();
+                ++sessionGen_;
+                dutyCyclePaused_ = false;
+                shouldWake = true;
+            }
+        }
+        if (shouldWake) {
+            static_cast<void>(sendEncoded(mnl::encodeGpsStart()));
+        }
     }
     return true;
 }
@@ -738,18 +887,30 @@ bool DirectMnlBackend::enableNfwLocationAccess(std::span<const std::string> prox
     return sendEncoded(mnl::encodeSetNfwAccess(joined));
 }
 
-bool DirectMnlBackend::setPowerListener(std::shared_ptr<PowerEventListener> listener) {
+bool DirectMnlBackend::setPowerListener(std::shared_ptr<PowerEventListener> listener,
+                                        std::optional<int32_t>* outCachedCaps) {
+    if (outCachedCaps) {
+        outCachedCaps->reset();
+    }
     if (!listener) {
         return false;
     }
+    std::optional<int32_t> cachedCaps;
     {
         std::unique_lock lock(stateMutex_);
         if (!started_) {
             return false;
         }
         powerListener_ = std::move(listener);
+        cachedCaps = cachedPowerCapabilities_;
     }
-    return sendEncoded(mnl::encodeRequestPowerCapability());
+    if (!sendEncoded(mnl::encodeRequestPowerCapability())) {
+        return false;
+    }
+    if (outCachedCaps) {
+        *outCachedCaps = cachedCaps;
+    }
+    return true;
 }
 
 void DirectMnlBackend::clearPowerListener() {
@@ -1079,7 +1240,7 @@ void DirectMnlBackend::handleLocation(const mnl::MnlLocation& location) {
         expectedGen = sessionGen_;
         if (reportIntervalSec_ >= 10.0f) {
             shouldDeliver = true;
-            if (!dutyCyclePaused_) {
+            if (!dutyCyclePaused_ && !(measActive_ && measFullTracking_)) {
                 enterDutyCycleSleep = true;
                 double delayMs = static_cast<double>(reportIntervalSec_) * 1000.0 *
                                  options_.scheduleTimerScale;
@@ -1111,6 +1272,7 @@ void DirectMnlBackend::handleLocation(const mnl::MnlLocation& location) {
         {
             std::lock_guard lock(stateMutex_);
             if (started_ && sessionOpen_ && locationActive_ && !dutyCyclePaused_ &&
+                !(measActive_ && measFullTracking_) &&
                 sessionGen_ == expectedGen && reportIntervalSec_ >= 10.0f) {
                 dutyCyclePaused_ = true;
                 armedSessionGen = sessionGen_;
@@ -1327,12 +1489,13 @@ void DirectMnlBackend::handleNavigation(const mnl::MnlNavigationMessage& nav) {
 }
 
 void DirectMnlBackend::handlePowerCapability(int32_t capabilities) {
+    int32_t masked = capabilities & kPowerCapabilityMask;
     std::shared_ptr<PowerEventListener> cb;
     {
         std::lock_guard lock(stateMutex_);
+        cachedPowerCapabilities_ = masked;
         cb = powerListener_;
     }
-    int32_t masked = capabilities & kPowerCapabilityMask;
     dispatch(cb, [&](const PowerEventListener& l) {
         if (l.onPowerCapabilities) {
             l.onPowerCapabilities(masked);

@@ -71,6 +71,8 @@ public:
 
     virtual bool setFramerate(uint32_t framerate) = 0;
 
+    virtual void setKeyFramePeriod(uint32_t keyFramePeriod) = 0;
+
     virtual void requestKeyframe() = 0;
 
     virtual bool reconfigureInputFormat(VideoPixelFormat format,

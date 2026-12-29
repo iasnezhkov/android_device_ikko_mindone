@@ -13,6 +13,9 @@
 #include <cstdio>
 #include <fcntl.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/vfs.h>
+#endif
 #include <unistd.h>
 
 namespace mindone::vibrator {
@@ -190,6 +193,15 @@ bool Aw862xxController::writeSysfsFd(int& fd, bool& isRegular, const char* filen
             }
             struct stat st{};
             isRegular = (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+#if defined(__linux__)
+            if (isRegular) {
+                struct statfs sfs{};
+                if (::fstatfs(fd, &sfs) == 0 &&
+                    static_cast<unsigned long>(sfs.f_type) == 0x62656572UL) {
+                    isRegular = false;
+                }
+            }
+#endif
         }
         if (isRegular) {
             (void)::ftruncate(fd, 0);

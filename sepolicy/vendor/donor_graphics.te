@@ -44,3 +44,4 @@ allow mtk_hal_mms sysfs_boot_mode:file r_file_perms;
 get_prop(mtk_hal_mms, vendor_mtk_mdp_debug_log_prop)
 get_prop(mtk_hal_mms, vendor_mtk_mdp_prop)
 get_prop({ hal_graphics_composer_default mtk_hal_c2 mtk_hal_camera mtk_hal_mms surfaceflinger }, vendor_dp_prop)
+dontaudit hal_graphics_composer_default debugfs:file read;

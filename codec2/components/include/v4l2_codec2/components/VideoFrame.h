@@ -33,7 +33,8 @@ public:
     C2ConstGraphicBlock getGraphicBlock();
 
     bool detileFrom(ImageConverter* primaryConverter, ImageConverter* fallbackConverter,
-                    const TiledMM21Image& src, int width, int height, bool* primaryFailed);
+                    const TiledMM21Image& src, int width, int height, bool* primaryFailed,
+                    bool* fenceBusy = nullptr);
 
     bool detileFrom10(ImageConverter* converter, const TiledMT10Image& src, int width, int height);
 

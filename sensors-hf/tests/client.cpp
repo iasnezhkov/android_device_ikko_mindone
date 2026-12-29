@@ -47,6 +47,7 @@ struct Context {
     bool owned = false;
     int openError = 0;
     size_t missingAttempts = 0;
+    size_t eaccesAttempts = 0;
     size_t opens = 0;
     size_t closes = 0;
     size_t sleeps = 0;
@@ -115,9 +116,16 @@ int fixture_open(const char* path, int flags) {
            "actual open uses exact driver and close-on-exec flags");
     expect(!context.owned, "a client cannot steal another owned fd");
     ++context.opens;
-    if (context.missingAttempts || context.openError) {
-        errno = context.missingAttempts ? ENOENT : context.openError;
-        if (context.missingAttempts) --context.missingAttempts;
+    if (context.missingAttempts || context.eaccesAttempts || context.openError) {
+        if (context.missingAttempts) {
+            errno = ENOENT;
+            --context.missingAttempts;
+        } else if (context.eaccesAttempts) {
+            errno = EACCES;
+            --context.eaccesAttempts;
+        } else {
+            errno = context.openError;
+        }
         return -1;
     }
     context.owned = true;
@@ -246,10 +254,20 @@ void lifecycle() {
     context = {};
     { HfManagerClient client; expect(!client.isOpen() && client.fd() == -1, "constructor has no fd"); }
     expect(context.opens == 0 && context.closes == 0, "unopened destructor performs no close");
-    context.openError = EACCES;
+    context.openError = ENODEV;
     { HfManagerClient client; expect(!client.open(), "permanent open error"); }
     expect(context.opens == 1 && context.closes == 0 && context.sleeps == 0,
            "permanent open error never retries or closes an unowned fd");
+    context = {};
+    context.openError = EACCES;
+    { HfManagerClient client; expect(!client.open(), "persistent EACCES fails after retry budget"); }
+    expect(context.opens == 20 && context.sleeps == 20 && context.closes == 0,
+           "persistent EACCES open has a finite retry budget");
+    context = {};
+    context.eaccesAttempts = 2;
+    { HfManagerClient client; expect(client.open(), "transient ueventd EACCES retries and succeeds"); }
+    expect(context.opens == 3 && context.sleeps == 2 && context.closes == 1 && !context.owned,
+           "transient EACCES owned fd closed exactly once");
     context = {};
     context.missingAttempts = 100;
     { HfManagerClient client; expect(!client.open(), "missing device fails after retry budget"); }

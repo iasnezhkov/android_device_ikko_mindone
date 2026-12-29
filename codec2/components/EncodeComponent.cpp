@@ -423,6 +423,7 @@ void EncodeComponent::stopTask(::base::WaitableEvent* done) {
     mInputFormatConverter.reset();
     mInputPixelFormat = VideoPixelFormat::UNKNOWN;
     mInputLayout.clear();
+    mKeyFramePeriod = 0;
 
     mEncoder.reset();
     mOutputBlockPool.reset();
@@ -670,6 +671,12 @@ bool EncodeComponent::updateEncodingParameters() {
             return false;
         }
         mFramerate = framerate;
+    }
+
+    const uint32_t keyFramePeriod = mInterface->getKeyFramePeriod();
+    if (mKeyFramePeriod != keyFramePeriod) {
+        mEncoder->setKeyFramePeriod(keyFramePeriod);
+        mKeyFramePeriod = keyFramePeriod;
     }
 
     C2StreamRequestSyncFrameTuning::output requestKeyFrame;

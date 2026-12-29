@@ -242,6 +242,7 @@ bool CommandHandler::setVolteNsiotFirewall(const std::string& iface) {
         {kIptablesWrapperPath, &bsf_insert, &bsf_delete},
         {kIp6tablesWrapperPath, &bsf_insert, &bsf_delete},
         {kIptablesWrapperPath, &iface_insert, &iface_delete},
+        {kIp6tablesWrapperPath, &iface_insert, &iface_delete},
     };
 
     std::size_t applied = 0;
@@ -277,7 +278,7 @@ bool CommandHandler::clearVolteNsiotFirewall(const std::string& iface) {
         "-w", "-t", "filter", "-D", kOemDataChain, "-p", "udp", "--dport", "53",
         "-m", "string", "--string", "bsf", "--algo", "bm", "-j", "ACCEPT",
     };
-    bool ok = runIptables(true, false, iface_rule);
+    bool ok = runIptables(true, true, iface_rule);
     ok = runIptables(true, true, xcap_rule) && ok;
     ok = runIptables(true, true, bsf_rule) && ok;
     if (ok) {

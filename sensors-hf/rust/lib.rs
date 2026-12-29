@@ -137,7 +137,7 @@ pub fn decode_event(input: &[u8]) -> Result<Event, Error> {
     }
     let sensor_type = sensor(input[8])?;
     let action = Action::try_from(input[10])?;
-    if action == Action::Data && input[9] > 3 {
+    if action == Action::Data && input[9] > 3 && input[9] != 0xff {
         return Err(Error::Accuracy);
     }
     let mut timestamp = [0; 8];

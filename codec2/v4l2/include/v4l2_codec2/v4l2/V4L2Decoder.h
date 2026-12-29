@@ -26,6 +26,7 @@
 #include <v4l2_codec2/components/VideoFrame.h>
 #include <v4l2_codec2/components/VideoFramePool.h>
 #include <v4l2_codec2/plugin_store/DmabufHelpers.h>
+#include <v4l2_codec2/v4l2/DecoderPolicy.h>
 #include <v4l2_codec2/v4l2/MdpImageConverter.h>
 #include <v4l2_codec2/v4l2/TiledCaptureBuffer.h>
 #include <v4l2_codec2/v4l2/V4L2Device.h>
@@ -92,7 +93,7 @@ private:
                           const ConstBitstreamBuffer& buffer, size_t allocationSize);
 
     void serviceDeviceTask(bool event);
-    bool dequeueResolutionChangeEvent();
+    DecoderEventAction dequeueEvents();
     bool changeResolution();
     bool setupOutputFormat(const ui::Size& size, const uint32_t requestedpixfmt);
 
@@ -143,7 +144,8 @@ private:
 
     std::unique_ptr<ImageConverter> mImageConverter;
     std::unique_ptr<ImageConverter> mMdpImageConverter;
-    bool mMdpFailed = false;
+    MdpFallbackTracker mMdpFallback;
+    CaptureErrorTracker mCaptureErrorTracker;
     TiledCaptureBufferPool mTiledCaptureBuffers;
     uint32_t mCaptureStrideY = 0;
     bool mCaptureIsMt10 = false;

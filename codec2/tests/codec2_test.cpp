@@ -29,10 +29,12 @@
 #include <base/threading/thread_checker.h>
 #include <base/time/time.h>
 #include <v4l2_codec2/common/DmaBufHandleSelect.h>
+#include <v4l2_codec2/common/EncodeInputLayout.h>
 #include <v4l2_codec2/common/KeyFrameConfig.h>
 #include <v4l2_codec2/common/P010Convert.h>
 #include <v4l2_codec2/common/VideoPixelFormat.h>
 #include <v4l2_codec2/common/VideoTypes.h>
+#include <v4l2_codec2/v4l2/DecoderPolicy.h>
 #include <v4l2_codec2/components/VideoFramePool.h>
 #include <v4l2_codec2/v4l2/MdpDirectBlit.h>
 #include <v4l2_codec2/v4l2/MdpReplay.h>
@@ -1588,6 +1590,67 @@ void testLinearP010Conversion() {
     assert(!android::copyLinearP010ToP010(src, shortDst, w, h));
 }
 
+void testDecoderPolicyAndTrackers() {
+    assert(android::classifyDecoderEvent(android::kV4l2EventSourceChange,
+                                         android::kV4l2EventSrcChResolution) ==
+           android::DecoderEventAction::kResolutionChange);
+    assert(android::classifyDecoderEvent(android::kV4l2EventSourceChange, 0u) ==
+           android::DecoderEventAction::kNone);
+    assert(android::classifyDecoderEvent(android::kV4l2EventMtkVdecError, 0u) ==
+           android::DecoderEventAction::kFatalError);
+    assert(android::classifyDecoderEvent(99u, 0u) == android::DecoderEventAction::kNone);
+
+    android::MdpFallbackTracker mdp;
+    assert(!mdp.isDisabled());
+    assert(!mdp.recordPrimaryFailure());
+    assert(!mdp.isDisabled());
+    assert(!mdp.recordPrimaryFailure());
+    mdp.recordSuccess();
+    assert(!mdp.recordPrimaryFailure());
+    assert(!mdp.recordPrimaryFailure());
+    assert(mdp.recordPrimaryFailure());
+    assert(mdp.isDisabled());
+    assert(!mdp.recordPrimaryFailure());
+    mdp.resetForResolutionChange();
+    assert(!mdp.isDisabled());
+
+    android::CaptureErrorTracker errs;
+    for (uint32_t i = 0; i + 1u < android::CaptureErrorTracker::kMaxConsecutiveErrors; ++i) {
+        assert(!errs.recordError());
+    }
+    errs.recordGoodFrame();
+    for (uint32_t i = 0; i + 1u < android::CaptureErrorTracker::kMaxConsecutiveErrors; ++i) {
+        assert(!errs.recordError());
+    }
+    assert(errs.recordError());
+    errs.reset();
+    assert(!errs.recordError());
+}
+
+void testEncodeInputLayoutClamping() {
+    const size_t tight1240x1080Size = 1280u * 1080u * 3u / 2u;
+    android::EncodePlaneSubmit p0{};
+    assert(android::computeEncodePlaneSubmit(0u, 1280u * 1088u, 1280u * 1088u, 1280u * 1080u,
+                                             tight1240x1080Size, &p0));
+    assert(p0.dataOffset == 0u);
+    assert(p0.length == 1280u * 1088u);
+    assert(p0.bytesUsed == 1280u * 1088u);
+
+    android::EncodePlaneSubmit p1{};
+    assert(android::computeEncodePlaneSubmit(1280u * 1080u, 1280u * 544u, 1280u * 544u,
+                                             1280u * 540u, tight1240x1080Size, &p1));
+    assert(p1.dataOffset == 1280u * 1080u);
+    assert(p1.length == tight1240x1080Size);
+    assert(p1.bytesUsed == tight1240x1080Size);
+
+    android::EncodePlaneSubmit bad{};
+    assert(!android::computeEncodePlaneSubmit(1280u * 1080u, 1280u * 544u, 1280u * 544u,
+                                              1280u * 540u, tight1240x1080Size - 1u, &bad));
+    assert(!android::computeEncodePlaneSubmit(0u, 1280u * 1088u * 3u / 2u,
+                                              1280u * 1088u * 3u / 2u, tight1240x1080Size,
+                                              tight1240x1080Size, &bad));
+}
+
 }
 
 int main() {
@@ -1603,5 +1666,7 @@ int main() {
     testSingleBackingDmaBufSelection();
     testMdpDirectBlitMinigbmLayouts();
     testLinearP010Conversion();
+    testDecoderPolicyAndTrackers();
+    testEncodeInputLayoutClamping();
     return 0;
 }

@@ -272,9 +272,12 @@ C2ConstGraphicBlock VideoFrame::getGraphicBlock() {
 
 bool VideoFrame::detileFrom(ImageConverter* primaryConverter, ImageConverter* fallbackConverter,
                             const TiledMM21Image& src, int width, int height,
-                            bool* primaryFailed) {
+                            bool* primaryFailed, bool* fenceBusy) {
     if (primaryFailed) {
         *primaryFailed = false;
+    }
+    if (fenceBusy) {
+        *fenceBusy = false;
     }
     if (!mGraphicBlock) {
         return false;
@@ -309,8 +312,11 @@ bool VideoFrame::detileFrom(ImageConverter* primaryConverter, ImageConverter* fa
                 }
             }
             if (geometry.valid) {
-                if (!waitDmaBufWriteReady(dmaBuf.fd, 100)) {
+                if (!waitDmaBufWriteReady(dmaBuf.fd, 250)) {
                     ALOGW("DMA-BUF not write-ready before zero-copy detile");
+                    if (fenceBusy) {
+                        *fenceBusy = true;
+                    }
                     return false;
                 }
                 NV12WritableImage dst = geometry;

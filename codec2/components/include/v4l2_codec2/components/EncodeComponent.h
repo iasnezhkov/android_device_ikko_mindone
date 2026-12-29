@@ -145,6 +145,8 @@ protected:
 
     uint32_t mFramerate = 0;
 
+    uint32_t mKeyFramePeriod = 0;
+
     uint32_t mMaxFramerate = std::numeric_limits<uint32_t>::max();
 
     std::deque<int64_t> mRecentFrameTimes;

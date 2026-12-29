@@ -180,6 +180,8 @@ struct mindone_stream_out {
     float lim_gain;
     float volume_left;
     float volume_right;
+    float vol_applied_left;
+    float vol_applied_right;
 };
 
 struct mindone_stream_in {
@@ -1838,12 +1840,13 @@ static int start_output_stream(struct mindone_stream_out *out)
     pthread_mutex_lock(&adev->lock);
     new_dev = output_device_from_mask(out->device);
     pcm_dev = output_pcm_device(out, new_dev);
-    if (new_dev == OUT_DEVICE_BT_SCO)
+    if (new_dev == OUT_DEVICE_BT_SCO) {
         sco_pcm_config(adev, &hw_config, false);
-    else
+        bt_sco_configure(adev);
+    } else {
         hw_config = out->config;
-    if (new_dev != OUT_DEVICE_BT_SCO)
         apply_dl_crossbar(adev, out);
+    }
     pthread_mutex_unlock(&adev->lock);
 
     struct pcm *pcm = pcm_open(PCM_CARD, pcm_dev, PCM_OUT | PCM_MONOTONIC, &hw_config);
@@ -1891,7 +1894,6 @@ static int start_output_stream(struct mindone_stream_out *out)
             mindone_sco_tx_reset(out->sco_tx, wb);
         }
         out->sco_staged = 0;
-        bt_sco_configure(adev);
     } else {
         apply_output_route(adev, OUT_DEVICE_NONE, new_dev);
     }
@@ -1900,6 +1902,8 @@ static int start_output_stream(struct mindone_stream_out *out)
     out->reopen_pending = false;
     adev->active_out = out;
     out->routed_device = new_dev;
+    out->vol_applied_left = out->volume_left;
+    out->vol_applied_right = out->volume_right;
     out->standby = false;
     pthread_mutex_unlock(&adev->lock);
 
@@ -1907,8 +1911,10 @@ static int start_output_stream(struct mindone_stream_out *out)
 }
 
 #define SPK_HPF_HZ          180.0f
+#define SPK_LIM_KNEE        0.78f
 #define SPK_LIMIT_CEILING   0.89f
-#define SPK_LIM_RELEASE     0.00002f
+#define SPK_LIM_ATTACK      0.08f
+#define SPK_LIM_RELEASE     0.0002f
 
 static void speaker_dsp_process(struct mindone_stream_out *out, int16_t *data, size_t frames)
 {
@@ -1953,12 +1959,11 @@ static void speaker_dsp_process(struct mindone_stream_out *out, int16_t *data, s
         }
 
         {
-            const float want = (peak * out->lim_gain > SPK_LIMIT_CEILING && peak > 0.0f)
-                               ? SPK_LIMIT_CEILING / peak : 1.0f;
-            if (want < out->lim_gain)
-                out->lim_gain = want;
-            else
-                out->lim_gain += SPK_LIM_RELEASE;
+            const float want = (peak > SPK_LIM_KNEE)
+                               ? (SPK_LIM_KNEE + (peak - SPK_LIM_KNEE) * 0.25f) / peak
+                               : 1.0f;
+            const float coeff = (want < out->lim_gain) ? SPK_LIM_ATTACK : SPK_LIM_RELEASE;
+            out->lim_gain += (want - out->lim_gain) * coeff;
             if (out->lim_gain > 1.0f)
                 out->lim_gain = 1.0f;
             if (out->lim_gain < 0.05f)
@@ -2061,13 +2066,28 @@ static void output_volume_process(struct mindone_stream_out *out, int16_t *data,
                                    size_t frames)
 {
     const unsigned int channels = out->config.channels;
+    const float start_l = out->vol_applied_left;
+    const float start_r = out->vol_applied_right;
+    const float target_l = out->volume_left;
+    const float target_r = out->volume_right;
+
+    if (start_l == 1.0f && start_r == 1.0f && target_l == 1.0f && target_r == 1.0f)
+        return;
+
+    const float inv = frames > 0 ? 1.0f / (float)frames : 0.0f;
+    const float step_l = (target_l - start_l) * inv;
+    const float step_r = (target_r - start_r) * inv;
 
     for (size_t i = 0; i < frames; i++) {
-        data[i * channels] = (int16_t)((float)data[i * channels] * out->volume_left);
+        const float gl = start_l + step_l * (float)(i + 1);
+        const float gr = start_r + step_r * (float)(i + 1);
+        data[i * channels] = (int16_t)((float)data[i * channels] * gl);
         if (channels > 1)
             data[i * channels + 1] =
-                (int16_t)((float)data[i * channels + 1] * out->volume_right);
+                (int16_t)((float)data[i * channels + 1] * gr);
     }
+    out->vol_applied_left = target_l;
+    out->vol_applied_right = target_r;
 }
 
 static int aidl_pcm_ioctl(struct pcm *pcm, int request, void *arg)
@@ -2180,6 +2200,8 @@ static int out_aidl_run(struct mindone_stream_out *out)
 
 static int out_aidl_align(struct mindone_stream_out *out)
 {
+    if (out->routed_device == OUT_DEVICE_BT_SCO)
+        return 0;
     snd_pcm_sframes_t delay = 0;
     int rc = aidl_pcm_ioctl(out->pcm, SNDRV_PCM_IOCTL_DELAY, &delay);
     if (rc || delay >= 0)
@@ -2404,32 +2426,51 @@ static ssize_t out_write(struct mindone_stream_out *out, const void *buffer,
     routed_device = out->routed_device;
     pthread_mutex_unlock(&out->dev->lock);
 
-    if (routed_device == OUT_DEVICE_SPEAKER ||
-        out->volume_left != 1.0f || out->volume_right != 1.0f) {
-        if (out->dsp_frames < frames) {
-            int16_t *next = realloc(out->dsp_buf, bytes);
-
-            if (!next) {
-                ret = -ENOMEM;
-                goto written;
-            }
-            out->dsp_buf = next;
-            out->dsp_frames = frames;
+    ssize_t written_bytes = (ret == 0) ? (ssize_t)bytes : (ssize_t)ret;
+    const bool need_volume =
+        out->volume_left != 1.0f || out->volume_right != 1.0f ||
+        out->vol_applied_left != 1.0f || out->vol_applied_right != 1.0f;
+    if (routed_device == OUT_DEVICE_SPEAKER || need_volume) {
+        int16_t stack_buf[256 * OUT_CHANNEL_COUNT];
+        int16_t *work_buf = out->dsp_buf ? out->dsp_buf : stack_buf;
+        const size_t cap_frames = out->dsp_buf ? out->dsp_frames : 256;
+        const unsigned char *src = (const unsigned char *)buffer;
+        size_t done = 0;
+        ret = 0;
+        while (done < frames) {
+            size_t chunk = frames - done;
+            if (chunk > cap_frames)
+                chunk = cap_frames;
+            const size_t chunk_bytes = chunk * frame_size;
+            memcpy(work_buf, src + done * frame_size, chunk_bytes);
+            if (need_volume)
+                output_volume_process(out, work_buf, chunk);
+            if (routed_device == OUT_DEVICE_SPEAKER)
+                speaker_dsp_process(out, work_buf, chunk);
+            if (routed_device == OUT_DEVICE_BT_SCO)
+                ret = sco_out_write_encoded(out, work_buf, chunk);
+            else
+                ret = pcm_write_recovering(out, work_buf, chunk_bytes);
+            if (ret != 0)
+                break;
+            out->written_frames += chunk;
+            done += chunk;
         }
-        memcpy(out->dsp_buf, buffer, bytes);
-        output_volume_process(out, out->dsp_buf, frames);
-        if (routed_device == OUT_DEVICE_SPEAKER)
-            speaker_dsp_process(out, out->dsp_buf, frames);
-        buffer = out->dsp_buf;
-    }
-
-    if (routed_device == OUT_DEVICE_BT_SCO) {
+        written_bytes = (ret == 0) ? (ssize_t)bytes
+                                   : (done > 0 ? (ssize_t)(done * frame_size) : (ssize_t)ret);
+    } else if (routed_device == OUT_DEVICE_BT_SCO) {
         ret = sco_out_write_encoded(out, buffer, frames);
+        if (ret == 0)
+            out->written_frames += frames;
+        written_bytes = (ret == 0) ? (ssize_t)bytes : (ssize_t)ret;
     } else {
         ret = pcm_write_recovering(out, buffer, bytes);
+        if (ret == 0)
+            out->written_frames += frames;
+        written_bytes = (ret == 0) ? (ssize_t)bytes : (ssize_t)ret;
     }
-    if (ret == 0)
-        out->written_frames += frames;
+    pthread_mutex_unlock(&out->lock);
+    return written_bytes;
 written:
     pthread_mutex_unlock(&out->lock);
     return (ret == 0) ? (ssize_t)bytes : ret;
@@ -2611,6 +2652,7 @@ static int start_input_stream(struct mindone_stream_in *in)
     pcm_dev = input_pcm_device(new_dev);
     if (new_dev == IN_DEVICE_BT_SCO) {
         sco_pcm_config(adev, &in->hw_config, true);
+        bt_sco_configure(adev);
     } else {
         in->hw_config = in->config;
         if (new_dev == IN_DEVICE_VOICE_CALL)
@@ -2621,7 +2663,7 @@ static int start_input_stream(struct mindone_stream_in *in)
         apply_input_route(adev, IN_DEVICE_NONE, new_dev);
     pthread_mutex_unlock(&adev->lock);
 
-    in->pcm = pcm_open(PCM_CARD, pcm_dev, PCM_IN, &in->hw_config);
+    in->pcm = pcm_open(PCM_CARD, pcm_dev, PCM_IN | PCM_MONOTONIC, &in->hw_config);
     if (!in->pcm || !pcm_is_ready(in->pcm)) {
         ALOGE("%s: pcm_open(device=%d) failed: %s", __func__,
               pcm_dev, in->pcm ? pcm_get_error(in->pcm) : "unknown");
@@ -2664,7 +2706,6 @@ static int start_input_stream(struct mindone_stream_in *in)
         } else {
             mindone_sco_rx_reset(in->sco_rx, wb);
         }
-        bt_sco_configure(adev);
         apply_input_route(adev, IN_DEVICE_NONE, new_dev);
     }
     adev->active_in = in;
@@ -3049,6 +3090,8 @@ static int open_output_stream(struct mindone_audio_device *adev,
     out->lim_gain = 1.0f;
     out->volume_left = 1.0f;
     out->volume_right = 1.0f;
+    out->vol_applied_left = 1.0f;
+    out->vol_applied_right = 1.0f;
     rc = pthread_mutex_init(&out->lock, NULL);
     if (rc) {
         free(out->dsp_buf);

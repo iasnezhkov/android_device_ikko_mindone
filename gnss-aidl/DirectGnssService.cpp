@@ -136,6 +136,7 @@ int32_t mapCapabilities(uint32_t rawGpsCaps, int32_t rawAidlCaps) {
                                          AC::CAPABILITY_SATELLITE_PVT |
                                          AC::CAPABILITY_CORRELATION_VECTOR;
     out |= (rawAidlCaps & kAllowedAidlCaps);
+    out |= AC::CAPABILITY_SATELLITE_BLOCKLIST;
     return out;
 }
 
@@ -1063,9 +1064,17 @@ ndk::ScopedAStatus DirectGnssPowerIndication::setCallback(
         }
     };
     slot_ = slot;
-    if (!backend_->setPowerListener(listener)) {
+    std::optional<int32_t> cachedCaps;
+    if (!backend_->setPowerListener(listener, &cachedCaps)) {
         resetLocked();
         return directError();
+    }
+    lock.unlock();
+    if (cachedCaps.has_value()) {
+        if (auto target = slot->get()) {
+            auto sent = target->setCapabilitiesCb(*cachedCaps);
+            static_cast<void>(sent.isOk());
+        }
     }
     return ndk::ScopedAStatus::ok();
 }

@@ -438,6 +438,11 @@ impl ViciClient<UnixStream> {
         self.stream.set_read_timeout(timeout).map_err(ViciError::Io)
     }
 
+    pub fn raw_fd(&self) -> libc::c_int {
+        use std::os::fd::AsRawFd;
+        self.stream.as_raw_fd()
+    }
+
     pub fn try_poll_event(&mut self) -> Result<Option<(String, ViciSection)>, ViciError> {
         use std::os::fd::AsRawFd;
         if let Some(ev) = self.queued_events.pop_front() {

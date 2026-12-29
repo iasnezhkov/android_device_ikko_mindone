@@ -41,7 +41,8 @@ class CalibrationStore {
         const char* caliKey;
     };
 
-    explicit CalibrationStore(std::string baseDir = "/mnt/vendor/nvcfg/sensor");
+    explicit CalibrationStore(std::string baseDir = "/mnt/vendor/nvcfg/sensor",
+                              bool asyncOnly = false);
     ~CalibrationStore();
 
     void pushAll(HfManagerClient& client);
@@ -75,6 +76,7 @@ class CalibrationStore {
     std::unordered_map<uint8_t, CachedRegion>& cacheFor(Region region);
 
     const std::string baseDir_;
+    const bool asyncOnly_;
     std::mutex mutex_;
     std::unordered_map<uint8_t, CachedRegion> biasCache_;
     std::unordered_map<uint8_t, CachedRegion> caliCache_;

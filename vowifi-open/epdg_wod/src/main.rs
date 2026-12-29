@@ -26,7 +26,8 @@ use mindone_epdg_wod_core::wire::{CCCI_IOC_GET_MD_STATE, MD_STATE_READY};
 use mindone_epdg_wod_core::xfrm_netlink::NetlinkXfrmManager;
 
 const OPEN_RETRY_MS: u64 = 500;
-const LOOP_SLEEP_MS: u64 = 25;
+const HANDSHAKE_POLL_WAIT_MS: libc::c_int = 250;
+const IDLE_POLL_WAIT_MS: libc::c_int = 1000;
 const HANDSHAKE_POLL_INTERVAL_SECS: u64 = 1;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -268,6 +269,10 @@ impl LazyViciBackend {
         }
     }
 
+    fn raw_fd(&self) -> Option<libc::c_int> {
+        self.client.as_ref().map(ViciClient::raw_fd)
+    }
+
     fn ensure_connected(&mut self) -> Result<&mut ViciClient<UnixStream>, ViciError> {
         if self.client.is_none() {
             let mut c = ViciClient::connect(&self.socket_path)?;
@@ -350,11 +355,10 @@ impl ViciBackend for LazyViciBackend {
                     }
                 }
                 Ok(None) => return Ok(None),
-                Err(ViciError::Io(e)) => {
+                Err(e) => {
                     self.client = None;
-                    return Err(ViciError::Io(e));
+                    return Err(e);
                 }
-                Err(e) => return Err(e),
             }
         }
     }
@@ -581,6 +585,59 @@ fn poll_unix_peer(
     }
 }
 
+fn wait_for_events(
+    ccci_fd: libc::c_int,
+    action_listener: &Option<UnixListener>,
+    action_peer: &Option<UnixStream>,
+    sim_listener: &Option<UnixListener>,
+    sim_peers: &SimPeerPool,
+    ipsec_listener: &Option<UnixListener>,
+    ipsec_peer: &Option<UnixStream>,
+    vici_fd: Option<libc::c_int>,
+    timeout_ms: libc::c_int,
+) {
+    use std::os::fd::AsRawFd;
+    let mut pfds = Vec::with_capacity(16);
+    let mut push_fd = |fd: libc::c_int| {
+        if fd >= 0 {
+            pfds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+    };
+    push_fd(ccci_fd);
+    if let Some(l) = action_listener.as_ref() {
+        push_fd(l.as_raw_fd());
+    }
+    if let Some(s) = action_peer.as_ref() {
+        push_fd(s.as_raw_fd());
+    }
+    if sim_peers.peers.len() < MAX_SIM_PEERS {
+        if let Some(l) = sim_listener.as_ref() {
+            push_fd(l.as_raw_fd());
+        }
+    }
+    for peer in &sim_peers.peers {
+        push_fd(peer.stream.as_raw_fd());
+    }
+    if let Some(l) = ipsec_listener.as_ref() {
+        push_fd(l.as_raw_fd());
+    }
+    if let Some(s) = ipsec_peer.as_ref() {
+        push_fd(s.as_raw_fd());
+    }
+    if let Some(fd) = vici_fd {
+        push_fd(fd);
+    }
+    if pfds.is_empty() {
+        std::thread::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
+        return;
+    }
+    let _ = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+}
+
 fn install_signals() {
     unsafe {
         libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
@@ -762,7 +819,23 @@ fn main() {
         }
 
         if !did_work {
-            std::thread::sleep(Duration::from_millis(LOOP_SLEEP_MS));
+            let timeout_ms = if engine.is_md_synced() {
+                IDLE_POLL_WAIT_MS
+            } else {
+                HANDSHAKE_POLL_WAIT_MS
+            };
+            let vici_fd = engine.vici_mut().raw_fd();
+            wait_for_events(
+                ccci.fd,
+                &action_listener,
+                &action_peer,
+                &sim_listener,
+                &sim_peers,
+                &ipsec_listener,
+                &ipsec_peer,
+                vici_fd,
+                timeout_ms,
+            );
         }
     }
 }

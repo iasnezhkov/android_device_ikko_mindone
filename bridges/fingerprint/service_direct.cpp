@@ -13,8 +13,10 @@
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
 
+#include <chrono>
 #include <memory>
 #include <string>
+#include <thread>
 
 int main() {
     ABinderProcess_setThreadPoolMaxThreadCount(0);
@@ -22,8 +24,20 @@ int main() {
     auto transport = std::make_unique<mindone::TkTeecClient>("/dev/tkcoredrv");
     auto device = std::make_unique<mindone::SileadDevice>("/dev/silead_fp");
     auto backend = std::make_shared<mindone::SileadBackend>(std::move(transport), std::move(device));
-    if (!backend->initialize()) {
-        LOG(ERROR) << "Cannot initialize direct Silead fingerprint backend";
+    bool ready = false;
+    for (int attempt = 1; attempt <= 30; ++attempt) {
+        if (backend->initialize()) {
+            ready = true;
+            break;
+        }
+        if (attempt < 30) {
+            LOG(WARNING) << "Direct Silead fingerprint init attempt " << attempt
+                         << "/30 failed; retrying";
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+    if (!ready) {
+        LOG(ERROR) << "Cannot initialize direct Silead fingerprint backend after 30 attempts";
         return 1;
     }
 

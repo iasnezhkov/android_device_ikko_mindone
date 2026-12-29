@@ -95,10 +95,11 @@ bool V4L2EncodeComponent::initializeEncoder() {
     }
 
     mBitrate = mInterface->getBitrate();
+    mKeyFramePeriod = mInterface->getKeyFramePeriod();
 
     mEncoder = V4L2Encoder::create(
             outputProfile, outputLevel, mInterface->getInputVisibleSize(), *stride,
-            mInterface->getKeyFramePeriod(), mBitrateMode, mBitrate,
+            mKeyFramePeriod, mBitrateMode, mBitrate,
             mBitrate * VideoEncoder::kPeakBitrateMultiplier,
             ::base::BindRepeating(&V4L2EncodeComponent::fetchOutputBlock, mWeakThis),
             ::base::BindRepeating(&V4L2EncodeComponent::onInputBufferDone, mWeakThis),

@@ -172,6 +172,13 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
         return false;
     }
 
+    struct v4l2_event_subscription errSub;
+    memset(&errSub, 0, sizeof(errSub));
+    errSub.type = kV4l2EventMtkVdecError;
+    if (mDevice->ioctl(VIDIOC_SUBSCRIBE_EVENT, &errSub) != 0) {
+        ALOGW("VIDIOC_SUBSCRIBE_EVENT for V4L2_EVENT_MTK_VDEC_ERROR unsupported, continuing");
+    }
+
     mInputQueue = mDevice->getQueue(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
     mOutputQueue = mDevice->getQueue(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
     if (!mInputQueue || !mOutputQueue) {
@@ -604,6 +611,7 @@ void V4L2Decoder::flush() {
     mDevice->stopPolling();
     mOutputQueue->streamoff();
     mFrameAtDevice.clear();
+    mCaptureErrorTracker.reset();
 
     mInputQueue->streamoff();
 
@@ -684,8 +692,10 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
         const int32_t bitstreamId = static_cast<int32_t>(dequeuedBuffer->getTimeStamp().tv_sec);
         const size_t bytesUsed = dequeuedBuffer->getPlaneBytesUsed(0);
         const bool isLast = dequeuedBuffer->isLast();
-        ALOGV("DQBUF from output queue, bufferId=%zu, bitstreamId=%d, bytesused=%zu, isLast=%d",
-              bufferId, bitstreamId, bytesUsed, isLast);
+        const bool isError = dequeuedBuffer->isError();
+        ALOGV("DQBUF from output queue, bufferId=%zu, bitstreamId=%d, bytesused=%zu, isLast=%d, "
+              "isError=%d",
+              bufferId, bitstreamId, bytesUsed, isLast, isError);
 
         auto it = mFrameAtDevice.find(bufferId);
         if (it == mFrameAtDevice.end() && isLast) continue;
@@ -694,7 +704,39 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
         auto frame = std::move(it->second);
         mFrameAtDevice.erase(it);
 
-        if (bytesUsed > 0) {
+        auto recycleOutputSlot = [&]() -> bool {
+            dequeuedBuffer.reset();
+            auto outputBuffer = mOutputQueue->getFreeBuffer(bufferId);
+            ALOG_ASSERT(outputBuffer, "V4L2 output queue slot %zu is not freed.", bufferId);
+
+            TiledCaptureBuffer* recycledTiled = mTiledCaptureBuffers.bufferAt(bufferId);
+            if (!recycledTiled || !recycledTiled->isValid()) {
+                ALOGE("%s(): No internal tiled CAPTURE buffer for bufferId=%zu.", __func__,
+                      bufferId);
+                return false;
+            }
+            std::vector<int> recycledFds = {recycledTiled->fd()};
+            if (!std::move(*outputBuffer).queueDMABuf(recycledFds)) {
+                ALOGE("%s(): Failed to recycle buffer to output queue.", __func__);
+                return false;
+            }
+            mFrameAtDevice.insert(std::make_pair(bufferId, std::move(frame)));
+            return true;
+        };
+
+        if (isError) {
+            ALOGW("CAPTURE bufferId=%zu flagged V4L2_BUF_FLAG_ERROR (isLast=%d), dropping",
+                  bufferId, isLast);
+            if (mCaptureErrorTracker.recordError()) {
+                ALOGE("Consecutive V4L2 CAPTURE buffer errors exceeded threshold");
+                onError();
+                return;
+            }
+            if (!isLast && !recycleOutputSlot()) {
+                onError();
+                return;
+            }
+        } else if (bytesUsed > 0) {
             TiledCaptureBuffer* decodedTiled = mTiledCaptureBuffers.bufferAt(bufferId);
             if (!decodedTiled || !decodedTiled->isValid()) {
                 ALOGE("No internal tiled CAPTURE buffer for bufferId=%zu", bufferId);
@@ -702,8 +744,9 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
                 return;
             }
 
-            bool detiled;
+            bool detiled = false;
             bool primaryFailed = false;
+            bool fenceBusy = false;
             if (mCaptureIsMt10) {
                 decodedTiled->syncStartRead();
                 TiledMT10Image tiledImage;
@@ -750,11 +793,21 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
                 tiledImage.dmaBufFd = decodedTiled->fd();
                 tiledImage.dmaBufSize = decodedTiled->size();
                 ImageConverter* const primaryConverter =
-                        (mMdpImageConverter && !mMdpFailed) ? mMdpImageConverter.get() : nullptr;
+                        (mMdpImageConverter && !mMdpFallback.isDisabled())
+                                ? mMdpImageConverter.get()
+                                : nullptr;
                 detiled = primaryConverter &&
                           frame->detileFrom(primaryConverter, nullptr, tiledImage,
-                                            mCodedSize.width, mCodedSize.height, &primaryFailed);
-                if (!detiled) {
+                                            mCodedSize.width, mCodedSize.height, &primaryFailed,
+                                            &fenceBusy);
+                if (detiled) {
+                    mMdpFallback.recordSuccess();
+                } else if (!fenceBusy) {
+                    if (primaryFailed && mMdpFallback.recordPrimaryFailure()) {
+                        ALOGE("MDP hardware image converter failed %u consecutive frames, "
+                              "falling back to CPU libyuv detile until next resolution change",
+                              MdpFallbackTracker::kMaxConsecutiveFailures);
+                    }
                     decodedTiled->syncStartRead();
                     detiled = frame->detileFrom(nullptr, mImageConverter.get(), tiledImage,
                                                 mCodedSize.width, mCodedSize.height, nullptr);
@@ -762,44 +815,38 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
                 }
             }
 
-            if (primaryFailed && !mMdpFailed) {
-                mMdpFailed = true;
-                mMdpImageConverter.reset();
-                ALOGE("MDP hardware image converter failed, falling back to CPU libyuv detile "
-                      "for the rest of this stream");
-            }
+            if (fenceBusy) {
+                ALOGW("Output DMA-BUF fence still busy on bufferId=%zu, skipping CPU overwrite",
+                      bufferId);
+                if (mCaptureErrorTracker.recordError()) {
+                    ALOGE("Consecutive DMA-BUF fence stalls exceeded threshold");
+                    onError();
+                    return;
+                }
+                if (!isLast && !recycleOutputSlot()) {
+                    onError();
+                    return;
+                }
+            } else {
+                if (!detiled) {
+                    ALOGE("Failed to detile CAPTURE bufferId=%zu into output frame", bufferId);
+                    onError();
+                    return;
+                }
 
-            if (!detiled) {
-                ALOGE("Failed to detile CAPTURE bufferId=%zu into output frame", bufferId);
-                onError();
-                return;
+                mCaptureErrorTracker.recordGoodFrame();
+                ALOGV("Send output frame(bitstreamId=%d) to client", bitstreamId);
+                frame->setBitstreamId(bitstreamId);
+                frame->setVisibleRect(mVisibleRect);
+                mOutputCb.Run(std::move(frame));
             }
-
-            ALOGV("Send output frame(bitstreamId=%d) to client", bitstreamId);
-            frame->setBitstreamId(bitstreamId);
-            frame->setVisibleRect(mVisibleRect);
-            mOutputCb.Run(std::move(frame));
         } else if (!isLast) {
 
             ALOGV("Recycle empty buffer %zu back to V4L2 output queue.", bufferId);
-            dequeuedBuffer.reset();
-            auto outputBuffer = mOutputQueue->getFreeBuffer(bufferId);
-            ALOG_ASSERT(outputBuffer, "V4L2 output queue slot %zu is not freed.", bufferId);
-
-            TiledCaptureBuffer* recycledTiled = mTiledCaptureBuffers.bufferAt(bufferId);
-            if (!recycledTiled || !recycledTiled->isValid()) {
-                ALOGE("%s(): No internal tiled CAPTURE buffer for bufferId=%zu.", __func__,
-                      bufferId);
+            if (!recycleOutputSlot()) {
                 onError();
                 return;
             }
-            std::vector<int> recycledFds = {recycledTiled->fd()};
-            if (!std::move(*outputBuffer).queueDMABuf(recycledFds)) {
-                ALOGE("%s(): Failed to recycle empty buffer to output queue.", __func__);
-                onError();
-                return;
-            }
-            mFrameAtDevice.insert(std::make_pair(bufferId, std::move(frame)));
         }
 
         if (mDrainCb && isLast) {
@@ -810,10 +857,18 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
         }
     }
 
-    if (event && dequeueResolutionChangeEvent()) {
-        if (!changeResolution()) {
+    if (event) {
+        const DecoderEventAction action = dequeueEvents();
+        if (action == DecoderEventAction::kFatalError) {
+            ALOGE("Received V4L2_EVENT_MTK_VDEC_ERROR from V4L2 decoder");
             onError();
             return;
+        }
+        if (action == DecoderEventAction::kResolutionChange) {
+            if (!changeResolution()) {
+                onError();
+                return;
+            }
         }
     }
 
@@ -828,20 +883,26 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
     }
 }
 
-bool V4L2Decoder::dequeueResolutionChangeEvent() {
+DecoderEventAction V4L2Decoder::dequeueEvents() {
     ATRACE_CALL();
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
+    DecoderEventAction result = DecoderEventAction::kNone;
     struct v4l2_event ev;
     memset(&ev, 0, sizeof(ev));
     while (mDevice->ioctl(VIDIOC_DQEVENT, &ev) == 0) {
-        if (ev.type == V4L2_EVENT_SOURCE_CHANGE &&
-            ev.u.src_change.changes & V4L2_EVENT_SRC_CH_RESOLUTION) {
-            return true;
+        const uint32_t changes =
+                (ev.type == V4L2_EVENT_SOURCE_CHANGE) ? ev.u.src_change.changes : 0u;
+        const DecoderEventAction action = classifyDecoderEvent(ev.type, changes);
+        if (action == DecoderEventAction::kFatalError) {
+            return DecoderEventAction::kFatalError;
+        }
+        if (action == DecoderEventAction::kResolutionChange) {
+            result = DecoderEventAction::kResolutionChange;
         }
     }
-    return false;
+    return result;
 }
 
 bool V4L2Decoder::changeResolution() {
@@ -850,6 +911,8 @@ bool V4L2Decoder::changeResolution() {
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
     mInitialEosPending = false;
+    mMdpFallback.resetForResolutionChange();
+    mCaptureErrorTracker.reset();
 
     if (!startOutputQueue(mMinNumOutputBuffers, V4L2_MEMORY_DMABUF)) {
         ALOGE("Failed to start output queue during DRC.");

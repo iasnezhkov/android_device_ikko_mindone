@@ -68,6 +68,7 @@ extern "C" void contract_calibration_payload(uint8_t, uint8_t, uint8_t, const in
 static int checks = 0;
 static int errors = 0;
 static int writes = 0;
+static bool writeFailure = false;
 static bool configFailure = false;
 static bool subscriptionFailure = false;
 static std::set<uint8_t> registered;
@@ -120,6 +121,7 @@ std::optional<std::vector<int32_t>> readIntArray(const std::string& path,
 bool writeIntArray(const std::string& path, const std::string&, const std::vector<int32_t>& values) {
     std::lock_guard<std::mutex> lock(diskMutex);
     ++writes;
+    if (writeFailure) return false;
     disk[path] = values;
     return true;
 }
@@ -407,10 +409,36 @@ static void ffiBoundary() {
 }
 #endif
 
+static void asyncOnlyShutdown() {
+    {
+        std::lock_guard<std::mutex> lock(diskMutex);
+        disk.clear();
+        writeFailure = true;
+    }
+    const int before = writes;
+    {
+        CalibrationStore store("/test", true);
+        hf_manager_event event{};
+        event.sensor_type = SENSOR_TYPE_ACCELEROMETER;
+        event.action = BIAS_ACTION;
+        event.word[0] = 11;
+        event.word[1] = 22;
+        event.word[2] = 33;
+        fakeNow += 2000;
+        store.onKernelEvent(event);
+    }
+    {
+        std::lock_guard<std::mutex> lock(diskMutex);
+        writeFailure = false;
+        check(writes >= before + 1, "asyncOnly shutdown attempts flush and terminates despite write failure");
+    }
+}
+
 int main(int argc, char**) {
     payloadReplay();
     seedAndBackend();
     eventMatrix();
+    asyncOnlyShutdown();
 #ifdef MINDONE_HF_RUST_WIRE
     ffiBoundary();
 #endif

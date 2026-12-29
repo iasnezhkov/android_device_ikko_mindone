@@ -884,7 +884,7 @@ void testStandbyPowerGatingInvariant() {
     listener->onSvStatus = [&](const MnlSvStatus&) { svCount.fetch_add(1); };
     listener->onNmea = [&](int64_t, std::string_view) { nmeaCount.fetch_add(1); };
     listener->onSystemInfo = [&](int32_t year, std::string_view name) {
-        CHECK(year == 2020 && !name.empty());
+        CHECK(year == 2022 && !name.empty());
         sysInfoCount.fetch_add(1);
     };
 
@@ -1373,6 +1373,70 @@ void testEarlyBootDeferredGpsInitReplayOnMnldReboot() {
     backend.stop();
 }
 
+void testFullTrackingSuppressesDutyCycleAndCachesPowerCaps() {
+    auto transport = std::make_shared<MockTransport>();
+    DirectBackendOptions opts;
+    opts.scheduleTimerScale = 0.001;
+    DirectMnlBackend backend(transport, opts);
+    CHECK(backend.start());
+    (void)transport->takeSentOpcodes();
+
+    auto listener = std::make_shared<GnssEventListener>();
+    CHECK(backend.openSession(listener));
+    (void)transport->takeSentOpcodes();
+
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::UpdateGnssPowerCapability, int32_t{0x3f}});
+
+    std::optional<int32_t> cachedCaps;
+    auto powerListener = std::make_shared<PowerEventListener>();
+    CHECK(backend.setPowerListener(powerListener, &cachedCaps));
+    CHECK(cachedCaps.has_value() && *cachedCaps == 0x3f);
+
+    CHECK(backend.setPositionMode(0, 0, 15000, 0, 0, false));
+    CHECK(backend.startLocation());
+    (void)transport->takeSentOpcodes();
+
+    MnlLocation loc;
+    loc.flags = 1;
+    loc.latitudeDegrees = 35.68;
+    loc.longitudeDegrees = 139.76;
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::Location, loc});
+    auto pauseOps = transport->takeSentOpcodes();
+    bool sawPauseStop = false;
+    for (int32_t op : pauseOps) {
+        if (op == static_cast<int32_t>(Hal2MnlOpcode::GpsStop)) {
+            sawPauseStop = true;
+        }
+    }
+    CHECK(sawPauseStop);
+
+    auto measListener = std::make_shared<MeasurementEventListener>();
+    CHECK(backend.setMeasurementListener(measListener, true, false, 1000));
+    auto wakeOps = transport->takeSentOpcodes();
+    bool sawWakeStart = false;
+    for (int32_t op : wakeOps) {
+        if (op == static_cast<int32_t>(Hal2MnlOpcode::GpsStart)) {
+            sawWakeStart = true;
+        }
+    }
+    CHECK(sawWakeStart);
+
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::Location, loc});
+    auto ops = transport->takeSentOpcodes();
+    bool sawGpsStop = false;
+    for (int32_t op : ops) {
+        if (op == static_cast<int32_t>(Hal2MnlOpcode::GpsStop)) {
+            sawGpsStop = true;
+        }
+    }
+    CHECK(!sawGpsStop);
+
+    CHECK(backend.closeMeasurement());
+    CHECK(backend.stopLocation());
+    CHECK(backend.closeSession());
+    backend.stop();
+}
+
 }
 
 int main() {
@@ -1388,6 +1452,7 @@ int main() {
     testGpsStartStopConcurrencyInvariant();
     testStartLifecycleRollbackAndInitialDispatch();
     testEarlyBootDeferredGpsInitReplayOnMnldReboot();
+    testFullTrackingSuppressesDutyCycleAndCachesPowerCaps();
     std::printf("ALL mnl_direct_test CHECKS PASSED\n");
     return 0;
 }
