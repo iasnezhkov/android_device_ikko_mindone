@@ -824,8 +824,8 @@ Status encodeRgbJpegBody(const RgbImageU8& img, const JpegEncodeOptions& opts,
     if (use_parallel_dri) {
         std::vector<std::vector<uint8_t>> row_chunks(mcu_rows);
         const size_t est_row_bytes = std::max<size_t>(256U, static_cast<size_t>(w) * mcu_step / 3U);
-        TileWorkerPool pool(0);
-        pool.parallelFor(0U, mcu_rows, 4U, [&](uint32_t r0, uint32_t r1, uint32_t) {
+        TileWorkerPool::sharedBackground().parallelFor(
+            0U, mcu_rows, 4U, [&](uint32_t r0, uint32_t r1, uint32_t) {
             for (uint32_t r = r0; r < r1; ++r) {
                 auto& buf = row_chunks[r];
                 buf.reserve(est_row_bytes);

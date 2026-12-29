@@ -68,8 +68,7 @@ constexpr float kS = 0.353553391f;
 constexpr float kSc8 = 0.250000000f;
 
 TileWorkerPool& sharedBurstPool() {
-    static TileWorkerPool kPool(0);
-    return kPool;
+    return TileWorkerPool::shared();
 }
 
 #if defined(__aarch64__)

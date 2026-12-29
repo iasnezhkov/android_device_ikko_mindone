@@ -25,18 +25,19 @@ public:
     bool copyFrom(const uint8_t* data, size_t size, size_t capacity);
 
     int fd() const { return mFd; }
-    const uint8_t* data() const { return mMapping; }
+    const uint8_t* data() const;
     size_t size() const { return mSize; }
-    bool isValid() const { return mFd >= 0 && mMapping != nullptr; }
+    bool isValid() const { return mFd >= 0 && mSize > 0; }
 
     bool syncStartRead() const;
     bool syncEndRead() const;
 
 private:
     bool allocate(size_t size, bool writable);
+    uint8_t* ensureMapped() const;
     bool mWritable = false;
     int mFd = -1;
-    uint8_t* mMapping = nullptr;
+    mutable uint8_t* mMapping = nullptr;
     size_t mSize = 0;
 };
 

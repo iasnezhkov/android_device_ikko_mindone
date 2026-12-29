@@ -16,16 +16,25 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <thread>
 
 #if defined(MINDONE_ANDROID_SOONG_BUILD)
 #define LOG_TAG "mindone.camera.open"
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
 #include <log/log.h>
+#include <pthread.h>
+#include <signal.h>
 #endif
 
 int main() {
     std::signal(SIGPIPE, SIG_IGN);
+#if defined(MINDONE_ANDROID_SOONG_BUILD)
+    sigset_t reload_set;
+    sigemptyset(&reload_set);
+    sigaddset(&reload_set, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &reload_set, nullptr);
+#endif
 
     auto probe = mindone::cam::hal::MtkIsp6sLegacyBackend::probeHardware();
     std::shared_ptr<mindone::cam::hal::ICaptureBackend> backend;
@@ -42,6 +51,20 @@ int main() {
     auto vk_isp = std::make_shared<mindone::cam::gpu::VulkanIspPipeline>();
     (void)vk_isp->initialize();
     core->setIspPipeline(vk_isp);
+
+#if defined(MINDONE_ANDROID_SOONG_BUILD)
+    std::thread([vk_isp, reload_set]() {
+        sigset_t wait_set = reload_set;
+        for (;;) {
+            int sig = 0;
+            if (sigwait(&wait_set, &sig) == 0 && sig == SIGUSR1) {
+                auto rst = vk_isp->reloadShaders();
+                ALOGI("SIGUSR1 shader reload: %s (%s)", rst.ok() ? "ok" : "failed",
+                      rst.message.c_str());
+            }
+        }
+    }).detach();
+#endif
 
     auto ois = std::make_shared<mindone::cam::hal::OisController>();
     if (ois->isAvailable()) {

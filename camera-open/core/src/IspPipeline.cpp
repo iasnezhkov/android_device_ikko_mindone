@@ -2636,7 +2636,11 @@ Status LinearIspPipeline::finishLinearRgb(const RgbImageF32& camera_rgb,
     if (!camera_rgb.valid()) {
         return Status::Error(ErrorCode::InvalidArgument, "invalid linear RGB image");
     }
-    TileWorkerPool pool(cfg.num_threads);
+    std::unique_ptr<TileWorkerPool> owned_pool;
+    if (cfg.num_threads > 0U) {
+        owned_pool = std::make_unique<TileWorkerPool>(cfg.num_threads);
+    }
+    TileWorkerPool& pool = owned_pool ? *owned_pool : TileWorkerPool::shared();
     const size_t npix = static_cast<size_t>(camera_rgb.width) * camera_rgb.height;
     FastFloatBuf rgb_buf(npix * 3U);
     std::memcpy(rgb_buf.data(), camera_rgb.rgb.data(), npix * 3U * sizeof(float));
@@ -2747,7 +2751,11 @@ Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& prof
 #else
     const bool use_neon = false;
 #endif
-    TileWorkerPool pool(cfg.num_threads);
+    std::unique_ptr<TileWorkerPool> owned_pool;
+    if (cfg.num_threads > 0U) {
+        owned_pool = std::make_unique<TileWorkerPool>(cfg.num_threads);
+    }
+    TileWorkerPool& pool = owned_pool ? *owned_pool : TileWorkerPool::shared();
 
     FastFloatBuf plane(npix);
     FastFloatBuf sat_mask(npix);
@@ -3045,7 +3053,7 @@ IqMetrics evaluateIqMetrics(const RgbImageU8& srgb) {
     const uint32_t h = srgb.height;
     const size_t npix = static_cast<size_t>(w) * h;
 
-    TileWorkerPool pool(0);
+    TileWorkerPool& pool = TileWorkerPool::shared();
     const uint32_t nw = pool.threadCount();
 
     struct LumaAcc {

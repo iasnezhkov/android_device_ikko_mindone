@@ -102,17 +102,36 @@ StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& pr
 
     const uint32_t bw = profile.binned_width;
     const uint32_t bh = profile.binned_height;
-    addDefault(StreamFormat::ImplementationDefined, 640, 480, 33333333ULL, 0);
-    addDefault(StreamFormat::ImplementationDefined, 1280, 720, 8333333ULL, 0);
-    addDefault(StreamFormat::ImplementationDefined, 1440, 1080, 33333333ULL, 0);
-    addDefault(StreamFormat::ImplementationDefined, 1920, 1080, 16666667ULL, 0);
-    addDefault(StreamFormat::ImplementationDefined, 2560, 1440, 33333333ULL, 0);
-    addDefault(StreamFormat::Ycbcr420888, 640, 480, 33333333ULL, 0);
-    addDefault(StreamFormat::Ycbcr420888, 1280, 720, 8333333ULL, 0);
-    addDefault(StreamFormat::Ycbcr420888, 1440, 1080, 33333333ULL, 0);
-    addDefault(StreamFormat::Ycbcr420888, 1920, 1080, 16666667ULL, 0);
-    addDefault(StreamFormat::Ycbcr420888, 2560, 1440, 33333333ULL, 0);
+    auto addIfFits = [&](StreamFormat fmt, uint32_t w, uint32_t h, uint64_t min_dur,
+                         uint64_t stall) {
+        if (w <= bw && h <= bh &&
+            !(w == bw && h == bh &&
+              (fmt == StreamFormat::Ycbcr420888 || fmt == StreamFormat::Blob))) {
+            addDefault(fmt, w, h, min_dur, stall);
+        }
+    };
+    addIfFits(StreamFormat::ImplementationDefined, 640, 480, 33333333ULL, 0);
+    addIfFits(StreamFormat::ImplementationDefined, 1080, 1080, 33333333ULL, 0);
+    addIfFits(StreamFormat::ImplementationDefined, 1280, 720, 8333333ULL, 0);
+    addIfFits(StreamFormat::ImplementationDefined, 1440, 1080, 33333333ULL, 0);
+    addIfFits(StreamFormat::ImplementationDefined, 1920, 1080, 16666667ULL, 0);
+    addIfFits(StreamFormat::ImplementationDefined, 2560, 1440, 33333333ULL, 0);
+    addIfFits(StreamFormat::ImplementationDefined, 3840, 2160, 33333333ULL, 0);
+    addIfFits(StreamFormat::Ycbcr420888, 640, 480, 33333333ULL, 0);
+    addIfFits(StreamFormat::Ycbcr420888, 1080, 1080, 33333333ULL, 0);
+    addIfFits(StreamFormat::Ycbcr420888, 1280, 720, 8333333ULL, 0);
+    addIfFits(StreamFormat::Ycbcr420888, 1440, 1080, 33333333ULL, 0);
+    addIfFits(StreamFormat::Ycbcr420888, 1920, 1080, 16666667ULL, 0);
+    addIfFits(StreamFormat::Ycbcr420888, 2560, 1440, 33333333ULL, 0);
+    addIfFits(StreamFormat::Ycbcr420888, 3840, 2160, 33333333ULL, 0);
     addDefault(StreamFormat::Ycbcr420888, bw, bh, 35971223ULL, 0);
+    addIfFits(StreamFormat::Blob, 640, 480, 33333333ULL, 60000000ULL);
+    addIfFits(StreamFormat::Blob, 1280, 720, 33333333ULL, 80000000ULL);
+    addIfFits(StreamFormat::Blob, 1440, 1080, 33333333ULL, 100000000ULL);
+    addIfFits(StreamFormat::Blob, 1920, 1080, 33333333ULL, 120000000ULL);
+    addIfFits(StreamFormat::Blob, 2560, 1440, 33333333ULL, 160000000ULL);
+    addIfFits(StreamFormat::Blob, 3072, 3072, 35971223ULL, 220000000ULL);
+    addIfFits(StreamFormat::Blob, 3840, 2160, 35971223ULL, 220000000ULL);
     addDefault(StreamFormat::Blob, bw, bh, 35971223ULL, 250000000ULL);
     addDefault(StreamFormat::Raw16, bw, bh, 35971223ULL, 0);
     c.jpegr_streams.push_back({StreamFormat::JpegR, bw, bh, 35971223ULL, 290000000ULL, false});

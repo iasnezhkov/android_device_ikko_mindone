@@ -1291,7 +1291,7 @@ void AiPhotoEngine::applyIlluminationMapSrgb(RgbImageU8* srgb, const float* illu
     const float sy = static_cast<float>(mh - 1U) / static_cast<float>(std::max(h - 1U, 1U));
     constexpr float inv255 = 1.0f / 255.0f;
 
-    TileWorkerPool pool(0);
+    TileWorkerPool& pool = TileWorkerPool::sharedBackground();
     pool.parallelFor(0U, h, 32U, [&](uint32_t y0, uint32_t y1, uint32_t) {
         for (uint32_t y = y0; y < y1; ++y) {
             const float fy = static_cast<float>(y) * sy;

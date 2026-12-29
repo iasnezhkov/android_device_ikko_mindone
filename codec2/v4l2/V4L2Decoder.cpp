@@ -846,9 +846,6 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
                 }
             } else {
                 TiledMM21Image tiledImage;
-                tiledImage.y = decodedTiled->data();
-                tiledImage.uv = decodedTiled->data() +
-                                static_cast<size_t>(mCaptureStrideY) * mCodedSize.height;
                 tiledImage.strideY = mCaptureStrideY;
                 tiledImage.strideUV = mCaptureStrideY;
                 tiledImage.dmaBufFd = decodedTiled->fd();
@@ -869,10 +866,16 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
                               "falling back to CPU libyuv detile until next resolution change",
                               MdpFallbackTracker::kMaxConsecutiveFailures);
                     }
-                    decodedTiled->syncStartRead();
-                    detiled = frame->detileFrom(nullptr, mImageConverter.get(), tiledImage,
-                                                mCodedSize.width, mCodedSize.height, nullptr);
-                    decodedTiled->syncEndRead();
+                    const uint8_t* mapped = decodedTiled->data();
+                    if (mapped) {
+                        tiledImage.y = mapped;
+                        tiledImage.uv = mapped +
+                                        static_cast<size_t>(mCaptureStrideY) * mCodedSize.height;
+                        decodedTiled->syncStartRead();
+                        detiled = frame->detileFrom(nullptr, mImageConverter.get(), tiledImage,
+                                                    mCodedSize.width, mCodedSize.height, nullptr);
+                        decodedTiled->syncEndRead();
+                    }
                 }
             }
 

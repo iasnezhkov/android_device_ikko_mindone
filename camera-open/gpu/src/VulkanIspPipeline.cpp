@@ -1692,6 +1692,7 @@ struct VulkanIspPipeline::RuntimeHandles {
     bool descriptors_dirty = true;
     bool video_descriptors_dirty = true;
     bool hdr_descriptors_dirty = true;
+    bool vid_ae_initialized = false;
 
     int32_t findMemoryType(uint32_t type_bits, uint32_t required, uint32_t preferred) const {
         for (uint32_t i = 0; i < mem_props.memoryTypeCount && i < 32U; ++i) {
@@ -1841,10 +1842,7 @@ struct VulkanIspPipeline::RuntimeHandles {
     }
 
     TileWorkerPool& workerPool() {
-        if (!worker_pool) {
-            worker_pool = std::make_unique<TileWorkerPool>(0U);
-        }
-        return *worker_pool;
+        return TileWorkerPool::shared();
     }
 
     void parallelMemcpy(void* dst, const void* src, size_t bytes) {
@@ -2230,6 +2228,7 @@ struct VulkanIspPipeline::RuntimeHandles {
         cached_vid_lsc_clamp = -1.0f;
         bound_vid_input = 0;
         video_descriptors_dirty = true;
+        vid_ae_initialized = false;
     }
 
     void releaseHdrBuffers() {
@@ -2962,14 +2961,14 @@ struct VulkanIspPipeline::RuntimeHandles {
         if (device && device_wait_idle) {
             device_wait_idle(device);
         }
+        if (device && compute_ready) {
+            persistPipelineCache();
+        }
         releaseAhbSlots();
         releaseBuffers();
         releasePipelines();
         releaseShaders();
         if (device) {
-            if (compute_ready) {
-                persistPipelineCache();
-            }
             if (pipeline_cache && destroy_pipe_cache) {
                 destroy_pipe_cache(device, pipeline_cache, nullptr);
             }
@@ -4604,6 +4603,7 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     }
 
     const VkBufferHandle prev_lsc_buf = rt_->buf_vid_lsc.buffer;
+    const VkBufferHandle prev_ae_buf = rt_->buf_vid_ae.buffer;
     constexpr uint64_t kVideoAeBufBytes = 516ULL * sizeof(uint32_t);
     if ((!zero_copy &&
          !rt_->ensureBuffer(rt_->buf_vid_raw, raw_packed_bytes, kVkBufferUsageStorageBufferBit,
@@ -4712,8 +4712,15 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     const float sat_hi = std::min(sat_lo + 0.08f, 0.97f);
     const float despill_thresh = std::max(cfg.highlight_despill_luma, 0.101f);
     const float despill_gate = despillLinearGate(despill_thresh);
+    const uint32_t mid_s = num_slices / 2U;
+    const float* mh = homog_vec4.data() + static_cast<size_t>(mid_s) * 12U;
+    const float eff_scale_x = std::hypot(mh[0], mh[1]) * scale_x;
+    const float eff_scale_y = std::hypot(mh[4], mh[5]) * scale_y;
+    const bool do_full_res_mhc = !raw.is_quad_bayer && raw.width >= 8U && raw.height >= 8U &&
+                                 std::min(eff_scale_x, eff_scale_y) < 1.9f;
 
-    const uint32_t yuv_flags = (bt709 ? 1U : 0U) | (full_range ? 2U : 0U) | (do_gpu_ae ? 4U : 0U);
+    const uint32_t yuv_flags = (bt709 ? 1U : 0U) | (full_range ? 2U : 0U) |
+                               (do_gpu_ae ? 4U : 0U) | (do_full_res_mhc ? 8U : 0U);
     VideoParamsUbo ubo{};
     ubo.ccm_row0[0] = ccm.m[0];
     ubo.ccm_row0[1] = ccm.m[1];
@@ -4797,8 +4804,13 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     const uint32_t ae_gx = (ae_ncols + 15U) / 16U;
     const uint32_t ae_gy = (ae_nrows + 15U) / 16U;
     if (do_gpu_ae) {
-        std::memset(rt_->buf_vid_ae.mapped, 0, static_cast<size_t>(kVideoAeBufBytes));
-        rt_->flushBuffer(rt_->buf_vid_ae, kVideoAeBufBytes);
+        if (!rt_->vid_ae_initialized || rt_->buf_vid_ae.buffer != prev_ae_buf) {
+            std::memset(rt_->buf_vid_ae.mapped, 0, static_cast<size_t>(kVideoAeBufBytes));
+            rt_->flushBuffer(rt_->buf_vid_ae, kVideoAeBufBytes);
+            rt_->vid_ae_initialized = true;
+        }
+    } else {
+        rt_->vid_ae_initialized = false;
     }
     auto tg0 = std::chrono::steady_clock::now();
     if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
@@ -4821,6 +4833,7 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
             rt_->recordHostReadBarrier(cb);
             rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 1U);
         })) {
+        rt_->vid_ae_initialized = false;
         return fail(ErrorCode::HardwareError,
                     "video ISP and EIS compute dispatch did not complete on this device");
     }
@@ -4927,7 +4940,11 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const Sensor
     const float inv_full_w = full_w > 1U ? 1.0f / static_cast<float>(full_w - 1U) : 0.0f;
     const float inv_full_h = full_h > 1U ? 1.0f / static_cast<float>(full_h - 1U) : 0.0f;
 
-    TileWorkerPool pool(cfg.num_threads);
+    std::unique_ptr<TileWorkerPool> owned_pool;
+    if (cfg.num_threads > 0U) {
+        owned_pool = std::make_unique<TileWorkerPool>(cfg.num_threads);
+    }
+    TileWorkerPool& pool = owned_pool ? *owned_pool : TileWorkerPool::shared();
     const AeStats ae =
         computeGlobalAeStatsFromRaw(raw, cfg, ccm, eff_sat, lsc, do_lsc, nullptr, true);
 
@@ -4936,20 +4953,89 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const Sensor
 
     const float scale_x = static_cast<float>(raw.width) / static_cast<float>(std::max(out_w, 1U));
     const float scale_y = static_cast<float>(raw.height) / static_cast<float>(std::max(out_h, 1U));
+    const uint32_t mid_s = num_slices / 2U;
+    const float* mh = homog_vec4.data() + static_cast<size_t>(mid_s) * 12U;
+    const float eff_scale_x = std::hypot(mh[0], mh[1]) * scale_x;
+    const float eff_scale_y = std::hypot(mh[4], mh[5]) * scale_y;
+    const bool do_full_res_mhc = !raw.is_quad_bayer && raw.width >= 8U && raw.height >= 8U &&
+                                 std::min(eff_scale_x, eff_scale_y) < 1.9f;
     const uint32_t shift = raw.is_quad_bayer ? 2U : 1U;
     const float inv_step = raw.is_quad_bayer ? 0.25f : 0.5f;
     const float off = raw.is_quad_bayer ? 1.5f : 0.5f;
     const uint32_t max_qx = std::max((raw.width >> shift) - 1U, 1U);
     const uint32_t max_qy = std::max((raw.height >> shift) - 1U, 1U);
+    const uint32_t max_px = std::max(raw.width - 1U, 1U);
+    const uint32_t max_py = std::max(raw.height - 1U, 1U);
     const uint32_t cfa = static_cast<uint32_t>(raw.cfa);
     const float inv_r = 1.0f / std::max(wl - raw.black_level[0], 1.0f);
     const float inv_g0 = 1.0f / std::max(wl - raw.black_level[1], 1.0f);
     const float inv_g1 = 1.0f / std::max(wl - raw.black_level[2], 1.0f);
     const float inv_b = 1.0f / std::max(wl - raw.black_level[3], 1.0f);
+    const float inv_span_arr[4] = {inv_r, inv_g0, inv_g1, inv_b};
     const float ae_gain = ae.ae_gain > 0.1f ? ae.ae_gain : 1.0f;
     const float knee = 0.62f;
     const float w_span = std::max(cfg.highlight_rolloff * 2.2f - knee, 0.45f);
     const float alpha = (1.0f - knee) / w_span;
+
+    auto loadNormRaw = [&](int x, int y, const std::array<float, 4>& lg) -> float {
+        const uint32_t cx = static_cast<uint32_t>(std::clamp(x, 0, static_cast<int>(max_px)));
+        const uint32_t cy = static_cast<uint32_t>(std::clamp(y, 0, static_cast<int>(max_py)));
+        const uint32_t ch = (((cy & 1U) << 1U) | (cx & 1U)) ^ (cfa & 3U);
+        const float pv = static_cast<float>(raw.pixels[static_cast<size_t>(cy) * raw.width + cx]);
+        return (pv - raw.black_level[ch]) * inv_span_arr[ch] * lg[ch];
+    };
+
+    auto sampleMhc = [&](int px, int py, const std::array<float, 4>& lg,
+                         std::array<float, 3>* out_rgb) {
+        const uint32_t cx = static_cast<uint32_t>(std::clamp(px, 0, static_cast<int>(max_px)));
+        const uint32_t cy = static_cast<uint32_t>(std::clamp(py, 0, static_cast<int>(max_py)));
+        const uint32_t ch = (((cy & 1U) << 1U) | (cx & 1U)) ^ (cfa & 3U);
+        const float c = loadNormRaw(px, py, lg);
+        const float n1 = loadNormRaw(px, py - 1, lg);
+        const float s1 = loadNormRaw(px, py + 1, lg);
+        const float w1 = loadNormRaw(px - 1, py, lg);
+        const float e1 = loadNormRaw(px + 1, py, lg);
+        const float n2 = loadNormRaw(px, py - 2, lg);
+        const float s2 = loadNormRaw(px, py + 2, lg);
+        const float w2 = loadNormRaw(px - 2, py, lg);
+        const float e2 = loadNormRaw(px + 2, py, lg);
+        const float nw = loadNormRaw(px - 1, py - 1, lg);
+        const float ne = loadNormRaw(px + 1, py - 1, lg);
+        const float sw = loadNormRaw(px - 1, py + 1, lg);
+        const float se = loadNormRaw(px + 1, py + 1, lg);
+        float r = 0.0f;
+        float g = 0.0f;
+        float b = 0.0f;
+        if (ch == 0U || ch == 3U) {
+            g = (4.0f * c + 2.0f * (n1 + s1 + w1 + e1) - (n2 + s2 + w2 + e2)) * 0.125f;
+            const float opp =
+                (6.0f * c + 2.0f * (nw + ne + sw + se) - 1.5f * (n2 + s2 + w2 + e2)) * 0.125f;
+            if (ch == 0U) {
+                r = c;
+                b = opp;
+            } else {
+                b = c;
+                r = opp;
+            }
+        } else {
+            g = c;
+            const float diag = nw + ne + sw + se;
+            const float h_col =
+                (5.0f * c + 4.0f * (w1 + e1) - (diag + w2 + e2) + 0.5f * (n2 + s2)) * 0.125f;
+            const float v_col =
+                (5.0f * c + 4.0f * (n1 + s1) - (diag + n2 + s2) + 0.5f * (w2 + e2)) * 0.125f;
+            if (ch == 1U) {
+                r = h_col;
+                b = v_col;
+            } else {
+                b = h_col;
+                r = v_col;
+            }
+        }
+        (*out_rgb)[0] = std::clamp(r * cfg.wb_gains[0] * ev_scale, -0.25f, 3.0f);
+        (*out_rgb)[1] = std::clamp(g * cfg.wb_gains[1] * ev_scale, -0.25f, 3.0f);
+        (*out_rgb)[2] = std::clamp(b * cfg.wb_gains[2] * ev_scale, -0.25f, 3.0f);
+    };
 
     auto sampleQuad = [&](uint32_t qx, uint32_t qy, const std::array<float, 4>& lg,
                           std::array<float, 3>* out_rgb) {
@@ -5034,22 +5120,41 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const Sensor
                     }
                 }
 
-                float qfx = std::clamp((sx - off) * inv_step, 0.0f, static_cast<float>(max_qx));
-                float qfy = std::clamp((sy - off) * inv_step, 0.0f, static_cast<float>(max_qy));
-                uint32_t qx0 = static_cast<uint32_t>(qfx);
-                uint32_t qy0 = static_cast<uint32_t>(qfy);
-                uint32_t qx1 = std::min(qx0 + 1U, max_qx);
-                uint32_t qy1 = std::min(qy0 + 1U, max_qy);
-                float tx = qfx - static_cast<float>(qx0);
-                float ty = qfy - static_cast<float>(qy0);
                 std::array<float, 3> c00{};
                 std::array<float, 3> c10{};
                 std::array<float, 3> c01{};
                 std::array<float, 3> c11{};
-                sampleQuad(qx0, qy0, lg, &c00);
-                sampleQuad(qx1, qy0, lg, &c10);
-                sampleQuad(qx0, qy1, lg, &c01);
-                sampleQuad(qx1, qy1, lg, &c11);
+                float tx = 0.0f;
+                float ty = 0.0f;
+                if (do_full_res_mhc) {
+                    const float pfx = std::clamp(sx, 0.0f, static_cast<float>(max_px));
+                    const float pfy = std::clamp(sy, 0.0f, static_cast<float>(max_py));
+                    const uint32_t px0 = static_cast<uint32_t>(pfx);
+                    const uint32_t py0 = static_cast<uint32_t>(pfy);
+                    const uint32_t px1 = std::min(px0 + 1U, max_px);
+                    const uint32_t py1 = std::min(py0 + 1U, max_py);
+                    tx = pfx - static_cast<float>(px0);
+                    ty = pfy - static_cast<float>(py0);
+                    sampleMhc(static_cast<int>(px0), static_cast<int>(py0), lg, &c00);
+                    sampleMhc(static_cast<int>(px1), static_cast<int>(py0), lg, &c10);
+                    sampleMhc(static_cast<int>(px0), static_cast<int>(py1), lg, &c01);
+                    sampleMhc(static_cast<int>(px1), static_cast<int>(py1), lg, &c11);
+                } else {
+                    const float qfx = std::clamp((sx - off) * inv_step, 0.0f,
+                                                 static_cast<float>(max_qx));
+                    const float qfy = std::clamp((sy - off) * inv_step, 0.0f,
+                                                 static_cast<float>(max_qy));
+                    const uint32_t qx0 = static_cast<uint32_t>(qfx);
+                    const uint32_t qy0 = static_cast<uint32_t>(qfy);
+                    const uint32_t qx1 = std::min(qx0 + 1U, max_qx);
+                    const uint32_t qy1 = std::min(qy0 + 1U, max_qy);
+                    tx = qfx - static_cast<float>(qx0);
+                    ty = qfy - static_cast<float>(qy0);
+                    sampleQuad(qx0, qy0, lg, &c00);
+                    sampleQuad(qx1, qy0, lg, &c10);
+                    sampleQuad(qx0, qy1, lg, &c01);
+                    sampleQuad(qx1, qy1, lg, &c11);
+                }
                 float cam_r = (c00[0] * (1.0f - tx) + c10[0] * tx) * (1.0f - ty) +
                               (c01[0] * (1.0f - tx) + c11[0] * tx) * ty;
                 float cam_g = (c00[1] * (1.0f - tx) + c10[1] * tx) * (1.0f - ty) +

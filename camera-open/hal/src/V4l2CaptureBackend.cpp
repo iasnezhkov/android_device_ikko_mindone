@@ -7,6 +7,7 @@
 #include "mindone/cam/RawUnpacker.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -664,12 +665,23 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
 
         uint64_t event_sof_ns = 0;
         if (event_idx >= 0 && (pfds[event_idx].revents & POLLPRI) != 0) {
-            struct v4l2_event ev{};
-            if (fd_ops_->ioctl(event_fd_, VIDIOC_DQEVENT, &ev) == 0 &&
-                ev.type == V4L2_EVENT_FRAME_SYNC) {
-                last_frame_sync_seq_ = ev.u.frame_sync.frame_sequence;
-                event_sof_ns = static_cast<uint64_t>(ev.timestamp.tv_sec) * 1000000000ULL +
-                               static_cast<uint64_t>(ev.timestamp.tv_nsec);
+            for (int drain = 0; drain < 8; ++drain) {
+                struct v4l2_event ev{};
+                if (fd_ops_->ioctl(event_fd_, VIDIOC_DQEVENT, &ev) != 0) {
+                    break;
+                }
+                if (ev.type == V4L2_EVENT_FRAME_SYNC) {
+                    const uint64_t ts_ns =
+                        static_cast<uint64_t>(ev.timestamp.tv_sec) * 1000000000ULL +
+                        static_cast<uint64_t>(ev.timestamp.tv_nsec);
+                    last_frame_sync_seq_ = ev.u.frame_sync.frame_sequence;
+                    if (ts_ns > 0ULL) {
+                        sof_ring_[sof_ring_next_ % sof_ring_.size()] = {
+                            ev.u.frame_sync.frame_sequence, ts_ns, true};
+                        sof_ring_next_++;
+                        event_sof_ns = ts_ns;
+                    }
+                }
             }
         }
 
@@ -827,8 +839,20 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         (void)seq;
         const uint64_t buf_ts_ns =
             V4l2CaptureBackend::monotonicToBoottimeNs(raw_buf_ts_ns, buf_flags, boot_delta_ns);
+        uint64_t chosen_ev_ns = 0ULL;
+        if (event_fd_ == active_fd_) {
+            for (auto& entry : sof_ring_) {
+                if (entry.valid && entry.seq == buf_sequence) {
+                    chosen_ev_ns = entry.mono_ns;
+                    entry.valid = false;
+                    break;
+                }
+            }
+        } else {
+            chosen_ev_ns = event_sof_ns;
+        }
         const uint64_t ev_boot_ns =
-            event_sof_ns > 0ULL ? (event_sof_ns + static_cast<uint64_t>(boot_delta_ns)) : 0ULL;
+            chosen_ev_ns > 0ULL ? (chosen_ev_ns + static_cast<uint64_t>(boot_delta_ns)) : 0ULL;
         out_frame->sequence = static_cast<uint64_t>(buf_sequence) + 1ULL;
         out_frame->sof_boottime_ns = ev_boot_ns > 0ULL ? ev_boot_ns : buf_ts_ns;
         out_frame->mode_id = mode.id;
@@ -1542,7 +1566,15 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         }
         frame_sync_subscribed_ = false;
         event_fd_ = -1;
+        sof_ring_.fill({});
+        sof_ring_next_ = 0U;
     }
+
+    struct SofRingEntry {
+        uint32_t seq = 0;
+        uint64_t mono_ns = 0;
+        bool valid = false;
+    };
 
     std::shared_ptr<V4l2FdOps> fd_ops_;
     V4l2DevicePaths paths_;
@@ -1553,6 +1585,8 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
     std::vector<MappedBuf> mapped_bufs_;
     std::vector<MappedBuf> pdaf_bufs_;
     std::vector<V4l2DmaBufSlot> dmabuf_slots_;
+    std::array<SofRingEntry, 8> sof_ring_{};
+    size_t sof_ring_next_ = 0;
     uint32_t active_memory_type_ = V4L2_MEMORY_MMAP;
     uint32_t active_buf_count_ = 0;
     uint32_t pdaf_buffersize_ = 0;

@@ -29,6 +29,8 @@ class TileWorkerPool {
                      const std::function<void(uint32_t, uint32_t, uint32_t)>& fn);
 
     static uint32_t resolveThreadCount(uint32_t requested_threads);
+    static TileWorkerPool& shared();
+    static TileWorkerPool& sharedBackground();
 
   private:
     void workerLoop(uint32_t worker_id);

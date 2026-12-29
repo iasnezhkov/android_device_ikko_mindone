@@ -21,9 +21,9 @@ namespace android {
 namespace {
 
 constexpr const char* kDmaHeapCandidates[] = {
-        "/dev/dma_heap/system",
-        "/dev/dma_heap/mtk_mm",
         "/dev/dma_heap/mtk_mm-uncached",
+        "/dev/dma_heap/mtk_mm",
+        "/dev/dma_heap/system",
 };
 
 int allocFromAnyHeap(size_t size) {
@@ -104,18 +104,35 @@ bool TiledCaptureBuffer::allocate(size_t size, bool writable) {
         return false;
     }
 
-    void* addr = mmap(nullptr, size, PROT_READ | (writable ? PROT_WRITE : 0), MAP_SHARED, fd, 0);
-    if (addr == MAP_FAILED) {
-        ALOGE("mmap failed for tiled CAPTURE buffer of %zu bytes: %s", size, strerror(errno));
-        close(fd);
-        return false;
-    }
-
     mWritable = writable;
     mFd = fd;
-    mMapping = static_cast<uint8_t*>(addr);
+    mMapping = nullptr;
     mSize = size;
+    if (writable && !ensureMapped()) {
+        release();
+        return false;
+    }
     return true;
+}
+
+uint8_t* TiledCaptureBuffer::ensureMapped() const {
+    if (mMapping) {
+        return mMapping;
+    }
+    if (mFd < 0 || mSize == 0) {
+        return nullptr;
+    }
+    void* addr = mmap(nullptr, mSize, PROT_READ | (mWritable ? PROT_WRITE : 0), MAP_SHARED, mFd, 0);
+    if (addr == MAP_FAILED) {
+        ALOGE("mmap failed for tiled CAPTURE buffer of %zu bytes: %s", mSize, strerror(errno));
+        return nullptr;
+    }
+    mMapping = static_cast<uint8_t*>(addr);
+    return mMapping;
+}
+
+const uint8_t* TiledCaptureBuffer::data() const {
+    return ensureMapped();
 }
 
 void TiledCaptureBuffer::release() {
@@ -141,7 +158,12 @@ bool TiledCaptureBuffer::copyFrom(const uint8_t* data, size_t size, size_t capac
     if (!syncDmaBuf(mFd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE)) {
         return false;
     }
-    memcpy(mMapping, data, size);
+    uint8_t* dst = ensureMapped();
+    if (!dst) {
+        syncDmaBuf(mFd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+        return false;
+    }
+    memcpy(dst, data, size);
     return syncDmaBuf(mFd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 }
 

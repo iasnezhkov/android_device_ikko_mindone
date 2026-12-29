@@ -9,6 +9,7 @@
 #include "mindone/cam/RawUnpacker.h"
 #include "mindone/cam/SensorProfile.h"
 #include "mindone/cam/ThreeAEngine.h"
+#include "mindone/cam/TileWorkerPool.h"
 #include "mindone/cam/UltraHdrGainmap.h"
 #include "mindone/cam/VideoEisPipeline.h"
 #include "mindone/cam/YuvEncoder.h"
@@ -1482,6 +1483,237 @@ void runGroupIWaveG3Level3Compliance() {
     sess->close();
 }
 
+void runGroupJWave1OpenStackQuality() {
+    auto reg = SensorRegistry::createDefault();
+    CameraProviderCore provider(reg);
+    StaticCameraCharacteristics c0;
+    CTS_REQUIRE("OPEN_J01_STREAM_LADDER_4K_AND_SQUARE",
+                provider.getCharacteristics("0", &c0).ok());
+    bool has_4k_impl = false;
+    bool has_4k_yuv = false;
+    bool has_4k_blob = false;
+    bool has_sq_blob = false;
+    std::set<std::tuple<uint32_t, uint32_t, uint32_t>> seen_streams;
+    for (const auto& s : c0.default_streams) {
+        auto key = std::make_tuple(static_cast<uint32_t>(s.format), s.width, s.height);
+        CTS_REQUIRE("OPEN_J01_STREAM_LADDER_4K_AND_SQUARE", seen_streams.insert(key).second);
+        if (s.width == 3840 && s.height == 2160) {
+            if (s.format == StreamFormat::ImplementationDefined) has_4k_impl = true;
+            if (s.format == StreamFormat::Ycbcr420888) has_4k_yuv = true;
+            if (s.format == StreamFormat::Blob) has_4k_blob = true;
+        }
+        if (s.format == StreamFormat::Blob && s.width == 3072 && s.height == 3072) {
+            has_sq_blob = true;
+        }
+    }
+    CTS_REQUIRE("OPEN_J01_STREAM_LADDER_4K_AND_SQUARE",
+                has_4k_impl && has_4k_yuv && has_4k_blob && has_sq_blob);
+    CTS_PASS("OPEN_J01_STREAM_LADDER_4K_AND_SQUARE");
+
+    {
+        TileWorkerPool& p1 = TileWorkerPool::shared();
+        TileWorkerPool& p2 = TileWorkerPool::shared();
+        TileWorkerPool& bg = TileWorkerPool::sharedBackground();
+        CTS_REQUIRE("OPEN_J02_SHARED_TILE_POOL", &p1 == &p2 && &p1 != &bg);
+        std::atomic<uint64_t> sum{0};
+        p1.parallelFor(0U, 64U, 8U, [&](uint32_t a, uint32_t b, uint32_t) {
+            p1.parallelFor(a, b, 2U, [&](uint32_t x0, uint32_t x1, uint32_t) {
+                for (uint32_t i = x0; i < x1; ++i) {
+                    sum.fetch_add(i + 1U, std::memory_order_relaxed);
+                }
+            });
+        });
+        CTS_REQUIRE("OPEN_J02_SHARED_TILE_POOL", sum.load() == 64ULL * 65ULL / 2ULL);
+        CTS_PASS("OPEN_J02_SHARED_TILE_POOL");
+    }
+
+    {
+        SensorProfile profile = createImx766MindOneProfile();
+        class CustomRawTransport : public IV4l2Transport {
+          public:
+            explicit CustomRawTransport(RawImage r) : raw_(std::move(r)) {}
+            Status openDevices(const V4l2DevicePaths&) override { return Status::Ok(); }
+            Status negotiateFormat(const SensorMode& mode, V4l2NegotiatedFormat* out) override {
+                *out = V4l2CaptureBackend::computeFormatForMode(mode);
+                return Status::Ok();
+            }
+            Status setStreaming(bool) override { return Status::Ok(); }
+            Status pullFrame(const SensorProfile&, const SensorMode& mode, uint64_t seq,
+                             CapturedFrame* out_frame) override {
+                out_frame->sequence = seq;
+                out_frame->sof_boottime_ns = 9000000000ULL + seq * 33333333ULL;
+                out_frame->mode_id = mode.id;
+                out_frame->vcm_code = 250;
+                out_frame->exposure_ns = 10000000ULL;
+                out_frame->analog_gain = 1.0f;
+                out_frame->raw = raw_;
+                return Status::Ok();
+            }
+            void closeDevices() override {}
+
+          private:
+            RawImage raw_;
+        };
+
+        RawImage circle_raw = makeUniformBayer(160, 120, profile, 0.05f);
+        for (uint32_t y = 0; y < 120; ++y) {
+            for (uint32_t x = 0; x < 160; ++x) {
+                float dx = static_cast<float>(x) - 80.0f;
+                float dy = static_cast<float>(y) - 60.0f;
+                if (dx * dx + dy * dy <= 24.0f * 24.0f) {
+                    uint8_t ch = cfaChannelAt(circle_raw.cfa, x, y);
+                    float bl = circle_raw.black_level[ch];
+                    circle_raw.pixels[static_cast<size_t>(y) * 160U + x] =
+                        static_cast<uint16_t>(std::lround(bl + 0.70f * (circle_raw.white_level - bl)));
+                }
+            }
+        }
+        auto backend = std::make_shared<V4l2CaptureBackend>(
+            V4l2DevicePaths{}, std::make_shared<CustomRawTransport>(circle_raw));
+        LogicalCameraInfo rear{"0", profile.sensor_id, false, 90, true};
+        auto vk = std::make_shared<gpu::VulkanIspPipeline>();
+        auto sess = std::make_shared<CameraSessionCore>(profile, rear, backend, vk);
+        CTS_REQUIRE("OPEN_J03_ASPECT_RATIO_CIRCLE_PRESERVATION", sess->open().ok());
+        std::vector<StreamConfig> streams = {
+            {1, 160, 90, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+            {2, 120, 120, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+        };
+        CTS_REQUIRE("OPEN_J03_ASPECT_RATIO_CIRCLE_PRESERVATION",
+                    sess->configureStreams(streams).ok());
+        CaptureRequest req;
+        req.frame_number = 1;
+        req.ae_off = true;
+        req.output_stream_ids = {1, 2};
+        CaptureResult res;
+        CTS_REQUIRE("OPEN_J03_ASPECT_RATIO_CIRCLE_PRESERVATION",
+                    sess->processCaptureRequest(req, &res).ok() && res.outputs.size() == 2U);
+        for (const auto& out : res.outputs) {
+            CTS_REQUIRE("OPEN_J03_ASPECT_RATIO_CIRCLE_PRESERVATION", out.nv12.valid());
+            uint32_t min_x = out.nv12.width;
+            uint32_t max_x = 0;
+            uint32_t min_y = out.nv12.height;
+            uint32_t max_y = 0;
+            for (uint32_t y = 0; y < out.nv12.height; ++y) {
+                for (uint32_t x = 0; x < out.nv12.width; ++x) {
+                    if (out.nv12.y_plane[static_cast<size_t>(y) * out.nv12.y_stride + x] > 140U) {
+                        min_x = std::min(min_x, x);
+                        max_x = std::max(max_x, x);
+                        min_y = std::min(min_y, y);
+                        max_y = std::max(max_y, y);
+                    }
+                }
+            }
+            CTS_REQUIRE("OPEN_J03_ASPECT_RATIO_CIRCLE_PRESERVATION",
+                        max_x > min_x + 10U && max_y > min_y + 10U);
+            float ratio = static_cast<float>(max_x - min_x) / static_cast<float>(max_y - min_y);
+            CTS_REQUIRE("OPEN_J03_ASPECT_RATIO_CIRCLE_PRESERVATION",
+                        ratio > 0.92f && ratio < 1.08f);
+        }
+        sess->close();
+        CTS_PASS("OPEN_J03_ASPECT_RATIO_CIRCLE_PRESERVATION");
+
+        RawImage quad_raw = makeUniformBayer(160, 120, profile, 0.01f);
+        for (uint32_t y = 0; y < 60; ++y) {
+            for (uint32_t x = 0; x < 80; ++x) {
+                uint8_t ch = cfaChannelAt(quad_raw.cfa, x, y);
+                float bl = quad_raw.black_level[ch];
+                quad_raw.pixels[static_cast<size_t>(y) * 160U + x] =
+                    static_cast<uint16_t>(std::lround(bl + 0.65f * (quad_raw.white_level - bl)));
+            }
+        }
+        auto qbackend = std::make_shared<V4l2CaptureBackend>(
+            V4l2DevicePaths{}, std::make_shared<CustomRawTransport>(quad_raw));
+        auto qsess = std::make_shared<CameraSessionCore>(profile, rear, qbackend, vk);
+        CTS_REQUIRE("OPEN_J04_OFF_CENTER_SCALER_CROP_REGION", qsess->open().ok());
+        CTS_REQUIRE(
+            "OPEN_J04_OFF_CENTER_SCALER_CROP_REGION",
+            qsess->configureStreams(
+                     {{1, 160, 120, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false}})
+                .ok());
+        auto meanLumaForCrop = [&](std::array<int32_t, 4> crop, uint32_t fn) -> double {
+            CaptureRequest cr;
+            cr.frame_number = fn;
+            cr.ae_off = true;
+            cr.has_scaler_crop_region = true;
+            cr.scaler_crop_region = crop;
+            cr.output_stream_ids = {1};
+            CaptureResult cres;
+            CTS_REQUIRE("OPEN_J04_OFF_CENTER_SCALER_CROP_REGION",
+                        qsess->processCaptureRequest(cr, &cres).ok() && !cres.outputs.empty());
+            double s = 0.0;
+            for (uint8_t v : cres.outputs[0].nv12.y_plane) s += v;
+            return s / static_cast<double>(cres.outputs[0].nv12.y_plane.size());
+        };
+        double tl_mean = meanLumaForCrop({0, 0, 2048, 1536}, 1);
+        double br_mean = meanLumaForCrop({2048, 1536, 2048, 1536}, 2);
+        CTS_REQUIRE("OPEN_J04_OFF_CENTER_SCALER_CROP_REGION", tl_mean > 140.0 && br_mean < 65.0);
+        qsess->close();
+        CTS_PASS("OPEN_J04_OFF_CENTER_SCALER_CROP_REGION");
+
+        RawImage stripe_raw = makeUniformBayer(128, 96, profile, 0.06f);
+        for (uint32_t y = 0; y < 96; ++y) {
+            for (uint32_t x = 0; x < 128; ++x) {
+                float lv = (((x / 2U) & 1U) == 0U) ? 0.65f : 0.06f;
+                uint8_t ch = cfaChannelAt(stripe_raw.cfa, x, y);
+                float bl = stripe_raw.black_level[ch];
+                stripe_raw.pixels[static_cast<size_t>(y) * 128U + x] =
+                    static_cast<uint16_t>(std::lround(bl + lv * (stripe_raw.white_level - bl)));
+            }
+        }
+        LinearIspConfig mhc_cfg;
+        mhc_cfg.enable_auto_exposure = false;
+        mhc_cfg.enable_lsc = false;
+        mhc_cfg.wb_gains = {1.0f, 1.0f, 1.0f};
+        RollingShutterMesh id_mesh;
+        id_mesh.width = 128;
+        id_mesh.height = 96;
+        id_mesh.num_slices = 1;
+        id_mesh.homographies = {Matrix3x3{}};
+        Nv12Image mhc_nv12;
+        CTS_REQUIRE(
+            "OPEN_J05_VIDEO_MHC_FULL_RES_MODULATION",
+            vk->processVideoFrame(stripe_raw, profile, mhc_cfg, id_mesh, 128, 96, &mhc_nv12).ok());
+        uint8_t y_min = 255U;
+        uint8_t y_max = 0U;
+        for (uint32_t x = 16; x < 112; ++x) {
+            uint8_t v = mhc_nv12.y_plane[48U * mhc_nv12.y_stride + x];
+            y_min = std::min(y_min, v);
+            y_max = std::max(y_max, v);
+        }
+        CTS_REQUIRE("OPEN_J05_VIDEO_MHC_FULL_RES_MODULATION", (y_max - y_min) > 120U);
+        CTS_PASS("OPEN_J05_VIDEO_MHC_FULL_RES_MODULATION");
+
+        auto evalAeOffY = [&](float lv) -> double {
+            RawImage u = makeUniformBayer(128, 96, profile, lv);
+            auto b = std::make_shared<V4l2CaptureBackend>(
+                V4l2DevicePaths{}, std::make_shared<CustomRawTransport>(u));
+            auto s = std::make_shared<CameraSessionCore>(profile, rear, b, vk);
+            CTS_REQUIRE("OPEN_J06_AE_OFF_LINEARITY", s->open().ok());
+            CTS_REQUIRE(
+                "OPEN_J06_AE_OFF_LINEARITY",
+                s->configureStreams(
+                     {{1, 128, 96, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false}})
+                    .ok());
+            CaptureRequest r;
+            r.frame_number = 1;
+            r.ae_off = true;
+            r.android_ae_mode = 0;
+            r.android_tonemap_mode = 1;
+            r.output_stream_ids = {1};
+            CaptureResult cr;
+            CTS_REQUIRE("OPEN_J06_AE_OFF_LINEARITY",
+                        s->processCaptureRequest(r, &cr).ok() && !cr.outputs.empty());
+            s->close();
+            return static_cast<double>(
+                cr.outputs[0].nv12.y_plane[48U * cr.outputs[0].nv12.y_stride + 64U]);
+        };
+        double y_lo = evalAeOffY(0.10f);
+        double y_hi = evalAeOffY(0.35f);
+        CTS_REQUIRE("OPEN_J06_AE_OFF_LINEARITY", y_hi > y_lo + 45.0);
+        CTS_PASS("OPEN_J06_AE_OFF_LINEARITY");
+    }
+}
+
 }
 
 int main() {
@@ -1494,6 +1726,7 @@ int main() {
     runGroupGOisControllerAndEis();
     runGroupHHallFlipAndNeonParity();
     runGroupIWaveG3Level3Compliance();
+    runGroupJWave1OpenStackQuality();
     std::cout << "test_its_cts_contract: ALL PASSED (" << g_checks_passed << " checks)\n";
     return 0;
 }

@@ -31,6 +31,16 @@ uint32_t TileWorkerPool::resolveThreadCount(uint32_t requested_threads) {
     return std::clamp(hw == 0U ? 4U : hw, 1U, 64U);
 }
 
+TileWorkerPool& TileWorkerPool::shared() {
+    static TileWorkerPool instance(0U);
+    return instance;
+}
+
+TileWorkerPool& TileWorkerPool::sharedBackground() {
+    static TileWorkerPool instance(std::clamp(resolveThreadCount(0U), 1U, 4U));
+    return instance;
+}
+
 TileWorkerPool::TileWorkerPool(uint32_t requested_threads)
     : thread_count_(resolveThreadCount(requested_threads)) {
     if (thread_count_ > 1U) {

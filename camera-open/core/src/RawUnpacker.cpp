@@ -691,8 +691,7 @@ Status unpackMipiRaw10(const uint8_t* src, size_t src_bytes, uint32_t width, uin
         }
     };
     if (height >= 512U && static_cast<uint64_t>(width) * height >= 1048576ULL) {
-        TileWorkerPool pool(0);
-        pool.parallelFor(0U, height, 64U, [&](uint32_t y0, uint32_t y1, uint32_t) {
+        TileWorkerPool::shared().parallelFor(0U, height, 64U, [&](uint32_t y0, uint32_t y1, uint32_t) {
             unpackRows(y0, y1);
         });
     } else {
@@ -790,8 +789,7 @@ Status unpackMtkRaw10(const uint8_t* src, size_t src_bytes, uint32_t width, uint
         }
     };
     if (height >= 512U && static_cast<uint64_t>(width) * height >= 1048576ULL) {
-        TileWorkerPool pool(0);
-        pool.parallelFor(0U, height, 64U, [&](uint32_t y0, uint32_t y1, uint32_t) {
+        TileWorkerPool::shared().parallelFor(0U, height, 64U, [&](uint32_t y0, uint32_t y1, uint32_t) {
             unpackMtkRows(y0, y1);
         });
     } else {

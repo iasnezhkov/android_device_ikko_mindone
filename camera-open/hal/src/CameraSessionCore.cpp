@@ -76,45 +76,96 @@ std::shared_ptr<ICaptureBackend> createDefaultCaptureBackend() {
     return std::make_shared<V4l2CaptureBackend>(paths);
 }
 
-void applyZoomToMesh(RollingShutterMesh* mesh, float zoom_ratio) {
-    if (!mesh || !std::isfinite(zoom_ratio) || zoom_ratio <= 1.001f ||
-        mesh->width < 2U || mesh->height < 2U) {
+struct AspectCropRect {
+    float ox = 0.0f;
+    float oy = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+};
+
+AspectCropRect computeAspectMatchedCrop(uint32_t src_w, uint32_t src_h, uint32_t dst_w,
+                                        uint32_t dst_h, const std::array<float, 4>& norm_crop) {
+    const float sw = static_cast<float>(src_w);
+    const float sh = static_cast<float>(src_h);
+    const float nx = std::isfinite(norm_crop[0]) ? std::clamp(norm_crop[0], 0.0f, 0.999f) : 0.0f;
+    const float ny = std::isfinite(norm_crop[1]) ? std::clamp(norm_crop[1], 0.0f, 0.999f) : 0.0f;
+    const float nw =
+        std::isfinite(norm_crop[2]) ? std::clamp(norm_crop[2], 1e-4f, 1.0f - nx) : (1.0f - nx);
+    const float nh =
+        std::isfinite(norm_crop[3]) ? std::clamp(norm_crop[3], 1e-4f, 1.0f - ny) : (1.0f - ny);
+    const float bx = nx * sw;
+    const float by = ny * sh;
+    const float bw = std::clamp(nw * sw, 1.0f, sw);
+    const float bh = std::clamp(nh * sh, 1.0f, sh);
+    const float box_aspect = bw / std::max(bh, 1e-4f);
+    const float dst_aspect = static_cast<float>(dst_w) / static_cast<float>(std::max(dst_h, 1U));
+    float crop_w = bw;
+    float crop_h = bh;
+    float ox = bx;
+    float oy = by;
+    if (box_aspect > dst_aspect * 1.001f) {
+        crop_w = std::clamp(bh * dst_aspect, 1.0f, bw);
+        ox = bx + 0.5f * (bw - crop_w);
+    } else if (dst_aspect > box_aspect * 1.001f) {
+        crop_h = std::clamp(bw / dst_aspect, 1.0f, bh);
+        oy = by + 0.5f * (bh - crop_h);
+    }
+    ox = std::clamp(ox, 0.0f, std::max(0.0f, sw - crop_w));
+    oy = std::clamp(oy, 0.0f, std::max(0.0f, sh - crop_h));
+    return {ox, oy, crop_w, crop_h};
+}
+
+void applyCropAndAspectToMesh(RollingShutterMesh* mesh, uint32_t raw_w, uint32_t raw_h,
+                              uint32_t dst_w, uint32_t dst_h,
+                              const std::array<float, 4>& norm_crop) {
+    if (!mesh || mesh->width < 2U || mesh->height < 2U || raw_w == 0U || raw_h == 0U ||
+        dst_w == 0U || dst_h == 0U) {
         return;
     }
-    const float inv_z = 1.0f / std::clamp(zoom_ratio, 1.0f, 16.0f);
-    const float tx = 0.5f * static_cast<float>(mesh->width) * (1.0f - inv_z);
-    const float ty = 0.5f * static_cast<float>(mesh->height) * (1.0f - inv_z);
+    const AspectCropRect cr = computeAspectMatchedCrop(raw_w, raw_h, dst_w, dst_h, norm_crop);
+    const float rx = std::clamp(cr.w / static_cast<float>(raw_w), 1e-4f, 1.0f);
+    const float ry = std::clamp(cr.h / static_cast<float>(raw_h), 1e-4f, 1.0f);
+    const float tx = (cr.ox / static_cast<float>(raw_w)) * static_cast<float>(mesh->width);
+    const float ty = (cr.oy / static_cast<float>(raw_h)) * static_cast<float>(mesh->height);
+    if (std::fabs(rx - 1.0f) < 1e-4f && std::fabs(ry - 1.0f) < 1e-4f && std::fabs(tx) < 1e-3f &&
+        std::fabs(ty) < 1e-3f) {
+        return;
+    }
     for (auto& h : mesh->homographies) {
         const auto m = h.m;
-        h.m[0] = m[0] * inv_z;
-        h.m[1] = m[1] * inv_z;
+        h.m[0] = m[0] * rx;
+        h.m[1] = m[1] * ry;
         h.m[2] = m[0] * tx + m[1] * ty + m[2];
-        h.m[3] = m[3] * inv_z;
-        h.m[4] = m[4] * inv_z;
+        h.m[3] = m[3] * rx;
+        h.m[4] = m[4] * ry;
         h.m[5] = m[3] * tx + m[4] * ty + m[5];
-        h.m[6] = m[6] * inv_z;
-        h.m[7] = m[7] * inv_z;
+        h.m[6] = m[6] * rx;
+        h.m[7] = m[7] * ry;
         h.m[8] = m[6] * tx + m[7] * ty + m[8];
     }
 }
 
 RgbImageU8 resizeRgbBilinear(const RgbImageU8& src, uint32_t dst_w, uint32_t dst_h,
-                             TileWorkerPool& pool, float zoom_ratio = 1.0f) {
+                             TileWorkerPool& pool,
+                             const std::array<float, 4>& norm_crop = {0.0f, 0.0f, 1.0f, 1.0f}) {
     if (!src.valid() || dst_w == 0 || dst_h == 0) {
         return src;
     }
-    const float z = std::isfinite(zoom_ratio) ? std::clamp(zoom_ratio, 1.0f, 16.0f) : 1.0f;
-    if (z <= 1.001f && src.width == dst_w && src.height == dst_h) {
+    const AspectCropRect cr =
+        computeAspectMatchedCrop(src.width, src.height, dst_w, dst_h, norm_crop);
+    if (src.width == dst_w && src.height == dst_h && cr.ox <= 0.5f && cr.oy <= 0.5f &&
+        cr.w >= static_cast<float>(src.width) - 0.5f &&
+        cr.h >= static_cast<float>(src.height) - 0.5f) {
         return src;
     }
     RgbImageU8 dst;
     dst.width = dst_w;
     dst.height = dst_h;
     dst.rgb.resize(static_cast<size_t>(dst_w) * dst_h * 3U);
-    const float crop_w = static_cast<float>(src.width) / z;
-    const float crop_h = static_cast<float>(src.height) / z;
-    const float ox = 0.5f * (static_cast<float>(src.width) - crop_w);
-    const float oy = 0.5f * (static_cast<float>(src.height) - crop_h);
+    const float crop_w = cr.w;
+    const float crop_h = cr.h;
+    const float ox = cr.ox;
+    const float oy = cr.oy;
     const float sx = dst_w > 1U ? std::max(0.0f, crop_w - 1.0f) / static_cast<float>(dst_w - 1U)
                                 : 0.0f;
     const float sy = dst_h > 1U ? std::max(0.0f, crop_h - 1.0f) / static_cast<float>(dst_h - 1U)
@@ -173,22 +224,26 @@ RgbImageU8 resizeRgbBilinear(const RgbImageU8& src, uint32_t dst_w, uint32_t dst
 }
 
 RgbImageF32 resizeLinearBilinear(const RgbImageF32& src, uint32_t dst_w, uint32_t dst_h,
-                                 TileWorkerPool& pool, float zoom_ratio = 1.0f) {
+                                 TileWorkerPool& pool,
+                                 const std::array<float, 4>& norm_crop = {0.0f, 0.0f, 1.0f, 1.0f}) {
     if (!src.valid() || dst_w == 0 || dst_h == 0) {
         return src;
     }
-    const float z = std::isfinite(zoom_ratio) ? std::clamp(zoom_ratio, 1.0f, 16.0f) : 1.0f;
-    if (z <= 1.001f && src.width == dst_w && src.height == dst_h) {
+    const AspectCropRect cr =
+        computeAspectMatchedCrop(src.width, src.height, dst_w, dst_h, norm_crop);
+    if (src.width == dst_w && src.height == dst_h && cr.ox <= 0.5f && cr.oy <= 0.5f &&
+        cr.w >= static_cast<float>(src.width) - 0.5f &&
+        cr.h >= static_cast<float>(src.height) - 0.5f) {
         return src;
     }
     RgbImageF32 dst;
     dst.width = dst_w;
     dst.height = dst_h;
     dst.rgb.resize(static_cast<size_t>(dst_w) * dst_h * 3U);
-    const float crop_w = static_cast<float>(src.width) / z;
-    const float crop_h = static_cast<float>(src.height) / z;
-    const float ox = 0.5f * (static_cast<float>(src.width) - crop_w);
-    const float oy = 0.5f * (static_cast<float>(src.height) - crop_h);
+    const float crop_w = cr.w;
+    const float crop_h = cr.h;
+    const float ox = cr.ox;
+    const float oy = cr.oy;
     const float sx = dst_w > 1U ? std::max(0.0f, crop_w - 1.0f) / static_cast<float>(dst_w - 1U)
                                 : 0.0f;
     const float sy = dst_h > 1U ? std::max(0.0f, crop_h - 1.0f) / static_cast<float>(dst_h - 1U)
@@ -346,10 +401,10 @@ const std::vector<float>& defaultSrgbTonemapCurve() {
 Status encodeStillBlobOutput(const StreamConfig& sc, const RgbImageU8& processed_srgb,
                              const RgbImageF32& processed_linear, const SensorProfile& profile,
                              const CapturedFrame& frame, int32_t jpeg_orientation,
-                             uint8_t jpeg_quality, float eff_zoom, TileWorkerPool& pool,
-                             OutputFrame* out_f) {
+                             uint8_t jpeg_quality, const std::array<float, 4>& norm_crop,
+                             TileWorkerPool& pool, OutputFrame* out_f) {
     out_f->preview_or_still =
-        resizeRgbBilinear(processed_srgb, sc.width, sc.height, pool, eff_zoom);
+        resizeRgbBilinear(processed_srgb, sc.width, sc.height, pool, norm_crop);
     JpegEncodeOptions jopts;
     jopts.quality = std::clamp<uint8_t>(jpeg_quality, 1U, 100U);
     jopts.subsample_420 = true;
@@ -370,7 +425,7 @@ Status encodeStillBlobOutput(const StreamConfig& sc, const RgbImageU8& processed
         return encodeBaselineJpeg(out_f->preview_or_still, jopts, &out_f->jpeg_bytes);
     }
     RgbImageF32 hdr_resized =
-        resizeLinearBilinear(processed_linear, sc.width, sc.height, pool, eff_zoom);
+        resizeLinearBilinear(processed_linear, sc.width, sc.height, pool, norm_crop);
     UltraHdrGainmapImage gainmap;
     Status gst = generateUltraHdrGainmap(hdr_resized, out_f->preview_or_still, 4U, &gainmap);
     if (!gst.ok()) {
@@ -906,7 +961,7 @@ Status CameraSessionCore::executeDeferredStillTask(const DeferredStillTask& task
     if (task.flush_flag && task.flush_flag->load(std::memory_order_acquire)) {
         return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
     }
-    thread_local TileWorkerPool pool(0);
+    TileWorkerPool& pool = TileWorkerPool::sharedBackground();
     out_frames->reserve(task.still_streams.size());
     for (const auto& sc : task.still_streams) {
         if (task.flush_flag && task.flush_flag->load(std::memory_order_acquire)) {
@@ -920,7 +975,7 @@ Status CameraSessionCore::executeDeferredStillTask(const DeferredStillTask& task
         out_f.timestamp_ns = task.sensor_timestamp_ns;
         Status est = encodeStillBlobOutput(sc, processed_srgb, processed_linear, task.profile,
                                            *task.trigger_frame, task.jpeg_orientation,
-                                           task.jpeg_quality, task.eff_zoom, pool, &out_f);
+                                           task.jpeg_quality, task.norm_crop, pool, &out_f);
         if (!est.ok()) {
             return est;
         }
@@ -1235,6 +1290,9 @@ Status CameraSessionCore::processCaptureRequestInternal(
     isp_cfg.wb_gains = out_3a.wb_gains;
     isp_cfg.analog_gain = frame.analog_gain;
     isp_cfg.exposure_ev_offset = 0.0f;
+    if (request.ae_off) {
+        isp_cfg.enable_auto_exposure = false;
+    }
 
     const uint8_t eff_nr_mode =
         (request.android_noise_reduction_mode >= 0)
@@ -1341,24 +1399,32 @@ Status CameraSessionCore::processCaptureRequestInternal(
     float eff_zoom =
         std::isfinite(request.zoom_ratio) ? std::clamp(request.zoom_ratio, 1.0f, max_zoom) : 1.0f;
     std::array<int32_t, 4> applied_crop = {0, 0, coord_w, coord_h};
+    std::array<float, 4> norm_crop = {0.0f, 0.0f, 1.0f, 1.0f};
     if (request.has_scaler_crop_region && request.scaler_crop_region[2] > 0 &&
-        request.scaler_crop_region[3] > 0 && coord_w > 0 && coord_h > 0) {
+        request.scaler_crop_region[3] > 0 && coord_w > 0 && coord_h > 0 &&
+        (!request.has_zoom_ratio || eff_zoom <= 1.001f)) {
         const int32_t cx = std::clamp(request.scaler_crop_region[0], 0, coord_w - 1);
         const int32_t cy = std::clamp(request.scaler_crop_region[1], 0, coord_h - 1);
         const int32_t cw = std::clamp(request.scaler_crop_region[2], 1, coord_w - cx);
         const int32_t ch = std::clamp(request.scaler_crop_region[3], 1, coord_h - cy);
         applied_crop = {cx, cy, cw, ch};
-        if (!request.has_zoom_ratio || eff_zoom <= 1.001f) {
-            const float zx = static_cast<float>(coord_w) / static_cast<float>(cw);
-            const float zy = static_cast<float>(coord_h) / static_cast<float>(ch);
-            eff_zoom = std::clamp(std::min(zx, zy), 1.0f, max_zoom);
-        }
+        const float zx = static_cast<float>(coord_w) / static_cast<float>(cw);
+        const float zy = static_cast<float>(coord_h) / static_cast<float>(ch);
+        eff_zoom = std::clamp(std::min(zx, zy), 1.0f, max_zoom);
+        norm_crop = {
+            static_cast<float>(cx) / static_cast<float>(coord_w),
+            static_cast<float>(cy) / static_cast<float>(coord_h),
+            static_cast<float>(cw) / static_cast<float>(coord_w),
+            static_cast<float>(ch) / static_cast<float>(coord_h),
+        };
     } else if (coord_w > 0 && coord_h > 0 && eff_zoom > 1.001f) {
         const int32_t cw =
             std::max<int32_t>(1, static_cast<int32_t>(std::lround(coord_w / eff_zoom)));
         const int32_t ch =
             std::max<int32_t>(1, static_cast<int32_t>(std::lround(coord_h / eff_zoom)));
         applied_crop = {(coord_w - cw) / 2, (coord_h - ch) / 2, cw, ch};
+        const float inv_z = 1.0f / eff_zoom;
+        norm_crop = {0.5f * (1.0f - inv_z), 0.5f * (1.0f - inv_z), inv_z, inv_z};
     }
 
     *out_result = {};
@@ -1490,6 +1556,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
         task->need_linear = need_linear;
         task->eff_nr_mode = eff_nr_mode;
         task->eff_zoom = eff_zoom;
+        task->norm_crop = norm_crop;
         task->jpeg_orientation = request.jpeg_orientation;
         task->jpeg_quality = std::clamp<uint8_t>(request.jpeg_quality, 1U, 100U);
         task->isp_cfg = isp_cfg;
@@ -1681,14 +1748,16 @@ Status CameraSessionCore::processCaptureRequestInternal(
             } else {
                 mesh = makeIdentityMesh(frame.sof_boottime_ns, sc.width, sc.height);
             }
-            applyZoomToMesh(&mesh, eff_zoom);
+            applyCropAndAspectToMesh(&mesh, frame.raw.width, frame.raw.height, sc.width, sc.height,
+                                     norm_crop);
             gpu::VideoGpuTimings vtimings{};
-            const YuvRange yuv_range = (sc.use_case == StreamUseCase::VideoRecord)
-                                           ? YuvRange::Limited
-                                           : YuvRange::Full;
+            const bool is_video_rec = (sc.use_case == StreamUseCase::VideoRecord);
+            const YuvColorStandard yuv_std =
+                is_video_rec ? YuvColorStandard::Bt709 : YuvColorStandard::Bt601;
+            const YuvRange yuv_range = is_video_rec ? YuvRange::Limited : YuvRange::Full;
             Status vst = vk_isp_->processVideoFrame(
                 frame.raw, profile_, isp_cfg, mesh, sc.width, sc.height, &out_f.nv12, &vtimings,
-                YuvColorStandard::Bt709, yuv_range);
+                yuv_std, yuv_range);
             if (!vst.ok()) {
                 return vst;
             }
@@ -1698,8 +1767,8 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 (sc.use_case == StreamUseCase::VideoRecord && video_bridge_);
             if (need_rgb_preview) {
                 if (processed_srgb.valid() && !eff_video_eis) {
-                    out_f.preview_or_still =
-                        resizeRgbBilinear(processed_srgb, sc.width, sc.height, pool_, eff_zoom);
+                    out_f.preview_or_still = resizeRgbBilinear(
+                        processed_srgb, sc.width, sc.height, TileWorkerPool::shared(), norm_crop);
                 } else {
                     Status dst = decodeNv12ToRgb(out_f.nv12, &out_f.preview_or_still);
                     if (!dst.ok()) {
@@ -1717,13 +1786,13 @@ Status CameraSessionCore::processCaptureRequestInternal(
         } else if (sc.format == StreamFormat::Blob || sc.format == StreamFormat::JpegR) {
             Status est = encodeStillBlobOutput(
                 sc, processed_srgb, processed_linear, profile_, frame, request.jpeg_orientation,
-                request.jpeg_quality, eff_zoom, pool_, &out_f);
+                request.jpeg_quality, norm_crop, TileWorkerPool::sharedBackground(), &out_f);
             if (!est.ok()) {
                 return est;
             }
         } else {
-            out_f.preview_or_still =
-                resizeRgbBilinear(processed_srgb, sc.width, sc.height, pool_, eff_zoom);
+            out_f.preview_or_still = resizeRgbBilinear(
+                processed_srgb, sc.width, sc.height, TileWorkerPool::shared(), norm_crop);
             if (sc.format == StreamFormat::Ycbcr420888 ||
                 sc.format == StreamFormat::ImplementationDefined) {
                 if (eff_video_eis && has_frame_eis_mesh) {
@@ -1737,11 +1806,12 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 }
                 if ((sc.width & 1U) == 0U && (sc.height & 1U) == 0U && sc.width >= 2U &&
                     sc.height >= 2U) {
-                    const YuvRange yuv_range = (sc.use_case == StreamUseCase::VideoRecord)
-                                                   ? YuvRange::Limited
-                                                   : YuvRange::Full;
-                    Status yst = encodeRgbToNv12(out_f.preview_or_still, YuvColorStandard::Bt709,
-                                                 yuv_range, &out_f.nv12);
+                    const bool is_video_rec = (sc.use_case == StreamUseCase::VideoRecord);
+                    const YuvColorStandard yuv_std =
+                        is_video_rec ? YuvColorStandard::Bt709 : YuvColorStandard::Bt601;
+                    const YuvRange yuv_range = is_video_rec ? YuvRange::Limited : YuvRange::Full;
+                    Status yst = encodeRgbToNv12(out_f.preview_or_still, yuv_std, yuv_range,
+                                                 &out_f.nv12);
                     if (!yst.ok()) {
                         return yst;
                     }

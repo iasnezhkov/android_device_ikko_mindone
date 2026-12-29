@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <thread>
@@ -65,8 +66,14 @@ void DirectChannelManager::releaseDetached(DetachedResource& res) {
 }
 
 void DirectChannelManager::waitReadersDrain(ChannelSlot& slot) {
+    uint32_t spins = 0;
     while (slot.readers.load(std::memory_order_seq_cst) != 0u) {
-        std::this_thread::yield();
+        if (spins < 64u) {
+            ++spins;
+            std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
     }
 }
 
@@ -140,6 +147,20 @@ DirectChannelManager::RegisterResult DirectChannelManager::registerAshmemChannel
         return RegisterResult::InvalidArgument;
     }
 
+    {
+        std::lock_guard<std::mutex> guard(controlLock_);
+        bool hasFreeSlot = false;
+        for (const auto& slot : slots_) {
+            if (!slot.active.load(std::memory_order_relaxed)) {
+                hasFreeSlot = true;
+                break;
+            }
+        }
+        if (!hasFreeSlot) {
+            return RegisterResult::NoMemory;
+        }
+    }
+
     int dupFd = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (dupFd < 0) {
         return RegisterResult::NoMemory;
@@ -150,7 +171,6 @@ DirectChannelManager::RegisterResult DirectChannelManager::registerAshmemChannel
         ::close(dupFd);
         return RegisterResult::NoMemory;
     }
-    std::memset(base, 0, size);
 
     bool inserted = false;
     {
@@ -162,6 +182,7 @@ DirectChannelManager::RegisterResult DirectChannelManager::registerAshmemChannel
                 if (handle <= 0) {
                     break;
                 }
+                std::memset(base, 0, size);
                 slot.handle = handle;
                 slot.fd = dupFd;
                 slot.base = base;

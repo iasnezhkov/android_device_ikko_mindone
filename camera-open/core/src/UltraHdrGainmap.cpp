@@ -119,7 +119,7 @@ Status generateUltraHdrGainmap(const RgbImageF32& hdr_linear, const RgbImageU8& 
 
     constexpr float kOffset = 0.015625f;
     std::vector<float> log_gains(static_cast<size_t>(gw) * gh, 0.0f);
-    TileWorkerPool pool(0);
+    TileWorkerPool& pool = TileWorkerPool::sharedBackground();
     const uint32_t n_workers = pool.threadCount();
     std::vector<float> t_min(n_workers, 4.0f);
     std::vector<float> t_max(n_workers, -2.0f);

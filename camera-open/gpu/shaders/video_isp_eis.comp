@@ -142,6 +142,73 @@ mediump vec3 sampleQuadRgb(uint qx, uint qy, mediump vec4 lsc_g) {
     return quadRawToRgb(loadQuadRaw(qx, qy), lsc_g);
 }
 
+mediump float loadRawNorm(int x, int y, mediump vec4 lsc_g) {
+    uint cx = uint(clamp(x, 0, int(u.dims.x) - 1));
+    uint cy = uint(clamp(y, 0, int(u.dims.y) - 1));
+    uint idx = cy * u.dims.x + cx;
+    uint word = raw_packed[idx >> 1u];
+    float pv = float(((idx & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu));
+    uint ch = (((cy & 1u) << 1u) | (cx & 1u)) ^ (u.meta.y & 3u);
+    float bl = (ch == 0u) ? u.black_level.x
+                          : ((ch == 1u) ? u.black_level.y
+                                        : ((ch == 2u) ? u.black_level.z : u.black_level.w));
+    float inv_s = (ch == 0u) ? u.inv_bl_span.x
+                             : ((ch == 1u) ? u.inv_bl_span.y
+                                           : ((ch == 2u) ? u.inv_bl_span.z : u.inv_bl_span.w));
+    mediump float lg =
+        (ch == 0u) ? lsc_g.x : ((ch == 1u) ? lsc_g.y : ((ch == 2u) ? lsc_g.z : lsc_g.w));
+    return (pv - bl) * inv_s * lg;
+}
+
+mediump vec3 sampleMhcRgb(int px, int py, mediump vec4 lsc_g) {
+    uint cx = uint(clamp(px, 0, int(u.dims.x) - 1));
+    uint cy = uint(clamp(py, 0, int(u.dims.y) - 1));
+    uint ch = (((cy & 1u) << 1u) | (cx & 1u)) ^ (u.meta.y & 3u);
+    mediump float c = loadRawNorm(px, py, lsc_g);
+    mediump float n1 = loadRawNorm(px, py - 1, lsc_g);
+    mediump float s1 = loadRawNorm(px, py + 1, lsc_g);
+    mediump float w1 = loadRawNorm(px - 1, py, lsc_g);
+    mediump float e1 = loadRawNorm(px + 1, py, lsc_g);
+    mediump float n2 = loadRawNorm(px, py - 2, lsc_g);
+    mediump float s2 = loadRawNorm(px, py + 2, lsc_g);
+    mediump float w2 = loadRawNorm(px - 2, py, lsc_g);
+    mediump float e2 = loadRawNorm(px + 2, py, lsc_g);
+    mediump float nw = loadRawNorm(px - 1, py - 1, lsc_g);
+    mediump float ne = loadRawNorm(px + 1, py - 1, lsc_g);
+    mediump float sw = loadRawNorm(px - 1, py + 1, lsc_g);
+    mediump float se = loadRawNorm(px + 1, py + 1, lsc_g);
+    mediump float r;
+    mediump float g;
+    mediump float b;
+    if (ch == 0u || ch == 3u) {
+        g = (4.0 * c + 2.0 * (n1 + s1 + w1 + e1) - (n2 + s2 + w2 + e2)) * 0.125;
+        mediump float opp =
+            (6.0 * c + 2.0 * (nw + ne + sw + se) - 1.5 * (n2 + s2 + w2 + e2)) * 0.125;
+        if (ch == 0u) {
+            r = c;
+            b = opp;
+        } else {
+            b = c;
+            r = opp;
+        }
+    } else {
+        g = c;
+        mediump float diag = nw + ne + sw + se;
+        mediump float h_col =
+            (5.0 * c + 4.0 * (w1 + e1) - (diag + w2 + e2) + 0.5 * (n2 + s2)) * 0.125;
+        mediump float v_col =
+            (5.0 * c + 4.0 * (n1 + s1) - (diag + n2 + s2) + 0.5 * (w2 + e2)) * 0.125;
+        if (ch == 1u) {
+            r = h_col;
+            b = v_col;
+        } else {
+            b = h_col;
+            r = v_col;
+        }
+    }
+    return clamp(vec3(r, g, b) * (u.wb_ev.rgb * u.wb_ev.w), vec3(-0.25), vec3(3.0));
+}
+
 mediump vec3 shadeVideoRgb(mediump vec3 cam, float ae_gain, float backlit_k) {
     mediump vec3 c =
         vec3(dot(u.ccm_row0.rgb, cam), dot(u.ccm_row1.rgb, cam), dot(u.ccm_row2.rgb, cam));
@@ -334,6 +401,14 @@ void main() {
                     backlit_k = b_hi * b_lo * 0.88;
                 }
             }
+            if (ae_data[2u] != 0u) {
+                float prev_gain = clamp(uintBitsToFloat(ae_data[0u]), 0.85, 1.95);
+                float prev_bk = clamp(uintBitsToFloat(ae_data[1u]), 0.0, 0.88);
+                ae_gain = mix(prev_gain, ae_gain, 0.18);
+                backlit_k = mix(prev_bk, backlit_k, 0.18);
+            } else {
+                ae_data[2u] = 1u;
+            }
             ae_data[0u] = floatBitsToUint(ae_gain);
             ae_data[1u] = floatBitsToUint(backlit_k);
         }
@@ -372,11 +447,14 @@ void main() {
     float ny = (float(u.crop_full.w) + sy_m) * u.precomp1.y;
     mediump vec4 lsc_g = sampleLscQuad(nx, ny);
 
+    bool use_mhc = ((u.flags.w & 8u) != 0u) && (u.flags.y == 0u);
     float g_off = (u.flags.y != 0u) ? 1.5 : 0.5;
     float g_inv_step = (u.flags.y != 0u) ? 0.25 : 0.5;
     uint g_shift = (u.flags.y != 0u) ? 2u : 1u;
     uint max_qx = max((u.dims.x >> g_shift) - 1u, 1u);
     uint max_qy = max((u.dims.y >> g_shift) - 1u, 1u);
+    uint max_px = max(u.dims.x - 1u, 1u);
+    uint max_py = max(u.dims.y - 1u, 1u);
 
     uint y_word0 = 0u;
     uint y_word1 = 0u;
@@ -401,31 +479,68 @@ void main() {
             float inv_den = (abs(den) > 1e-6) ? (1.0 / den) : 1.0;
             float sx = (h0.x * fx + h0.y * fy + h0.z) * inv_den * u.precomp0.y;
             float sy = (h1.x * fx + h1.y * fy + h1.z) * inv_den * u.precomp0.z;
-            float qfx = clamp((sx - g_off) * g_inv_step, 0.0, float(max_qx));
-            float qfy = clamp((sy - g_off) * g_inv_step, 0.0, float(max_qy));
-            uint qx0 = uint(qfx);
-            uint qy0 = uint(qfy);
-            uint qx1 = min(qx0 + 1u, max_qx);
-            uint qy1 = min(qy0 + 1u, max_qy);
-            mediump float tx = qfx - float(qx0);
-            mediump float ty = qfy - float(qy0);
-            mediump vec3 c00;
-            mediump vec3 c01;
-            if (qx0 == pqx && qy0 == pqy) {
-                c00 = pc10;
-                c01 = pc11;
+            mediump vec3 cam;
+            if (use_mhc) {
+                float pfx = clamp(sx, 0.0, float(max_px));
+                float pfy = clamp(sy, 0.0, float(max_py));
+                uint px0 = uint(pfx);
+                uint py0 = uint(pfy);
+                uint px1 = min(px0 + 1u, max_px);
+                uint py1 = min(py0 + 1u, max_py);
+                mediump float tx = pfx - float(px0);
+                mediump float ty = pfy - float(py0);
+                mediump vec3 c00 = pc10;
+                mediump vec3 c01 = pc11;
+                mediump vec3 c10 = vec3(0.0);
+                mediump vec3 c11 = vec3(0.0);
+                bool reuse_left = (px0 == pqx && py0 == pqy);
+                uint start_k = reuse_left ? 2u : 0u;
+                for (uint k = start_k; k < 4u; ++k) {
+                    int sx_k = int((k >= 2u) ? px1 : px0);
+                    int sy_k = int(((k & 1u) != 0u) ? py1 : py0);
+                    mediump vec3 sv = sampleMhcRgb(sx_k, sy_k, lsc_g);
+                    if (k == 0u) {
+                        c00 = sv;
+                    } else if (k == 1u) {
+                        c01 = sv;
+                    } else if (k == 2u) {
+                        c10 = sv;
+                    } else {
+                        c11 = sv;
+                    }
+                }
+                pqx = px1;
+                pqy = py0;
+                pc10 = c10;
+                pc11 = c11;
+                cam = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
             } else {
-                c00 = sampleQuadRgb(qx0, qy0, lsc_g);
-                c01 = sampleQuadRgb(qx0, qy1, lsc_g);
+                float qfx = clamp((sx - g_off) * g_inv_step, 0.0, float(max_qx));
+                float qfy = clamp((sy - g_off) * g_inv_step, 0.0, float(max_qy));
+                uint qx0 = uint(qfx);
+                uint qy0 = uint(qfy);
+                uint qx1 = min(qx0 + 1u, max_qx);
+                uint qy1 = min(qy0 + 1u, max_qy);
+                mediump float tx = qfx - float(qx0);
+                mediump float ty = qfy - float(qy0);
+                mediump vec3 c00;
+                mediump vec3 c01;
+                if (qx0 == pqx && qy0 == pqy) {
+                    c00 = pc10;
+                    c01 = pc11;
+                } else {
+                    c00 = sampleQuadRgb(qx0, qy0, lsc_g);
+                    c01 = sampleQuadRgb(qx0, qy1, lsc_g);
+                }
+                mediump vec3 c10 = sampleQuadRgb(qx1, qy0, lsc_g);
+                mediump vec3 c11 = sampleQuadRgb(qx1, qy1, lsc_g);
+                pqx = qx1;
+                pqy = qy0;
+                pc10 = c10;
+                pc11 = c11;
+                cam = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
             }
-            mediump vec3 c10 = sampleQuadRgb(qx1, qy0, lsc_g);
-            mediump vec3 c11 = sampleQuadRgb(qx1, qy1, lsc_g);
-            pqx = qx1;
-            pqy = qy0;
-            pc10 = c10;
-            pc11 = c11;
-            mediump vec3 rgb =
-                shadeVideoRgb(mix(mix(c00, c10, tx), mix(c01, c11, tx), ty), ae_gain, backlit_k);
+            mediump vec3 rgb = shadeVideoRgb(cam, ae_gain, backlit_k);
             yw |= (rgbToYByte(rgb) << (rx * 8u));
             if (rx < 2u) {
                 uv_acc0 += rgb;

@@ -2380,10 +2380,11 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                 job.frame_number = req.frameNumber;
                 job.iso_base = iso_base;
                 job.internal.frame_number = static_cast<uint32_t>(req.frameNumber);
+                bool has_max_res_stream = false;
                 for (const auto& ob : req.outputBuffers) {
                     auto sit = stream_configs_.find(ob.streamId);
                     if (sit != stream_configs_.end() && sit->second.config.max_resolution) {
-                        job.internal.request_max_resolution = true;
+                        has_max_res_stream = true;
                         break;
                     }
                 }
@@ -2392,6 +2393,9 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                                          chars_.active_array_height,
                                          chars_.max_res_active_array_width,
                                          chars_.max_res_active_array_height, &job.internal);
+                }
+                if (has_max_res_stream) {
+                    job.internal.request_max_resolution = true;
                 }
                 job.output_buffers.reserve(req.outputBuffers.size());
                 for (const auto& ob : req.outputBuffers) {
@@ -2542,6 +2546,13 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         releaseOutputBuffers(job.output_buffers);
     }
 
+    void sendSingleResultLocked(ad::CaptureResult&& aidl_res) {
+        std::vector<ad::CaptureResult> batch;
+        batch.reserve(1U);
+        batch.push_back(std::move(aidl_res));
+        (void)callback_->processCaptureResult(batch);
+    }
+
     void deliverStillBufferErrors(QueuedStillJob& job) {
         if (callback_) {
             std::vector<ad::NotifyMsg> errs;
@@ -2570,7 +2581,7 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
             if (!errs.empty()) {
                 (void)callback_->notify(errs);
             }
-            (void)callback_->processCaptureResult({std::move(aidl_res)});
+            sendSingleResultLocked(std::move(aidl_res));
         }
         releaseOutputBuffers(job.output_buffers);
     }
@@ -2670,7 +2681,7 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                                           &aidl_res.outputBuffers);
                     {
                         std::lock_guard<std::mutex> cblock(cb_mu_);
-                        (void)callback_->processCaptureResult({std::move(aidl_res)});
+                        sendSingleResultLocked(std::move(aidl_res));
                     }
                     releaseOutputBuffers(job.output_buffers);
                 } else {
@@ -2719,7 +2730,7 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
             }
             std::lock_guard<std::mutex> cblock(cb_mu_);
             (void)callback_->notify({msg});
-            (void)callback_->processCaptureResult({std::move(aidl_res)});
+            sendSingleResultLocked(std::move(aidl_res));
         }
         releaseJobResources(job);
     }
@@ -2842,7 +2853,7 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                                                   &aidl_res.outputBuffers);
                             {
                                 std::lock_guard<std::mutex> cblock(cb_mu_);
-                                (void)callback_->processCaptureResult({std::move(aidl_res)});
+                                sendSingleResultLocked(std::move(aidl_res));
                             }
                         }
                         releaseOutputBuffers(immediate_qobs);

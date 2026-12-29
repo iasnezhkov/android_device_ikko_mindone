@@ -102,10 +102,15 @@ void testRegisterValidationAndZeroing() {
         handles.push_back(h);
     }
     const int extraFd = makeTempBackedFd(208);
+    void* extraView = ::mmap(nullptr, 208, PROT_READ, MAP_SHARED, extraFd, 0);
+    expect(extraView != MAP_FAILED, "extra mmap succeeded");
     int32_t extraH = 0;
     expect(mgr.registerAshmemChannel(extraFd, 208, &extraH) ==
                    DirectChannelManager::RegisterResult::NoMemory,
            "channel above kMaxDirectChannels returns NoMemory");
+    expect(static_cast<const uint8_t*>(extraView)[0] == 0xff,
+           "rejected channel memory not zeroed");
+    ::munmap(extraView, 208);
     ::close(extraFd);
 
     for (int32_t h : handles) {

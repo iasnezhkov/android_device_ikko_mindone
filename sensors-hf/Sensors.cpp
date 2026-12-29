@@ -792,13 +792,13 @@ void Sensors::onOneShotTriggered(int32_t handle) {
     if (handle <= 0 || handle >= static_cast<int32_t>(normalActive_.size())) {
         return;
     }
+    normalActive_[static_cast<size_t>(handle)].store(false, std::memory_order_release);
     while (!stopReader_.load(std::memory_order_acquire)) {
         if (mutex_.try_lock()) {
             std::lock_guard<std::mutex> lock(mutex_, std::adopt_lock);
             auto it = state_.find(handle);
             if (it != state_.end() && it->second.active) {
                 it->second.active = false;
-                normalActive_[static_cast<size_t>(handle)].store(false, std::memory_order_release);
                 if (hf_.isOpen()) {
                     enableSensorLocked(handle, false, it->second.samplingPeriodNs,
                                        it->second.maxReportLatencyNs);

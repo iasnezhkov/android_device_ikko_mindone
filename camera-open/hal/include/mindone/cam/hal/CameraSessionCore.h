@@ -90,6 +90,7 @@ struct DeferredStillTask {
     bool need_linear = false;
     uint8_t eff_nr_mode = 2;
     float eff_zoom = 1.0f;
+    std::array<float, 4> norm_crop = {0.0f, 0.0f, 1.0f, 1.0f};
     int32_t jpeg_orientation = 0;
     uint8_t jpeg_quality = 92;
     LinearIspConfig isp_cfg;
@@ -203,7 +204,6 @@ class CameraSessionCore {
     float c5_cached_cct_ = 5200.0f;
     std::shared_ptr<std::atomic<bool>> flush_flag_ = std::make_shared<std::atomic<bool>>(false);
     std::atomic<bool> has_external_imu_{false};
-    TileWorkerPool pool_{0};
     mutable std::mutex eis_mu_;
     mutable std::mutex mu_;
 };
