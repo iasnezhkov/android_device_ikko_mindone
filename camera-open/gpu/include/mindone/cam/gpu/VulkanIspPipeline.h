@@ -94,6 +94,21 @@ struct DirectNv12DmabufTarget {
     }
 };
 
+struct DualVideoOutputSpec {
+    uint32_t out_w = 0;
+    uint32_t out_h = 0;
+    YuvColorStandard standard = YuvColorStandard::Bt601;
+    YuvRange range = YuvRange::Full;
+    float src_x0 = 0.0f;
+    float src_y0 = 0.0f;
+    float src_w = 0.0f;
+    float src_h = 0.0f;
+    Nv12Image* out_nv12 = nullptr;
+    DirectYuvWriteFn direct_sink;
+    const DirectNv12DmabufTarget* direct_out_dmabuf = nullptr;
+    bool* out_zero_copy_dmabuf = nullptr;
+};
+
 struct VideoGpuTimings {
     double upload_ms = 0.0;
     double gpu_kernel_ms = 0.0;
@@ -126,7 +141,8 @@ class VulkanIspPipeline : public IIspPipeline {
                              YuvRange range = YuvRange::Full, uint64_t raw_frame_token = 0ULL,
                              const DirectYuvWriteFn& direct_sink = nullptr,
                              bool allow_full_res_mhc = true,
-                             const DirectNv12DmabufTarget* direct_out_dmabuf = nullptr);
+                             const DirectNv12DmabufTarget* direct_out_dmabuf = nullptr,
+                             const DualVideoOutputSpec* secondary_out = nullptr);
 
     Status processVideoFrameAhb(AHardwareBuffer* raw_ahb, uint32_t raw_width, uint32_t raw_height,
                                 CfaPattern bayer, uint16_t white_level,
@@ -195,7 +211,8 @@ class VulkanIspPipeline : public IIspPipeline {
                               Status* out_error = nullptr, uint64_t raw_frame_token = 0ULL,
                               const DirectYuvWriteFn& direct_sink = nullptr,
                               bool allow_full_res_mhc = true,
-                              const DirectNv12DmabufTarget* direct_out_dmabuf = nullptr);
+                              const DirectNv12DmabufTarget* direct_out_dmabuf = nullptr,
+                              const DualVideoOutputSpec* secondary_out = nullptr);
     Status processVideoFrameCpu(const RawImage& raw, const SensorProfile& profile,
                                 const LinearIspConfig& cfg, const RollingShutterMesh& eis_mesh,
                                 uint32_t out_w, uint32_t out_h, YuvColorStandard standard,

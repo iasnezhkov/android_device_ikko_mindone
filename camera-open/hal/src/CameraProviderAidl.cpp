@@ -2618,6 +2618,20 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
     static constexpr size_t kMaxBufferCacheEntries = 128U;
     static constexpr size_t kMaxFmqSettingsBytes = 1024U * 1024U;
 
+    struct StreamNv12Layout {
+        uint32_t width = 0U;
+        uint32_t height = 0U;
+        uint32_t format = 0U;
+        uint32_t stride = 0U;
+        uint64_t usage = 0ULL;
+        uint64_t buf_size = 0ULL;
+        bool direct_ok = false;
+        uint32_t y_offset = 0U;
+        uint32_t y_stride = 0U;
+        uint32_t uv_offset = 0U;
+        uint32_t uv_stride = 0U;
+    };
+
     struct BufferKey {
         int32_t stream_id = -1;
         int64_t buffer_id = 0;
@@ -2839,6 +2853,7 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
             }
         }
         buffer_cache_.clear();
+        stream_nv12_layout_cache_.clear();
     }
 
     void deliverRequestError(QueuedJob& job) {
@@ -2933,6 +2948,12 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                             if (qob.stream_id != stream_id || !qob.has_meta || !qob.ahwb) {
                                 continue;
                             }
+                            if (qob.direct_fence_failed) {
+                                if (out_fence_failed) {
+                                    *out_fence_failed = true;
+                                }
+                                return false;
+                            }
                             if (qob.acquire_fence_fd >= 0) {
                                 if (sync_wait(qob.acquire_fence_fd, kAcquireFenceTimeoutMs) != 0) {
                                     qob.direct_fence_failed = true;
@@ -2983,10 +3004,51 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                                 return false;
                             }
                             if (!probed) {
-                                direct_ok = probeAhbNv12Layout(qob.ahwb, nh, width, height, &buf_sz,
-                                                               &y_off, &y_stride, &uv_off,
-                                                               &uv_stride);
+                                uint64_t fast_buf_sz = 0ULL;
+                                AHardwareBuffer_Desc fast_desc{};
+                                bool layout_hit = false;
+                                if (validateAhbFdAndDesc(qob.ahwb, nh, width, height, &fast_buf_sz,
+                                                         &fast_desc)) {
+                                    std::lock_guard<std::mutex> lock(state_mu_);
+                                    auto lit = stream_nv12_layout_cache_.find(qob.stream_id);
+                                    if (lit != stream_nv12_layout_cache_.end() &&
+                                        lit->second.width == fast_desc.width &&
+                                        lit->second.height == fast_desc.height &&
+                                        lit->second.format == fast_desc.format &&
+                                        lit->second.stride == fast_desc.stride &&
+                                        lit->second.usage == fast_desc.usage &&
+                                        lit->second.buf_size == fast_buf_sz) {
+                                        direct_ok = lit->second.direct_ok;
+                                        y_off = lit->second.y_offset;
+                                        y_stride = lit->second.y_stride;
+                                        uv_off = lit->second.uv_offset;
+                                        uv_stride = lit->second.uv_stride;
+                                        buf_sz = fast_buf_sz;
+                                        layout_hit = true;
+                                    }
+                                }
+                                if (!layout_hit) {
+                                    direct_ok = probeAhbNv12Layout(qob.ahwb, nh, width, height,
+                                                                   &buf_sz, &y_off, &y_stride,
+                                                                   &uv_off, &uv_stride);
+                                }
                                 std::lock_guard<std::mutex> lock(state_mu_);
+                                if (!layout_hit && fast_buf_sz > 0ULL &&
+                                    fast_desc.width == width && fast_desc.height == height) {
+                                    StreamNv12Layout lay{};
+                                    lay.width = fast_desc.width;
+                                    lay.height = fast_desc.height;
+                                    lay.format = fast_desc.format;
+                                    lay.stride = fast_desc.stride;
+                                    lay.usage = fast_desc.usage;
+                                    lay.buf_size = buf_sz > 0ULL ? buf_sz : fast_buf_sz;
+                                    lay.direct_ok = direct_ok;
+                                    lay.y_offset = y_off;
+                                    lay.y_stride = y_stride;
+                                    lay.uv_offset = uv_off;
+                                    lay.uv_stride = uv_stride;
+                                    stream_nv12_layout_cache_[qob.stream_id] = lay;
+                                }
                                 auto it = buffer_cache_.find(bkey);
                                 if (it != buffer_cache_.end() &&
                                     it->second.vk_dmabuf_key == qob.vk_dmabuf_key) {
@@ -3032,6 +3094,9 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                         for (auto& qob : job.output_buffers) {
                             if (qob.stream_id != stream_id || !qob.has_meta || !qob.ahwb) {
                                 continue;
+                            }
+                            if (qob.direct_fence_failed) {
+                                return true;
                             }
                             if (qob.acquire_fence_fd >= 0) {
                                 if (sync_wait(qob.acquire_fence_fd, kAcquireFenceTimeoutMs) != 0) {
@@ -3448,6 +3513,36 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         return true;
     }
 
+    static bool validateAhbFdAndDesc(AHardwareBuffer* ahwb, const native_handle_t* nh,
+                                     uint32_t width, uint32_t height, uint64_t* out_buf_size,
+                                     AHardwareBuffer_Desc* out_desc) {
+        if (!ahwb || !nh || nh->numFds < 1 || nh->data[0] < 0 || !out_buf_size || !out_desc) {
+            return false;
+        }
+        struct stat st0{};
+        if (::fstat(nh->data[0], &st0) != 0 || st0.st_size <= 0) {
+            return false;
+        }
+        for (int fi = 1; fi < nh->numFds; ++fi) {
+            if (nh->data[fi] < 0) {
+                return false;
+            }
+            struct stat sti{};
+            if (::fstat(nh->data[fi], &sti) != 0 || sti.st_dev != st0.st_dev ||
+                sti.st_ino != st0.st_ino) {
+                return false;
+            }
+        }
+        AHardwareBuffer_Desc desc{};
+        AHardwareBuffer_describe(ahwb, &desc);
+        if (desc.width != width || desc.height != height) {
+            return false;
+        }
+        *out_buf_size = static_cast<uint64_t>(st0.st_size);
+        *out_desc = desc;
+        return true;
+    }
+
     static bool probeAhbNv12Layout(AHardwareBuffer* ahwb, const native_handle_t* nh, uint32_t width,
                                    uint32_t height, uint64_t* out_buf_size, uint32_t* out_y_offset,
                                    uint32_t* out_y_stride, uint32_t* out_uv_offset,
@@ -3764,6 +3859,7 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
     StaticCameraCharacteristics chars_;
     std::unordered_map<int32_t, StreamMeta> stream_configs_;
     std::unordered_map<BufferKey, CachedBuffer, BufferKeyHash> buffer_cache_;
+    std::unordered_map<int32_t, StreamNv12Layout> stream_nv12_layout_cache_;
     uint64_t next_out_dmabuf_key_ = (1ULL << 63U) | 1ULL;
     std::vector<uint8_t> last_settings_;
     CaptureRequest cached_req_;

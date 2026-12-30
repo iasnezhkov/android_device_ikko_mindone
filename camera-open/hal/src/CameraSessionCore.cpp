@@ -804,6 +804,9 @@ Status CameraSessionCore::open() {
     }
     three_a_.reset(profile_);
     zsl_.clear();
+    cached_video_stats_ = {};
+    last_3a_converged_ = false;
+    video_stats_skip_ctr_ = 0U;
     c5_has_cached_ = false;
     c5_last_seq_ = 0;
     torch_active_ = false;
@@ -823,16 +826,23 @@ const SensorMode* CameraSessionCore::selectModeForStreams(const std::vector<Stre
     }
     bool video_16_9 = false;
     uint32_t requested_max_fps = 0U;
+    uint32_t max_video_w = 0U;
+    uint32_t max_video_h = 0U;
+    bool has_large_non_video = false;
     for (const auto& s : streams) {
         if (s.target_max_fps > requested_max_fps) {
             requested_max_fps = s.target_max_fps;
         }
         if (s.use_case == StreamUseCase::VideoRecord) {
+            max_video_w = std::max(max_video_w, s.width);
+            max_video_h = std::max(max_video_h, s.height);
             const uint32_t big = std::max(s.width, s.height);
             const uint32_t small = std::max(1U, std::min(s.width, s.height));
             if (static_cast<uint64_t>(big) * 100ULL >= static_cast<uint64_t>(small) * 155ULL) {
                 video_16_9 = true;
             }
+        } else if (s.format == StreamFormat::Raw16 || s.width > 2048U || s.height > 1152U) {
+            has_large_non_video = true;
         }
     }
     if (requested_max_fps > 60U) {
@@ -842,6 +852,9 @@ const SensorMode* CameraSessionCore::selectModeForStreams(const std::vector<Stre
         if (const SensorMode* m = profile_.findMode(2)) return m;
     }
     if (video_16_9) {
+        if (max_video_w <= 2048U && max_video_h <= 1152U && !has_large_non_video) {
+            if (const SensorMode* m = profile_.findMode(2)) return m;
+        }
         if (const SensorMode* m = profile_.findMode(1)) return m;
     }
     return profile_.modes.empty() ? nullptr : &profile_.modes[0];
@@ -982,6 +995,9 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
     active_mode_ = *chosen;
     streams_ = std::move(next_streams);
     zsl_.clear();
+    cached_video_stats_ = {};
+    last_3a_converged_ = false;
+    video_stats_skip_ctr_ = 0U;
     if (frame_pool_) {
         frame_pool_->clear();
     }
@@ -1341,9 +1357,28 @@ Status CameraSessionCore::processCaptureRequestInternal(
     in_3a.pdaf_result = pdaf_res;
     const bool need_sharpness =
         request.af_mode != AfMode::Off && (!pdaf_res.valid || pdaf_res.confidence < 0.35f);
-    in_3a.stats = extractStatsGridFromRaw(frame.raw, 32, 24, &profile_.default_lsc, need_sharpness);
+    const bool can_reuse_video_stats =
+        is_video_req && !need_sharpness && last_3a_converged_ && cached_video_stats_.valid() &&
+        !request.ae_precapture_start && !request.af_trigger && ((video_stats_skip_ctr_ & 1U) == 1U);
+    if (can_reuse_video_stats) {
+        in_3a.stats = cached_video_stats_;
+        ++video_stats_skip_ctr_;
+    } else {
+        in_3a.stats =
+            extractStatsGridFromRaw(frame.raw, 32, 24, &profile_.default_lsc, need_sharpness);
+        if (is_video_req) {
+            cached_video_stats_ = in_3a.stats;
+            ++video_stats_skip_ctr_;
+        } else {
+            cached_video_stats_ = {};
+            video_stats_skip_ctr_ = 0U;
+        }
+    }
 
     ThreeAOutput out_3a = three_a_.process(in_3a);
+    last_3a_converged_ =
+        (out_3a.ae_state == AeState::Converged || out_3a.ae_state == AeState::Locked) &&
+        (out_3a.awb_state == AwbState::Converged || out_3a.awb_state == AwbState::Locked);
 
     uint64_t eff_exp_ns =
         (request.ae_off && request.manual_exposure_ns > 0ULL)
@@ -2060,7 +2095,224 @@ Status CameraSessionCore::processCaptureRequestInternal(
 
     const uint64_t frame_raw_token = ++upload_token_counter_;
 
+    auto isVideoPipeEligible = [&](const StreamConfig& sc) -> bool {
+        return (sc.format == StreamFormat::Ycbcr420888 ||
+                sc.format == StreamFormat::ImplementationDefined) &&
+               !use_custom_tm && vk_isp_ != nullptr && sc.width >= 2U && sc.height >= 2U &&
+               (sc.width & 1U) == 0U && (sc.height & 1U) == 0U &&
+               (eff_video_eis || sc.use_case == StreamUseCase::VideoRecord || !need_non_still_isp);
+    };
+
+    int32_t dual_primary_sid = -1;
+    int32_t dual_secondary_sid = -1;
+    AspectCropRect dual_primary_crop{};
+    AspectCropRect dual_secondary_crop{};
+    if (vk_isp_ && !use_custom_tm && !video_bridge_ && prefer_nv12_preview_ &&
+        frame.raw.width >= 2U && frame.raw.height >= 2U) {
+        for (int32_t sid : request.output_stream_ids) {
+            const StreamConfig& sc = streams_[sid];
+            if (sc.use_case == StreamUseCase::VideoRecord && isVideoPipeEligible(sc)) {
+                if (dual_primary_sid < 0 ||
+                    static_cast<uint64_t>(sc.width) * sc.height >
+                        static_cast<uint64_t>(streams_[dual_primary_sid].width) *
+                            streams_[dual_primary_sid].height) {
+                    dual_primary_sid = sid;
+                }
+            }
+        }
+        if (dual_primary_sid >= 0) {
+            const StreamConfig& psc = streams_[dual_primary_sid];
+            dual_primary_crop = computeAspectMatchedCrop(frame.raw.width, frame.raw.height,
+                                                         psc.width, psc.height, norm_crop);
+            for (int32_t sid : request.output_stream_ids) {
+                if (sid == dual_primary_sid) {
+                    continue;
+                }
+                const StreamConfig& ssc = streams_[sid];
+                if (ssc.use_case == StreamUseCase::VideoRecord || !isVideoPipeEligible(ssc) ||
+                    ssc.width > psc.width || ssc.height > psc.height) {
+                    continue;
+                }
+                const AspectCropRect scr = computeAspectMatchedCrop(
+                    frame.raw.width, frame.raw.height, ssc.width, ssc.height, norm_crop);
+                if (scr.ox >= dual_primary_crop.ox - 0.5f &&
+                    scr.oy >= dual_primary_crop.oy - 0.5f &&
+                    scr.ox + scr.w <= dual_primary_crop.ox + dual_primary_crop.w + 0.5f &&
+                    scr.oy + scr.h <= dual_primary_crop.oy + dual_primary_crop.h + 0.5f &&
+                    dual_primary_crop.w > 0.5f && dual_primary_crop.h > 0.5f) {
+                    dual_secondary_sid = sid;
+                    dual_secondary_crop = scr;
+                    break;
+                }
+            }
+        }
+    }
+
+    bool has_dual_pair = false;
+    bool dual_primary_only_done = false;
+    OutputFrame dual_primary_out;
+    OutputFrame dual_secondary_out;
+    if (dual_primary_sid >= 0 && dual_secondary_sid >= 0) {
+        const StreamConfig& psc = streams_[dual_primary_sid];
+        const StreamConfig& ssc = streams_[dual_secondary_sid];
+        dual_primary_out.stream_id = dual_primary_sid;
+        dual_primary_out.format = psc.format;
+        dual_primary_out.width = psc.width;
+        dual_primary_out.height = psc.height;
+        dual_primary_out.timestamp_ns = frame.sof_boottime_ns;
+
+        dual_secondary_out.stream_id = dual_secondary_sid;
+        dual_secondary_out.format = ssc.format;
+        dual_secondary_out.width = ssc.width;
+        dual_secondary_out.height = ssc.height;
+        dual_secondary_out.timestamp_ns = frame.sof_boottime_ns;
+
+        gpu::DirectNv12DmabufTarget p_zc_target{};
+        const gpu::DirectNv12DmabufTarget* p_zc_ptr = nullptr;
+        bool p_zc_fence_failed = false;
+        if (request.acquire_direct_nv12_target) {
+            CaptureRequest::DirectNv12OutputTarget hal_target{};
+            if (request.acquire_direct_nv12_target(dual_primary_sid, psc.width, psc.height,
+                                                   &hal_target, &p_zc_fence_failed)) {
+                p_zc_target.key = hal_target.key;
+                p_zc_target.dmabuf_fd = hal_target.dmabuf_fd;
+                p_zc_target.buf_size = hal_target.buf_size;
+                p_zc_target.y_offset = hal_target.y_offset;
+                p_zc_target.y_stride = hal_target.y_stride;
+                p_zc_target.uv_offset = hal_target.uv_offset;
+                p_zc_target.uv_stride = hal_target.uv_stride;
+                if (p_zc_target.valid()) {
+                    p_zc_ptr = &p_zc_target;
+                }
+            }
+        }
+        if (p_zc_fence_failed) {
+            dual_primary_out.written_direct = true;
+            dual_primary_only_done = true;
+        } else {
+            gpu::DirectNv12DmabufTarget s_zc_target{};
+            const gpu::DirectNv12DmabufTarget* s_zc_ptr = nullptr;
+            bool s_zc_fence_failed = false;
+            if (request.acquire_direct_nv12_target) {
+                CaptureRequest::DirectNv12OutputTarget hal_target{};
+                if (request.acquire_direct_nv12_target(dual_secondary_sid, ssc.width, ssc.height,
+                                                       &hal_target, &s_zc_fence_failed)) {
+                    s_zc_target.key = hal_target.key;
+                    s_zc_target.dmabuf_fd = hal_target.dmabuf_fd;
+                    s_zc_target.buf_size = hal_target.buf_size;
+                    s_zc_target.y_offset = hal_target.y_offset;
+                    s_zc_target.y_stride = hal_target.y_stride;
+                    s_zc_target.uv_offset = hal_target.uv_offset;
+                    s_zc_target.uv_stride = hal_target.uv_stride;
+                    if (s_zc_target.valid()) {
+                        s_zc_ptr = &s_zc_target;
+                    }
+                }
+            }
+
+            RollingShutterMesh mesh;
+            if (eff_video_eis) {
+                mesh = has_frame_eis_mesh
+                           ? frame_eis_mesh
+                           : makeIdentityMesh(frame.sof_boottime_ns, psc.width, psc.height);
+                if (has_frame_eis_mesh) {
+                    out_result->used_video_eis = true;
+                }
+            } else {
+                mesh = makeIdentityMesh(frame.sof_boottime_ns, psc.width, psc.height);
+            }
+            applyCropAndAspectToMesh(&mesh, frame.raw.width, frame.raw.height, psc.width,
+                                     psc.height, norm_crop);
+
+            gpu::DirectYuvWriteFn p_sink;
+            if (request.direct_yuv_sink) {
+                p_sink = [&](const uint8_t* src_y, const uint8_t* src_uv, uint32_t src_pitch,
+                             uint32_t w, uint32_t h) -> bool {
+                    if (request.direct_yuv_sink(dual_primary_sid, src_y, src_uv, src_pitch, w, h)) {
+                        dual_primary_out.written_direct = true;
+                        return true;
+                    }
+                    return false;
+                };
+            }
+
+            gpu::DualVideoOutputSpec sec_spec{};
+            bool sec_zc_used = false;
+            const gpu::DualVideoOutputSpec* sec_spec_ptr = nullptr;
+            if (s_zc_fence_failed) {
+                dual_secondary_out.written_direct = true;
+            } else {
+                sec_spec.out_w = ssc.width;
+                sec_spec.out_h = ssc.height;
+                sec_spec.standard = YuvColorStandard::Bt601;
+                sec_spec.range = YuvRange::Full;
+                sec_spec.src_x0 = ((dual_secondary_crop.ox - dual_primary_crop.ox) /
+                                   dual_primary_crop.w) *
+                                  static_cast<float>(psc.width);
+                sec_spec.src_y0 = ((dual_secondary_crop.oy - dual_primary_crop.oy) /
+                                   dual_primary_crop.h) *
+                                  static_cast<float>(psc.height);
+                sec_spec.src_w = (dual_secondary_crop.w / dual_primary_crop.w) *
+                                 static_cast<float>(psc.width);
+                sec_spec.src_h = (dual_secondary_crop.h / dual_primary_crop.h) *
+                                 static_cast<float>(psc.height);
+                sec_spec.out_nv12 = &dual_secondary_out.nv12;
+                sec_spec.direct_out_dmabuf = s_zc_ptr;
+                sec_spec.out_zero_copy_dmabuf = &sec_zc_used;
+                if (request.direct_yuv_sink) {
+                    sec_spec.direct_sink = [&](const uint8_t* src_y, const uint8_t* src_uv,
+                                               uint32_t src_pitch, uint32_t w, uint32_t h) -> bool {
+                        if (request.direct_yuv_sink(dual_secondary_sid, src_y, src_uv, src_pitch, w,
+                                                    h)) {
+                            dual_secondary_out.written_direct = true;
+                            return true;
+                        }
+                        return false;
+                    };
+                }
+                sec_spec_ptr = &sec_spec;
+            }
+
+            gpu::VideoGpuTimings vtimings{};
+            const bool allow_mhc = !is_video_req;
+            Status vst = vk_isp_->processVideoFrame(
+                frame.raw, profile_, isp_cfg, mesh, psc.width, psc.height, &dual_primary_out.nv12,
+                &vtimings, YuvColorStandard::Bt709, YuvRange::Limited, frame_raw_token, p_sink,
+                allow_mhc, p_zc_ptr, sec_spec_ptr);
+            if (!vst.ok()) {
+                return vst;
+            }
+            if (vtimings.zero_copy_out_dmabuf) {
+                dual_primary_out.written_direct = true;
+                if (request.mark_direct_nv12_written) {
+                    request.mark_direct_nv12_written(dual_primary_sid);
+                }
+            }
+            if (sec_zc_used) {
+                dual_secondary_out.written_direct = true;
+                if (request.mark_direct_nv12_written) {
+                    request.mark_direct_nv12_written(dual_secondary_sid);
+                }
+            }
+            out_result->used_vulkan_gpu = out_result->used_vulkan_gpu || vtimings.used_gpu_device;
+            has_dual_pair = true;
+        }
+    }
+
+    bool dual_primary_emitted = false;
+    bool dual_secondary_emitted = false;
     for (int32_t sid : request.output_stream_ids) {
+        if ((has_dual_pair || dual_primary_only_done) && sid == dual_primary_sid &&
+            !dual_primary_emitted) {
+            out_result->outputs.push_back(std::move(dual_primary_out));
+            dual_primary_emitted = true;
+            continue;
+        }
+        if (has_dual_pair && sid == dual_secondary_sid && !dual_secondary_emitted) {
+            out_result->outputs.push_back(std::move(dual_secondary_out));
+            dual_secondary_emitted = true;
+            continue;
+        }
         const StreamConfig& sc = streams_[sid];
         if (defer_still && (sc.format == StreamFormat::Blob || sc.format == StreamFormat::JpegR)) {
             continue;
@@ -2158,10 +2410,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
                     return false;
                 };
             }
-            const bool allow_mhc =
-                !is_video_req ||
-                (request.target_fps_max <= 30U &&
-                 (frame.raw.width < sc.width * 2U || frame.raw.height < sc.height * 2U));
+            const bool allow_mhc = !is_video_req;
             Status vst = vk_isp_->processVideoFrame(
                 frame.raw, profile_, isp_cfg, mesh, sc.width, sc.height, &out_f.nv12, &vtimings,
                 yuv_std, yuv_range, frame_raw_token, direct_sink, allow_mhc, zc_out_ptr);
@@ -2275,6 +2524,9 @@ Status CameraSessionCore::flush() {
     flush_flag_->store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(mu_);
     zsl_.clear();
+    cached_video_stats_ = {};
+    last_3a_converged_ = false;
+    video_stats_skip_ctr_ = 0U;
     if (vk_isp_) {
         vk_isp_->clearImportedDmabufs();
     }
@@ -2311,6 +2563,9 @@ void CameraSessionCore::close() {
         (void)ois_->setMode(OisRequestMode::Center);
     }
     zsl_.clear();
+    cached_video_stats_ = {};
+    last_3a_converged_ = false;
+    video_stats_skip_ctr_ = 0U;
     if (vk_isp_) {
         vk_isp_->clearImportedDmabufs();
     }
@@ -2408,8 +2663,12 @@ void CameraSessionCore::closeWarm() {
         (void)ois_->setMode(OisRequestMode::Center);
     }
     zsl_.clear();
+    cached_video_stats_ = {};
+    last_3a_converged_ = false;
+    video_stats_skip_ctr_ = 0U;
     if (vk_isp_) {
         vk_isp_->clearImportedDmabufs();
+        vk_isp_->releaseVideoBuffers();
     }
     if (auto v4l2 = std::dynamic_pointer_cast<V4l2CaptureBackend>(backend_)) {
         if (!v4l2->enterWarmStandby().ok()) {
@@ -2621,6 +2880,45 @@ void CameraProviderCore::flushWarmStandbyLocked() {
 void CameraProviderCore::flushWarmStandby() {
     std::lock_guard<std::mutex> llock(lifecycle_mu_);
     flushWarmStandbyLocked();
+}
+
+void CameraProviderCore::prewarmEeprom() {
+    std::shared_ptr<ICaptureBackend> backend_copy;
+    std::vector<std::pair<std::string, SensorProfile>> targets;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mu_);
+        backend_copy = backend_;
+        for (const auto& sid : registry_.listIds()) {
+            if (cached_eeprom_profiles_.find(sid) != cached_eeprom_profiles_.end()) {
+                continue;
+            }
+            if (const SensorProfile* prof = registry_.find(sid)) {
+                targets.emplace_back(sid, *prof);
+            }
+        }
+    }
+    if (targets.empty()) {
+        return;
+    }
+    auto v4l2 = std::dynamic_pointer_cast<V4l2CaptureBackend>(backend_copy);
+    if (!v4l2) {
+        return;
+    }
+    std::vector<uint8_t> ee_blob;
+    if (!v4l2->readEeprom(0U, 8192U, &ee_blob).ok() || ee_blob.empty()) {
+        return;
+    }
+    Imx766EepromData ee{};
+    if (!parseImx766Eeprom(ee_blob, &ee).ok()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(sessions_mu_);
+    for (auto& kv : targets) {
+        if (cached_eeprom_profiles_.find(kv.first) == cached_eeprom_profiles_.end()) {
+            applyImx766EepromToProfile(ee, &kv.second, true);
+            cached_eeprom_profiles_.emplace(kv.first, std::move(kv.second));
+        }
+    }
 }
 
 void CameraProviderCore::standbyLoop() {

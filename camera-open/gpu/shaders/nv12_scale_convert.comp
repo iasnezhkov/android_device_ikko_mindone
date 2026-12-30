@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcYIn {
+    uint src_y[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer SrcUvIn {
+    uint src_uv[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer DstYOut {
+    uint dst_y[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer DstUvOut {
+    uint dst_uv[];
+};
+
+layout(std140, set = 0, binding = 4) uniform Nv12ScaleParams {
+    uvec4 src_dims;
+    uvec4 dst_dims;
+    vec4 crop_scale;
+    vec4 y_conv;
+    vec4 u_conv;
+    vec4 v_conv;
+    vec4 clamps;
+} u;
+
+shared uint s_y[256];
+shared uint s_uv[256];
+
+mediump float loadSrcY(uint x, uint y) {
+    uint w = src_y[y * u.src_dims.z + (x >> 2u)];
+    return float((w >> ((x & 3u) * 8u)) & 0xFFu);
+}
+
+mediump vec2 loadSrcUv(uint cx, uint cy) {
+    uint w = src_uv[cy * u.src_dims.w + (cx >> 1u)];
+    uint pair = ((cx & 1u) != 0u) ? (w >> 16u) : (w & 0xFFFFu);
+    return vec2(float(pair & 0xFFu), float((pair >> 8u) & 0xFFu)) - vec2(128.0);
+}
+
+void main() {
+    uint dst_w = u.dst_dims.x;
+    uint dst_h = u.dst_dims.y;
+    if (gl_WorkGroupID.x * 16u >= dst_w || gl_WorkGroupID.y * 16u >= dst_h) {
+        return;
+    }
+
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint ox = min(gl_WorkGroupID.x * 16u + lx, dst_w - 1u);
+    uint oy = min(gl_WorkGroupID.y * 16u + ly, dst_h - 1u);
+
+    uint src_w = max(u.src_dims.x, 2u);
+    uint src_h = max(u.src_dims.y, 2u);
+    float max_x = float(src_w - 1u);
+    float max_y = float(src_h - 1u);
+    float fx = clamp(u.crop_scale.x + (float(ox) + 0.5) * u.crop_scale.z - 0.5, 0.0, max_x);
+    float fy = clamp(u.crop_scale.y + (float(oy) + 0.5) * u.crop_scale.w - 0.5, 0.0, max_y);
+
+    uint x0 = uint(fx);
+    uint y0 = uint(fy);
+    uint x1 = min(x0 + 1u, src_w - 1u);
+    uint y1 = min(y0 + 1u, src_h - 1u);
+    mediump float tx = fx - float(x0);
+    mediump float ty = fy - float(y0);
+
+    mediump float ys0 = mix(loadSrcY(x0, y0), loadSrcY(x1, y0), tx);
+    mediump float ys1 = mix(loadSrcY(x0, y1), loadSrcY(x1, y1), tx);
+    mediump float ys = mix(ys0, ys1, ty);
+
+    uint src_cw = max(src_w >> 1u, 1u);
+    uint src_ch = max(src_h >> 1u, 1u);
+    float cfx = clamp(0.5 * (fx + 0.5) - 0.5, 0.0, float(src_cw - 1u));
+    float cfy = clamp(0.5 * (fy + 0.5) - 0.5, 0.0, float(src_ch - 1u));
+    uint cx0 = uint(cfx);
+    uint cy0 = uint(cfy);
+    uint cx1 = min(cx0 + 1u, src_cw - 1u);
+    uint cy1 = min(cy0 + 1u, src_ch - 1u);
+    mediump float ctx = cfx - float(cx0);
+    mediump float cty = cfy - float(cy0);
+
+    mediump vec2 uv0 = mix(loadSrcUv(cx0, cy0), loadSrcUv(cx1, cy0), ctx);
+    mediump vec2 uv1 = mix(loadSrcUv(cx0, cy1), loadSrcUv(cx1, cy1), ctx);
+    mediump vec2 uvs = mix(uv0, uv1, cty);
+
+    mediump vec3 yuv_s = vec3(ys, uvs.x, uvs.y);
+    mediump float yd = dot(yuv_s, u.y_conv.xyz) + u.y_conv.w;
+    mediump float ud = dot(yuv_s, u.u_conv.xyz) + u.u_conv.w;
+    mediump float vd = dot(yuv_s, u.v_conv.xyz) + u.v_conv.w;
+
+    uint slot = ly * 16u + lx;
+    s_y[slot] = uint(clamp(yd, u.clamps.x, u.clamps.y) + 0.5);
+    s_uv[slot] = packHalf2x16(vec2(ud, vd));
+    barrier();
+
+    uint dst_y_stride = u.dst_dims.z;
+    uint dst_uv_stride = u.dst_dims.w;
+    uint out_cols_u32 = (dst_w + 3u) >> 2u;
+    if (lx < 4u) {
+        uint col = gl_WorkGroupID.x * 4u + lx;
+        if (col < out_cols_u32) {
+            uint row_y = gl_WorkGroupID.y * 16u + ly;
+            if (row_y < dst_h && col < dst_y_stride) {
+                uint r0 = ly * 16u + lx * 4u;
+                dst_y[row_y * dst_y_stride + col] = s_y[r0] | (s_y[r0 + 1u] << 8u) |
+                                                    (s_y[r0 + 2u] << 16u) | (s_y[r0 + 3u] << 24u);
+            }
+            uint row_uv = gl_WorkGroupID.y * 8u + ly;
+            if (ly < 8u && row_uv < (dst_h >> 1u) && col < dst_uv_stride) {
+                uint r0 = (ly * 2u) * 16u + lx * 4u;
+                uint r1 = r0 + 16u;
+                mediump vec2 c0 =
+                    0.25 * (unpackHalf2x16(s_uv[r0]) + unpackHalf2x16(s_uv[r0 + 1u]) +
+                            unpackHalf2x16(s_uv[r1]) + unpackHalf2x16(s_uv[r1 + 1u])) +
+                    128.0;
+                mediump vec2 c1 =
+                    0.25 * (unpackHalf2x16(s_uv[r0 + 2u]) + unpackHalf2x16(s_uv[r0 + 3u]) +
+                            unpackHalf2x16(s_uv[r1 + 2u]) + unpackHalf2x16(s_uv[r1 + 3u])) +
+                    128.0;
+                uvec2 b0 = uvec2(clamp(c0, u.clamps.z, u.clamps.w) + 0.5);
+                uvec2 b1 = uvec2(clamp(c1, u.clamps.z, u.clamps.w) + 0.5);
+                dst_uv[row_uv * dst_uv_stride + col] =
+                    b0.x | (b0.y << 8u) | (b1.x << 16u) | (b1.y << 24u);
+            }
+        }
+    }
+}

@@ -1,0 +1,388 @@
+From aaf5f42342094e20928f3b0e6c9abd580e2991fc Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Thu, 31 Dec 2026 06:18:41 +0700
+Subject: [PATCH] mesa/panfrost: skip AFBC reverse issue order on cleared RTs,
+ split RW submit fences, fix overdraw_alpha, and trim GLES shader heap
+
+---
+ src/gallium/drivers/panfrost/pan_cmdstream.h |  2 +-
+ src/gallium/drivers/panfrost/pan_jm.c        | 88 +++++++++++++-------
+ src/gallium/drivers/panfrost/pan_job.c       | 12 +++
+ src/gallium/drivers/panfrost/pan_shader.c    | 27 ++++++
+ src/mesa/state_tracker/st_glsl_to_nir.cpp    |  3 +-
+ src/mesa/state_tracker/st_program.c          | 12 +--
+ src/mesa/state_tracker/st_shader_cache.c     |  7 +-
+ src/panfrost/lib/kmod/pan_kmod.h             |  2 +
+ src/panfrost/lib/kmod/panfrost_kmod.c        |  4 +
+ src/panfrost/lib/pan_desc.c                  |  4 +
+ src/panfrost/lib/pan_desc.h                  |  2 +
+ 11 files changed, 123 insertions(+), 40 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.h b/src/gallium/drivers/panfrost/pan_cmdstream.h
+index 416fc10..e7d8b6f 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.h
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.h
+@@ -122,7 +122,7 @@ panfrost_overdraw_alpha(const struct panfrost_context *ctx, bool zero)
+    for (unsigned i = 0; i < ctx->pipe_framebuffer.nr_cbufs; ++i) {
+       const struct pan_blend_info info = so->info[i];
+ 
+-      bool enabled = ctx->pipe_framebuffer.cbufs[i].texture && !info.enabled;
++      bool enabled = ctx->pipe_framebuffer.cbufs[i].texture && info.enabled;
+       bool flag = zero ? info.alpha_zero_nop : info.alpha_one_store;
+ 
+       if (enabled && !flag)
+diff --git a/src/gallium/drivers/panfrost/pan_jm.c b/src/gallium/drivers/panfrost/pan_jm.c
+index 3a35e66..88f10f1 100644
+--- a/src/gallium/drivers/panfrost/pan_jm.c
++++ b/src/gallium/drivers/panfrost/pan_jm.c
+@@ -110,44 +110,72 @@ jm_submit_jc(struct panfrost_batch *batch, uint64_t first_job_desc,
+ 
+    pan_bo_access *flags = util_dynarray_begin(&batch->bos);
+    unsigned end_bo = util_dynarray_num_elements(&batch->bos, pan_bo_access);
++   bool rw_split = dev->kmod.dev->props.supports_rw_split;
+ 
+-   for (int i = 0; i < end_bo; ++i) {
+-      if (!flags[i])
+-         continue;
++   if (rw_split) {
++      for (int i = 0; i < end_bo; ++i) {
++         if (!(flags[i] & PAN_BO_ACCESS_WRITE))
++            continue;
+ 
+-      assert(submit.bo_handle_count < batch->num_bos);
+-      bo_handles[submit.bo_handle_count++] = i;
++         bo_handles[submit.bo_handle_count++] = i;
++         struct panfrost_bo *bo = pan_lookup_bo(dev, i);
++         bo->gpu_access |= flags[i] & (PAN_BO_ACCESS_RW);
++      }
+ 
+-      /* Update the BO access flags so that panfrost_bo_wait() knows
+-       * about all pending accesses.
+-       * We only keep the READ/WRITE info since this is all the BO
+-       * wait logic cares about.
+-       * We also preserve existing flags as this batch might not
+-       * be the first one to access the BO.
+-       */
+-      struct panfrost_bo *bo = pan_lookup_bo(dev, i);
++      panfrost_pool_get_bo_handles(&batch->pool,
++                                   bo_handles + submit.bo_handle_count);
++      submit.bo_handle_count += panfrost_pool_num_bos(&batch->pool);
++      panfrost_pool_get_bo_handles(&batch->invisible_pool,
++                                   bo_handles + submit.bo_handle_count);
++      submit.bo_handle_count += panfrost_pool_num_bos(&batch->invisible_pool);
+ 
+-      bo->gpu_access |= flags[i] & (PAN_BO_ACCESS_RW);
+-   }
++      if (batch->jm.jobs.vtc_jc.first_tiler)
++         bo_handles[submit.bo_handle_count++] =
++            panfrost_bo_handle(dev->tiler_heap);
+ 
+-   panfrost_pool_get_bo_handles(&batch->pool,
+-                                bo_handles + submit.bo_handle_count);
+-   submit.bo_handle_count += panfrost_pool_num_bos(&batch->pool);
+-   panfrost_pool_get_bo_handles(&batch->invisible_pool,
+-                                bo_handles + submit.bo_handle_count);
+-   submit.bo_handle_count += panfrost_pool_num_bos(&batch->invisible_pool);
++      uint32_t write_bo_count = submit.bo_handle_count;
++
++      for (int i = 0; i < end_bo; ++i) {
++         if (!flags[i] || (flags[i] & PAN_BO_ACCESS_WRITE))
++            continue;
++
++         bo_handles[submit.bo_handle_count++] = i;
++         struct panfrost_bo *bo = pan_lookup_bo(dev, i);
++         bo->gpu_access |= flags[i] & (PAN_BO_ACCESS_RW);
++      }
+ 
+-   /* Add the tiler heap to the list of accessed BOs if the batch has at
+-    * least one tiler job. Tiler heap is written by tiler jobs and read
+-    * by fragment jobs (the polygon list is coming from this heap).
+-    */
+-   if (batch->jm.jobs.vtc_jc.first_tiler)
+       bo_handles[submit.bo_handle_count++] =
+-         panfrost_bo_handle(dev->tiler_heap);
++         panfrost_bo_handle(dev->sample_positions);
++
++      submit.requirements |= (1u << 2);
++      submit.pad = write_bo_count;
++   } else {
++      for (int i = 0; i < end_bo; ++i) {
++         if (!flags[i])
++            continue;
++
++         assert(submit.bo_handle_count < batch->num_bos);
++         bo_handles[submit.bo_handle_count++] = i;
++
++         struct panfrost_bo *bo = pan_lookup_bo(dev, i);
++
++         bo->gpu_access |= flags[i] & (PAN_BO_ACCESS_RW);
++      }
+ 
+-   /* Always used on Bifrost, occassionally used on Midgard */
+-   bo_handles[submit.bo_handle_count++] =
+-      panfrost_bo_handle(dev->sample_positions);
++      panfrost_pool_get_bo_handles(&batch->pool,
++                                   bo_handles + submit.bo_handle_count);
++      submit.bo_handle_count += panfrost_pool_num_bos(&batch->pool);
++      panfrost_pool_get_bo_handles(&batch->invisible_pool,
++                                   bo_handles + submit.bo_handle_count);
++      submit.bo_handle_count += panfrost_pool_num_bos(&batch->invisible_pool);
++
++      if (batch->jm.jobs.vtc_jc.first_tiler)
++         bo_handles[submit.bo_handle_count++] =
++            panfrost_bo_handle(dev->tiler_heap);
++
++      bo_handles[submit.bo_handle_count++] =
++         panfrost_bo_handle(dev->sample_positions);
++   }
+ 
+    submit.bo_handles = (uint64_t)(uintptr_t)bo_handles;
+    if (ctx->is_noop)
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+index dc11075..5b03c18 100644
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -552,6 +552,18 @@ panfrost_batch_to_fb_info(const struct panfrost_batch *batch,
+            ((batch->draws & mask) &&
+             BITSET_TEST(prsrc->valid.data, fb->rts[i].view->first_level))))
+          fb->rts[i].preload = true;
++
++      if (!reserve && dev->arch <= 9 && fb->rts[i].clear &&
++          !fb->rts[i].preload && !(batch->read & mask) && prsrc->bo) {
++         const pan_bo_access *flags = util_dynarray_begin(&batch->bos);
++         unsigned end_bo =
++            util_dynarray_num_elements(&batch->bos, pan_bo_access);
++         uint32_t handle = panfrost_bo_handle(prsrc->bo);
++         bool bo_read =
++            handle < end_bo && (flags[handle] & PAN_BO_ACCESS_READ);
++         if (!bo_read)
++            fb->rts[i].no_reverse_issue_order = true;
++      }
+    }
+ 
+    const struct pan_image_view *s_view = NULL, *z_view = NULL;
+diff --git a/src/gallium/drivers/panfrost/pan_shader.c b/src/gallium/drivers/panfrost/pan_shader.c
+index 59ea215..36fd965 100644
+--- a/src/gallium/drivers/panfrost/pan_shader.c
++++ b/src/gallium/drivers/panfrost/pan_shader.c
+@@ -9,6 +9,7 @@
+ 
+ #include "pan_shader.h"
+ #include "nir/tgsi_to_nir.h"
++#include "util/u_atomic.h"
+ #include "util/u_memory.h"
+ #include "util/u_prim.h"
+ #include "nir_builder.h"
+@@ -21,14 +22,30 @@
+ #include "pan_trace.h"
+ #include "compiler/bifrost/bifrost_compile.h"
+ #include "shader_enums.h"
++#ifdef __ANDROID__
++#include <malloc.h>
++#endif
+ 
+ static void
+ panfrost_release_uncompiled_nir(struct panfrost_uncompiled_shader *so)
+ {
++   bool released = false;
++
+    if (so->nir && so->serialized_nir) {
+       ralloc_free((void *)so->nir);
+       so->nir = NULL;
++      released = true;
++   }
++
++#if defined(__ANDROID__) && defined(M_PURGE)
++   if (released) {
++      static uint32_t purge_counter;
++      if ((p_atomic_inc_return(&purge_counter) & 63u) == 0)
++         mallopt(M_PURGE, 0);
+    }
++#else
++   (void)released;
++#endif
+ }
+ 
+ static void
+@@ -748,6 +765,16 @@ panfrost_link_shader(struct pipe_context *pctx, void** handles)
+    panfrost_new_variant_locked(ctx, fs, &key);
+ 
+    simple_mtx_unlock(&fs->lock);
++
++   if (vs && !vs->separate_shader && !vs->xfb && fs->noperspective_varyings == 0) {
++      simple_mtx_lock(&vs->lock);
++      if (!vs->nir && vs->serialized_nir) {
++         free(vs->serialized_nir);
++         vs->serialized_nir = NULL;
++         vs->serialized_nir_size = 0;
++      }
++      simple_mtx_unlock(&vs->lock);
++   }
+ }
+ 
+ /*
+diff --git a/src/mesa/state_tracker/st_glsl_to_nir.cpp b/src/mesa/state_tracker/st_glsl_to_nir.cpp
+index 526e483..0585049 100644
+--- a/src/mesa/state_tracker/st_glsl_to_nir.cpp
++++ b/src/mesa/state_tracker/st_glsl_to_nir.cpp
+@@ -370,7 +370,8 @@ st_glsl_to_nir_post_opts(struct st_context *st, struct gl_program *prog,
+    st_update_state_param_locations(st->ctx, prog, nir);
+ 
+    if (st->screen->caps.call_finalize_nir_in_linker) {
+-      st_serialize_base_nir(prog, nir);
++      if (!_mesa_is_gles(st->ctx))
++         st_serialize_base_nir(prog, nir);
+       st_finalize_nir(st, prog, shader_program, nir, true, false);
+ 
+       if (screen->finalize_nir)
+diff --git a/src/mesa/state_tracker/st_program.c b/src/mesa/state_tracker/st_program.c
+index e582b06..b9233f6 100644
+--- a/src/mesa/state_tracker/st_program.c
++++ b/src/mesa/state_tracker/st_program.c
+@@ -399,7 +399,8 @@ st_prog_to_nir_postprocess(struct st_context *st, nir_shader *nir,
+    st_update_state_param_locations(st->ctx, prog, nir);
+ 
+    if (st->screen->caps.call_finalize_nir_in_linker) {
+-      st_serialize_base_nir(prog, nir);
++      if (!_mesa_is_gles(st->ctx))
++         st_serialize_base_nir(prog, nir);
+       st_finalize_nir(st, prog, NULL, nir, true, false);
+ 
+       if (screen->finalize_nir)
+@@ -664,7 +665,7 @@ get_nir_shader(struct st_context *st, struct gl_program *prog, bool is_draw)
+    if ((!is_draw || !st->ctx->Const.PackedDriverUniformStorage) && prog->nir) {
+       nir_shader *nir = prog->nir;
+ 
+-      if (nir->info.stage == MESA_SHADER_VERTEX)
++      if (nir->info.stage == MESA_SHADER_VERTEX && !_mesa_is_gles(st->ctx))
+          assert(prog->base_serialized_nir && prog->base_serialized_nir_size);
+ 
+       /* The first shader variant takes ownership of NIR, so that there is
+@@ -1511,7 +1512,7 @@ st_serialize_nir(struct gl_program *prog)
+       size_t size;
+ 
+       blob_init(&blob);
+-      nir_serialize(&blob, prog->nir, false);
++      nir_serialize(&blob, prog->nir, true);
+       blob_finish_get_buffer(&blob, &prog->serialized_nir, &size);
+       prog->serialized_nir_size = size;
+    }
+@@ -1525,7 +1526,7 @@ st_serialize_base_nir(struct gl_program *prog, nir_shader *nir)
+       size_t size;
+ 
+       blob_init(&blob);
+-      nir_serialize(&blob, nir, false);
++      nir_serialize(&blob, nir, true);
+       blob_finish_get_buffer(&blob, &prog->base_serialized_nir, &size);
+       prog->base_serialized_nir_size = size;
+    }
+@@ -1585,7 +1586,8 @@ st_finalize_program(struct st_context *st, struct gl_program *prog,
+        * is disabled. If the disk cache is enabled, GLSL programs are
+        * serialized in write_nir_to_cache.
+        */
+-      st_serialize_base_nir(prog, prog->nir);
++      if (!_mesa_is_gles(st->ctx))
++         st_serialize_base_nir(prog, prog->nir);
+       st_serialize_nir(prog);
+    }
+ 
+diff --git a/src/mesa/state_tracker/st_shader_cache.c b/src/mesa/state_tracker/st_shader_cache.c
+index d9d82d4..2852399 100644
+--- a/src/mesa/state_tracker/st_shader_cache.c
++++ b/src/mesa/state_tracker/st_shader_cache.c
+@@ -61,10 +61,11 @@ copy_blob_to_driver_cache_blob(struct blob *blob, struct gl_program *prog)
+ }
+ 
+ static void
+-write_nir_to_cache(struct blob *blob, struct gl_program *prog)
++write_nir_to_cache(struct gl_context *ctx, struct blob *blob,
++                   struct gl_program *prog)
+ {
+    st_serialize_nir(prog);
+-   if (prog->info.stage == MESA_SHADER_VERTEX)
++   if (prog->info.stage == MESA_SHADER_VERTEX && !_mesa_is_gles(ctx))
+       st_serialize_base_nir(prog, prog->nir);
+ 
+    blob_write_intptr(blob, prog->serialized_nir_size);
+@@ -99,7 +100,7 @@ st_serialise_nir_program(struct gl_context *ctx, struct gl_program *prog)
+        prog->info.stage == MESA_SHADER_GEOMETRY)
+       write_stream_out_to_cache(&blob, &prog->state);
+ 
+-   write_nir_to_cache(&blob, prog);
++   write_nir_to_cache(ctx, &blob, prog);
+ 
+    blob_finish(&blob);
+ }
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 0be278d..8b0c33d 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -267,6 +267,8 @@ struct pan_kmod_dev_props {
+     */
+    bool is_io_coherent;
+ 
++   bool supports_rw_split;
++
+    /* Bitmask encoding the available GPU page sizes */
+    uint64_t pgsize_bitmap;
+ };
+diff --git a/src/panfrost/lib/kmod/panfrost_kmod.c b/src/panfrost/lib/kmod/panfrost_kmod.c
+index 2a33283..088f33c 100644
+--- a/src/panfrost/lib/kmod/panfrost_kmod.c
++++ b/src/panfrost/lib/kmod/panfrost_kmod.c
+@@ -248,6 +248,10 @@ panfrost_dev_query_props(struct panfrost_kmod_dev *panfrost_dev)
+       props->supported_bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
+       props->is_io_coherent =
+          selected_coherency != DRM_PANFROST_GPU_COHERENCY_NONE;
++
++      uint64_t submit_caps = panfrost_query_raw(
++         fd, DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY + 3, false, 0);
++      props->supports_rw_split = (submit_caps & 1ULL) != 0;
+    }
+ 
+    props->pgsize_bitmap = PAN_PGSIZE_4K | PAN_PGSIZE_2M;
+diff --git a/src/panfrost/lib/pan_desc.c b/src/panfrost/lib/pan_desc.c
+index 57c65d1..58dd0ba 100644
+--- a/src/panfrost/lib/pan_desc.c
++++ b/src/panfrost/lib/pan_desc.c
+@@ -81,6 +81,9 @@ static bool
+ pan_needs_afbc_reverse_issue_order(const struct pan_attachment_info *att,
+                                    const struct pan_image *image)
+ {
++   if (att->no_reverse_issue_order)
++      return false;
++
+    return pan_afbc_superblock_exceeds_tile_size(image->props.modifier,
+                                                 att->fb_tile_size_px);
+ }
+@@ -1046,6 +1049,7 @@ pan_emit_rt(const struct pan_fb_info *fb, unsigned layer_idx, unsigned idx,
+       .iview = fb->rts[idx].view,
+       .layer_or_z_slice = layer_idx + rt->first_layer_or_z_slice,
+       .fb_tile_size_px = fb->tile_size,
++      .no_reverse_issue_order = fb->rts[idx].no_reverse_issue_order,
+    };
+ 
+    struct mali_render_target_packed desc;
+diff --git a/src/panfrost/lib/pan_desc.h b/src/panfrost/lib/pan_desc.h
+index 34bdabe..5924a87 100644
+--- a/src/panfrost/lib/pan_desc.h
++++ b/src/panfrost/lib/pan_desc.h
+@@ -40,6 +40,7 @@ struct pan_fb_color_attachment {
+    bool clear;
+    bool preload;
+    bool discard;
++   bool no_reverse_issue_order;
+    uint32_t clear_value[4];
+ };
+ 
+@@ -401,6 +402,7 @@ struct pan_attachment_info {
+    const struct pan_image_view *iview;
+    unsigned layer_or_z_slice;
+    unsigned fb_tile_size_px;
++   bool no_reverse_issue_order;
+ };
+ 
+ #if PAN_ARCH >= 5
+-- 
+2.54.0 (Apple Git-157)
+

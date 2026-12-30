@@ -58,7 +58,7 @@ debug.sf.early.sf.duration=6500000
 debug.sf.earlyGl.app.duration=9500000
 debug.sf.earlyGl.sf.duration=8500000
 debug.sf.early.app.duration.96=9500000
-debug.sf.early.sf.duration.96=7200000
+debug.sf.early.sf.duration.96=5000000
 debug.sf.earlyGl.app.duration.96=9500000
 debug.sf.earlyGl.sf.duration.96=8500000
 debug.sf.enable_adpf_cpu_hint=true
@@ -67,7 +67,7 @@ debug.sf.hwc.min.duration=1000000
 debug.sf.late.app.duration=9000000
 debug.sf.late.sf.duration=6000000
 debug.sf.late.app.duration.96=9500000
-debug.sf.late.sf.duration.96=6000000
+debug.sf.late.sf.duration.96=5000000
 debug.sf.use_phase_offsets_as_durations=1
 
 debug.sf.region_sampling_period_ns=1000000000

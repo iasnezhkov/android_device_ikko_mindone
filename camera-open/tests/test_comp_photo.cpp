@@ -583,7 +583,7 @@ void testVulkanRuntimeAndSpirvAssets() {
     if (!expected_shader_dir.empty()) {
         std::error_code ec;
         if (fs::exists(fs::path(expected_shader_dir) / "black_lsc.spv", ec) && !ec) {
-            CHECK(vk_pipe.loadedShaders().size() == 7);
+            CHECK(vk_pipe.loadedShaders().size() == 8);
             for (const auto& s : vk_pipe.loadedShaders()) {
                 CHECK(s.valid());
             }
@@ -669,6 +669,40 @@ void testVulkanRuntimeAndSpirvAssets() {
     CHECK(decodeNv12ToRgb(nv12_cpu, &vid_rgb_cpu).ok());
     double vid_psnr = computeRgbPsnrDb(vid_rgb_vk, vid_rgb_cpu);
     CHECK(vid_psnr > 38.0);
+
+    Nv12Image dual_pri_vk;
+    Nv12Image dual_sec_vk;
+    Nv12Image dual_pri_cpu;
+    Nv12Image dual_sec_cpu;
+    DualVideoOutputSpec dual_spec_vk{};
+    dual_spec_vk.out_w = 48U;
+    dual_spec_vk.out_h = 36U;
+    dual_spec_vk.standard = YuvColorStandard::Bt601;
+    dual_spec_vk.range = YuvRange::Full;
+    dual_spec_vk.src_x0 = 8.0f;
+    dual_spec_vk.src_y0 = 0.0f;
+    dual_spec_vk.src_w = 48.0f;
+    dual_spec_vk.src_h = 36.0f;
+    dual_spec_vk.out_nv12 = &dual_sec_vk;
+    DualVideoOutputSpec dual_spec_cpu = dual_spec_vk;
+    dual_spec_cpu.out_nv12 = &dual_sec_cpu;
+    CHECK(vk_pipe.processVideoFrame(tex_raw, profile, icfg, mesh, 64U, 36U, &dual_pri_vk, nullptr,
+                                    YuvColorStandard::Bt709, YuvRange::Limited, 0ULL, nullptr,
+                                    false, nullptr, &dual_spec_vk)
+              .ok());
+    CHECK(cpu_vk.processVideoFrame(tex_raw, profile, icfg, mesh, 64U, 36U, &dual_pri_cpu, nullptr,
+                                   YuvColorStandard::Bt709, YuvRange::Limited, 0ULL, nullptr, false,
+                                   nullptr, &dual_spec_cpu)
+              .ok());
+    CHECK(dual_pri_vk.valid() && dual_sec_vk.valid());
+    CHECK(dual_pri_cpu.valid() && dual_sec_cpu.valid());
+    CHECK(dual_pri_vk.standard == YuvColorStandard::Bt709 && dual_pri_vk.range == YuvRange::Limited);
+    CHECK(dual_sec_vk.standard == YuvColorStandard::Bt601 && dual_sec_vk.range == YuvRange::Full);
+    RgbImageU8 dual_sec_rgb_vk;
+    RgbImageU8 dual_sec_rgb_cpu;
+    CHECK(decodeNv12ToRgb(dual_sec_vk, &dual_sec_rgb_vk).ok());
+    CHECK(decodeNv12ToRgb(dual_sec_cpu, &dual_sec_rgb_cpu).ok());
+    CHECK(computeRgbPsnrDb(dual_sec_rgb_vk, dual_sec_rgb_cpu) > 34.0);
 
     RawImage lamp_raw = tex_raw;
     lamp_raw.width = 64U;

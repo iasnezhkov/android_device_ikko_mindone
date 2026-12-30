@@ -237,7 +237,36 @@ void testV4l2BackendAndSessionLifecycle() {
         {2, 1920, 1080, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, false, 30},
     };
     CHECK(session.configureStreams(streams_1080p30).ok());
-    CHECK(transport->last_mode_id == 1);
+    CHECK(transport->last_mode_id == 2);
+
+    session.setPreferNv12Preview(true);
+    {
+        std::shared_ptr<CameraSessionCore> nv12_sess =
+            std::make_shared<CameraSessionCore>(profile, rear, backend, nullptr, nullptr, 4);
+        nv12_sess->setPreferNv12Preview(true);
+        session.flush();
+        session.close();
+        CHECK(nv12_sess->open().ok());
+        CHECK(nv12_sess->configureStreams(streams_1080p30).ok());
+        CHECK(transport->last_mode_id == 2);
+        CaptureRequest dreq;
+        dreq.frame_number = 1;
+        dreq.output_stream_ids = {1, 2};
+        CaptureResult dres;
+        CHECK(nv12_sess->processCaptureRequest(dreq, &dres).ok());
+        CHECK(dres.outputs.size() == 2);
+        CHECK(dres.outputs[0].stream_id == 1 && dres.outputs[0].nv12.valid());
+        CHECK(dres.outputs[0].nv12.width == 1440 && dres.outputs[0].nv12.height == 1080);
+        CHECK(dres.outputs[0].nv12.standard == YuvColorStandard::Bt601 &&
+              dres.outputs[0].nv12.range == YuvRange::Full);
+        CHECK(dres.outputs[1].stream_id == 2 && dres.outputs[1].nv12.valid());
+        CHECK(dres.outputs[1].nv12.width == 1920 && dres.outputs[1].nv12.height == 1080);
+        CHECK(dres.outputs[1].nv12.standard == YuvColorStandard::Bt709 &&
+              dres.outputs[1].nv12.range == YuvRange::Limited);
+        nv12_sess->closeWarm();
+        CHECK(session.open().ok());
+    }
+    session.setPreferNv12Preview(false);
 
     std::vector<StreamConfig> streams_qhd30 = {
         {1, 1440, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},

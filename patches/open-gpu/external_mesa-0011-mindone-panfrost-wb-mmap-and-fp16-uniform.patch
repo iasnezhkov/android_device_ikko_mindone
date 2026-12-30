@@ -1,8 +1,8 @@
-From 1d95b2bd774b1c305bd811c75fa09b981c5cbd29 Mon Sep 17 00:00:00 2001
+From 4320bbcc4dbab15fe4efc8b086b5ba48c1e259fd Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Thu, 31 Dec 2026 00:59:23 +0700
-Subject: [PATCH] mesa/panfrost: enable WB mmap on batch pool, AArch64 fcvt
- fp16, and cut per-draw constant/query overhead
+Subject: [PATCH] mesa/panfrost: add AArch64 fcvt fp16 and cut per-draw
+ constant/query overhead
 
 ---
  src/gallium/drivers/panfrost/pan_bo.c        |  2 +
@@ -10,7 +10,7 @@ Subject: [PATCH] mesa/panfrost: enable WB mmap on batch pool, AArch64 fcvt
  src/gallium/drivers/panfrost/pan_cmdstream.c |  6 ++-
  src/gallium/drivers/panfrost/pan_context.c   | 37 +++++++++++++++-
  src/gallium/drivers/panfrost/pan_context.h   |  2 +
- src/gallium/drivers/panfrost/pan_job.c       | 13 +++++-
+ src/gallium/drivers/panfrost/pan_job.c       |  4 +-
  src/gallium/drivers/panfrost/pan_mempool.c   | 28 +++++++++++++
  src/gallium/drivers/panfrost/pan_mempool.h   |  2 +
  src/mesa/main/uniform_query.cpp              | 44 +++++++++++++++++---
@@ -18,7 +18,7 @@ Subject: [PATCH] mesa/panfrost: enable WB mmap on batch pool, AArch64 fcvt
  src/util/half_float.h                        |  9 ++++
  src/util/u_range_remap.c                     |  2 +-
  src/util/u_range_remap.h                     | 13 +++++-
- 13 files changed, 156 insertions(+), 16 deletions(-)
+ 13 files changed, 147 insertions(+), 16 deletions(-)
 
 diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
 index 97eacb3..39404c2 100644
@@ -177,25 +177,16 @@ index f65f3da..468b854 100644
     uint64_t tf_prims_generated;
     uint64_t draw_calls;
 diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
-index 23a8b49..31fbca4 100644
+index 23a8b49..dc11075 100644
 --- a/src/gallium/drivers/panfrost/pan_job.c
 +++ b/src/gallium/drivers/panfrost/pan_job.c
-@@ -76,8 +76,17 @@ panfrost_batch_init(struct panfrost_context *ctx,
+@@ -76,8 +76,8 @@ panfrost_batch_init(struct panfrost_context *ctx,
      * structure so it will be used */
     size_t slab_sz =
        ctx->batch_pool_slab_size ? ctx->batch_pool_slab_size : 262144;
 -   if (panfrost_pool_init(&batch->pool, NULL, dev, 0, slab_sz, "Batch pool",
 -                          true, true))
-+   unsigned pool_flags = 0;
-+   if (dev->arch < 10 &&
-+       (dev->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_WB_MMAP) &&
-+       !(dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC | PAN_DBG_DUMP))) {
-+#ifdef PAN_DBG_OVERFLOW
-+      if (!(dev->debug & PAN_DBG_OVERFLOW))
-+#endif
-+         pool_flags |= PAN_BO_WB_MMAP;
-+   }
-+   if (panfrost_pool_init(&batch->pool, NULL, dev, pool_flags, slab_sz,
++   if (panfrost_pool_init(&batch->pool, NULL, dev, 0, slab_sz,
 +                          "Batch pool", true, true))
        return -1;
  

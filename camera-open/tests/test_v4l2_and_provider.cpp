@@ -2904,8 +2904,8 @@ void testDeferredPackedRaw10AndSquareVideoMode() {
          false},
     };
     CHECK(sess3->configureStreams(wide_video).ok());
-    CHECK(sess3->activeMode().id == 1U);
-    CHECK(sess3->activeMode().width == 4096U && sess3->activeMode().height == 2304U);
+    CHECK(sess3->activeMode().id == 2U);
+    CHECK(sess3->activeMode().width == 2048U && sess3->activeMode().height == 1152U);
 
     std::vector<StreamConfig> qhd_video = {
         {1, 1920, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},

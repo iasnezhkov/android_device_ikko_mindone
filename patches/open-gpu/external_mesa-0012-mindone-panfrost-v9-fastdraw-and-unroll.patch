@@ -1,22 +1,133 @@
-From 7df2143c6314cb41cde82766b731e213615868b1 Mon Sep 17 00:00:00 2001
+From d16c6d3e46129945189269eff8d3af320a8a6a3c Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Thu, 31 Dec 2026 01:01:06 +0700
-Subject: [PATCH] mesa/panfrost: add Valhall const-only direct draw fastpath,
- 48-iter loop unroll, and LUT fsincos constants
+Subject: [PATCH] mesa/panfrost: add Valhall const-only direct draw fastpath
+ with static sysval FAU caching and LUT fsincos
 
 ---
- src/gallium/drivers/panfrost/pan_cmdstream.c  | 156 +++++++++++++++++-
- src/gallium/drivers/panfrost/pan_context.h    |   9 +
- src/gallium/drivers/panfrost/pan_helpers.c    |   9 +
+ src/gallium/drivers/panfrost/pan_cmdstream.c  | 247 ++++++++++++++++--
+ src/gallium/drivers/panfrost/pan_context.h    |  16 ++
+ src/gallium/drivers/panfrost/pan_helpers.c    |  81 ++++--
+ src/gallium/drivers/panfrost/pan_job.h        |   6 +
  .../compiler/bifrost/bifrost_compile.c        |  14 +-
- .../compiler/bifrost/bifrost_compile.h        |   2 +-
- 5 files changed, 185 insertions(+), 5 deletions(-)
+ 5 files changed, 327 insertions(+), 37 deletions(-)
 
 diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
-index c9764e8..c65e38a 100644
+index c9764e8..3f2b0c7 100644
 --- a/src/gallium/drivers/panfrost/pan_cmdstream.c
 +++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
-@@ -3668,6 +3668,155 @@ panfrost_multi_draw_direct(struct pipe_context *pipe,
+@@ -1375,7 +1375,7 @@ panfrost_upload_sysvals(struct panfrost_batch *batch, void *ptr_cpu,
+       case PAN_SYSVAL_NUM_WORK_GROUPS:
+          for (unsigned j = 0; j < 3; j++) {
+             batch->num_wg_sysval[j] =
+-               ptr_gpu + (i * sizeof(*uniforms)) + (j * 4);
++               ptr_gpu ? (ptr_gpu + (i * sizeof(*uniforms)) + (j * 4)) : 0;
+          }
+          panfrost_upload_num_work_groups_sysval(batch, &uniforms[i]);
+          break;
+@@ -1508,26 +1508,32 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+    size_t sys_size = sizeof(float) * 4 * ss->sysvals.sysval_count;
+    uint8_t *sysvals = NULL;
+    struct pan_ptr transfer = {0};
++   struct panfrost_compiled_shader *shader = ctx->prog[stage];
++   unsigned ubo_count = shader->info.ubo_count - (sys_size ? 1 : 0);
++   unsigned sysval_ubo = sys_size ? PAN_UBO_SYSVALS : ~0;
++   unsigned user_ubo_mask =
++      ss->info.ubo_mask & BITFIELD_MASK(shader->info.ubo_count);
++   bool need_sysval_ubo =
++      sys_size &&
++      (PAN_ARCH < 9 || (ss->info.ubo_mask & BITFIELD_BIT(PAN_UBO_SYSVALS)));
+ 
+    if (sys_size) {
+-      transfer = panfrost_pool_alloc_aligned_fast(&batch->pool, sys_size, 16);
+-      if (!transfer.cpu)
+-         return 0;
+-
+       sysvals = alloca(sys_size);
++      if (need_sysval_ubo) {
++         transfer =
++            panfrost_pool_alloc_aligned_fast(&batch->pool, sys_size, 16);
++         if (!transfer.cpu)
++            return 0;
++      }
+       panfrost_upload_sysvals(batch, sysvals, transfer.gpu, ss, stage);
+-      memcpy(transfer.cpu, sysvals, sys_size);
++      if (need_sysval_ubo)
++         memcpy(transfer.cpu, sysvals, sys_size);
+    }
+ 
+-   struct panfrost_compiled_shader *shader = ctx->prog[stage];
+-   unsigned ubo_count = shader->info.ubo_count - (sys_size ? 1 : 0);
+-   unsigned sysval_ubo = sys_size ? PAN_UBO_SYSVALS : ~0;
+-   unsigned user_ubo_mask =
+-      ss->info.ubo_mask & BITFIELD_MASK(shader->info.ubo_count);
+    struct pan_ptr ubos = {0};
+ 
+    assert(buffer_count);
+-   if (PAN_ARCH < 9 || sys_size || user_ubo_mask) {
++   if (PAN_ARCH < 9 || need_sysval_ubo || user_ubo_mask) {
+       unsigned desc_size;
+ #if PAN_ARCH >= 9
+       desc_size = sizeof(struct mali_buffer_packed);
+@@ -1545,7 +1551,7 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+ 
+       *buffer_count = ubo_count + (sys_size ? 1 : 0);
+ 
+-      if (sys_size)
++      if (need_sysval_ubo)
+          panfrost_emit_ubo(ubos.cpu, PAN_UBO_SYSVALS, transfer.gpu, sys_size);
+ 
+       unsigned user_ubo_mask_adj = user_ubo_mask;
+@@ -1592,10 +1598,22 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+       if (likely(!cb->buffer && cb->user_buffer &&
+                  ss->fau_cb0_offset <= cb->buffer_size &&
+                  copy_sz <= cb->buffer_size - ss->fau_cb0_offset)) {
+-         memcpy(push_transfer.cpu,
+-                (const uint8_t *)cb->user_buffer + cb->buffer_offset +
+-                   ss->fau_cb0_offset,
+-                copy_sz);
++         const void *src = (const uint8_t *)cb->user_buffer +
++                           cb->buffer_offset + ss->fau_cb0_offset;
++         memcpy(push_transfer.cpu, src, copy_sz);
++#if PAN_ARCH == 9
++         if (ss->fast_const_only && fau->count <= 64) {
++            if (stage == MESA_SHADER_VERTEX) {
++               memcpy(batch->mvj_cache.fau_vs, src, copy_sz);
++               batch->mvj_cache.fau_vs_count = fau->count;
++               batch->mvj_cache.fau_vs_shader = ss;
++            } else if (stage == MESA_SHADER_FRAGMENT) {
++               memcpy(batch->mvj_cache.fau_fs, src, copy_sz);
++               batch->mvj_cache.fau_fs_count = fau->count;
++               batch->mvj_cache.fau_fs_shader = ss;
++            }
++         }
++#endif
+          return ubos.gpu;
+       }
+    }
+@@ -1643,6 +1661,21 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+       push_staging[i] = fau->words[i].constant;
+ 
+    memcpy(push_transfer.cpu, push_staging, fau->count * sizeof(uint32_t));
++#if PAN_ARCH == 9
++   if (ss->fast_const_only && fau->count <= 64) {
++      if (stage == MESA_SHADER_VERTEX) {
++         memcpy(batch->mvj_cache.fau_vs, push_staging,
++                fau->count * sizeof(uint32_t));
++         batch->mvj_cache.fau_vs_count = fau->count;
++         batch->mvj_cache.fau_vs_shader = ss;
++      } else if (stage == MESA_SHADER_FRAGMENT) {
++         memcpy(batch->mvj_cache.fau_fs, push_staging,
++                fau->count * sizeof(uint32_t));
++         batch->mvj_cache.fau_fs_count = fau->count;
++         batch->mvj_cache.fau_fs_shader = ss;
++      }
++   }
++#endif
+ 
+    return ubos.gpu;
+ }
+@@ -3668,6 +3701,179 @@ panfrost_multi_draw_direct(struct pipe_context *pipe,
     }
  }
  
@@ -70,11 +181,11 @@ index c9764e8..c65e38a 100644
 +
 +   bool dirty_vs =
 +      (ctx->dirty_shader[MESA_SHADER_VERTEX] & PAN_DIRTY_STAGE_CONST) &&
-+      vs->info.fau.count > 0;
++      vs->fau_cb0_run_count > 0 && vs->info.fau.count > 0;
 +   bool dirty_fs =
 +      fs_required &&
 +      (ctx->dirty_shader[MESA_SHADER_FRAGMENT] & PAN_DIRTY_STAGE_CONST) &&
-+      fs->info.fau.count > 0;
++      fs->fau_cb0_run_count > 0 && fs->info.fau.count > 0;
 +
 +   const struct pipe_constant_buffer *cb_vs =
 +      &ctx->constant_buffer[MESA_SHADER_VERTEX].cb[0];
@@ -84,15 +195,17 @@ index c9764e8..c65e38a 100644
 +   size_t fs_fau_sz = dirty_fs ? fs->info.fau.count * sizeof(uint32_t) : 0;
 +
 +   if (dirty_vs &&
-+       (cb_vs->buffer || !cb_vs->user_buffer ||
-+        vs->fau_cb0_offset > cb_vs->buffer_size ||
-+        vs_fau_sz > cb_vs->buffer_size - vs->fau_cb0_offset))
++       (batch->mvj_cache.fau_vs_shader != vs ||
++        batch->mvj_cache.fau_vs_count != vs->info.fau.count ||
++        cb_vs->buffer || !cb_vs->user_buffer ||
++        vs->fau_cb0_max_end > cb_vs->buffer_size))
 +      return false;
 +
 +   if (dirty_fs &&
-+       (cb_fs->buffer || !cb_fs->user_buffer ||
-+        fs->fau_cb0_offset > cb_fs->buffer_size ||
-+        fs_fau_sz > cb_fs->buffer_size - fs->fau_cb0_offset))
++       (batch->mvj_cache.fau_fs_shader != fs ||
++        batch->mvj_cache.fau_fs_count != fs->info.fau.count ||
++        cb_fs->buffer || !cb_fs->user_buffer ||
++        fs->fau_cb0_max_end > cb_fs->buffer_size))
 +      return false;
 +
 +   STATIC_ASSERT(sizeof(batch->mvj_cache.job) ==
@@ -114,10 +227,21 @@ index c9764e8..c65e38a 100644
 +   void *cached = batch->mvj_cache.job;
 +
 +   if (dirty_vs) {
-+      memcpy((uint8_t *)alloc.cpu + vs_fau_off,
-+             (const uint8_t *)cb_vs->user_buffer + cb_vs->buffer_offset +
-+                vs->fau_cb0_offset,
-+             vs_fau_sz);
++      const uint8_t *src_vs =
++         (const uint8_t *)cb_vs->user_buffer + cb_vs->buffer_offset;
++      if (vs->fau_contiguous_cb0) {
++         memcpy((uint8_t *)alloc.cpu + vs_fau_off, src_vs + vs->fau_cb0_offset,
++                vs_fau_sz);
++      } else {
++         uint32_t tmp_vs[64];
++         memcpy(tmp_vs, batch->mvj_cache.fau_vs, vs_fau_sz);
++         for (unsigned r = 0; r < vs->fau_cb0_run_count; ++r) {
++            memcpy(&tmp_vs[vs->fau_cb0_runs[r].fau_idx],
++                   src_vs + vs->fau_cb0_runs[r].cb0_offset,
++                   vs->fau_cb0_runs[r].count * sizeof(uint32_t));
++         }
++         memcpy((uint8_t *)alloc.cpu + vs_fau_off, tmp_vs, vs_fau_sz);
++      }
 +      uint64_t vs_fau = alloc.gpu + vs_fau_off;
 +      batch->push_uniforms[MESA_SHADER_VERTEX] = vs_fau;
 +      struct mali_shader_environment_packed *pos_env =
@@ -133,10 +257,21 @@ index c9764e8..c65e38a 100644
 +   }
 +
 +   if (dirty_fs) {
-+      memcpy((uint8_t *)alloc.cpu + fs_fau_off,
-+             (const uint8_t *)cb_fs->user_buffer + cb_fs->buffer_offset +
-+                fs->fau_cb0_offset,
-+             fs_fau_sz);
++      const uint8_t *src_fs =
++         (const uint8_t *)cb_fs->user_buffer + cb_fs->buffer_offset;
++      if (fs->fau_contiguous_cb0) {
++         memcpy((uint8_t *)alloc.cpu + fs_fau_off, src_fs + fs->fau_cb0_offset,
++                fs_fau_sz);
++      } else {
++         uint32_t tmp_fs[64];
++         memcpy(tmp_fs, batch->mvj_cache.fau_fs, fs_fau_sz);
++         for (unsigned r = 0; r < fs->fau_cb0_run_count; ++r) {
++            memcpy(&tmp_fs[fs->fau_cb0_runs[r].fau_idx],
++                   src_fs + fs->fau_cb0_runs[r].cb0_offset,
++                   fs->fau_cb0_runs[r].count * sizeof(uint32_t));
++         }
++         memcpy((uint8_t *)alloc.cpu + fs_fau_off, tmp_fs, fs_fau_sz);
++      }
 +      uint64_t fs_fau = alloc.gpu + fs_fau_off;
 +      batch->push_uniforms[MESA_SHADER_FRAGMENT] = fs_fau;
 +      struct mali_draw_packed *draw_desc =
@@ -172,7 +307,7 @@ index c9764e8..c65e38a 100644
  static void
  panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                    unsigned drawid_offset,
-@@ -3679,7 +3828,7 @@ panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
+@@ -3679,7 +3885,7 @@ panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
  
     struct panfrost_context *ctx = pan_context(pipe);
  
@@ -181,7 +316,7 @@ index c9764e8..c65e38a 100644
        return;
  
     ctx->draw_calls++;
-@@ -3688,6 +3837,11 @@ panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
+@@ -3688,6 +3894,11 @@ panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        assert(num_draws == 1);
        panfrost_draw_indirect(pipe, info, drawid_offset, indirect);
     } else {
@@ -194,18 +329,26 @@ index c9764e8..c65e38a 100644
     }
  }
 diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
-index 468b854..75b2712 100644
+index 468b854..6e75b26 100644
 --- a/src/gallium/drivers/panfrost/pan_context.h
 +++ b/src/gallium/drivers/panfrost/pan_context.h
-@@ -417,6 +417,7 @@ struct panfrost_compiled_shader {
+@@ -417,7 +417,15 @@ struct panfrost_compiled_shader {
     /* Mask of state that dirties the sysvals */
     unsigned dirty_3d, dirty_shader;
     bool fau_contiguous_cb0;
 +   bool fast_const_only;
++   uint8_t fau_cb0_run_count;
     uint32_t fau_cb0_offset;
++   uint32_t fau_cb0_max_end;
++   struct {
++      uint8_t fau_idx;
++      uint8_t count;
++      uint16_t cb0_offset;
++   } fau_cb0_runs[4];
  };
  
-@@ -543,6 +544,14 @@ void panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
+ /* Shader CSO */
+@@ -543,6 +551,14 @@ void panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
  
  bool panfrost_render_condition_check(struct panfrost_context *ctx);
  
@@ -221,32 +364,168 @@ index 468b854..75b2712 100644
                                      mesa_shader_stage type);
  
 diff --git a/src/gallium/drivers/panfrost/pan_helpers.c b/src/gallium/drivers/panfrost/pan_helpers.c
-index 0a1ec32..a4ce84d 100644
+index 0a1ec32..be2f526 100644
 --- a/src/gallium/drivers/panfrost/pan_helpers.c
 +++ b/src/gallium/drivers/panfrost/pan_helpers.c
-@@ -71,6 +71,7 @@ panfrost_analyze_sysvals(struct panfrost_compiled_shader *ss)
+@@ -11,6 +11,7 @@ panfrost_analyze_sysvals(struct panfrost_compiled_shader *ss)
+ {
+    unsigned dirty = 0;
+    unsigned dirty_shader = PAN_DIRTY_STAGE_SHADER | PAN_DIRTY_STAGE_CONST;
++   bool static_sysvals_ok = true;
+ 
+    for (unsigned i = 0; i < ss->sysvals.sysval_count; ++i) {
+       switch (PAN_SYSVAL_TYPE(ss->sysvals.sysvals[i])) {
+@@ -21,23 +22,28 @@ panfrost_analyze_sysvals(struct panfrost_compiled_shader *ss)
+ 
+       case PAN_SYSVAL_TEXTURE_SIZE:
+          dirty_shader |= PAN_DIRTY_STAGE_TEXTURE;
++         static_sysvals_ok = false;
+          break;
+ 
+       case PAN_SYSVAL_SSBO:
+          dirty_shader |= PAN_DIRTY_STAGE_SSBO;
++         static_sysvals_ok = false;
+          break;
+ 
+       case PAN_SYSVAL_XFB:
+          dirty |= PAN_DIRTY_SO;
++         static_sysvals_ok = false;
+          break;
+ 
+       case PAN_SYSVAL_SAMPLER:
+          dirty_shader |= PAN_DIRTY_STAGE_SAMPLER;
++         static_sysvals_ok = false;
+          break;
+ 
+       case PAN_SYSVAL_IMAGE_SIZE:
+       case PAN_SYSVAL_IMAGE_SAMPLES:
+          dirty_shader |= PAN_DIRTY_STAGE_IMAGE;
++         static_sysvals_ok = false;
+          break;
+ 
+       case PAN_SYSVAL_NUM_WORK_GROUPS:
+@@ -47,10 +53,12 @@ panfrost_analyze_sysvals(struct panfrost_compiled_shader *ss)
+       case PAN_SYSVAL_NUM_VERTICES:
+       case PAN_SYSVAL_PRINTF_BUFFER:
+          dirty |= PAN_DIRTY_PARAMS;
++         static_sysvals_ok = false;
+          break;
+ 
+       case PAN_SYSVAL_DRAWID:
+          dirty |= PAN_DIRTY_DRAWID;
++         static_sysvals_ok = false;
+          break;
+ 
+       case PAN_SYSVAL_BLEND_CONSTANTS:
+@@ -71,34 +79,75 @@ panfrost_analyze_sysvals(struct panfrost_compiled_shader *ss)
     ss->dirty_3d = dirty;
     ss->dirty_shader = dirty_shader;
     ss->fau_contiguous_cb0 = false;
 +   ss->fast_const_only = false;
++   ss->fau_cb0_run_count = 0;
     ss->fau_cb0_offset = 0;
++   ss->fau_cb0_max_end = 0;
  
     const struct pan_fau_layout *fau = &ss->info.fau;
-@@ -99,6 +100,14 @@ panfrost_analyze_sysvals(struct panfrost_compiled_shader *ss)
-          ss->fau_cb0_offset = base_off;
+-   if (ss->sysvals.sysval_count == 0 && fau->count > 0 && fau->reserved == 0) {
+-      bool ok = true;
+-      uint32_t base_off = 0;
++   unsigned sysval_ubo = ss->sysvals.sysval_count ? PAN_UBO_SYSVALS : ~0u;
++   bool layout_ok = false;
++
++   if (fau->count == 0) {
++      layout_ok = true;
++   } else if (fau->reserved == 0 && fau->count <= 64) {
++      layout_ok = true;
++      unsigned run_count = 0;
++      uint32_t max_end = 0;
++
+       for (unsigned i = 0; i < fau->count; ++i) {
+-         if (BITSET_TEST(fau->is_const, i)) {
+-            ok = false;
+-            break;
+-         }
++         if (BITSET_TEST(fau->is_const, i))
++            continue;
++
+          struct pan_ubo_relocation rel = fau->words[i].relocation;
+-         if (rel.ubo != 0) {
+-            ok = false;
++         if (rel.ubo == sysval_ubo)
++            continue;
++
++         if (rel.ubo != 0 || rel.offset > UINT16_MAX - 4) {
++            layout_ok = false;
+             break;
+          }
+-         if (i == 0) {
+-            base_off = rel.offset;
+-         } else if (rel.offset != base_off + i * 4) {
+-            ok = false;
++
++         if (run_count > 0 &&
++             ss->fau_cb0_runs[run_count - 1].fau_idx +
++                ss->fau_cb0_runs[run_count - 1].count ==
++                i &&
++             (uint32_t)ss->fau_cb0_runs[run_count - 1].cb0_offset +
++                (uint32_t)ss->fau_cb0_runs[run_count - 1].count * 4 ==
++                rel.offset) {
++            ss->fau_cb0_runs[run_count - 1].count++;
++         } else if (run_count < ARRAY_SIZE(ss->fau_cb0_runs)) {
++            ss->fau_cb0_runs[run_count].fau_idx = i;
++            ss->fau_cb0_runs[run_count].count = 1;
++            ss->fau_cb0_runs[run_count].cb0_offset = rel.offset;
++            run_count++;
++         } else {
++            layout_ok = false;
+             break;
+          }
++
++         if (rel.offset + 4 > max_end)
++            max_end = rel.offset + 4;
+       }
+-      if (ok) {
+-         ss->fau_contiguous_cb0 = true;
+-         ss->fau_cb0_offset = base_off;
++
++      if (layout_ok) {
++         ss->fau_cb0_run_count = run_count;
++         ss->fau_cb0_max_end = max_end;
++         if (ss->sysvals.sysval_count == 0 && run_count == 1 &&
++             ss->fau_cb0_runs[0].fau_idx == 0 &&
++             ss->fau_cb0_runs[0].count == fau->count) {
++            ss->fau_contiguous_cb0 = true;
++            ss->fau_cb0_offset = ss->fau_cb0_runs[0].cb0_offset;
++         }
        }
     }
 +
 +   unsigned user_ubo_mask =
 +      ss->info.ubo_mask & BITFIELD_MASK(ss->info.ubo_count);
 +   ss->fast_const_only =
-+      ss->sysvals.sysval_count == 0 && user_ubo_mask == 0 &&
-+      (fau->count == 0 || ss->fau_contiguous_cb0) &&
++      static_sysvals_ok && user_ubo_mask == 0 && layout_ok &&
 +      !(dirty & (PAN_DIRTY_PARAMS | PAN_DIRTY_DRAWID)) &&
 +      !(dirty_shader & ~(PAN_DIRTY_STAGE_SHADER | PAN_DIRTY_STAGE_CONST));
  }
  
  /*
+diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
+index dab6025..d16c8dc 100644
+--- a/src/gallium/drivers/panfrost/pan_job.h
++++ b/src/gallium/drivers/panfrost/pan_job.h
+@@ -198,6 +198,12 @@ struct panfrost_batch {
+       bool secondary_shader;
+       bool fs_required;
+       bool valid;
++      struct panfrost_compiled_shader *fau_vs_shader;
++      struct panfrost_compiled_shader *fau_fs_shader;
++      uint8_t fau_vs_count;
++      uint8_t fau_fs_count;
++      uint32_t fau_vs[64];
++      uint32_t fau_fs[64];
+    } mvj_cache;
+ 
+    /* Job frontend specific fields. */
 diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
 index 55e6e2d..1d4dcbf 100644
 --- a/src/panfrost/compiler/bifrost/bifrost_compile.c
@@ -278,19 +557,6 @@ index 55e6e2d..1d4dcbf 100644
  
     bi_index sinx = bi_fsin_table_u6(b, x_u6, false);
     bi_index cosx = bi_fcos_table_u6(b, x_u6, false);
-diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.h b/src/panfrost/compiler/bifrost/bifrost_compile.h
-index b75f9d3..4ada6c0 100644
---- a/src/panfrost/compiler/bifrost/bifrost_compile.h
-+++ b/src/panfrost/compiler/bifrost/bifrost_compile.h
-@@ -137,7 +137,7 @@ bool valhall_can_merge_workgroups(nir_shader *nir);
-       .has_cs_global_id = true,                                                \
-       .lower_cs_local_index_to_id = true,                                      \
-       .lower_device_index_to_zero = true,                                      \
--      .max_unroll_iterations = 32,                                             \
-+      .max_unroll_iterations = arch >= 9 ? 48 : 32,                            \
-       .max_samples = 16,                                                       \
-       .force_indirect_unrolling =                                              \
-          (nir_var_shader_in | nir_var_shader_out | nir_var_function_temp),     \
 -- 
 2.54.0 (Apple Git-157)
 

@@ -1,18 +1,18 @@
-From 0edca2ff9ed6c06720ae9bbad0e976945ff1a628 Mon Sep 17 00:00:00 2001
+From 56e89e624116d42df55221f04ebb976ac0e09249 Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Thu, 31 Dec 2026 03:17:28 +0700
-Subject: [PATCH] mesa/panvk: coalesce pure-compute batches, skip no-op
+Subject: [PATCH] mesa/panvk: coalesce pure-compute batches, skip empty-batch
  barriers, bound transient pool flush, hoist syncs, and restore 8 MiB mapped
  BO cache
 
 ---
- src/gallium/drivers/panfrost/pan_bo.c         |  4 +-
- src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c  | 69 ++++++++++++++++---
- .../vulkan/jm/panvk_vX_cmd_dispatch.c         | 35 ++++++++--
+ src/gallium/drivers/panfrost/pan_bo.c         |  4 +--
+ src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c  | 22 ++++++------
+ .../vulkan/jm/panvk_vX_cmd_dispatch.c         | 35 ++++++++++++++++---
  src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c    |  3 +-
- src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c   |  5 +-
- src/panfrost/vulkan/panvk_mempool.c           | 22 ++++--
- 6 files changed, 115 insertions(+), 23 deletions(-)
+ src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c   |  5 +--
+ src/panfrost/vulkan/panvk_mempool.c           | 22 +++++++++---
+ 6 files changed, 67 insertions(+), 24 deletions(-)
 
 diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
 index 39404c2..c1e9e85 100644
@@ -37,43 +37,14 @@ index 39404c2..c1e9e85 100644
  
        list_del(&entry->bucket_link);
 diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
-index 1d32778..dc0ff47 100644
+index 1d32778..ec0174d 100644
 --- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
 +++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
-@@ -411,22 +411,73 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
-    return vk_command_buffer_end(&cmdbuf->vk);
- }
- 
-+static bool
-+panvk_barrier_is_noop(VkPipelineStageFlags2 src_stage,
-+                      VkAccessFlags2 src_access,
-+                      VkPipelineStageFlags2 dst_stage,
-+                      VkAccessFlags2 dst_access)
-+{
-+   if ((src_stage == 0 || src_stage == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) &&
-+       src_access == 0)
-+      return true;
-+   if ((dst_stage == 0 || dst_stage == VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) &&
-+       dst_access == 0)
-+      return true;
-+   return false;
-+}
-+
- VKAPI_ATTR void VKAPI_CALL
- panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+@@ -416,17 +416,19 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                      const VkDependencyInfo *pDependencyInfo)
  {
     VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 +   struct panvk_batch *batch = cmdbuf->cur_batch;
-+
-+   if (!batch)
-+      return;
-+
-+   if (!batch->fb.desc.gpu && !batch->vtc_jc.first_job &&
-+       !batch->frag_jc.first_job &&
-+       util_dynarray_num_elements(&batch->event_ops,
-+                                  struct panvk_cmd_event_op) == 0)
-+      return;
  
 -   /* Caches are flushed/invalidated at batch boundaries for now, nothing to do
 -    * for memory barriers assuming we implement barriers with the creation of a
@@ -84,39 +55,15 @@ index 1d32778..dc0ff47 100644
 -   if (cmdbuf->cur_batch) {
 -      panvk_per_arch(cmd_close_batch)(cmdbuf);
 -      panvk_per_arch(cmd_open_batch)(cmdbuf);
-+   if (pDependencyInfo) {
-+      bool need_barrier = false;
-+      for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++) {
-+         const VkMemoryBarrier2 *b = &pDependencyInfo->pMemoryBarriers[i];
-+         if (!panvk_barrier_is_noop(b->srcStageMask, b->srcAccessMask,
-+                                    b->dstStageMask, b->dstAccessMask)) {
-+            need_barrier = true;
-+            break;
-+         }
-+      }
-+      for (uint32_t i = 0;
-+           !need_barrier && i < pDependencyInfo->bufferMemoryBarrierCount; i++) {
-+         const VkBufferMemoryBarrier2 *b =
-+            &pDependencyInfo->pBufferMemoryBarriers[i];
-+         if (!panvk_barrier_is_noop(b->srcStageMask, b->srcAccessMask,
-+                                    b->dstStageMask, b->dstAccessMask)) {
-+            need_barrier = true;
-+            break;
-+         }
-+      }
-+      for (uint32_t i = 0;
-+           !need_barrier && i < pDependencyInfo->imageMemoryBarrierCount; i++) {
-+         const VkImageMemoryBarrier2 *b =
-+            &pDependencyInfo->pImageMemoryBarriers[i];
-+         if (!panvk_barrier_is_noop(b->srcStageMask, b->srcAccessMask,
-+                                    b->dstStageMask, b->dstAccessMask)) {
-+            need_barrier = true;
-+            break;
-+         }
-+      }
-+      if (!need_barrier)
-+         return;
-    }
+-   }
++   if (!batch)
++      return;
++
++   if (!batch->fb.desc.gpu && !batch->vtc_jc.first_job &&
++       !batch->frag_jc.first_job &&
++       util_dynarray_num_elements(&batch->event_ops,
++                                  struct panvk_cmd_event_op) == 0)
++      return;
 +
 +   panvk_per_arch(cmd_close_batch)(cmdbuf);
 +   panvk_per_arch(cmd_open_batch)(cmdbuf);

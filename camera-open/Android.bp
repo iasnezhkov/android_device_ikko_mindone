@@ -156,6 +156,7 @@ cc_binary {
         "mindone_isp_shader_rl_deconv",
         "mindone_isp_shader_hdr_align_merge",
         "mindone_isp_shader_video_isp_eis",
+        "mindone_isp_shader_nv12_scale_convert",
         "mindone_camera_profile_imx766",
     ],
     header_libs: ["libsystem_headers"],
@@ -227,6 +228,7 @@ genrule {
         "gpu/shaders/rl_deconv.comp",
         "gpu/shaders/hdr_align_merge.comp",
         "gpu/shaders/video_isp_eis.comp",
+        "gpu/shaders/nv12_scale_convert.comp",
     ],
     out: [
         "black_lsc.spv",
@@ -236,6 +238,7 @@ genrule {
         "rl_deconv.spv",
         "hdr_align_merge.spv",
         "video_isp_eis.spv",
+        "nv12_scale_convert.spv",
     ],
     cmd: "set -e; for f in $(in); do base=$$(basename $$f .comp); $(location glslangValidator) -V --target-env vulkan1.1 $$f -o $(genDir)/$$base.spv; done",
 }
@@ -294,6 +297,14 @@ prebuilt_etc {
     sub_dir: "camera/mindone/shaders",
     src: ":mindone_isp_shaders_spv{video_isp_eis.spv}",
     filename: "video_isp_eis.spv",
+}
+
+prebuilt_etc {
+    name: "mindone_isp_shader_nv12_scale_convert",
+    vendor: true,
+    sub_dir: "camera/mindone/shaders",
+    src: ":mindone_isp_shaders_spv{nv12_scale_convert.spv}",
+    filename: "nv12_scale_convert.spv",
 }
 
 prebuilt_etc {

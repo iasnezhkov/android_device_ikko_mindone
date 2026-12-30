@@ -1,4 +1,4 @@
-From 74ce2dd55c45baf3d10345bdfcdc983df3814703 Mon Sep 17 00:00:00 2001
+From 2b1bf1d03d2660b61724d7a1f6c1353b900d831d Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Wed, 30 Dec 2026 22:49:53 +0700
 Subject: [PATCH] drm_hwcomposer: bottom black solid-color offload, scroll-safe
@@ -9,13 +9,13 @@ Subject: [PATCH] drm_hwcomposer: bottom black solid-color offload, scroll-safe
  backend/MediatekBackend.cpp    |  72 +++++++++----
  backend/MediatekMdpBlitter.cpp | 192 ++++++++++++++++++++++-----------
  compositor/LayerData.h         |   7 ++
- drm/DrmAtomicStateManager.cpp  |   7 +-
+ drm/DrmAtomicStateManager.cpp  |   9 +-
  drm/VSyncWorker.cpp            |   2 +-
- hwc/HwcDisplay.cpp             |  13 ++-
+ hwc/HwcDisplay.cpp             |  27 ++++-
  hwc/HwcLayer.cpp               |  25 +++++
  hwc/HwcLayer.h                 |   5 +
  hwc3/ComposerClient.cpp        |  28 +++++
- 9 files changed, 262 insertions(+), 89 deletions(-)
+ 9 files changed, 276 insertions(+), 91 deletions(-)
 
 diff --git a/backend/MediatekBackend.cpp b/backend/MediatekBackend.cpp
 index 9767992..009c166 100644
@@ -500,10 +500,18 @@ index 004c17a..1a0d821 100644
  
  struct PresentInfo {
 diff --git a/drm/DrmAtomicStateManager.cpp b/drm/DrmAtomicStateManager.cpp
-index 5caa9fe..c6d0ffa 100644
+index 5caa9fe..5c2ca86 100644
 --- a/drm/DrmAtomicStateManager.cpp
 +++ b/drm/DrmAtomicStateManager.cpp
-@@ -307,7 +307,7 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+@@ -300,14 +300,14 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+     whole_display_rect_.i_rect = {0, 0, raw_mode.hdisplay, raw_mode.vdisplay};
+   }
+ 
+-  if (nonblock && result.present_fence) {
++  if (nonblock && result.present_fence && !wake_only_on) {
+     {
+       const std::lock_guard lock(mutex_);
+       last_present_fence_ = result.present_fence;
        frame_objects_.emplace(std::move(atomic_request->used_kms_objects));
        frames_staged_++;
      }
@@ -547,10 +555,10 @@ index 8f9d068..530d1a1 100644
      setpriority(PRIO_PROCESS, 0, -8);
    }
 diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
-index 52f4371..c1092d2 100644
+index 52f4371..790dd99 100644
 --- a/hwc/HwcDisplay.cpp
 +++ b/hwc/HwcDisplay.cpp
-@@ -631,6 +631,15 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
+@@ -631,9 +631,30 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
        return HwcDisplay::Error::kNone;
      }
  
@@ -564,9 +572,25 @@ index 52f4371..c1092d2 100644
 +    }
 +
      const HwcDisplayConfig *last_requested_config = GetLastRequestedConfig();
++    bool same_geometry_rate_change = false;
++    if (mode_configured_ && last_requested_config &&
++        staged_mode_config_id_.has_value()) {
++      auto active_it = configs_.hwc_configs.find(configs_.active_config_id);
++      if (active_it != configs_.hwc_configs.end()) {
++        const auto &cur = active_it->second.mode.GetRawMode();
++        const auto &req = last_requested_config->mode.GetRawMode();
++        same_geometry_rate_change =
++            (cur.hdisplay == req.hdisplay && cur.vdisplay == req.vdisplay);
++      }
++    }
      if (last_requested_config &&
-         (!mode_configured_ || staged_mode_config_id_.has_value())) {
-@@ -1252,7 +1261,8 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
+-        (!mode_configured_ || staged_mode_config_id_.has_value())) {
++        (!mode_configured_ ||
++         (staged_mode_config_id_.has_value() && !same_geometry_rate_change))) {
+       if (SetConfig(last_requested_config->id) != ConfigError::kNone) {
+         ALOGE("Failed to set config to re-enable display after teardown.");
+         return HwcDisplay::Error::kBadParameter;
+@@ -1252,7 +1273,8 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
    if (all_client_layers) {
      for (const auto &[_, type] : composition.composition_types) {
        if (type != CompositionType::kClient &&
@@ -576,7 +600,7 @@ index 52f4371..c1092d2 100644
          all_client_layers = false;
          break;
        }
-@@ -1433,6 +1443,7 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args,
+@@ -1433,6 +1455,7 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args,
        if (last_vsync_ts == 0 || applied_ts <= now_ns) {
          applied_ts = vsync_worker_->GetNextVsyncTimestamp(now_ns);
        }

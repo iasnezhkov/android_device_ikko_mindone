@@ -112,6 +112,7 @@ if(MINDONE_COMPILE_SHADERS)
             rl_deconv
             hdr_align_merge
             video_isp_eis
+            nv12_scale_convert
         )
         set(SPV_OUTPUTS "")
         foreach(SH ${MINDONE_SHADERS})

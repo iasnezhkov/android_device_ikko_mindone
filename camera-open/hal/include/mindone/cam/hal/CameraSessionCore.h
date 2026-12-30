@@ -226,6 +226,9 @@ class CameraSessionCore {
     bool prefer_nv12_preview_ = false;
     bool eeprom_loaded_ = false;
     uint64_t upload_token_counter_ = 0ULL;
+    StatsGrid cached_video_stats_;
+    bool last_3a_converged_ = false;
+    uint32_t video_stats_skip_ctr_ = 0U;
     uint64_t c5_last_seq_ = 0;
     bool c5_has_cached_ = false;
     std::array<float, 3> c5_cached_wb_ = {1.96f, 1.0f, 1.56f};
@@ -274,6 +277,7 @@ class CameraProviderCore {
     void setWarmStandbyMs(uint32_t ms);
     void flushWarmStandby();
     bool isWarmStandby() const;
+    void prewarmEeprom();
     bool isCameraPresent(const std::string& camera_id) const;
     std::string activeHallCameraId() const;
     Status setTorchMode(const std::string& camera_id, bool enable);
