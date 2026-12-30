@@ -110,6 +110,7 @@ struct ThreeAInput {
     bool awb_lock = false;
     bool flipped_front = false;
     bool video_mode = false;
+    bool night_scene = false;
     uint32_t antiflicker_hz = 50;
     uint64_t max_shutter_ns = 0ULL;
     uint16_t current_vcm_code = 240;

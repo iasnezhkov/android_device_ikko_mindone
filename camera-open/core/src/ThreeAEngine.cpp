@@ -142,7 +142,7 @@ StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t r
     uint32_t align_mask = ~(cell - 1U);
     const bool use_lsc = (lsc != nullptr && lsc->valid());
     const bool use_packed_mtk = raw.pixels.empty() && raw.hasPackedMtkRaw10();
-    const uint8_t* packed_base = use_packed_mtk ? raw.packed_raw10.data() : nullptr;
+    const uint8_t* packed_base = use_packed_mtk ? raw.packedData() : nullptr;
     const size_t min_packed_stride = static_cast<size_t>(raw.width / 4U) * 5U;
     const size_t packed_stride = raw.packed_stride_bytes > 0U
                                      ? static_cast<size_t>(raw.packed_stride_bytes)
@@ -716,7 +716,15 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
     } else if (omega > 0.15f) {
         max_shutter_ns = 8333333ULL;
     } else if (!input.video_mode) {
-        if (out.ois_mode == OisRequestMode::StabilizeStill && omega < 0.08f) {
+        if (input.night_scene) {
+            if (omega < 0.02f) {
+                max_shutter_ns = 1000000000ULL;
+            } else if (out.ois_mode == OisRequestMode::StabilizeStill && omega < 0.08f) {
+                max_shutter_ns = 500000000ULL;
+            } else {
+                max_shutter_ns = 250000000ULL;
+            }
+        } else if (out.ois_mode == OisRequestMode::StabilizeStill && omega < 0.08f) {
             max_shutter_ns = 100000000ULL;
         } else if (out.ois_mode == OisRequestMode::StabilizeStill ||
                    out.ois_mode == OisRequestMode::Center) {

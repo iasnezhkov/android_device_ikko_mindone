@@ -2090,7 +2090,14 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         }
         uint32_t session_max_fps = 0U;
         if (config.operationMode == ad::StreamConfigurationMode::CONSTRAINED_HIGH_SPEED_MODE) {
-            session_max_fps = 120U;
+            bool all_720p_or_smaller = !config.streams.empty();
+            for (const auto& s : config.streams) {
+                if (s.width > 1280 || s.height > 720) {
+                    all_720p_or_smaller = false;
+                    break;
+                }
+            }
+            session_max_fps = all_720p_or_smaller ? 120U : 60U;
         }
         if (config.sessionParams.metadata.size() >= 16U) {
             const camera_metadata_t* sp = reinterpret_cast<const camera_metadata_t*>(

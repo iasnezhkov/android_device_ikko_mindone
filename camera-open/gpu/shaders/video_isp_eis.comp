@@ -5,6 +5,8 @@
 layout(local_size_x_id = 1, local_size_y_id = 2, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint kMode = 0u;
+layout(constant_id = 3) const uint kPackedMtk = 0u;
+layout(constant_id = 4) const uint kQuadBayer = 0u;
 
 layout(std430, set = 0, binding = 0) readonly buffer RawPackedIn {
     uint raw_packed[];
@@ -142,10 +144,10 @@ mediump vec4 loadQuadRaw(uint qx, uint qy) {
     uint in_h = u.dims.y;
     uint w0;
     uint w1;
-    if (u.flags.y != 0u) {
+    if (kQuadBayer != 0u) {
         uint bx = min(qx * 4u, (in_w - 4u) & ~3u);
         uint by = min(qy * 4u, (in_h - 4u) & ~3u);
-        if ((u.flags.w & 16u) != 0u) {
+        if (kPackedMtk != 0u) {
             return vec4(float(loadMtkRaw10SampleU(by, bx)),
                         float(loadMtkRaw10SampleU(by, bx + 2u)),
                         float(loadMtkRaw10SampleU(by + 2u, bx)),
@@ -160,7 +162,7 @@ mediump vec4 loadQuadRaw(uint qx, uint qy) {
     }
     uint bx = min(qx * 2u, (in_w - 2u) & ~1u);
     uint by = min(qy * 2u, (in_h - 2u) & ~1u);
-    if ((u.flags.w & 16u) != 0u) {
+    if (kPackedMtk != 0u) {
         w0 = loadMtkRaw10Pair(by, bx);
         w1 = loadMtkRaw10Pair(by + 1u, bx);
     } else {
@@ -175,10 +177,10 @@ mediump vec4 sampleQuadRgbScale(uint qx, uint qy, uint sc0_pk, uint sc1_pk) {
     uint in_h = u.dims.y;
     uint w0;
     uint w1;
-    if (u.flags.y != 0u) {
+    if (kQuadBayer != 0u) {
         uint bx = min(qx * 4u, (in_w - 4u) & ~3u);
         uint by = min(qy * 4u, (in_h - 4u) & ~3u);
-        if ((u.flags.w & 16u) != 0u) {
+        if (kPackedMtk != 0u) {
             w0 = loadMtkRaw10SampleU(by, bx) | (loadMtkRaw10SampleU(by, bx + 2u) << 16u);
             w1 = loadMtkRaw10SampleU(by + 2u, bx) | (loadMtkRaw10SampleU(by + 2u, bx + 2u) << 16u);
         } else {
@@ -190,7 +192,7 @@ mediump vec4 sampleQuadRgbScale(uint qx, uint qy, uint sc0_pk, uint sc1_pk) {
     } else {
         uint bx = min(qx * 2u, (in_w - 2u) & ~1u);
         uint by = min(qy * 2u, (in_h - 2u) & ~1u);
-        if ((u.flags.w & 16u) != 0u) {
+        if (kPackedMtk != 0u) {
             w0 = loadMtkRaw10Pair(by, bx);
             w1 = loadMtkRaw10Pair(by + 1u, bx);
         } else {
@@ -235,7 +237,7 @@ int reflectIdx(int v, int mx) {
 }
 
 mediump float loadRawU16(uint row_y, int x) {
-    if ((u.flags.w & 16u) != 0u) {
+    if (kPackedMtk != 0u) {
         return float(loadMtkRaw10SampleU(row_y, uint(x)));
     }
     uint idx = row_y * u.dims.x + uint(x);
@@ -258,7 +260,7 @@ mediump vec4 sampleMhcRgbScale(int px, int py, uint sc0_pk, uint sc1_pk) {
     mediump float rv1;
     mediump float rdg;
     float max_raw;
-    if ((u.flags.w & 16u) == 0u && cx >= 2 && cx <= max_x - 2) {
+    if (kPackedMtk == 0u && cx >= 2 && cx <= max_x - 2) {
         uint r0 = y0 * in_w;
         uint rm1 = ym1 * in_w;
         uint rp1 = yp1 * in_w;
@@ -470,7 +472,7 @@ void main() {
             float nx = clamp(float(u.crop_full.z + x) * u.precomp1.x, 0.0, 1.0);
             float ny = clamp(float(u.crop_full.w + y) * u.precomp1.y, 0.0, 1.0);
             vec4 lg = sampleLscQuad(nx, ny);
-            uint qshift = (u.flags.y != 0u) ? 2u : 1u;
+            uint qshift = (kQuadBayer != 0u) ? 2u : 1u;
             vec4 pv = loadQuadRaw(x >> qshift, y >> qshift);
             float max_q = max(max(pv.x, pv.y), max(pv.z, pv.w));
             uint cfa = u.meta.y;
@@ -630,8 +632,9 @@ void main() {
             if (ae_data[2u] != 0u) {
                 float prev_gain = clamp(uintBitsToFloat(ae_data[0u]), 0.85, 1.95);
                 float prev_bk = clamp(uintBitsToFloat(ae_data[1u]), 0.0, 0.88);
-                ae_gain = mix(prev_gain, ae_gain, 0.18);
-                backlit_k = mix(prev_bk, backlit_k, 0.18);
+                float ae_alpha = (u.tone_extra.w > 0.01) ? clamp(u.tone_extra.w, 0.05, 1.0) : 0.18;
+                ae_gain = mix(prev_gain, ae_gain, ae_alpha);
+                backlit_k = mix(prev_bk, backlit_k, ae_alpha);
             } else {
                 ae_data[2u] = 1u;
             }
@@ -697,9 +700,9 @@ void main() {
             sm_raw += c.a * w;
         }
     } else {
-        uint g_shift = (u.flags.y != 0u) ? 2u : 1u;
-        float g_off = (u.flags.y != 0u) ? 1.5 : 0.5;
-        float g_inv_step = (u.flags.y != 0u) ? 0.25 : 0.5;
+        uint g_shift = (kQuadBayer != 0u) ? 2u : 1u;
+        float g_off = (kQuadBayer != 0u) ? 1.5 : 0.5;
+        float g_inv_step = (kQuadBayer != 0u) ? 0.25 : 0.5;
         uint max_qx = max((u.dims.x >> g_shift) - 1u, 1u);
         uint max_qy = max((u.dims.y >> g_shift) - 1u, 1u);
         float qfx = clamp((sp.x - g_off) * g_inv_step, 0.0, float(max_qx));

@@ -136,7 +136,7 @@ void testSensorRegistryAndMetadata() {
     CHECK(!c0.facing_front && c0.sensor_orientation == 90);
     CHECK(c1.facing_front && c1.sensor_orientation == 270);
     CHECK(c0.hardware_level == 3);
-    CHECK(c0.supports_ultra_high_res && c0.supports_ultra_hdr);
+    CHECK(c0.supports_ultra_high_res && c0.supports_ultra_hdr && !c0.supports_hlg10);
     CHECK(c0.active_array_width == 4096 && c0.active_array_height == 3072);
     CHECK(c0.default_pixel_array_width == 4096 && c0.default_pixel_array_height == 3072);
     CHECK(c0.max_res_active_array_width == 8192 && c0.max_res_active_array_height == 6144);
@@ -225,11 +225,25 @@ void testV4l2BackendAndSessionLifecycle() {
     CHECK(session.open().ok());
     CHECK(session.state() == SessionState::Opened);
 
-    std::vector<StreamConfig> streams_1080p30 = {
+    std::vector<StreamConfig> streams_hlg10 = {
         {1, 1440, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},
         {2, 1920, 1080, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, true, 30},
     };
+    auto hlg_st = session.configureStreams(streams_hlg10);
+    CHECK(!hlg_st.ok() && hlg_st.code == ErrorCode::UnsupportedFormat);
+
+    std::vector<StreamConfig> streams_1080p30 = {
+        {1, 1440, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},
+        {2, 1920, 1080, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, false, 30},
+    };
     CHECK(session.configureStreams(streams_1080p30).ok());
+    CHECK(transport->last_mode_id == 2);
+
+    std::vector<StreamConfig> streams_qhd30 = {
+        {1, 1440, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},
+        {2, 2560, 1440, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, false, 30},
+    };
+    CHECK(session.configureStreams(streams_qhd30).ok());
     CHECK(transport->last_mode_id == 1);
 
     std::vector<StreamConfig> streams_720p120 = {
@@ -241,13 +255,13 @@ void testV4l2BackendAndSessionLifecycle() {
 
     std::vector<StreamConfig> streams = {
         {1, 1440, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},
-        {2, 1920, 1080, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, true, 60},
+        {2, 1920, 1080, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, false, 60},
         {3, 4096, 3072, StreamFormat::Raw16, StreamUseCase::StillCapture, false, false},
     };
     CHECK(session.configureStreams(streams).ok());
     CHECK(session.state() == SessionState::Configured);
     CHECK(transport->last_mode_id == 2);
-    CHECK(video_bridge->width == 1920 && video_bridge->height == 1080 && video_bridge->is_hlg10);
+    CHECK(video_bridge->width == 1920 && video_bridge->height == 1080 && !video_bridge->is_hlg10);
 
     for (uint32_t f = 1; f <= 6; ++f) {
         CaptureRequest req;
@@ -284,12 +298,60 @@ void testV4l2BackendAndSessionLifecycle() {
     CHECK(session.flush().ok());
     CHECK(session.state() == SessionState::Configured);
 
+    std::vector<StreamConfig> mixed_50mp = {
+        {1, 1440, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},
+        {10, 8192, 6144, StreamFormat::Blob, StreamUseCase::StillCapture, true, false},
+    };
+    CHECK(session.configureStreams(mixed_50mp).ok());
+    CHECK(transport->last_mode_id == 0);
+    {
+        CaptureRequest preq;
+        preq.frame_number = 20;
+        preq.output_stream_ids = {1};
+        CaptureResult pres;
+        CHECK(session.processCaptureRequest(preq, &pres).ok());
+        CHECK(session.activeMode().id == 0);
+    }
+    {
+        CaptureRequest mreq;
+        mreq.frame_number = 21;
+        mreq.request_max_resolution = true;
+        mreq.output_stream_ids = {10};
+        CaptureResult mres;
+        CHECK(session.processCaptureRequest(mreq, &mres).ok());
+        CHECK(mres.used_max_resolution);
+        CHECK(session.activeMode().id == 0);
+        CHECK(transport->last_mode_id == 0);
+    }
+
     std::vector<StreamConfig> max_res = {
         {10, 8192, 6144, StreamFormat::Blob, StreamUseCase::StillCapture, true, false},
     };
     CHECK(session.configureStreams(max_res).ok());
     CHECK(transport->last_mode_id == 4);
     CHECK(backend->negotiatedFormat().uses_cam_a_bypass);
+
+    OpenThreeAEngine night_3a(profile);
+    ThreeAInput nin;
+    nin.frame_number = 1;
+    nin.night_scene = true;
+    nin.video_mode = false;
+    nin.af_mode = AfMode::ContinuousPicture;
+    nin.gyro_rps = {0.0f, 0.0f, 0.0f};
+    nin.current_exposure_ns = 33000000ULL;
+    nin.current_analog_gain = 16.0f;
+    nin.stats.cols = 4;
+    nin.stats.rows = 4;
+    nin.stats.linear_rgb.assign(16, {0.002f, 0.002f, 0.002f});
+    nin.stats.sharpness.assign(16, 1.0f);
+    auto nout_tripod = night_3a.process(nin);
+    CHECK(nout_tripod.target_exposure_ns > 100000000ULL);
+    nin.gyro_rps = {0.05f, 0.0f, 0.0f};
+    nin.current_exposure_ns = 33000000ULL;
+    nin.current_analog_gain = 16.0f;
+    auto nout_handheld = night_3a.process(nin);
+    CHECK(nout_handheld.target_exposure_ns <= 500000000ULL);
+    CHECK(nout_handheld.target_exposure_ns > 100000000ULL);
 
     session.close();
     CHECK(session.state() == SessionState::Closed);
@@ -1056,6 +1118,186 @@ void testWaveG3ThreeAStabilityPdafRoiAndFpsInvariantEis() {
     std::cout << "Wave G3 3A stability, off-center PDAF ROI, and FPS-invariant EIS: PASS\n";
 }
 
+class NightLagFakeBackend : public ICaptureBackend, public ISensorDriver {
+  public:
+    Status open(const SensorProfile& profile) override {
+        profile_ = profile;
+        opened_ = true;
+        return Status::Ok();
+    }
+
+    Status configureMode(const SensorMode& mode) override {
+        mode_ = mode;
+        return Status::Ok();
+    }
+
+    Status startStreaming() override {
+        streaming_ = true;
+        return Status::Ok();
+    }
+
+    Status stopStreaming() override {
+        streaming_ = false;
+        return Status::Ok();
+    }
+
+    bool isStreaming() const override { return streaming_; }
+
+    const SensorProfile& profile() const override { return profile_; }
+
+    Status setMode(uint32_t mode_id, bool) override {
+        for (const auto& m : profile_.modes) {
+            if (m.id == mode_id) {
+                mode_ = m;
+                return Status::Ok();
+            }
+        }
+        return Status::Error(ErrorCode::NotFound, "mode not found");
+    }
+
+    Status readTemperatureC(float* out_temp_c) override {
+        if (out_temp_c) {
+            *out_temp_c = 35.0f;
+        }
+        return Status::Ok();
+    }
+
+    Status applyExposure(uint64_t exposure_ns, float analog_gain,
+                         uint64_t frame_duration_ns = 0ULL) override {
+        applied_log.push_back({exposure_ns, analog_gain, frame_duration_ns});
+        pending_exp_ns_ = exposure_ns;
+        pending_gain_ = analog_gain;
+        pending_lag_frames_ = lag_frames_config_;
+        if (on_long_exposure_cb && exposure_ns > 100000000ULL) {
+            auto cb = std::move(on_long_exposure_cb);
+            on_long_exposure_cb = nullptr;
+            cb();
+        }
+        return Status::Ok();
+    }
+
+    Status dequeueFrame(CapturedFrame* out_frame) override {
+        if (!streaming_) {
+            return Status::Error(ErrorCode::InvalidState, "not streaming");
+        }
+        if (pending_lag_frames_ > 0U) {
+            --pending_lag_frames_;
+        } else if (pending_exp_ns_ > 0ULL) {
+            active_exp_ns_ = pending_exp_ns_;
+            active_gain_ = pending_gain_;
+        }
+        ++seq_;
+        out_frame->sequence = seq_;
+        out_frame->sof_boottime_ns = 1000000000ULL + seq_ * 33333333ULL;
+        out_frame->mode_id = mode_.id;
+        out_frame->vcm_code = 260U;
+        out_frame->exposure_ns = active_exp_ns_;
+        out_frame->analog_gain = active_gain_;
+        out_frame->gyro_rps = {0.0f, 0.0f, 0.0f};
+        out_frame->raw.width = 64U;
+        out_frame->raw.height = 48U;
+        out_frame->raw.bit_depth = 10U;
+        out_frame->raw.cfa = profile_.cfa;
+        out_frame->raw.is_quad_bayer = mode_.is_quad_bayer;
+        out_frame->raw.black_level = profile_.black_level;
+        out_frame->raw.white_level = profile_.white_level;
+        const uint16_t dark_val =
+            static_cast<uint16_t>(profile_.black_level[0] + (active_exp_ns_ >= 100000000ULL ? 45U : 4U));
+        out_frame->raw.pixels.assign(64U * 48U, dark_val);
+        return Status::Ok();
+    }
+
+    void close() override {
+        streaming_ = false;
+        opened_ = false;
+    }
+
+    struct AppliedExp {
+        uint64_t exp_ns = 0ULL;
+        float gain = 1.0f;
+        uint64_t frame_dur_ns = 0ULL;
+    };
+
+    SensorProfile profile_{};
+    SensorMode mode_{};
+    bool opened_ = false;
+    bool streaming_ = false;
+    uint64_t seq_ = 0ULL;
+    uint64_t active_exp_ns_ = 16000000ULL;
+    float active_gain_ = 16.0f;
+    uint64_t pending_exp_ns_ = 0ULL;
+    float pending_gain_ = 16.0f;
+    uint32_t pending_lag_frames_ = 0U;
+    uint32_t lag_frames_config_ = 2U;
+    std::function<void()> on_long_exposure_cb;
+    std::vector<AppliedExp> applied_log;
+};
+
+void testNightModeEndToEndBurstAndExposureRestore() {
+    auto profile = createImx766MindOneProfile();
+    auto backend = std::make_shared<NightLagFakeBackend>();
+    LogicalCameraInfo rear{"0", profile.sensor_id, false, 90, true};
+    CameraSessionCore session(profile, rear, backend, nullptr, nullptr, 4);
+    CHECK(session.open().ok());
+
+    std::vector<StreamConfig> streams = {
+        {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+        {2, 64, 48, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
+    };
+    CHECK(session.configureStreams(streams).ok());
+
+    for (uint32_t fn = 1; fn <= 2; ++fn) {
+        CaptureRequest preq;
+        preq.frame_number = fn;
+        preq.target_fps_min = 15U;
+        preq.target_fps_max = 30U;
+        preq.output_stream_ids = {1};
+        CaptureResult pres;
+        CHECK(session.processCaptureRequest(preq, &pres).ok());
+    }
+    backend->active_exp_ns_ = 16000000ULL;
+    backend->active_gain_ = 16.0f;
+    backend->pending_exp_ns_ = 0ULL;
+    backend->pending_lag_frames_ = 0U;
+    backend->applied_log.clear();
+
+    CaptureRequest nreq;
+    nreq.frame_number = 3;
+    nreq.is_still_capture = true;
+    nreq.enable_hdr_plus = true;
+    nreq.hdr_burst_frames = 8;
+    nreq.android_scene_mode = 5;
+    nreq.target_fps_min = 15U;
+    nreq.target_fps_max = 30U;
+    nreq.output_stream_ids = {2};
+    CaptureResult nres;
+    CHECK(session.processCaptureRequest(nreq, &nres).ok());
+    CHECK(backend->applied_log.size() >= 2U);
+    CHECK(backend->applied_log.front().exp_ns > 100000000ULL);
+    CHECK(backend->applied_log.back().exp_ns == 16000000ULL);
+    CHECK(nres.used_hdr_plus_burst);
+    CHECK(nres.hdr_frames_merged == 8U);
+    CHECK(nres.applied_exposure_ns > 100000000ULL);
+    CHECK(nres.outputs.size() == 1U && nres.outputs[0].jpeg_bytes.size() > 100U);
+
+    backend->active_exp_ns_ = 16000000ULL;
+    backend->active_gain_ = 16.0f;
+    backend->pending_exp_ns_ = 0ULL;
+    backend->pending_lag_frames_ = 0U;
+    backend->applied_log.clear();
+    backend->on_long_exposure_cb = [&session]() { session.requestFlushAbort(); };
+    CaptureRequest nreq_abort = nreq;
+    nreq_abort.frame_number = 4;
+    CaptureResult nres_abort;
+    CHECK(!session.processCaptureRequest(nreq_abort, &nres_abort).ok());
+    CHECK(backend->applied_log.size() >= 2U);
+    CHECK(backend->applied_log.front().exp_ns > 100000000ULL);
+    CHECK(backend->applied_log.back().exp_ns == 16000000ULL);
+
+    session.close();
+    std::cout << "Night Mode end-to-end long shutter burst & exposure restore: PASS\n";
+}
+
 }
 
 int main() {
@@ -1068,6 +1310,7 @@ int main() {
     testAfRegionAndAeCompensation();
     testWaveD1VideoRangeExifAndThreeACaps();
     testWaveG3ThreeAStabilityPdafRoiAndFpsInvariantEis();
+    testNightModeEndToEndBurstAndExposureRestore();
     std::cout << "test_hal_and_3a: ALL PASSED\n";
     return 0;
 }

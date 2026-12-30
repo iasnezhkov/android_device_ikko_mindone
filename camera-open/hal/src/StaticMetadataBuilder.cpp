@@ -76,7 +76,7 @@ StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& pr
     c.supports_ultra_high_res =
         profile.quad_bayer && profile.full_width > profile.binned_width;
     c.supports_ultra_hdr = true;
-    c.supports_hlg10 = true;
+    c.supports_hlg10 = false;
     c.supports_ois = true;
     c.has_flash_unit = true;
     c.min_focus_distance = 10.0f;

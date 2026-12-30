@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -98,6 +99,32 @@ struct RawImage {
     std::vector<uint8_t> packed_raw10;
     uint32_t packed_stride_bytes = 0;
     bool packed_is_mtk_raw10 = false;
+    int borrowed_dmabuf_fd = -1;
+    uint64_t borrowed_dmabuf_key = 0ULL;
+    size_t borrowed_dmabuf_size = 0U;
+    const uint8_t* borrowed_mapped_ptr = nullptr;
+    std::shared_ptr<void> borrowed_lease;
+
+    const uint8_t* packedData() const {
+        return borrowed_mapped_ptr ? borrowed_mapped_ptr : packed_raw10.data();
+    }
+
+    size_t packedSize() const {
+        return borrowed_mapped_ptr ? borrowed_dmabuf_size : packed_raw10.size();
+    }
+
+    bool hasBorrowedDmabuf() const {
+        return borrowed_dmabuf_fd >= 0 && borrowed_dmabuf_size > 0U &&
+               borrowed_mapped_ptr != nullptr && borrowed_lease != nullptr;
+    }
+
+    void releaseBorrowed() {
+        borrowed_dmabuf_fd = -1;
+        borrowed_dmabuf_key = 0ULL;
+        borrowed_dmabuf_size = 0U;
+        borrowed_mapped_ptr = nullptr;
+        borrowed_lease.reset();
+    }
 
     bool hasPackedMtkRaw10() const {
         if (!packed_is_mtk_raw10 || width < 4U || height < 4U || (width % 4U) != 0U) {
@@ -106,8 +133,8 @@ struct RawImage {
         const size_t min_stride = static_cast<size_t>(width / 4U) * 5U;
         const size_t stride =
             packed_stride_bytes > 0U ? static_cast<size_t>(packed_stride_bytes) : min_stride;
-        return stride >= min_stride &&
-               packed_raw10.size() >= stride * static_cast<size_t>(height);
+        return stride >= min_stride && packedData() != nullptr &&
+               packedSize() >= stride * static_cast<size_t>(height);
     }
 
     uint16_t samplePixel(uint32_t x, uint32_t y) const {
@@ -117,7 +144,7 @@ struct RawImage {
         const size_t min_stride = static_cast<size_t>(width / 4U) * 5U;
         const size_t stride =
             packed_stride_bytes > 0U ? static_cast<size_t>(packed_stride_bytes) : min_stride;
-        const uint8_t* row = packed_raw10.data() + static_cast<size_t>(y) * stride;
+        const uint8_t* row = packedData() + static_cast<size_t>(y) * stride;
         const size_t boff = static_cast<size_t>(x >> 2U) * 5U;
         const uint32_t sub = x & 3U;
         const uint64_t w = static_cast<uint64_t>(row[boff + 0U]) |

@@ -202,6 +202,10 @@ class CameraSessionCore {
     ZslRingBuffer zsl_;
     SessionState state_ = SessionState::Closed;
     SensorMode active_mode_;
+    SensorMode default_mode_;
+    uint64_t last_applied_exp_ns_ = 10000000ULL;
+    float last_applied_gain_ = 1.0f;
+    uint16_t last_applied_vcm_code_ = 240U;
     std::unordered_map<int32_t, StreamConfig> streams_;
     bool has_video_stream_ = false;
     bool imu_polling_owned_ = false;

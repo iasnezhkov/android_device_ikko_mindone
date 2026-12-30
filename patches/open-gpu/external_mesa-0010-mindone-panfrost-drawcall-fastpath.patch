@@ -1,0 +1,430 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Wed, 30 Dec 2026 21:48:50 +0700
+Subject: [PATCH] mesa/panfrost: inline pool fastpath, adaptive slab growth,
+ contiguous CB0 FAU, and Valhall draw job cache
+
+Add an inline bump-pointer fastpath for panfrost_pool_alloc_aligned, double owned batch pool slabs up to 1 MiB and retain the context high-water slab size across batches, copy contiguous user CB0 FAU layouts in a single memcpy, and cache Valhall v9 MALLOC_VERTEX_JOB descriptors across uniform-only draw sequences by patching only FAU pointers in L1 memory.
+---
+ src/gallium/drivers/panfrost/pan_cmdstream.c |  27 ++++-
+ src/gallium/drivers/panfrost/pan_context.h   |   3 +
+ src/gallium/drivers/panfrost/pan_helpers.c   |  29 +++++
+ src/gallium/drivers/panfrost/pan_jm.c        | 107 ++++++++++++++++++-
+ src/gallium/drivers/panfrost/pan_job.c       |   8 +-
+ src/gallium/drivers/panfrost/pan_job.h       |  30 ++++++
+ src/gallium/drivers/panfrost/pan_mempool.c   |  16 ++-
+ src/gallium/drivers/panfrost/pan_mempool.h   |  23 ++++
+ 8 files changed, 232 insertions(+), 11 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 544b1a7..9c88ad6 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -1510,7 +1510,7 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+    struct pan_ptr transfer = {0};
+ 
+    if (sys_size) {
+-      transfer = pan_pool_alloc_aligned(&batch->pool.base, sys_size, 16);
++      transfer = panfrost_pool_alloc_aligned_fast(&batch->pool, sys_size, 16);
+       if (!transfer.cpu)
+          return 0;
+ 
+@@ -1579,16 +1579,31 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+       return ubos.gpu;
+ 
+    struct pan_ptr push_transfer =
+-      pan_pool_alloc_aligned(&batch->pool.base, fau->count * 4, 16);
++      panfrost_pool_alloc_aligned_fast(&batch->pool, fau->count * 4, 16);
+ 
+    if (!push_transfer.cpu)
+       return 0;
+ 
++   *push_constants = push_transfer.gpu;
++
++   if (ss->fau_contiguous_cb0) {
++      struct pipe_constant_buffer *cb = &buf->cb[0];
++      size_t copy_sz = fau->count * sizeof(uint32_t);
++      if (likely(!cb->buffer && cb->user_buffer &&
++                 ss->fau_cb0_offset <= cb->buffer_size &&
++                 copy_sz <= cb->buffer_size - ss->fau_cb0_offset)) {
++         memcpy(push_transfer.cpu,
++                (const uint8_t *)cb->user_buffer + cb->buffer_offset +
++                   ss->fau_cb0_offset,
++                copy_sz);
++         return ubos.gpu;
++      }
++   }
++
+    uint32_t push_staging[PAN_MAX_PUSH];
+    assert(fau->count <= ARRAY_SIZE(push_staging));
+    if (fau->reserved)
+       memset(push_staging, 0, fau->reserved * sizeof(uint32_t));
+-   *push_constants = push_transfer.gpu;
+ 
+    pan_fau_foreach_reloc(fau, i) {
+       struct pan_ubo_relocation src = fau->words[i].relocation;
+@@ -3443,9 +3458,14 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
+    panfrost_update_state_3d(batch);
+    panfrost_update_shader_state(batch, MESA_SHADER_VERTEX);
+    panfrost_update_shader_state(batch, MESA_SHADER_FRAGMENT);
++   if ((ctx->dirty & ~(PAN_DIRTY_PARAMS | PAN_DIRTY_DRAWID)) ||
++       (ctx->dirty_shader[MESA_SHADER_VERTEX] & ~PAN_DIRTY_STAGE_CONST) ||
++       (ctx->dirty_shader[MESA_SHADER_FRAGMENT] & ~PAN_DIRTY_STAGE_CONST))
++      batch->mvj_cache.valid = false;
+    panfrost_clean_state_3d(ctx);
+ 
+    if (ctx->uncompiled[MESA_SHADER_VERTEX]->xfb) {
++      batch->mvj_cache.valid = false;
+       panfrost_launch_xfb(batch, info, draw->count);
+    }
+ 
+@@ -3596,6 +3616,7 @@ panfrost_draw_indirect(struct pipe_context *pipe,
+    panfrost_update_state_3d(batch);
+    panfrost_update_shader_state(batch, MESA_SHADER_VERTEX);
+    panfrost_update_shader_state(batch, MESA_SHADER_FRAGMENT);
++   batch->mvj_cache.valid = false;
+    panfrost_clean_state_3d(ctx);
+ 
+    /* Increment transform feedback offsets */
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+index 13cf560..f65f3da 100644
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -251,6 +251,7 @@ struct panfrost_context {
+    struct panfrost_perfetto_state perfetto;
+ #endif
+    uint32_t submit_count; /* monotonic submit ID for perfetto */
++   size_t batch_pool_slab_size;
+ };
+ 
+ /* Corresponds to the CSO */
+@@ -413,6 +414,8 @@ struct panfrost_compiled_shader {
+ 
+    /* Mask of state that dirties the sysvals */
+    unsigned dirty_3d, dirty_shader;
++   bool fau_contiguous_cb0;
++   uint32_t fau_cb0_offset;
+ };
+ 
+ /* Shader CSO */
+diff --git a/src/gallium/drivers/panfrost/pan_helpers.c b/src/gallium/drivers/panfrost/pan_helpers.c
+index 99012fd..0a1ec32 100644
+--- a/src/gallium/drivers/panfrost/pan_helpers.c
++++ b/src/gallium/drivers/panfrost/pan_helpers.c
+@@ -70,6 +70,35 @@ panfrost_analyze_sysvals(struct panfrost_compiled_shader *ss)
+ 
+    ss->dirty_3d = dirty;
+    ss->dirty_shader = dirty_shader;
++   ss->fau_contiguous_cb0 = false;
++   ss->fau_cb0_offset = 0;
++
++   const struct pan_fau_layout *fau = &ss->info.fau;
++   if (ss->sysvals.sysval_count == 0 && fau->count > 0 && fau->reserved == 0) {
++      bool ok = true;
++      uint32_t base_off = 0;
++      for (unsigned i = 0; i < fau->count; ++i) {
++         if (BITSET_TEST(fau->is_const, i)) {
++            ok = false;
++            break;
++         }
++         struct pan_ubo_relocation rel = fau->words[i].relocation;
++         if (rel.ubo != 0) {
++            ok = false;
++            break;
++         }
++         if (i == 0) {
++            base_off = rel.offset;
++         } else if (rel.offset != base_off + i * 4) {
++            ok = false;
++            break;
++         }
++      }
++      if (ok) {
++         ss->fau_contiguous_cb0 = true;
++         ss->fau_cb0_offset = base_off;
++      }
++   }
+ }
+ 
+ /*
+diff --git a/src/gallium/drivers/panfrost/pan_jm.c b/src/gallium/drivers/panfrost/pan_jm.c
+index 4569411..3a35e66 100644
+--- a/src/gallium/drivers/panfrost/pan_jm.c
++++ b/src/gallium/drivers/panfrost/pan_jm.c
+@@ -984,7 +984,9 @@ GENX(jm_launch_draw)(struct panfrost_batch *batch,
+ 
+    if (idvs) {
+ #if PAN_ARCH == 9
+-      tiler = pan_pool_alloc_desc(&batch->pool.base, MALLOC_VERTEX_JOB);
++      tiler = panfrost_pool_alloc_aligned_fast(
++         &batch->pool, pan_size(MALLOC_VERTEX_JOB),
++         pan_alignment(MALLOC_VERTEX_JOB));
+ #elif PAN_ARCH >= 6
+       tiler = pan_pool_alloc_desc(&batch->pool.base, INDEXED_VERTEX_JOB);
+ #else
+@@ -1002,12 +1004,107 @@ GENX(jm_launch_draw)(struct panfrost_batch *batch,
+ 
+ #if PAN_ARCH == 9
+    assert(idvs && "Memory allocated IDVS required on Valhall");
++   STATIC_ASSERT(sizeof(batch->mvj_cache.job) ==
++                 sizeof(struct mali_malloc_vertex_job_packed));
++   STATIC_ASSERT(sizeof(struct mali_shader_environment_packed) == 64);
++   STATIC_ASSERT(sizeof(struct mali_draw_packed) == 128);
++
++   struct panfrost_compiled_shader *fs = ctx->prog[MESA_SHADER_FRAGMENT];
++   bool fs_required = panfrost_fs_required(
++      fs, ctx->blend, &ctx->pipe_framebuffer, ctx->depth_stencil);
++   bool eff_secondary = secondary_shader && fs_required;
++   bool has_oq = panfrost_occlusion_query_active(ctx);
++   bool cache_hit =
++      batch->mvj_cache.valid && !has_oq &&
++      batch->mvj_cache.vs == vs && batch->mvj_cache.fs == fs &&
++      batch->mvj_cache.rsd_vs == batch->rsd[MESA_SHADER_VERTEX] &&
++      batch->mvj_cache.rsd_fs == batch->rsd[MESA_SHADER_FRAGMENT] &&
++      batch->resources[MESA_SHADER_VERTEX] != 0 &&
++      batch->mvj_cache.resources_vs == batch->resources[MESA_SHADER_VERTEX] &&
++      (!fs_required || (batch->resources[MESA_SHADER_FRAGMENT] != 0 &&
++                        batch->mvj_cache.resources_fs ==
++                           batch->resources[MESA_SHADER_FRAGMENT])) &&
++      batch->mvj_cache.tls == batch->tls.gpu &&
++      batch->mvj_cache.indices == batch->indices &&
++      batch->tiler_ctx.valhall.desc != 0 &&
++      batch->mvj_cache.tiler_desc == batch->tiler_ctx.valhall.desc &&
++      batch->mvj_cache.depth_stencil == batch->depth_stencil &&
++      batch->mvj_cache.blend == batch->blend &&
++      batch->mvj_cache.scissor[0] == batch->scissor[0] &&
++      batch->mvj_cache.scissor[1] == batch->scissor[1] &&
++      batch->mvj_cache.minimum_z == batch->minimum_z &&
++      batch->mvj_cache.maximum_z == batch->maximum_z &&
++      batch->mvj_cache.nr_push_vs ==
++         batch->nr_push_uniforms[MESA_SHADER_VERTEX] &&
++      batch->mvj_cache.nr_push_fs ==
++         batch->nr_push_uniforms[MESA_SHADER_FRAGMENT] &&
++      batch->mvj_cache.count == draw->count &&
++      batch->mvj_cache.start == draw->start &&
++      batch->mvj_cache.index_bias == draw->index_bias &&
++      batch->mvj_cache.instance_count == info->instance_count &&
++      batch->mvj_cache.mode == info->mode &&
++      batch->mvj_cache.index_size == info->index_size &&
++      batch->mvj_cache.primitive_restart == info->primitive_restart &&
++      batch->mvj_cache.secondary_shader == eff_secondary &&
++      batch->mvj_cache.fs_required == fs_required;
++
++   if (cache_hit) {
++      void *cached = batch->mvj_cache.job;
++      uint64_t vs_fau = batch->push_uniforms[MESA_SHADER_VERTEX];
++      struct mali_shader_environment_packed *pos_env =
++         pan_section_ptr(cached, MALLOC_VERTEX_JOB, POSITION);
++      pos_env->opaque[14] = (uint32_t)vs_fau;
++      pos_env->opaque[15] = (uint32_t)(vs_fau >> 32);
++      if (eff_secondary) {
++         struct mali_shader_environment_packed *var_env =
++            pan_section_ptr(cached, MALLOC_VERTEX_JOB, VARYING);
++         var_env->opaque[14] = (uint32_t)vs_fau;
++         var_env->opaque[15] = (uint32_t)(vs_fau >> 32);
++      }
++      if (fs_required) {
++         uint64_t fs_fau = batch->push_uniforms[MESA_SHADER_FRAGMENT];
++         struct mali_draw_packed *draw_desc =
++            pan_section_ptr(cached, MALLOC_VERTEX_JOB, DRAW);
++         draw_desc->opaque[16 + 14] = (uint32_t)fs_fau;
++         draw_desc->opaque[16 + 15] = (uint32_t)(fs_fau >> 32);
++      }
++   } else {
++      memset(batch->mvj_cache.job, 0, sizeof(batch->mvj_cache.job));
++      jm_emit_malloc_vertex_job(batch, info, draw, secondary_shader,
++                                batch->mvj_cache.job);
++      batch->mvj_cache.vs = vs;
++      batch->mvj_cache.fs = fs;
++      batch->mvj_cache.rsd_vs = batch->rsd[MESA_SHADER_VERTEX];
++      batch->mvj_cache.rsd_fs = batch->rsd[MESA_SHADER_FRAGMENT];
++      batch->mvj_cache.resources_vs = batch->resources[MESA_SHADER_VERTEX];
++      batch->mvj_cache.resources_fs = batch->resources[MESA_SHADER_FRAGMENT];
++      batch->mvj_cache.tls = batch->tls.gpu;
++      batch->mvj_cache.indices = batch->indices;
++      batch->mvj_cache.tiler_desc = batch->tiler_ctx.valhall.desc;
++      batch->mvj_cache.depth_stencil = batch->depth_stencil;
++      batch->mvj_cache.blend = batch->blend;
++      batch->mvj_cache.scissor[0] = batch->scissor[0];
++      batch->mvj_cache.scissor[1] = batch->scissor[1];
++      batch->mvj_cache.minimum_z = batch->minimum_z;
++      batch->mvj_cache.maximum_z = batch->maximum_z;
++      batch->mvj_cache.nr_push_vs = batch->nr_push_uniforms[MESA_SHADER_VERTEX];
++      batch->mvj_cache.nr_push_fs =
++         batch->nr_push_uniforms[MESA_SHADER_FRAGMENT];
++      batch->mvj_cache.count = draw->count;
++      batch->mvj_cache.start = draw->start;
++      batch->mvj_cache.index_bias = draw->index_bias;
++      batch->mvj_cache.instance_count = info->instance_count;
++      batch->mvj_cache.mode = info->mode;
++      batch->mvj_cache.index_size = info->index_size;
++      batch->mvj_cache.primitive_restart = info->primitive_restart;
++      batch->mvj_cache.secondary_shader = eff_secondary;
++      batch->mvj_cache.fs_required = fs_required;
++      batch->mvj_cache.valid = !has_oq;
++   }
+ 
+-   struct mali_malloc_vertex_job_packed job_staging = {0};
+-   jm_emit_malloc_vertex_job(batch, info, draw, secondary_shader, &job_staging);
+    memcpy((uint8_t *)tiler.cpu + pan_size(JOB_HEADER),
+-          (const uint8_t *)&job_staging + pan_size(JOB_HEADER),
+-          sizeof(job_staging) - pan_size(JOB_HEADER));
++          (const uint8_t *)batch->mvj_cache.job + pan_size(JOB_HEADER),
++          sizeof(batch->mvj_cache.job) - pan_size(JOB_HEADER));
+ 
+    pan_jc_add_job(&batch->jm.jobs.vtc_jc, MALI_JOB_TYPE_MALLOC_VERTEX, false,
+                   false, 0, 0, &tiler, false);
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+index 67065f4..23a8b49 100644
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -74,7 +74,9 @@ panfrost_batch_init(struct panfrost_context *ctx,
+ 
+    /* Preallocate the main pool, since every batch has at least one job
+     * structure so it will be used */
+-   if (panfrost_pool_init(&batch->pool, NULL, dev, 0, 262144, "Batch pool",
++   size_t slab_sz =
++      ctx->batch_pool_slab_size ? ctx->batch_pool_slab_size : 262144;
++   if (panfrost_pool_init(&batch->pool, NULL, dev, 0, slab_sz, "Batch pool",
+                           true, true))
+       return -1;
+ 
+@@ -129,6 +131,10 @@ panfrost_batch_cleanup(struct panfrost_context *ctx,
+          _mesa_hash_table_remove(ctx->writers, ent);
+    }
+ 
++   if (batch->pool.base.slab_size > ctx->batch_pool_slab_size)
++      ctx->batch_pool_slab_size =
++         MIN2(batch->pool.base.slab_size, (size_t)(1024 * 1024));
++
+    panfrost_pool_cleanup(&batch->pool);
+    panfrost_pool_cleanup(&batch->invisible_pool);
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
+index fa0b3ca..dab6025 100644
+--- a/src/gallium/drivers/panfrost/pan_job.h
++++ b/src/gallium/drivers/panfrost/pan_job.h
+@@ -170,6 +170,36 @@ struct panfrost_batch {
+    /* The batch contains a time query. */
+    bool has_time_query;
+ 
++   struct {
++      uint32_t job[96];
++      const struct panfrost_compiled_shader *vs;
++      const struct panfrost_compiled_shader *fs;
++      uint64_t rsd_vs;
++      uint64_t rsd_fs;
++      uint64_t resources_vs;
++      uint64_t resources_fs;
++      uint64_t tls;
++      uint64_t indices;
++      uint64_t tiler_desc;
++      uint64_t depth_stencil;
++      uint64_t blend;
++      unsigned scissor[2];
++      float minimum_z;
++      float maximum_z;
++      unsigned nr_push_vs;
++      unsigned nr_push_fs;
++      uint32_t count;
++      uint32_t start;
++      int32_t index_bias;
++      uint32_t instance_count;
++      uint8_t mode;
++      uint8_t index_size;
++      bool primitive_restart;
++      bool secondary_shader;
++      bool fs_required;
++      bool valid;
++   } mvj_cache;
++
+    /* Job frontend specific fields. */
+    union {
+       struct panfrost_jm_batch jm;
+diff --git a/src/gallium/drivers/panfrost/pan_mempool.c b/src/gallium/drivers/panfrost/pan_mempool.c
+index 1c90261..44df8f0 100644
+--- a/src/gallium/drivers/panfrost/pan_mempool.c
++++ b/src/gallium/drivers/panfrost/pan_mempool.c
+@@ -67,6 +67,12 @@ panfrost_pool_init(struct panfrost_pool *pool, void *memctx,
+    pool->create_flags = create_flags;
+    pool->label = label;
+    pool->owned = owned;
++   bool use_slow_path = (dev->fault_injection_rate != 0);
++#ifdef PAN_DBG_OVERFLOW
++   if ((dev->debug & PAN_DBG_OVERFLOW) && !(create_flags & PAN_BO_INVISIBLE))
++      use_slow_path = true;
++#endif
++   pool->use_slow_path = use_slow_path;
+ 
+    if (owned)
+       util_dynarray_init(&pool->bos, memctx);
+@@ -159,12 +165,18 @@ panfrost_pool_alloc_aligned(struct panfrost_pool *pool, size_t sz,
+ #endif
+ 
+    /* If we don't fit, allocate a new backing */
+-   if (unlikely(bo == NULL || (offset + sz) >= pool->base.slab_size)) {
++   if (unlikely(bo == NULL || sz >= panfrost_bo_size(bo) ||
++                offset >= panfrost_bo_size(bo) - sz)) {
++      size_t next_slab_size = pool->base.slab_size;
++      if (pool->owned && bo != NULL && next_slab_size < (size_t)(1024 * 1024))
++         next_slab_size = MIN2(next_slab_size * 2, (size_t)(1024 * 1024));
++
+       bo = panfrost_pool_alloc_backing(
+-         pool, ALIGN_POT(MAX2(pool->base.slab_size, sz), 4096));
++         pool, ALIGN_POT(MAX2(next_slab_size, sz), 4096));
+       if (!bo)
+          return (struct pan_ptr){0};
+ 
++      pool->base.slab_size = next_slab_size;
+       offset = 0;
+    }
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_mempool.h b/src/gallium/drivers/panfrost/pan_mempool.h
+index 34b4e56..c118161 100644
+--- a/src/gallium/drivers/panfrost/pan_mempool.h
++++ b/src/gallium/drivers/panfrost/pan_mempool.h
+@@ -8,6 +8,7 @@
+ 
+ #include "pan_bo.h"
+ #include "pan_pool.h"
++#include "util/u_math.h"
+ 
+ /* Represents grow-only memory. It may be owned by the batch (OpenGL), or may
+    be unowned for persistent uploads. */
+@@ -37,6 +38,7 @@ struct panfrost_pool {
+    /* Mode of the pool. BO management is in the pool for owned mode, but
+     * the consumed for unowned mode. */
+    bool owned;
++   bool use_slow_path;
+ };
+ 
+ static inline struct panfrost_pool *
+@@ -87,4 +89,25 @@ panfrost_pool_num_bos(struct panfrost_pool *pool)
+ void panfrost_pool_get_bo_handles(struct panfrost_pool *pool,
+                                   uint32_t *handles);
+ 
++static inline struct pan_ptr
++panfrost_pool_alloc_aligned_fast(struct panfrost_pool *pool, size_t sz,
++                                 unsigned alignment)
++{
++   assert(alignment == util_next_power_of_two(alignment));
++
++   struct panfrost_bo *bo = pool->transient_bo;
++   if (likely(bo && !pool->use_slow_path)) {
++      size_t bo_sz = panfrost_bo_size(bo);
++      size_t offset = ALIGN_POT((size_t)pool->transient_offset, (size_t)alignment);
++      if (likely(sz < bo_sz && offset < bo_sz - sz)) {
++         pool->transient_offset = offset + sz;
++         return (struct pan_ptr){
++            .cpu = bo->ptr.cpu ? (char *)bo->ptr.cpu + offset : NULL,
++            .gpu = bo->ptr.gpu + offset,
++         };
++      }
++   }
++   return pan_pool_alloc_aligned(&pool->base, sz, alignment);
++}
++
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

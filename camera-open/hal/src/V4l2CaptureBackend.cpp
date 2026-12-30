@@ -320,6 +320,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
     }
 
     Status stopStreamsOnly() {
+        invalidateLeaseGuard();
         Status final_st = Status::Ok();
         if (pdaf_streaming_ && pdaf_fd_ >= 0) {
             int mtype = static_cast<int>(V4L2_BUF_TYPE_META_CAPTURE);
@@ -577,6 +578,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             if (fd_ops_->ioctl(active_fd_, VIDIOC_STREAMON, &type) < 0) {
                 return Status::Error(ErrorCode::HardwareError, "VIDIOC_STREAMON failed");
             }
+            resetLeaseGuard();
             if (negotiated_.pdaf_enabled && pdaf_fd_ >= 0 && !pdaf_bufs_.empty()) {
                 bool pdaf_ready = pdaf_buffers_queued_;
                 if (!pdaf_ready) {
@@ -617,6 +619,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         if (!fd_ops_ || active_fd_ < 0 || !out_frame || !streaming_ || !buffers_allocated_) {
             return Status::Error(ErrorCode::InvalidState, "V4L2 capture stream not active");
         }
+        out_frame->raw.releaseBorrowed();
 
         auto requeueBuf = [&](struct v4l2_buffer& b) {
             if (active_memory_type_ == V4L2_MEMORY_DMABUF && b.index < dmabuf_slots_.size()) {
@@ -815,25 +818,41 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         const size_t stride =
             negotiated_.bytes_per_line >= min_stride ? negotiated_.bytes_per_line : min_stride;
         const size_t need_bytes = stride * static_cast<size_t>(negotiated_.height);
+        bool borrowed_zero_copy = false;
         if (paths_.defer_raw10_unpack && uses_mtk_raw10_packing_ &&
             negotiated_.width >= 4U && negotiated_.height >= 4U &&
             (negotiated_.width % 4U) == 0U && (stride & 3U) == 0U && payload >= need_bytes) {
             out_frame->raw.pixels.clear();
-            if (out_frame->raw.packed_raw10.size() != need_bytes) {
-                out_frame->raw.packed_raw10.resize(need_bytes);
-            }
             out_frame->raw.packed_stride_bytes = static_cast<uint32_t>(stride);
             out_frame->raw.packed_is_mtk_raw10 = true;
-            uint8_t* dst_ptr = out_frame->raw.packed_raw10.data();
-            if (need_bytes >= 1048576U && negotiated_.height >= 256U) {
-                TileWorkerPool::shared().parallelFor(
-                    0U, negotiated_.height, 256U, [&](uint32_t y0, uint32_t y1, uint32_t) {
-                        const size_t off = static_cast<size_t>(y0) * stride;
-                        const size_t len = static_cast<size_t>(y1 - y0) * stride;
-                        std::memcpy(dst_ptr + off, src_ptr + off, len);
-                    });
+            if (active_memory_type_ == V4L2_MEMORY_MMAP && buf.index < mapped_bufs_.size() &&
+                mapped_bufs_[buf.index].expbuf_fd >= 0 && lease_guard_) {
+                out_frame->raw.packed_raw10.clear();
+                out_frame->raw.borrowed_dmabuf_fd = mapped_bufs_[buf.index].expbuf_fd;
+                out_frame->raw.borrowed_dmabuf_key =
+                    (buffer_gen_ << 32U) | static_cast<uint64_t>(buf.index);
+                out_frame->raw.borrowed_dmabuf_size = src_cap;
+                out_frame->raw.borrowed_mapped_ptr = src_ptr;
+                struct v4l2_buffer qbuf = buf;
+                qbuf.flags = 0;
+                out_frame->raw.borrowed_lease =
+                    std::make_shared<V4l2BufLease>(lease_guard_, fd_ops_, active_fd_, qbuf);
+                borrowed_zero_copy = true;
             } else {
-                std::memcpy(dst_ptr, src_ptr, need_bytes);
+                if (out_frame->raw.packed_raw10.size() != need_bytes) {
+                    out_frame->raw.packed_raw10.resize(need_bytes);
+                }
+                uint8_t* dst_ptr = out_frame->raw.packed_raw10.data();
+                if (need_bytes >= 1048576U && negotiated_.height >= 256U) {
+                    TileWorkerPool::shared().parallelFor(
+                        0U, negotiated_.height, 256U, [&](uint32_t y0, uint32_t y1, uint32_t) {
+                            const size_t off = static_cast<size_t>(y0) * stride;
+                            const size_t len = static_cast<size_t>(y1 - y0) * stride;
+                            std::memcpy(dst_ptr + off, src_ptr + off, len);
+                        });
+                } else {
+                    std::memcpy(dst_ptr, src_ptr, need_bytes);
+                }
             }
         } else {
             out_frame->raw.packed_raw10.clear();
@@ -850,7 +869,9 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
             (void)fd_ops_->ioctl(sync_dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_end);
         }
-        requeueBuf(buf);
+        if (!borrowed_zero_copy) {
+            requeueBuf(buf);
+        }
         if (!ust.ok()) {
             return ust;
         }
@@ -1243,9 +1264,53 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         return rc;
     }
 
+    struct LeaseGuard {
+        std::mutex mu;
+        bool valid = true;
+    };
+
+    struct V4l2BufLease {
+        std::shared_ptr<LeaseGuard> guard;
+        std::shared_ptr<V4l2FdOps> ops;
+        int fd = -1;
+        struct v4l2_buffer qbuf{};
+
+        V4l2BufLease(std::shared_ptr<LeaseGuard> g, std::shared_ptr<V4l2FdOps> o, int f,
+                     const struct v4l2_buffer& b)
+            : guard(std::move(g)), ops(std::move(o)), fd(f), qbuf(b) {}
+
+        ~V4l2BufLease() {
+            if (!guard || !ops || fd < 0) {
+                return;
+            }
+            std::lock_guard<std::mutex> lk(guard->mu);
+            if (!guard->valid) {
+                return;
+            }
+            int rc = -1;
+            do {
+                rc = ops->ioctl(fd, VIDIOC_QBUF, &qbuf);
+            } while (rc < 0 && ops->lastErrno() == EINTR);
+        }
+    };
+
+    void invalidateLeaseGuard() {
+        if (lease_guard_) {
+            std::lock_guard<std::mutex> lk(lease_guard_->mu);
+            lease_guard_->valid = false;
+        }
+        lease_guard_.reset();
+    }
+
+    void resetLeaseGuard() {
+        invalidateLeaseGuard();
+        lease_guard_ = std::make_shared<LeaseGuard>();
+    }
+
     struct MappedBuf {
         void* addr = nullptr;
         size_t len = 0;
+        int expbuf_fd = -1;
     };
 
     Status discoverTopology() {
@@ -1549,12 +1614,21 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 releaseVideoBuffers();
                 return Status::Error(ErrorCode::IoError, "mmap failed on V4L2 buffer");
             }
-            mapped_bufs_[i] = {ptr, qbuf.length};
+            int exp_fd = -1;
+            struct v4l2_exportbuffer expbuf{};
+            expbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            expbuf.index = i;
+            expbuf.flags = O_CLOEXEC | O_RDWR;
+            if (fd_ops_->ioctl(active_fd_, VIDIOC_EXPBUF, &expbuf) == 0 && expbuf.fd >= 0) {
+                exp_fd = expbuf.fd;
+            }
+            mapped_bufs_[i] = {ptr, qbuf.length, exp_fd};
             if (ioctlRetry(active_fd_, VIDIOC_QBUF, &qbuf) < 0) {
                 releaseVideoBuffers();
                 return Status::Error(ErrorCode::HardwareError, "initial VIDIOC_QBUF failed");
             }
         }
+        ++buffer_gen_;
         buffers_queued_ = true;
         return Status::Ok();
     }
@@ -1596,7 +1670,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 releasePdafBuffers();
                 return Status::Error(ErrorCode::IoError, "mmap failed on PDAF buffer");
             }
-            pdaf_bufs_[i] = {ptr, qbuf.length};
+            pdaf_bufs_[i] = {ptr, qbuf.length, -1};
             if (ioctlRetry(pdaf_fd_, VIDIOC_QBUF, &qbuf) < 0) {
                 releasePdafBuffers();
                 return Status::Error(ErrorCode::HardwareError, "PDAF VIDIOC_QBUF failed");
@@ -1607,7 +1681,12 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
     }
 
     void releaseVideoBuffers() {
+        invalidateLeaseGuard();
         for (auto& b : mapped_bufs_) {
+            if (b.expbuf_fd >= 0 && fd_ops_) {
+                (void)fd_ops_->close(b.expbuf_fd);
+                b.expbuf_fd = -1;
+            }
             if (b.addr && b.len > 0U && fd_ops_) {
                 (void)fd_ops_->munmap(b.addr, b.len);
             }
@@ -1620,6 +1699,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             req.memory = active_memory_type_;
             (void)fd_ops_->ioctl(active_fd_, VIDIOC_REQBUFS, &req);
         }
+        ++buffer_gen_;
         buffers_allocated_ = false;
         buffers_queued_ = false;
         active_buf_count_ = 0;
@@ -1693,6 +1773,8 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
     std::vector<MappedBuf> mapped_bufs_;
     std::vector<MappedBuf> pdaf_bufs_;
     std::vector<V4l2DmaBufSlot> dmabuf_slots_;
+    std::shared_ptr<LeaseGuard> lease_guard_;
+    uint64_t buffer_gen_ = 1ULL;
     std::array<SofRingEntry, 8> sof_ring_{};
     size_t sof_ring_next_ = 0;
     uint32_t active_memory_type_ = V4L2_MEMORY_MMAP;

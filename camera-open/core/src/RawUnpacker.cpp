@@ -808,7 +808,7 @@ Status ensureUnpackedRaw16(RawImage* raw) {
     if (!raw->hasPackedMtkRaw10()) {
         return Status::Error(ErrorCode::InvalidArgument, "RawImage lacks pixels and packed RAW10");
     }
-    return unpackMtkRaw10(raw->packed_raw10.data(), raw->packed_raw10.size(), raw->width,
+    return unpackMtkRaw10(raw->packedData(), raw->packedSize(), raw->width,
                           raw->height, raw->packed_stride_bytes, &raw->pixels);
 }
 

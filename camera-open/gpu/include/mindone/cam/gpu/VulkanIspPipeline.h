@@ -51,6 +51,7 @@ struct VulkanDeviceInfo {
     uint32_t loaded_shader_count = 0;
     uint32_t max_storage_buffer_range = 0;
     bool ahb_import_supported = false;
+    bool dmabuf_import_supported = false;
 };
 
 struct VulkanIspConfig {
@@ -85,6 +86,7 @@ struct VideoGpuTimings {
     double total_ms = 0.0;
     bool used_gpu_device = false;
     bool zero_copy_ahb = false;
+    bool zero_copy_dmabuf = false;
 };
 
 class VulkanIspPipeline : public IIspPipeline {
@@ -118,6 +120,7 @@ class VulkanIspPipeline : public IIspPipeline {
 
     void invalidateImportedBuffer(AHardwareBuffer* raw_ahb);
     void clearImportedBuffers();
+    void clearImportedDmabufs();
     void releaseVideoBuffers();
     size_t importedBufferCount() const;
 
@@ -154,6 +157,7 @@ class VulkanIspPipeline : public IIspPipeline {
   private:
     struct RuntimeHandles;
     struct ImportedAhbSlot;
+    struct ImportedDmabufSlot;
 
     Status probeVulkanDevice();
     Status loadAllShaderAssetsLocked();

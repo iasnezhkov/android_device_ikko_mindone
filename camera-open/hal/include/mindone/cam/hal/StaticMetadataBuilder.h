@@ -80,7 +80,7 @@ struct StaticCameraCharacteristics {
     bool supports_raw = true;
     bool supports_ultra_high_res = false;
     bool supports_ultra_hdr = true;
-    bool supports_hlg10 = true;
+    bool supports_hlg10 = false;
     bool supports_ois = true;
     std::vector<StaticStreamEntry> default_streams;
     std::vector<StaticStreamEntry> max_res_streams;

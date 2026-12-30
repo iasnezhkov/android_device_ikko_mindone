@@ -229,6 +229,12 @@ class MockMindOneKernelDriver : public V4l2FdOps {
     int close(int fd) override {
         std::lock_guard<std::mutex> lock(mu_);
         last_errno_ = 0;
+        auto eit = exported_dmabuf_fds_.find(fd);
+        if (eit != exported_dmabuf_fds_.end()) {
+            exported_dmabuf_fds_.erase(eit);
+            expbuf_close_calls_++;
+            return 0;
+        }
         auto it = open_fds_.find(fd);
         if (it == open_fds_.end()) {
             last_errno_ = EBADF;
@@ -475,6 +481,11 @@ class MockMindOneKernelDriver : public V4l2FdOps {
     uint32_t dqbuf_calls_ = 0;
     uint32_t pdaf_dqbuf_calls_ = 0;
     uint32_t pdaf_poll_count_ = 0;
+    bool enable_expbuf_ = false;
+    uint32_t expbuf_calls_ = 0;
+    uint32_t expbuf_close_calls_ = 0;
+    uint32_t qbuf_after_streamoff_calls_ = 0;
+    bool saw_video_streamoff_ = false;
     bool fail_next_video_streamon_ = false;
     uint32_t raw_seq_offset_ = 0;
     std::deque<suseconds_t> pdaf_ts_queue_us_;
@@ -820,6 +831,9 @@ class MockMindOneKernelDriver : public V4l2FdOps {
                 req->count = 3U;
             }
             st->memory = req->memory;
+            if (!is_meta) {
+                saw_video_streamoff_ = false;
+            }
             if (req->memory == V4L2_MEMORY_MMAP) {
                 st->mmap_storage.resize(req->count);
                 for (auto& buf : st->mmap_storage) {
@@ -849,8 +863,28 @@ class MockMindOneKernelDriver : public V4l2FdOps {
             b->m.offset = b->index * 0x1000000U;
             return 0;
         }
+        if (request == VIDIOC_EXPBUF) {
+            if (is_meta || !enable_expbuf_) {
+                last_errno_ = ENOTTY;
+                return -1;
+            }
+            auto* eb = static_cast<struct v4l2_exportbuffer*>(arg);
+            if (!eb || eb->type != V4L2_BUF_TYPE_VIDEO_CAPTURE ||
+                eb->index >= st->mmap_storage.size()) {
+                last_errno_ = EINVAL;
+                return -1;
+            }
+            int efd = next_fd_++;
+            exported_dmabuf_fds_[efd] = eb->index;
+            eb->fd = efd;
+            expbuf_calls_++;
+            return 0;
+        }
         if (request == VIDIOC_QBUF) {
             auto* b = static_cast<struct v4l2_buffer*>(arg);
+            if (!is_meta && saw_video_streamoff_) {
+                qbuf_after_streamoff_calls_++;
+            }
             if (!is_meta && fail_qbuf_on_index_ >= 0 &&
                 static_cast<int>(b->index) == fail_qbuf_on_index_) {
                 fail_qbuf_on_index_ = -1;
@@ -898,6 +932,9 @@ class MockMindOneKernelDriver : public V4l2FdOps {
         if (request == VIDIOC_STREAMOFF) {
             st->streaming = false;
             st->queued.clear();
+            if (!is_meta) {
+                saw_video_streamoff_ = true;
+            }
             return 0;
         }
         if (request == VIDIOC_DQBUF) {
@@ -969,6 +1006,7 @@ class MockMindOneKernelDriver : public V4l2FdOps {
     std::vector<LinkRecord> links_;
     std::unordered_map<uint64_t, std::string> dev_map_;
     std::unordered_map<int, NodeKind> open_fds_;
+    std::unordered_map<int, uint32_t> exported_dmabuf_fds_;
     std::unordered_map<void*, size_t> active_mmaps_;
     std::unordered_map<int, std::pair<uint8_t*, size_t>> dmabuf_backing_;
     VideoNodeState raw_state_;
@@ -2866,9 +2904,115 @@ void testDeferredPackedRaw10AndSquareVideoMode() {
          false},
     };
     CHECK(sess3->configureStreams(wide_video).ok());
+    CHECK(sess3->activeMode().id == 2U);
+    CHECK(sess3->activeMode().width == 2048U && sess3->activeMode().height == 1152U);
+
+    std::vector<StreamConfig> qhd_video = {
+        {1, 1920, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},
+        {2, 2560, 1440, StreamFormat::ImplementationDefined, StreamUseCase::VideoRecord, false,
+         false},
+    };
+    CHECK(sess3->configureStreams(qhd_video).ok());
     CHECK(sess3->activeMode().id == 1U);
     CHECK(sess3->activeMode().width == 4096U && sess3->activeMode().height == 2304U);
     core3->closeSession("0");
+}
+
+void testV4l2ExpbufZeroCopyLeaseAndLifetime() {
+    auto profile = createImx766MindOneProfile();
+    SensorProfile small_prof = profile;
+    for (auto& m : small_prof.modes) {
+        m.width = 64;
+        m.height = 48;
+        m.is_quad_bayer = false;
+        m.has_pdaf = false;
+    }
+
+    auto mock = std::make_shared<MockMindOneKernelDriver>();
+    mock->enable_expbuf_ = true;
+
+    V4l2DevicePaths paths;
+    paths.buffer_count = 4;
+    paths.memory_mode = V4l2MemoryMode::Mmap;
+    paths.subscribe_frame_sync = false;
+    paths.defer_raw10_unpack = true;
+
+    {
+        V4l2CaptureBackend backend(paths, mock);
+        CHECK(backend.open(small_prof).ok());
+        CHECK(backend.configureMode(small_prof.modes[0]).ok());
+        CHECK(mock->expbuf_calls_ == 4U);
+        CHECK(backend.startStreaming().ok());
+
+        const uint32_t qbuf_before = mock->qbuf_calls_;
+        CapturedFrame held{};
+        {
+            CapturedFrame f1{};
+            CHECK(backend.dequeueFrame(&f1).ok());
+            CHECK(f1.raw.valid());
+            CHECK(f1.raw.hasBorrowedDmabuf());
+            CHECK(f1.raw.packed_raw10.empty());
+            CHECK(f1.raw.pixels.empty());
+            CHECK(f1.raw.borrowed_dmabuf_fd >= 0);
+            CHECK(f1.raw.borrowed_dmabuf_key != 0ULL);
+            CHECK(f1.raw.samplePixel(0U, 0U) == 139U);
+            CHECK(mock->qbuf_calls_ == qbuf_before);
+        }
+        CHECK(mock->qbuf_calls_ == qbuf_before + 1U);
+
+        CHECK(backend.dequeueFrame(&held).ok());
+        CHECK(held.raw.hasBorrowedDmabuf());
+        CHECK(backend.stopStreaming().ok());
+        backend.close();
+        CHECK(mock->expbuf_close_calls_ == 4U);
+        CHECK(mock->openFdCount() == 0U);
+        held.raw.releaseBorrowed();
+        CHECK(mock->qbuf_after_streamoff_calls_ == 0U);
+    }
+
+    auto mock_sess = std::make_shared<MockMindOneKernelDriver>();
+    mock_sess->enable_expbuf_ = true;
+    SensorRegistry reg;
+    reg.registerProfile(small_prof);
+    auto backend_sess = std::make_shared<V4l2CaptureBackend>(paths, mock_sess);
+    auto core = std::make_shared<CameraProviderCore>(reg, backend_sess);
+    core->setWarmStandbyMs(0U);
+    std::shared_ptr<CameraSessionCore> sess;
+    CHECK(core->openSession("0", &sess).ok());
+
+    std::vector<StreamConfig> vid_streams = {
+        {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+        {2, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, false, 30},
+    };
+    CHECK(sess->configureStreams(vid_streams).ok());
+    CHECK(mock_sess->expbuf_calls_ == 4U);
+    for (uint32_t fn = 1; fn <= 6; ++fn) {
+        CaptureRequest req;
+        req.frame_number = fn;
+        req.output_stream_ids = {1, 2};
+        CaptureResult res;
+        CHECK(sess->processCaptureRequest(req, &res).ok());
+        CHECK(res.outputs.size() == 2U);
+    }
+    CHECK(sess->zslBufferedFrames() == 0U);
+
+    std::vector<StreamConfig> photo_streams = {
+        {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+        {2, 64, 48, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
+    };
+    CHECK(sess->configureStreams(photo_streams).ok());
+    for (uint32_t fn = 7; fn <= 12; ++fn) {
+        CaptureRequest req;
+        req.frame_number = fn;
+        req.output_stream_ids = {1};
+        CaptureResult res;
+        CHECK(sess->processCaptureRequest(req, &res).ok());
+    }
+    CHECK(sess->zslBufferedFrames() == 4U);
+    core->closeSession("0");
+    CHECK(mock_sess->expbuf_close_calls_ == mock_sess->expbuf_calls_);
+    CHECK(mock_sess->qbuf_after_streamoff_calls_ == 0U);
+    CHECK(mock_sess->openFdCount() == 0U);
 }
 
 }
@@ -2890,6 +3034,7 @@ int main() {
     testWarmStandbyHardPowerOffAfterIdleTimeout();
     testWarmStandbyDestructorAndTorchFlush();
     testDeferredPackedRaw10AndSquareVideoMode();
+    testV4l2ExpbufZeroCopyLeaseAndLifetime();
     std::cout << "test_v4l2_and_provider: ALL PASSED (" << g_checks << " checks)\n";
     return 0;
 }

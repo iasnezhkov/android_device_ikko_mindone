@@ -466,7 +466,8 @@ Status executeStillIspCore(const DeferredStillTask& task, RgbImageF32* out_linea
         dst->packed_stride_bytes = 0;
         dst->packed_is_mtk_raw10 = false;
         dst->packed_raw10.clear();
-        return unpackMtkRaw10(src.packed_raw10.data(), src.packed_raw10.size(), src.width,
+        dst->releaseBorrowed();
+        return unpackMtkRaw10(src.packedData(), src.packedSize(), src.width,
                               src.height, src.packed_stride_bytes, &dst->pixels);
     };
 
@@ -821,6 +822,9 @@ const SensorMode* CameraSessionCore::selectModeForStreams(const std::vector<Stre
         }
     }
     bool video_16_9 = false;
+    bool has_large_non_video = false;
+    uint32_t max_video_w = 0U;
+    uint32_t max_video_h = 0U;
     uint32_t requested_max_fps = 0U;
     for (const auto& s : streams) {
         if (s.target_max_fps > requested_max_fps) {
@@ -832,6 +836,10 @@ const SensorMode* CameraSessionCore::selectModeForStreams(const std::vector<Stre
             if (static_cast<uint64_t>(big) * 100ULL >= static_cast<uint64_t>(small) * 155ULL) {
                 video_16_9 = true;
             }
+            if (s.width > max_video_w) max_video_w = s.width;
+            if (s.height > max_video_h) max_video_h = s.height;
+        } else if (s.width > 2048U || s.height > 1152U) {
+            has_large_non_video = true;
         }
     }
     if (requested_max_fps > 60U) {
@@ -841,6 +849,9 @@ const SensorMode* CameraSessionCore::selectModeForStreams(const std::vector<Stre
         if (const SensorMode* m = profile_.findMode(2)) return m;
     }
     if (video_16_9) {
+        if (!has_large_non_video && max_video_w <= 2048U && max_video_h <= 1152U) {
+            if (const SensorMode* m = profile_.findMode(2)) return m;
+        }
         if (const SensorMode* m = profile_.findMode(1)) return m;
     }
     return profile_.modes.empty() ? nullptr : &profile_.modes[0];
@@ -855,7 +866,8 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
         return Status::Error(ErrorCode::InvalidArgument, "stream list is empty");
     }
 
-    bool needs_max_res = false;
+    bool has_max_res_stream = false;
+    bool has_default_stream = false;
     bool next_has_video = false;
     uint32_t video_w = 0;
     uint32_t video_h = 0;
@@ -878,8 +890,13 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
         if (s.max_resolution && !characteristics_.supports_ultra_high_res) {
             return Status::Error(ErrorCode::UnsupportedFormat, "max_resolution unsupported");
         }
+        if (s.dynamic_range_hlg10 && !characteristics_.supports_hlg10) {
+            return Status::Error(ErrorCode::UnsupportedFormat, "hlg10 unsupported");
+        }
         if (s.max_resolution) {
-            needs_max_res = true;
+            has_max_res_stream = true;
+        } else {
+            has_default_stream = true;
         }
         const bool is_video_uc =
             (s.use_case == StreamUseCase::VideoRecord ||
@@ -902,9 +919,14 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
         }
     }
 
-    const SensorMode* chosen = selectModeForStreams(streams, needs_max_res);
+    const bool initial_max_res = has_max_res_stream && !has_default_stream;
+    const SensorMode* chosen = selectModeForStreams(streams, initial_max_res);
     if (!chosen) {
         return Status::Error(ErrorCode::HardwareError, "no matching sensor mode available");
+    }
+
+    if (vk_isp_) {
+        vk_isp_->clearImportedDmabufs();
     }
 
     if (state_ == SessionState::Streaming) {
@@ -931,6 +953,7 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
     if (!st.ok()) {
         return st;
     }
+    default_mode_ = *chosen;
 
     if (next_has_video && video_bridge_) {
         uint32_t fps = static_cast<uint32_t>(std::min(chosen->max_fps, 120.0f));
@@ -1055,9 +1078,103 @@ Status CameraSessionCore::processCaptureRequestInternal(
     if (request.output_stream_ids.empty()) {
         return Status::Error(ErrorCode::InvalidArgument, "request has no output streams");
     }
+    bool req_uses_max_res = request.request_max_resolution;
     for (int32_t sid : request.output_stream_ids) {
-        if (streams_.find(sid) == streams_.end()) {
+        auto sit = streams_.find(sid);
+        if (sit == streams_.end()) {
             return Status::Error(ErrorCode::InvalidArgument, "unknown output stream_id");
+        }
+        if (sit->second.max_resolution) {
+            req_uses_max_res = true;
+        }
+    }
+
+    bool temp_switched_to_max_res = false;
+    struct ModeRestoreGuard {
+        CameraSessionCore* self = nullptr;
+        bool active = false;
+        ~ModeRestoreGuard() {
+            if (!active || !self || !self->backend_) {
+                return;
+            }
+            if (self->vk_isp_) {
+                self->vk_isp_->clearImportedDmabufs();
+            }
+            if (self->state_ == SessionState::Streaming) {
+                (void)self->backend_->stopStreaming();
+                self->state_ = SessionState::Configured;
+            }
+            if (self->backend_->configureMode(self->default_mode_).ok()) {
+                self->active_mode_ = self->default_mode_;
+                if (auto sensor = std::dynamic_pointer_cast<ISensorDriver>(self->backend_)) {
+                    const uint64_t def_min_dur =
+                        self->default_mode_.max_fps > 0.0f
+                            ? static_cast<uint64_t>(1e9 / static_cast<double>(self->default_mode_.max_fps))
+                            : 33333333ULL;
+                    (void)sensor->applyExposure(
+                        self->last_applied_exp_ns_, self->last_applied_gain_,
+                        std::max(def_min_dur, self->last_applied_exp_ns_));
+                }
+                if (auto actuator = std::dynamic_pointer_cast<IActuatorDriver>(self->backend_)) {
+                    (void)actuator->moveTo(self->last_applied_vcm_code_);
+                }
+                if (!self->flush_flag_->load(std::memory_order_acquire) &&
+                    self->backend_->startStreaming().ok()) {
+                    self->state_ = SessionState::Streaming;
+                }
+            } else {
+                self->state_ = SessionState::Opened;
+            }
+        }
+    };
+    ModeRestoreGuard mode_restore_guard{this, false};
+
+    if (req_uses_max_res && !active_mode_.is_quad_bayer &&
+        characteristics_.supports_ultra_high_res) {
+        if (const SensorMode* m50 = selectModeForStreams({}, true)) {
+            if (vk_isp_) {
+                vk_isp_->clearImportedDmabufs();
+            }
+            if (state_ == SessionState::Streaming) {
+                Status stop_st = backend_->stopStreaming();
+                state_ = SessionState::Configured;
+                if (!stop_st.ok()) {
+                    return stop_st;
+                }
+            }
+            Status cfg_st = backend_->configureMode(*m50);
+            if (!cfg_st.ok()) {
+                mode_restore_guard.active = true;
+                return cfg_st;
+            }
+            active_mode_ = *m50;
+            temp_switched_to_max_res = true;
+            mode_restore_guard.active = true;
+            if (!request.ae_off) {
+                if (auto sensor = std::dynamic_pointer_cast<ISensorDriver>(backend_)) {
+                    const float max_g =
+                        m50->max_analog_gain > 1.0f ? m50->max_analog_gain : 16.0f;
+                    float g50 = std::clamp(last_applied_gain_, 1.0f, max_g);
+                    uint64_t exp50 = last_applied_exp_ns_;
+                    if (last_applied_gain_ > max_g && g50 > 0.0f) {
+                        const double scale =
+                            static_cast<double>(last_applied_gain_) / static_cast<double>(g50);
+                        exp50 = std::min<uint64_t>(
+                            200000000ULL,
+                            static_cast<uint64_t>(static_cast<double>(exp50) * scale));
+                    }
+                    const uint64_t min_dur50 =
+                        m50->max_fps > 0.0f
+                            ? static_cast<uint64_t>(1e9 / static_cast<double>(m50->max_fps))
+                            : 100000000ULL;
+                    (void)sensor->applyExposure(exp50, g50, std::max(min_dur50, exp50));
+                }
+            }
+            if (request.af_mode != AfMode::Off) {
+                if (auto actuator = std::dynamic_pointer_cast<IActuatorDriver>(backend_)) {
+                    (void)actuator->moveTo(last_applied_vcm_code_);
+                }
+            }
         }
     }
 
@@ -1138,7 +1255,43 @@ Status CameraSessionCore::processCaptureRequestInternal(
         applied_manual_focus_pre = true;
     }
 
+    auto materializeAndReleaseBorrowed = [](RawImage* raw) {
+        if (!raw || !raw->hasBorrowedDmabuf()) {
+            return;
+        }
+        const size_t min_stride = static_cast<size_t>(raw->width / 4U) * 5U;
+        const size_t stride =
+            raw->packed_stride_bytes >= min_stride ? raw->packed_stride_bytes : min_stride;
+        const size_t need_bytes = stride * static_cast<size_t>(raw->height);
+        if (raw->borrowed_dmabuf_size >= need_bytes && need_bytes > 0U) {
+            if (raw->packed_raw10.size() != need_bytes) {
+                raw->packed_raw10.resize(need_bytes);
+            }
+            const uint8_t* src_ptr = raw->borrowed_mapped_ptr;
+            uint8_t* dst_ptr = raw->packed_raw10.data();
+            if (need_bytes >= 1048576U && raw->height >= 256U) {
+                TileWorkerPool::shared().parallelFor(
+                    0U, raw->height, 256U, [&](uint32_t y0, uint32_t y1, uint32_t) {
+                        const size_t off = static_cast<size_t>(y0) * stride;
+                        const size_t len = static_cast<size_t>(y1 - y0) * stride;
+                        std::memcpy(dst_ptr + off, src_ptr + off, len);
+                    });
+            } else {
+                std::memcpy(dst_ptr, src_ptr, need_bytes);
+            }
+        }
+        raw->releaseBorrowed();
+    };
+
     auto frame_ptr = acquireFrame();
+    struct BorrowedFrameGuard {
+        std::shared_ptr<CapturedFrame>* fp = nullptr;
+        ~BorrowedFrameGuard() {
+            if (fp && *fp) {
+                (*fp)->raw.releaseBorrowed();
+            }
+        }
+    } borrowed_frame_guard{&frame_ptr};
     Status dq = backend_->dequeueFrame(frame_ptr.get());
     if (!dq.ok()) {
         return dq;
@@ -1148,6 +1301,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
         return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
     }
 
+    const bool night_scene = (request.android_scene_mode == 5U);
     ThreeAInput in_3a;
     in_3a.frame_number = request.frame_number;
     in_3a.sof_boottime_ns = frame.sof_boottime_ns;
@@ -1173,11 +1327,12 @@ Status CameraSessionCore::processCaptureRequestInternal(
         request.af_mode == AfMode::ContinuousVideo ||
         request.android_video_stabilization_mode == 1;
     in_3a.video_mode = is_video_req;
+    in_3a.night_scene = night_scene;
     in_3a.antiflicker_hz = request.antiflicker_hz;
     if (is_video_req) {
         in_3a.max_shutter_ns =
             (min_frame_dur_ns > 800000ULL) ? (min_frame_dur_ns - 800000ULL) : min_frame_dur_ns;
-    } else if (request.target_fps_min > 0U) {
+    } else if (request.target_fps_min > 0U && !night_scene) {
         in_3a.max_shutter_ns = 1000000000ULL / static_cast<uint64_t>(request.target_fps_min);
     }
     in_3a.current_vcm_code = applied_manual_focus_pre ? manual_vcm_code : frame.vcm_code;
@@ -1219,9 +1374,9 @@ Status CameraSessionCore::processCaptureRequestInternal(
     const bool use_custom_ccm = (eff_cc_mode == 0U) && request.has_custom_color_transform;
     const bool use_custom_gains = (eff_cc_mode == 0U) && request.has_custom_color_gains;
 
-    const bool night_scene = (request.android_scene_mode == 5U);
     bool has_still_blob = false;
     bool any_yuv_output = false;
+    bool any_raw16_output = false;
     bool need_linear = false;
     bool need_non_still_isp = false;
     for (int32_t sid : request.output_stream_ids) {
@@ -1232,6 +1387,9 @@ Status CameraSessionCore::processCaptureRequestInternal(
         if (sc.format == StreamFormat::Ycbcr420888 ||
             sc.format == StreamFormat::ImplementationDefined) {
             any_yuv_output = true;
+        }
+        if (sc.format == StreamFormat::Raw16) {
+            any_raw16_output = true;
         }
         if (sc.format == StreamFormat::JpegR) {
             need_linear = true;
@@ -1272,15 +1430,24 @@ Status CameraSessionCore::processCaptureRequestInternal(
     const bool defer_exposure_for_burst =
         need_still_isp && (request.enable_hdr_plus || night_scene) && is_still_photo &&
         !is_ultra_res && frame.raw.width >= 32U && frame.raw.height >= 32U;
-    if (!defer_exposure_for_burst && !applied_manual_exposure_pre) {
+    if (!defer_exposure_for_burst && !applied_manual_exposure_pre && !temp_switched_to_max_res) {
         if (auto sensor = std::dynamic_pointer_cast<ISensorDriver>(backend_)) {
             (void)sensor->applyExposure(eff_exp_ns, eff_gain, applied_frame_dur_ns);
         }
     }
+    if (!temp_switched_to_max_res) {
+        last_applied_exp_ns_ = eff_exp_ns;
+        last_applied_gain_ = eff_gain;
+    }
     if (!applied_manual_focus_pre) {
-        if (auto actuator = std::dynamic_pointer_cast<IActuatorDriver>(backend_)) {
-            (void)actuator->moveTo(out_3a.target_vcm_code);
+        if (!temp_switched_to_max_res) {
+            if (auto actuator = std::dynamic_pointer_cast<IActuatorDriver>(backend_)) {
+                (void)actuator->moveTo(out_3a.target_vcm_code);
+            }
+            last_applied_vcm_code_ = out_3a.target_vcm_code;
         }
+    } else if (!temp_switched_to_max_res) {
+        last_applied_vcm_code_ = manual_vcm_code;
     }
 
     const bool stabilizing_video = has_video_stream_ || eff_video_eis;
@@ -1343,8 +1510,12 @@ Status CameraSessionCore::processCaptureRequestInternal(
         eis_.pushGyroSample({frame.sof_boottime_ns, frame.gyro_rps});
     }
     const bool pushed_to_zsl = !is_video_req && !is_ultra_res;
-    if (pushed_to_zsl) {
-        zsl_.push(frame_ptr);
+    const bool eager_materialize = need_still_isp || any_raw16_output || temp_switched_to_max_res;
+    if (eager_materialize) {
+        materializeAndReleaseBorrowed(&frame_ptr->raw);
+        if (pushed_to_zsl) {
+            zsl_.push(frame_ptr);
+        }
     }
 
     LinearIspConfig isp_cfg;
@@ -1597,6 +1768,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
     out_result->outputs.clear();
 
     const bool defer_still = (out_deferred_still != nullptr) && has_still_blob && !need_non_still_isp;
+    std::shared_ptr<const CapturedFrame> still_meta_frame = frame_ptr;
     RgbImageF32 processed_linear;
     RgbImageU8 processed_srgb;
     if (need_still_isp) {
@@ -1642,7 +1814,33 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 night_scene ? std::max<uint32_t>(request.hdr_burst_frames, 8U)
                             : request.hdr_burst_frames,
                 2U, 8U);
-            const double ref_total_ev =
+            const uint64_t pre_burst_exp_ns = frame.exposure_ns;
+            const float pre_burst_gain = frame.analog_gain;
+            struct NightExpRestoreGuard {
+                CameraSessionCore* self = nullptr;
+                uint64_t restore_exp = 0ULL;
+                float restore_gain = 1.0f;
+                uint64_t min_dur = 0ULL;
+                bool active = false;
+                void restoreNow() {
+                    if (!active || !self) {
+                        return;
+                    }
+                    active = false;
+                    if (auto sensor = std::dynamic_pointer_cast<ISensorDriver>(self->backend_)) {
+                        const uint64_t exp = restore_exp > 0ULL ? restore_exp : min_dur;
+                        const float gain = (restore_gain > 0.0f && std::isfinite(restore_gain))
+                                               ? restore_gain
+                                               : 1.0f;
+                        (void)sensor->applyExposure(exp, gain, std::max(min_dur, exp));
+                        self->last_applied_exp_ns_ = exp;
+                        self->last_applied_gain_ = gain;
+                    }
+                }
+                ~NightExpRestoreGuard() { restoreNow(); }
+            } night_exp_guard{this, pre_burst_exp_ns, pre_burst_gain, min_frame_dur_ns, false};
+            bool applied_night_long_exp = false;
+            double ref_total_ev =
                 (frame.exposure_ns > 0ULL && frame.analog_gain > 0.0f &&
                  std::isfinite(frame.analog_gain))
                     ? (static_cast<double>(frame.exposure_ns) *
@@ -1674,18 +1872,86 @@ Status CameraSessionCore::processCaptureRequestInternal(
             };
             task->burst_holders.reserve(target_n);
             task->burst_scales.reserve(target_n);
-            auto snap = zsl_.snapshotBurstShared(target_n);
-            for (const auto& cf : snap) {
-                float sc = 1.0f;
-                if (cf && matchesBurstFrame(*cf, &sc)) {
-                    task->burst_holders.push_back(cf);
-                    task->burst_scales.push_back(sc);
+            if (!night_scene) {
+                auto snap = zsl_.snapshotBurstShared(target_n);
+                for (const auto& cf : snap) {
+                    float sc = 1.0f;
+                    if (cf && matchesBurstFrame(*cf, &sc)) {
+                        task->burst_holders.push_back(cf);
+                        task->burst_scales.push_back(sc);
+                    }
                 }
-            }
-            if (!pushed_to_zsl && frame.raw.valid() && !is_ultra_res &&
-                task->burst_holders.size() < target_n) {
-                task->burst_holders.push_back(frame_ptr);
-                task->burst_scales.push_back(1.0f);
+                if (!pushed_to_zsl && frame.raw.valid() && !is_ultra_res &&
+                    task->burst_holders.size() < target_n) {
+                    task->burst_holders.push_back(frame_ptr);
+                    task->burst_scales.push_back(1.0f);
+                }
+            } else {
+                if (!applied_manual_exposure_pre &&
+                    eff_exp_ns > frame.exposure_ns + frame.exposure_ns / 2ULL) {
+                    if (auto sensor = std::dynamic_pointer_cast<ISensorDriver>(backend_)) {
+                        if (sensor->applyExposure(eff_exp_ns, eff_gain, applied_frame_dur_ns)
+                                .ok()) {
+                            applied_night_long_exp = true;
+                            night_exp_guard.active = true;
+                        }
+                    }
+                }
+                if (applied_night_long_exp) {
+                    std::shared_ptr<CapturedFrame> night_anchor;
+                    const uint64_t exp_thresh_ns = (eff_exp_ns * 3ULL) / 4ULL;
+                    for (uint32_t lag = 0U; lag < 3U; ++lag) {
+                        if (flush_flag_->load(std::memory_order_acquire)) {
+                            return Status::Error(ErrorCode::InvalidState,
+                                                 "capture request aborted by flush");
+                        }
+                        auto cand_ptr = acquireFrame();
+                        if (!backend_->dequeueFrame(cand_ptr.get()).ok()) {
+                            break;
+                        }
+                        materializeAndReleaseBorrowed(&cand_ptr->raw);
+                        if (!cand_ptr->raw.valid() || cand_ptr->raw.width != frame.raw.width ||
+                            cand_ptr->raw.height != frame.raw.height ||
+                            cand_ptr->raw.cfa != frame.raw.cfa ||
+                            cand_ptr->mode_id != frame.mode_id) {
+                            continue;
+                        }
+                        night_anchor = cand_ptr;
+                        if (cand_ptr->exposure_ns >= exp_thresh_ns) {
+                            break;
+                        }
+                    }
+                    if (night_anchor) {
+                        still_meta_frame = night_anchor;
+                        task->trigger_frame = night_anchor;
+                        task->sensor_timestamp_ns = night_anchor->sof_boottime_ns;
+                        task->isp_cfg.analog_gain = night_anchor->analog_gain;
+                        out_result->sensor_timestamp_ns = night_anchor->sof_boottime_ns;
+                        if (night_anchor->exposure_ns > 0ULL) {
+                            out_result->applied_exposure_ns = night_anchor->exposure_ns;
+                            out_result->applied_frame_duration_ns =
+                                std::max(min_frame_dur_ns, night_anchor->exposure_ns);
+                        }
+                        if (night_anchor->analog_gain > 0.0f &&
+                            std::isfinite(night_anchor->analog_gain)) {
+                            out_result->applied_analog_gain = night_anchor->analog_gain;
+                        }
+                        ref_total_ev =
+                            (night_anchor->exposure_ns > 0ULL && night_anchor->analog_gain > 0.0f &&
+                             std::isfinite(night_anchor->analog_gain))
+                                ? (static_cast<double>(night_anchor->exposure_ns) *
+                                   static_cast<double>(night_anchor->analog_gain))
+                                : 0.0;
+                        task->burst_holders.push_back(night_anchor);
+                        task->burst_scales.push_back(1.0f);
+                    } else if (frame.raw.valid() && !is_ultra_res) {
+                        task->burst_holders.push_back(frame_ptr);
+                        task->burst_scales.push_back(1.0f);
+                    }
+                } else if (frame.raw.valid() && !is_ultra_res) {
+                    task->burst_holders.push_back(frame_ptr);
+                    task->burst_scales.push_back(1.0f);
+                }
             }
             uint32_t attempts = 0U;
             const uint32_t max_attempts = target_n * 2U;
@@ -1698,10 +1964,11 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 if (!backend_->dequeueFrame(extra_ptr.get()).ok()) {
                     break;
                 }
+                materializeAndReleaseBorrowed(&extra_ptr->raw);
                 const bool extra_ultra = extra_ptr->raw.is_quad_bayer ||
                                          extra_ptr->raw.width > 4096U ||
                                          extra_ptr->raw.height > 4096U;
-                if (!has_video_stream_ && !extra_ultra) {
+                if (!has_video_stream_ && !extra_ultra && !night_scene) {
                     zsl_.push(extra_ptr);
                 }
                 float sc = 1.0f;
@@ -1710,7 +1977,9 @@ Status CameraSessionCore::processCaptureRequestInternal(
                     task->burst_scales.push_back(sc);
                 }
             }
-            if (defer_exposure_for_burst && !applied_manual_exposure_pre) {
+            if (applied_night_long_exp) {
+                night_exp_guard.restoreNow();
+            } else if (defer_exposure_for_burst && !applied_manual_exposure_pre) {
                 if (auto sensor = std::dynamic_pointer_cast<ISensorDriver>(backend_)) {
                     (void)sensor->applyExposure(eff_exp_ns, eff_gain, applied_frame_dur_ns);
                 }
@@ -1817,7 +2086,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 out_f.raw_copy.black_level = frame.raw.black_level;
                 out_f.raw_copy.white_level = frame.raw.white_level;
                 Status ust = unpackMtkRaw10(
-                    frame.raw.packed_raw10.data(), frame.raw.packed_raw10.size(), frame.raw.width,
+                    frame.raw.packedData(), frame.raw.packedSize(), frame.raw.width,
                     frame.raw.height, frame.raw.packed_stride_bytes, &out_f.raw_copy.pixels);
                 if (!ust.ok()) {
                     return ust;
@@ -1866,9 +2135,12 @@ Status CameraSessionCore::processCaptureRequestInternal(
                     return false;
                 };
             }
+            const bool allow_mhc =
+                !is_video_req || frame.raw.width < sc.width * 2U ||
+                frame.raw.height < sc.height * 2U;
             Status vst = vk_isp_->processVideoFrame(
                 frame.raw, profile_, isp_cfg, mesh, sc.width, sc.height, &out_f.nv12, &vtimings,
-                yuv_std, yuv_range, frame_raw_token, direct_sink, !is_video_req);
+                yuv_std, yuv_range, frame_raw_token, direct_sink, allow_mhc);
             if (!vst.ok()) {
                 return vst;
             }
@@ -1892,8 +2164,10 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 }
             }
         } else if (sc.format == StreamFormat::Blob || sc.format == StreamFormat::JpegR) {
+            const CapturedFrame& meta_ref = still_meta_frame ? *still_meta_frame : frame;
+            out_f.timestamp_ns = meta_ref.sof_boottime_ns;
             Status est = encodeStillBlobOutput(
-                sc, processed_srgb, processed_linear, profile_, frame, request.jpeg_orientation,
+                sc, processed_srgb, processed_linear, profile_, meta_ref, request.jpeg_orientation,
                 request.jpeg_quality, norm_crop, TileWorkerPool::sharedBackground(), &out_f);
             if (!est.ok()) {
                 return est;
@@ -1936,6 +2210,15 @@ Status CameraSessionCore::processCaptureRequestInternal(
         out_result->outputs.push_back(std::move(out_f));
     }
 
+    if (!eager_materialize) {
+        if (pushed_to_zsl) {
+            materializeAndReleaseBorrowed(&frame_ptr->raw);
+            zsl_.push(frame_ptr);
+        } else {
+            frame_ptr->raw.releaseBorrowed();
+        }
+    }
+
     out_result->applied_video_stabilization_mode =
         out_result->used_video_eis ? eff_stab_mode : 0U;
     return Status::Ok();
@@ -1948,6 +2231,9 @@ void CameraSessionCore::requestFlushAbort() {
 Status CameraSessionCore::flush() {
     flush_flag_->store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(mu_);
+    if (vk_isp_) {
+        vk_isp_->clearImportedDmabufs();
+    }
     Status st = Status::Ok();
     if (state_ == SessionState::Streaming) {
         state_ = SessionState::Flushing;
@@ -1979,6 +2265,9 @@ void CameraSessionCore::close() {
     }
     if (ois_) {
         (void)ois_->setMode(OisRequestMode::Center);
+    }
+    if (vk_isp_) {
+        vk_isp_->clearImportedDmabufs();
     }
     if (backend_) {
         backend_->close();
@@ -2027,6 +2316,7 @@ std::shared_ptr<CapturedFrame> CameraSessionCore::acquireFrame() {
         raw_ptr->raw.packed_stride_bytes = 0;
         raw_ptr->raw.packed_is_mtk_raw10 = false;
         raw_ptr->raw.pixels.clear();
+        raw_ptr->raw.releaseBorrowed();
         raw_ptr->pdaf = {};
         raw_ptr->accel_mps2 = {0.0f, 9.81f, 0.0f};
         raw_ptr->gyro_rps = {0.0f, 0.0f, 0.0f};
@@ -2036,6 +2326,7 @@ std::shared_ptr<CapturedFrame> CameraSessionCore::acquireFrame() {
         if (!p) {
             return;
         }
+        p->raw.releaseBorrowed();
         constexpr size_t kMaxPooledPackedBytes = 24U * 1024U * 1024U;
         if (auto pool = weak_pool.lock()) {
             if (p->raw.packed_raw10.capacity() <= kMaxPooledPackedBytes) {
@@ -2070,6 +2361,9 @@ void CameraSessionCore::closeWarm() {
     }
     if (ois_) {
         (void)ois_->setMode(OisRequestMode::Center);
+    }
+    if (vk_isp_) {
+        vk_isp_->clearImportedDmabufs();
     }
     if (auto v4l2 = std::dynamic_pointer_cast<V4l2CaptureBackend>(backend_)) {
         if (!v4l2->enterWarmStandby().ok()) {
@@ -2562,6 +2856,9 @@ bool CameraProviderCore::isStreamCombinationSupported(
     uint32_t yuv_count = 0;
     for (const auto& s : streams) {
         if (s.max_resolution && !chars.supports_ultra_high_res) {
+            return false;
+        }
+        if (s.dynamic_range_hlg10 && !chars.supports_hlg10) {
             return false;
         }
         const uint32_t max_w =

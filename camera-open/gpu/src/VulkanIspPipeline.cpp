@@ -99,6 +99,9 @@ constexpr uint32_t kVkStructureTypeImportAndroidHardwareBufferInfoAndroid = 1000
 constexpr uint32_t kVkStructureTypeMemoryDedicatedAllocateInfo = 1000127001U;
 constexpr uint32_t kVkStructureTypePhysicalDeviceExternalBufferInfo = 1000071002U;
 constexpr uint32_t kVkStructureTypeExternalBufferProperties = 1000071003U;
+constexpr uint32_t kVkStructureTypeImportMemoryFdInfoKhr = 1000074000U;
+constexpr uint32_t kVkStructureTypeMemoryFdPropertiesKhr = 1000074001U;
+constexpr uint32_t kVkExternalMemoryHandleTypeDmabufBitExt = 0x00000200U;
 constexpr uint32_t kVkExternalMemoryHandleTypeAndroidHardwareBufferBit = 0x00000400U;
 constexpr uint32_t kVkExternalMemoryFeatureDedicatedOnlyBit = 0x00000001U;
 constexpr uint32_t kVkExternalMemoryFeatureImportableBit = 0x00000004U;
@@ -106,9 +109,12 @@ constexpr uint32_t kVkMaxExtensionNameSize = 256U;
 constexpr uint32_t kAhbFormatBlob = 0x21U;
 constexpr uint64_t kAhbUsageGpuDataBuffer = 1ULL << 24U;
 constexpr size_t kMaxImportedAhbSlots = 16U;
+constexpr size_t kMaxImportedDmabufSlots = 16U;
 
 constexpr const char* kAhbExtensionName = "VK_ANDROID_external_memory_android_hardware_buffer";
 constexpr const char* kQueueFamilyForeignExtensionName = "VK_EXT_queue_family_foreign";
+constexpr const char* kExtMemFdExtensionName = "VK_KHR_external_memory_fd";
+constexpr const char* kExtMemDmabufExtensionName = "VK_EXT_external_memory_dma_buf";
 
 constexpr uint32_t kVkQueueComputeBit = 0x00000002U;
 constexpr uint32_t kVkBufferUsageUniformBufferBit = 0x00000010U;
@@ -447,6 +453,19 @@ struct VkImportAndroidHardwareBufferInfoRaw {
     AHardwareBuffer* buffer;
 };
 
+struct VkImportMemoryFdInfoKhrRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t handleType;
+    int32_t fd;
+};
+
+struct VkMemoryFdPropertiesKhrRaw {
+    uint32_t sType;
+    void* pNext;
+    uint32_t memoryTypeBits;
+};
+
 struct VkMemoryDedicatedAllocateInfoRaw {
     uint32_t sType;
     const void* pNext;
@@ -539,6 +558,11 @@ static_assert(sizeof(VkAndroidHardwareBufferPropertiesRaw) == 32U);
 static_assert(offsetof(VkAndroidHardwareBufferPropertiesRaw, allocationSize) == 16U);
 static_assert(offsetof(VkAndroidHardwareBufferPropertiesRaw, memoryTypeBits) == 24U);
 static_assert(sizeof(VkImportAndroidHardwareBufferInfoRaw) == 24U);
+static_assert(sizeof(VkImportMemoryFdInfoKhrRaw) == 24U);
+static_assert(offsetof(VkImportMemoryFdInfoKhrRaw, handleType) == 16U);
+static_assert(offsetof(VkImportMemoryFdInfoKhrRaw, fd) == 20U);
+static_assert(sizeof(VkMemoryFdPropertiesKhrRaw) == 24U);
+static_assert(offsetof(VkMemoryFdPropertiesKhrRaw, memoryTypeBits) == 16U);
 static_assert(sizeof(VkMemoryDedicatedAllocateInfoRaw) == 32U);
 static_assert(offsetof(VkMemoryDedicatedAllocateInfoRaw, image) == 16U);
 static_assert(offsetof(VkMemoryDedicatedAllocateInfoRaw, buffer) == 24U);
@@ -841,6 +865,8 @@ using PfnEnumerateDeviceExtensionProperties = int32_t (*)(VkPhysicalDeviceHandle
                                                           uint32_t*, VkExtensionPropertiesRaw*);
 using PfnGetAhbProperties = int32_t (*)(VkDeviceHandle, const AHardwareBuffer*,
                                         VkAndroidHardwareBufferPropertiesRaw*);
+using PfnGetMemoryFdProperties = int32_t (*)(VkDeviceHandle, uint32_t, int32_t,
+                                             VkMemoryFdPropertiesKhrRaw*);
 using PfnAhbAcquire = void (*)(AHardwareBuffer*);
 using PfnAhbRelease = void (*)(AHardwareBuffer*);
 using PfnAhbDescribe = void (*)(const AHardwareBuffer*, AHardwareBufferDescRaw*);
@@ -1391,6 +1417,15 @@ struct VulkanIspPipeline::ImportedAhbSlot {
     }
 };
 
+struct VulkanIspPipeline::ImportedDmabufSlot {
+    uint64_t key = 0ULL;
+    uint64_t req_bytes = 0ULL;
+    uint64_t alloc_size = 0ULL;
+    VkBufferHandle buffer = 0;
+    VkDeviceMemoryHandle memory = 0;
+    uint64_t stamp = 0ULL;
+};
+
 struct VulkanIspPipeline::RuntimeHandles {
     std::mutex gpu_mu;
     std::mutex video_mu;
@@ -1467,14 +1502,19 @@ struct VulkanIspPipeline::RuntimeHandles {
     PfnCmdWriteTimestamp cmd_write_timestamp = nullptr;
     PfnGetQueryPoolResults get_query_results = nullptr;
     PfnGetAhbProperties get_ahb_props = nullptr;
+    PfnGetMemoryFdProperties get_mem_fd_props = nullptr;
     PfnAhbAcquire ahb_acquire = nullptr;
     PfnAhbRelease ahb_release = nullptr;
     PfnAhbDescribe ahb_describe = nullptr;
     void* ahb_lib = nullptr;
     bool ahb_import_supported = false;
     bool ahb_dedicated_only = false;
+    bool dmabuf_import_supported = false;
+    bool dmabuf_dedicated_only = false;
     std::vector<ImportedAhbSlot> ahb_slots;
+    std::vector<ImportedDmabufSlot> dmabuf_slots;
     uint64_t ahb_stamp = 0;
+    uint64_t dmabuf_stamp = 0;
     VkBufferHandle bound_vid_input = 0;
     VkBufferHandle bound_black_lsc_raw_buf = 0;
     uint64_t bound_black_lsc_raw_off = 0ULL;
@@ -1635,7 +1675,10 @@ struct VulkanIspPipeline::RuntimeHandles {
     std::array<VkPipelineHandle, 4> pipe_ccm_tonemap{};
     std::array<VkPipelineHandle, 6> pipe_rl_deconv{};
     std::array<VkPipelineHandle, 8> pipe_hdr_merge{};
-    std::array<VkPipelineHandle, 4> pipe_video_eis{};
+    std::array<VkPipelineHandle, 4> pipe_video_eis_quad{};
+    std::array<VkPipelineHandle, 4> pipe_video_eis_ae1{};
+    VkPipelineHandle pipe_video_eis_ae2 = 0;
+    std::array<VkPipelineHandle, 2> pipe_video_eis_mhc{};
 
     VkDescriptorSetHandle ds_black_lsc = 0;
     VkDescriptorSetHandle ds_demosaic = 0;
@@ -1703,6 +1746,8 @@ struct VulkanIspPipeline::RuntimeHandles {
     bool video_descriptors_dirty = true;
     bool hdr_descriptors_dirty = true;
     bool vid_ae_initialized = false;
+    uint32_t ae_frame_counter = 0U;
+    float ae_last_ev_scale = 0.0f;
     uint64_t ae_vid_raw_token = 0ULL;
     uint64_t uploaded_vid_raw_token = 0ULL;
     uint64_t uploaded_vid_raw_bytes = 0ULL;
@@ -2020,6 +2065,168 @@ struct VulkanIspPipeline::RuntimeHandles {
         ahb_slots.reserve(kMaxImportedAhbSlots);
     }
 
+    void destroyDmabufSlot(ImportedDmabufSlot& slot) {
+        if (bound_vid_input != 0 && bound_vid_input == slot.buffer) {
+            bound_vid_input = 0;
+            video_descriptors_dirty = true;
+        }
+        if (device) {
+            if (slot.buffer && destroy_buffer) {
+                destroy_buffer(device, slot.buffer, nullptr);
+            }
+            if (slot.memory && free_memory) {
+                free_memory(device, slot.memory, nullptr);
+            }
+        }
+        slot = {};
+    }
+
+    void releaseDmabufSlots() {
+        if (!dmabuf_slots.empty()) {
+            waitVideoQueueIdle();
+        }
+        for (ImportedDmabufSlot& slot : dmabuf_slots) {
+            destroyDmabufSlot(slot);
+        }
+        dmabuf_slots.clear();
+        dmabuf_slots.reserve(kMaxImportedDmabufSlots);
+    }
+
+    void evictOldestDmabufSlot() {
+        if (dmabuf_slots.empty()) {
+            return;
+        }
+        size_t oldest = 0;
+        for (size_t i = 1; i < dmabuf_slots.size(); ++i) {
+            if (dmabuf_slots[i].stamp < dmabuf_slots[oldest].stamp) {
+                oldest = i;
+            }
+        }
+        waitVideoQueueIdle();
+        destroyDmabufSlot(dmabuf_slots[oldest]);
+        dmabuf_slots.erase(dmabuf_slots.begin() + static_cast<ptrdiff_t>(oldest));
+    }
+
+    ImportedDmabufSlot* importDmabuf(uint64_t key, int dmabuf_fd, uint64_t buf_size,
+                                     uint64_t req_bytes) {
+        if (!dmabuf_import_supported || key == 0ULL || dmabuf_fd < 0 || req_bytes == 0ULL ||
+            buf_size < req_bytes || !device || !get_mem_fd_props) {
+            return nullptr;
+        }
+        if (dmabuf_slots.capacity() < kMaxImportedDmabufSlots) {
+            dmabuf_slots.reserve(kMaxImportedDmabufSlots);
+        }
+        ImportedDmabufSlot* existing = nullptr;
+        for (ImportedDmabufSlot& slot : dmabuf_slots) {
+            if (slot.key != key) {
+                continue;
+            }
+            if (slot.req_bytes == req_bytes) {
+                slot.stamp = ++dmabuf_stamp;
+                return &slot;
+            }
+            existing = &slot;
+            break;
+        }
+
+        VkMemoryFdPropertiesKhrRaw fd_props{};
+        fd_props.sType = kVkStructureTypeMemoryFdPropertiesKhr;
+        if (get_mem_fd_props(device, kVkExternalMemoryHandleTypeDmabufBitExt, dmabuf_fd,
+                             &fd_props) != 0 ||
+            fd_props.memoryTypeBits == 0U) {
+            return nullptr;
+        }
+
+        VkExternalMemoryBufferCreateInfoRaw ext{};
+        ext.sType = kVkStructureTypeExternalMemoryBufferCreateInfo;
+        ext.handleTypes = kVkExternalMemoryHandleTypeDmabufBitExt;
+
+        VkBufferCreateInfoRaw bci{};
+        bci.sType = kVkStructureTypeBufferCreateInfo;
+        bci.pNext = &ext;
+        bci.size = req_bytes;
+        bci.usage = kVkBufferUsageStorageBufferBit;
+        bci.sharingMode = kVkSharingModeExclusive;
+
+        VkBufferHandle buf = 0;
+        if (create_buffer(device, &bci, nullptr, &buf) != 0 || buf == 0) {
+            return nullptr;
+        }
+
+        VkMemoryRequirementsRaw mreq{};
+        get_buf_mem_req(device, buf, &mreq);
+        const uint32_t common_bits = fd_props.memoryTypeBits & mreq.memoryTypeBits;
+        const int32_t mem_idx = selectAhbMemoryType(common_bits);
+        const uint64_t alloc_size = std::max(mreq.size, req_bytes);
+        if (common_bits == 0U || mem_idx < 0 || alloc_size > buf_size) {
+            destroy_buffer(device, buf, nullptr);
+            return nullptr;
+        }
+
+#if defined(F_DUPFD_CLOEXEC)
+        int import_fd = ::fcntl(dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+#else
+        int import_fd = ::dup(dmabuf_fd);
+#endif
+        if (import_fd < 0) {
+            destroy_buffer(device, buf, nullptr);
+            return nullptr;
+        }
+
+        VkMemoryDedicatedAllocateInfoRaw dedicated{};
+        dedicated.sType = kVkStructureTypeMemoryDedicatedAllocateInfo;
+        dedicated.buffer = buf;
+
+        VkImportMemoryFdInfoKhrRaw import_info{};
+        import_info.sType = kVkStructureTypeImportMemoryFdInfoKhr;
+        import_info.pNext = dmabuf_dedicated_only ? static_cast<const void*>(&dedicated) : nullptr;
+        import_info.handleType = kVkExternalMemoryHandleTypeDmabufBitExt;
+        import_info.fd = import_fd;
+
+        VkMemoryAllocateInfoRaw mai{};
+        mai.sType = kVkStructureTypeMemoryAllocateInfo;
+        mai.pNext = &import_info;
+        mai.allocationSize = alloc_size;
+        mai.memoryTypeIndex = static_cast<uint32_t>(mem_idx);
+
+        VkDeviceMemoryHandle mem = 0;
+        if (allocate_memory(device, &mai, nullptr, &mem) != 0 || mem == 0) {
+            ::close(import_fd);
+            destroy_buffer(device, buf, nullptr);
+            return nullptr;
+        }
+        if (bind_buffer_memory(device, buf, mem, 0ULL) != 0) {
+            free_memory(device, mem, nullptr);
+            destroy_buffer(device, buf, nullptr);
+            return nullptr;
+        }
+
+        if (existing) {
+            waitVideoQueueIdle();
+            destroyDmabufSlot(*existing);
+            existing->key = key;
+            existing->req_bytes = req_bytes;
+            existing->alloc_size = alloc_size;
+            existing->buffer = buf;
+            existing->memory = mem;
+            existing->stamp = ++dmabuf_stamp;
+            return existing;
+        }
+
+        if (dmabuf_slots.size() >= kMaxImportedDmabufSlots) {
+            evictOldestDmabufSlot();
+        }
+        ImportedDmabufSlot slot{};
+        slot.key = key;
+        slot.req_bytes = req_bytes;
+        slot.alloc_size = alloc_size;
+        slot.buffer = buf;
+        slot.memory = mem;
+        slot.stamp = ++dmabuf_stamp;
+        dmabuf_slots.push_back(slot);
+        return &dmabuf_slots.back();
+    }
+
     bool dropAhbSlot(AHardwareBuffer* ahb) {
         bool found = false;
         for (const ImportedAhbSlot& slot : ahb_slots) {
@@ -2248,6 +2455,8 @@ struct VulkanIspPipeline::RuntimeHandles {
         bound_vid_input = 0;
         video_descriptors_dirty = true;
         vid_ae_initialized = false;
+        ae_frame_counter = 0U;
+        ae_last_ev_scale = 0.0f;
         ae_vid_raw_token = 0ULL;
         uploaded_vid_raw_token = 0ULL;
         uploaded_vid_raw_bytes = 0ULL;
@@ -2287,7 +2496,10 @@ struct VulkanIspPipeline::RuntimeHandles {
             for (auto& p : pipe_ccm_tonemap) destroyPipe(p);
             for (auto& p : pipe_rl_deconv) destroyPipe(p);
             for (auto& p : pipe_hdr_merge) destroyPipe(p);
-            for (auto& p : pipe_video_eis) destroyPipe(p);
+            for (auto& p : pipe_video_eis_quad) destroyPipe(p);
+            for (auto& p : pipe_video_eis_ae1) destroyPipe(p);
+            destroyPipe(pipe_video_eis_ae2);
+            for (auto& p : pipe_video_eis_mhc) destroyPipe(p);
 
             if (pl_black_lsc && destroy_pipe_layout) {
                 destroy_pipe_layout(device, pl_black_lsc, nullptr);
@@ -2341,7 +2553,10 @@ struct VulkanIspPipeline::RuntimeHandles {
         pipe_ccm_tonemap.fill(0);
         pipe_rl_deconv.fill(0);
         pipe_hdr_merge.fill(0);
-        pipe_video_eis.fill(0);
+        pipe_video_eis_quad.fill(0);
+        pipe_video_eis_ae1.fill(0);
+        pipe_video_eis_ae2 = 0;
+        pipe_video_eis_mhc.fill(0);
         pl_black_lsc = 0;
         pl_demosaic = 0;
         pl_ltm_blur = 0;
@@ -2648,23 +2863,33 @@ struct VulkanIspPipeline::RuntimeHandles {
 
         if (has_video) {
             auto makeVidSpec = [&](uint32_t mode_val, uint32_t lsz_x, uint32_t lsz_y,
+                                   uint32_t packed_mtk, uint32_t quad_bayer,
                                    VkPipelineHandle* out_p) -> bool {
-                uint32_t vals[3] = {mode_val, lsz_x, lsz_y};
-                VkSpecializationMapEntryRaw entries[3] = {
+                uint32_t vals[5] = {mode_val, lsz_x, lsz_y, packed_mtk, quad_bayer};
+                VkSpecializationMapEntryRaw entries[5] = {
                     {0U, 0U, sizeof(uint32_t)},
                     {1U, sizeof(uint32_t), sizeof(uint32_t)},
                     {2U, 2U * sizeof(uint32_t), sizeof(uint32_t)},
+                    {3U, 3U * sizeof(uint32_t), sizeof(uint32_t)},
+                    {4U, 4U * sizeof(uint32_t), sizeof(uint32_t)},
                 };
-                VkSpecializationInfoRaw info{3U, entries, sizeof(vals), vals};
+                VkSpecializationInfoRaw info{5U, entries, sizeof(vals), vals};
                 return makeSpecialized(pl_video_eis, shader_modules[6], &info, out_p);
             };
             bool vid_ok =
                 makeLayout({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ubo(5), ssbo(6)}, 0U,
                            &dsl_video_eis, &pl_video_eis) &&
-                makeVidSpec(0U, 16U, 16U, &pipe_video_eis[0]) &&
-                makeVidSpec(1U, 16U, 16U, &pipe_video_eis[1]) &&
-                makeVidSpec(2U, 256U, 1U, &pipe_video_eis[2]) &&
-                makeVidSpec(3U, 16U, 16U, &pipe_video_eis[3]);
+                makeVidSpec(0U, 16U, 16U, 0U, 0U, &pipe_video_eis_quad[0]) &&
+                makeVidSpec(0U, 16U, 16U, 1U, 0U, &pipe_video_eis_quad[1]) &&
+                makeVidSpec(0U, 16U, 16U, 0U, 1U, &pipe_video_eis_quad[2]) &&
+                makeVidSpec(0U, 16U, 16U, 1U, 1U, &pipe_video_eis_quad[3]) &&
+                makeVidSpec(1U, 16U, 16U, 0U, 0U, &pipe_video_eis_ae1[0]) &&
+                makeVidSpec(1U, 16U, 16U, 1U, 0U, &pipe_video_eis_ae1[1]) &&
+                makeVidSpec(1U, 16U, 16U, 0U, 1U, &pipe_video_eis_ae1[2]) &&
+                makeVidSpec(1U, 16U, 16U, 1U, 1U, &pipe_video_eis_ae1[3]) &&
+                makeVidSpec(2U, 256U, 1U, 0U, 0U, &pipe_video_eis_ae2) &&
+                makeVidSpec(3U, 16U, 16U, 0U, 0U, &pipe_video_eis_mhc[0]) &&
+                makeVidSpec(3U, 16U, 16U, 1U, 0U, &pipe_video_eis_mhc[1]);
             if (vid_ok) {
                 VkDescriptorSetAllocateInfoRaw dsai{};
                 dsai.sType = kVkStructureTypeDescriptorSetAllocateInfo;
@@ -2679,7 +2904,19 @@ struct VulkanIspPipeline::RuntimeHandles {
                 }
             }
             if (!vid_ok) {
-                for (auto& p : pipe_video_eis) {
+                for (auto& p : pipe_video_eis_quad) {
+                    if (p && destroy_pipeline) destroy_pipeline(device, p, nullptr);
+                    p = 0;
+                }
+                for (auto& p : pipe_video_eis_ae1) {
+                    if (p && destroy_pipeline) destroy_pipeline(device, p, nullptr);
+                    p = 0;
+                }
+                if (pipe_video_eis_ae2 && destroy_pipeline) {
+                    destroy_pipeline(device, pipe_video_eis_ae2, nullptr);
+                }
+                pipe_video_eis_ae2 = 0;
+                for (auto& p : pipe_video_eis_mhc) {
                     if (p && destroy_pipeline) destroy_pipeline(device, p, nullptr);
                     p = 0;
                 }
@@ -3017,6 +3254,7 @@ struct VulkanIspPipeline::RuntimeHandles {
             persistPipelineCache();
         }
         releaseAhbSlots();
+        releaseDmabufSlots();
         releaseBuffers();
         releasePipelines();
         releaseShaders();
@@ -3360,27 +3598,50 @@ Status VulkanIspPipeline::probeVulkanDevice() {
         qci.pQueuePriorities = prios;
 
         std::vector<const char*> wanted_exts;
+        bool ahb_wanted = false;
         bool ahb_dedicated_only = false;
-        if (app.apiVersion >= kVkApiVersion11 && cand.props.apiVersion >= kVkApiVersion11 &&
-            deviceHasExtension(cand.handle, kAhbExtensionName) &&
-            deviceHasExtension(cand.handle, kQueueFamilyForeignExtensionName)) {
+        bool dmabuf_wanted = false;
+        bool dmabuf_dedicated_only = false;
+        if (app.apiVersion >= kVkApiVersion11 && cand.props.apiVersion >= kVkApiVersion11) {
             auto get_ext_buf_props =
                 reinterpret_cast<PfnGetPhysicalDeviceExternalBufferProperties>(
                     get_proc(rt_->instance, "vkGetPhysicalDeviceExternalBufferProperties"));
             if (get_ext_buf_props) {
-                VkPhysicalDeviceExternalBufferInfoRaw ebi{};
-                ebi.sType = kVkStructureTypePhysicalDeviceExternalBufferInfo;
-                ebi.usage = kVkBufferUsageStorageBufferBit;
-                ebi.handleType = kVkExternalMemoryHandleTypeAndroidHardwareBufferBit;
-                VkExternalBufferPropertiesRaw ebp{};
-                ebp.sType = kVkStructureTypeExternalBufferProperties;
-                get_ext_buf_props(cand.handle, &ebi, &ebp);
-                const uint32_t ext_features = ebp.externalMemoryProperties.externalMemoryFeatures;
-                if ((ext_features & kVkExternalMemoryFeatureImportableBit) != 0U) {
-                    ahb_dedicated_only =
-                        (ext_features & kVkExternalMemoryFeatureDedicatedOnlyBit) != 0U;
-                    wanted_exts.push_back(kAhbExtensionName);
-                    wanted_exts.push_back(kQueueFamilyForeignExtensionName);
+                if (deviceHasExtension(cand.handle, kAhbExtensionName) &&
+                    deviceHasExtension(cand.handle, kQueueFamilyForeignExtensionName)) {
+                    VkPhysicalDeviceExternalBufferInfoRaw ebi{};
+                    ebi.sType = kVkStructureTypePhysicalDeviceExternalBufferInfo;
+                    ebi.usage = kVkBufferUsageStorageBufferBit;
+                    ebi.handleType = kVkExternalMemoryHandleTypeAndroidHardwareBufferBit;
+                    VkExternalBufferPropertiesRaw ebp{};
+                    ebp.sType = kVkStructureTypeExternalBufferProperties;
+                    get_ext_buf_props(cand.handle, &ebi, &ebp);
+                    const uint32_t ext_features = ebp.externalMemoryProperties.externalMemoryFeatures;
+                    if ((ext_features & kVkExternalMemoryFeatureImportableBit) != 0U) {
+                        ahb_wanted = true;
+                        ahb_dedicated_only =
+                            (ext_features & kVkExternalMemoryFeatureDedicatedOnlyBit) != 0U;
+                        wanted_exts.push_back(kAhbExtensionName);
+                        wanted_exts.push_back(kQueueFamilyForeignExtensionName);
+                    }
+                }
+                if (deviceHasExtension(cand.handle, kExtMemFdExtensionName) &&
+                    deviceHasExtension(cand.handle, kExtMemDmabufExtensionName)) {
+                    VkPhysicalDeviceExternalBufferInfoRaw ebi{};
+                    ebi.sType = kVkStructureTypePhysicalDeviceExternalBufferInfo;
+                    ebi.usage = kVkBufferUsageStorageBufferBit;
+                    ebi.handleType = kVkExternalMemoryHandleTypeDmabufBitExt;
+                    VkExternalBufferPropertiesRaw ebp{};
+                    ebp.sType = kVkStructureTypeExternalBufferProperties;
+                    get_ext_buf_props(cand.handle, &ebi, &ebp);
+                    const uint32_t ext_features = ebp.externalMemoryProperties.externalMemoryFeatures;
+                    if ((ext_features & kVkExternalMemoryFeatureImportableBit) != 0U) {
+                        dmabuf_wanted = true;
+                        dmabuf_dedicated_only =
+                            (ext_features & kVkExternalMemoryFeatureDedicatedOnlyBit) != 0U;
+                        wanted_exts.push_back(kExtMemFdExtensionName);
+                        wanted_exts.push_back(kExtMemDmabufExtensionName);
+                    }
                 }
             }
         }
@@ -3392,14 +3653,17 @@ Status VulkanIspPipeline::probeVulkanDevice() {
         dci.enabledExtensionCount = static_cast<uint32_t>(wanted_exts.size());
         dci.ppEnabledExtensionNames = wanted_exts.empty() ? nullptr : wanted_exts.data();
 
-        bool ahb_ext_enabled = !wanted_exts.empty();
+        bool ahb_ext_enabled = ahb_wanted;
+        bool dmabuf_ext_enabled = dmabuf_wanted;
         if (create_dev(cand.handle, &dci, nullptr, &rt_->device) != 0 || !rt_->device) {
             rt_->device = nullptr;
-            if (!ahb_ext_enabled) {
+            if (wanted_exts.empty()) {
                 continue;
             }
             ahb_ext_enabled = false;
             ahb_dedicated_only = false;
+            dmabuf_ext_enabled = false;
+            dmabuf_dedicated_only = false;
             dci.enabledExtensionCount = 0U;
             dci.ppEnabledExtensionNames = nullptr;
             if (create_dev(cand.handle, &dci, nullptr, &rt_->device) != 0 || !rt_->device) {
@@ -3523,6 +3787,14 @@ Status VulkanIspPipeline::probeVulkanDevice() {
                                             rt_->ahb_release != nullptr &&
                                             rt_->ahb_describe != nullptr;
                 rt_->ahb_dedicated_only = rt_->ahb_import_supported && ahb_dedicated_only;
+            }
+        }
+        if (dmabuf_ext_enabled) {
+            rt_->get_mem_fd_props = reinterpret_cast<PfnGetMemoryFdProperties>(
+                loadDevFn("vkGetMemoryFdPropertiesKHR"));
+            if (rt_->get_mem_fd_props) {
+                rt_->dmabuf_import_supported = true;
+                rt_->dmabuf_dedicated_only = dmabuf_dedicated_only;
             }
         }
 
@@ -3663,6 +3935,7 @@ Status VulkanIspPipeline::probeVulkanDevice() {
         info_.compute_queue_family = cand.queue_family;
         info_.max_storage_buffer_range = rt_->max_storage_buffer_range;
         info_.ahb_import_supported = rt_->ahb_import_supported;
+        info_.dmabuf_import_supported = rt_->dmabuf_import_supported;
         return Status::Ok();
     }
 
@@ -4719,6 +4992,7 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     const uint64_t homog_bytes = static_cast<uint64_t>(homog_vec4.size()) * sizeof(float);
 
     ImportedAhbSlot* ahb_slot = nullptr;
+    ImportedDmabufSlot* dmabuf_slot = nullptr;
     if (zero_copy) {
         bool newly_imported = false;
         ahb_slot = rt_->importAhb(raw_ahb, raw_packed_bytes, &newly_imported);
@@ -4726,12 +5000,19 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
             return fail(ErrorCode::UnsupportedFormat,
                         "AHardwareBuffer import into a Vulkan storage buffer failed");
         }
+    } else if (packed_mtk && raw.hasBorrowedDmabuf() && rt_->dmabuf_import_supported) {
+        const uint64_t dmabuf_req_bytes = (packed_copy_bytes + 3ULL) & ~3ULL;
+        if (raw.borrowed_dmabuf_size >= dmabuf_req_bytes) {
+            dmabuf_slot = rt_->importDmabuf(raw.borrowed_dmabuf_key, raw.borrowed_dmabuf_fd,
+                                            raw.borrowed_dmabuf_size, dmabuf_req_bytes);
+        }
     }
+    const bool zero_copy_dmabuf = (dmabuf_slot != nullptr);
 
     const VkBufferHandle prev_lsc_buf = rt_->buf_vid_lsc.buffer;
     const VkBufferHandle prev_ae_buf = rt_->buf_vid_ae.buffer;
     constexpr uint64_t kVideoAeBufBytes = 516ULL * sizeof(uint32_t);
-    if ((!zero_copy &&
+    if ((!zero_copy && !zero_copy_dmabuf &&
          !rt_->ensureBuffer(rt_->buf_vid_raw, raw_packed_bytes, kVkBufferUsageStorageBufferBit,
                             BufferAccess::Upload, &rt_->video_descriptors_dirty)) ||
         !rt_->ensureBuffer(rt_->buf_vid_lsc, lsc_bytes, kVkBufferUsageStorageBufferBit,
@@ -4750,7 +5031,9 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
         return fail(ErrorCode::UnsupportedFormat,
                     "video ISP storage buffer allocation failed on this device");
     }
-    const VkBufferHandle input_buf = zero_copy ? ahb_slot->buffer : rt_->buf_vid_raw.buffer;
+    const VkBufferHandle input_buf =
+        zero_copy ? ahb_slot->buffer
+                  : (zero_copy_dmabuf ? dmabuf_slot->buffer : rt_->buf_vid_raw.buffer);
     if (input_buf == 0) {
         return fail(ErrorCode::UnsupportedFormat, "video ISP input storage buffer is not bound");
     }
@@ -4758,14 +5041,14 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
 
     auto tu0 = std::chrono::steady_clock::now();
     bool reuse_uploaded_raw = false;
-    if (!zero_copy) {
+    if (!zero_copy && !zero_copy_dmabuf) {
         reuse_uploaded_raw =
             raw_frame_token != 0ULL && raw_frame_token == rt_->uploaded_vid_raw_token &&
             raw_packed_bytes == rt_->uploaded_vid_raw_bytes &&
             rt_->buf_vid_raw.buffer == rt_->uploaded_vid_raw_buf;
         if (!reuse_uploaded_raw) {
             if (packed_mtk) {
-                rt_->parallelMemcpy(rt_->buf_vid_raw.mapped, raw.packed_raw10.data(),
+                rt_->parallelMemcpy(rt_->buf_vid_raw.mapped, raw.packedData(),
                                     static_cast<size_t>(packed_copy_bytes));
                 if (raw_packed_bytes > packed_copy_bytes) {
                     std::memset(static_cast<uint8_t*>(rt_->buf_vid_raw.mapped) + packed_copy_bytes,
@@ -4946,29 +5229,50 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     ubo.ae_grid[2] = ae_nrows;
     ubo.ae_grid[3] = (cfg.enable_highlight_magenta_despill ? 1U : 0U) |
                      (packed_mtk ? ((packed_stride >> 2U) << 1U) : 0U);
-    std::memcpy(rt_->buf_vid_ubo.mapped, &ubo, sizeof(VideoParamsUbo));
-    rt_->flushBuffer(rt_->buf_vid_ubo, sizeof(VideoParamsUbo));
-    auto tu1 = std::chrono::steady_clock::now();
 
     const uint32_t gx = (stride_u32 + 3U) / 4U;
     const uint32_t gy = (out_h + 15U) / 16U;
     const uint32_t ae_gx = (ae_ncols + 15U) / 16U;
     const uint32_t ae_gy = (ae_nrows + 15U) / 16U;
     bool run_ae_dispatch = false;
+    bool same_ae_frame = false;
     if (do_gpu_ae) {
         if (!rt_->vid_ae_initialized || rt_->buf_vid_ae.buffer != prev_ae_buf) {
             std::memset(rt_->buf_vid_ae.mapped, 0, static_cast<size_t>(kVideoAeBufBytes));
             rt_->flushBuffer(rt_->buf_vid_ae, kVideoAeBufBytes);
             rt_->vid_ae_initialized = true;
+            rt_->ae_frame_counter = 0U;
+            rt_->ae_last_ev_scale = 0.0f;
             rt_->ae_vid_raw_token = 0ULL;
         }
-        const bool reuse_ae_for_frame = reuse_uploaded_raw && raw_frame_token != 0ULL &&
-                                        raw_frame_token == rt_->ae_vid_raw_token;
-        run_ae_dispatch = !reuse_ae_for_frame;
+        same_ae_frame =
+            raw_frame_token != 0ULL && raw_frame_token == rt_->ae_vid_raw_token;
+        if (!same_ae_frame) {
+            const bool ev_jumped =
+                std::fabs(ev_scale - rt_->ae_last_ev_scale) >
+                0.15f * std::max(rt_->ae_last_ev_scale, 0.1f);
+            const bool throttled_stream = raw_frame_token != 0ULL;
+            run_ae_dispatch = !throttled_stream || rt_->ae_frame_counter == 0U || ev_jumped ||
+                              (rt_->ae_frame_counter % 4U) == 0U;
+            if (run_ae_dispatch) {
+                ubo.tone_extra[3] =
+                    throttled_stream ? ((rt_->ae_frame_counter == 0U) ? 1.0f : 0.42f) : 0.18f;
+            }
+        }
     } else {
         rt_->vid_ae_initialized = false;
+        rt_->ae_frame_counter = 0U;
+        rt_->ae_last_ev_scale = 0.0f;
         rt_->ae_vid_raw_token = 0ULL;
     }
+    std::memcpy(rt_->buf_vid_ubo.mapped, &ubo, sizeof(VideoParamsUbo));
+    rt_->flushBuffer(rt_->buf_vid_ubo, sizeof(VideoParamsUbo));
+    auto tu1 = std::chrono::steady_clock::now();
+    const uint32_t spec_idx = (packed_mtk ? 1U : 0U) | (raw.is_quad_bayer ? 2U : 0U);
+    const VkPipelineHandle main_pipe =
+        do_full_res_mhc ? rt_->pipe_video_eis_mhc[packed_mtk ? 1U : 0U]
+                        : rt_->pipe_video_eis_quad[spec_idx];
+    const VkPipelineHandle ae1_pipe = rt_->pipe_video_eis_ae1[spec_idx];
     const bool want_video_timings = (out_timings != nullptr);
     const VkQueryPoolHandle vid_qp =
         rt_->video_has_dedicated_queue.load(std::memory_order_acquire) ? rt_->video_query_pool
@@ -4982,16 +5286,14 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
             rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_video_eis, 0U, 1U,
                              &rt_->ds_video_eis, 0U, nullptr);
             if (run_ae_dispatch) {
-                rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_video_eis[1]);
+                rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, ae1_pipe);
                 rt_->cmd_dispatch(cb, ae_gx, ae_gy, 1U);
                 rt_->recordComputeBarrier(cb);
-                rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_video_eis[2]);
+                rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_video_eis_ae2);
                 rt_->cmd_dispatch(cb, 1U, 1U, 1U);
                 rt_->recordComputeBarrier(cb);
             }
-            rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute,
-                                   do_full_res_mhc ? rt_->pipe_video_eis[3]
-                                                   : rt_->pipe_video_eis[0]);
+            rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, main_pipe);
             rt_->cmd_dispatch(cb, gx, gy, 1U);
             rt_->recordHostReadBarrier(cb);
             if (want_video_timings && vid_qp != 0) {
@@ -4999,12 +5301,20 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
             }
         })) {
         rt_->vid_ae_initialized = false;
+        rt_->ae_frame_counter = 0U;
+        rt_->ae_last_ev_scale = 0.0f;
         rt_->ae_vid_raw_token = 0ULL;
         return fail(ErrorCode::HardwareError,
                     "video ISP and EIS compute dispatch did not complete on this device");
     }
-    if (run_ae_dispatch && raw_frame_token != 0ULL) {
-        rt_->ae_vid_raw_token = raw_frame_token;
+    if (do_gpu_ae && !same_ae_frame) {
+        if (raw_frame_token != 0ULL) {
+            rt_->ae_vid_raw_token = raw_frame_token;
+            ++rt_->ae_frame_counter;
+        }
+        if (run_ae_dispatch) {
+            rt_->ae_last_ev_scale = ev_scale;
+        }
     }
     auto tg1 = std::chrono::steady_clock::now();
 
@@ -5058,6 +5368,7 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
         out_timings->readback_ms = std::chrono::duration<double, std::milli>(tr1 - tr0).count();
         out_timings->used_gpu_device = true;
         out_timings->zero_copy_ahb = zero_copy;
+        out_timings->zero_copy_dmabuf = zero_copy_dmabuf;
     }
     return true;
 }
@@ -5629,6 +5940,14 @@ void VulkanIspPipeline::clearImportedBuffers() {
     }
     std::scoped_lock<std::mutex, std::mutex> lock(rt_->gpu_mu, rt_->video_mu);
     rt_->releaseAhbSlots();
+}
+
+void VulkanIspPipeline::clearImportedDmabufs() {
+    if (!rt_) {
+        return;
+    }
+    std::scoped_lock<std::mutex, std::mutex> lock(rt_->gpu_mu, rt_->video_mu);
+    rt_->releaseDmabufSlots();
 }
 
 void VulkanIspPipeline::releaseVideoBuffers() {

@@ -667,6 +667,7 @@ def check_patches_and_ci(errors):
         'external_mesa-0007-': ('st_link_pipe_shaders', 'panfrost_preprocess_shader_nir', 'nir_preprocessed', 'res.info.varyings.formats', '262144'),
         'external_mesa-0008-': ('panfrost_release_uncompiled_nir', 'panfrost_store_serialized_nir', 'nir_deserialize', 'serialized_nir', 'serialized_preprocessed'),
         'external_mesa-0009-': ('AFBC_PARTIAL_CONVERT_THRESHOLD 2', 'afbc_partial_updates', 'PIPE_CONTEXT_REALTIME_PRIORITY', 'job_staging', '0.15915494309189535f', '-mtune=cortex-a76'),
+        'external_mesa-0010-': ('panfrost_pool_alloc_aligned_fast', 'batch_pool_slab_size', 'fau_contiguous_cb0', 'mvj_cache'),
     }
     if len(mesa_patches) != len(expected_mesa):
         errors.append(f'expected {len(expected_mesa)} mesa patches in patches/open-gpu/, got {len(mesa_patches)}')
