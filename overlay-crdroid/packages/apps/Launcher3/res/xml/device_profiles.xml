@@ -89,8 +89,8 @@
         launcher:defaultLayoutId="@xml/default_workspace_4x4"
         launcher:deviceCategory="phone|multi_display" >
         <display-option
-            launcher:name="MindOne 455x522"
-            launcher:minWidthDps="455"
+            launcher:name="MindOne 454x522"
+            launcher:minWidthDps="454"
             launcher:minHeightDps="522"
             launcher:iconImageSize="56"
             launcher:iconTextSize="13.0"
@@ -145,8 +145,8 @@
         launcher:defaultLayoutId="@xml/default_workspace_4x5"
         launcher:deviceCategory="phone|multi_display" >
         <display-option
-            launcher:name="MindOne 455x522"
-            launcher:minWidthDps="455"
+            launcher:name="MindOne 454x522"
+            launcher:minWidthDps="454"
             launcher:minHeightDps="522"
             launcher:iconImageSize="56"
             launcher:iconTextSize="13.0"
@@ -237,6 +237,24 @@
         launcher:inlineNavButtonsEndSpacing="@dimen/taskbar_button_margin_split"
         launcher:defaultLayoutId="@xml/default_workspace_5x5"
         launcher:deviceCategory="phone|multi_display" >
+        <display-option
+            launcher:name="MindOne 454x522"
+            launcher:minWidthDps="454"
+            launcher:minHeightDps="522"
+            launcher:iconImageSize="52"
+            launcher:iconTextSize="12.0"
+            launcher:allAppsIconSize="52"
+            launcher:allAppsIconTextSize="12.0"
+            launcher:allAppsBorderSpace="12"
+            launcher:allAppsCellHeight="92"
+            launcher:allAppsCellWidth="76"
+            launcher:borderSpace="10"
+            launcher:horizontalMargin="14"
+            launcher:hotseatQsbSpace="14"
+            launcher:minCellHeight="86"
+            launcher:minCellWidth="72"
+            launcher:startAlignTaskbar="true"
+            launcher:startAlignTaskbarLandscape="true" />
 
         <display-option
             launcher:allAppsBorderSpace="16.0"

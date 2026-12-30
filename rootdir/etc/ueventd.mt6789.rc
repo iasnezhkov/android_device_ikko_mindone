@@ -44,6 +44,7 @@
 /dev/dri/card0            0660   system     system
 /dev/dri/renderD128       0666   system     graphics
 /dev/mtk_mdp              0640   system     system
+/dev/mdp_sync             0640   system     system
 
 /dev/silead_fp   0660   system   system
 

@@ -399,7 +399,7 @@ struct V4l2DevicePaths {
     std::string eeprom_sysfs_path =
         "/sys/devices/platform/soc/11eb1000.i2c/i2c-4/4-0010/eeprom";
     V4l2MemoryMode memory_mode = V4l2MemoryMode::Mmap;
-    uint32_t buffer_count = 4;
+    uint32_t buffer_count = 6;
     int poll_timeout_ms = 2000;
     bool subscribe_frame_sync = true;
     uint8_t exposure_pipeline_lag_frames = 0;

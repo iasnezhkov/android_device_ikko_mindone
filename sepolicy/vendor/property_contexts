@@ -20,7 +20,10 @@ persist.vendor.livedisplay.rgb u:object_r:vendor_mindone_livedisplay_prop:s0 exa
 vendor.lackof.atci.channel u:object_r:vendor_mtk_radio_prop:s0 exact bool
 
 persist.vendor.camera.color.enable u:object_r:vendor_mindone_camera_prop:s0 exact bool
+persist.vendor.camera.color.override u:object_r:vendor_mindone_camera_prop:s0 exact string
 persist.vendor.camera.flip_exclusive u:object_r:vendor_mindone_camera_prop:s0 exact bool
+persist.vendor.camera.flip_settle_ms u:object_r:vendor_mindone_camera_prop:s0 exact int
+persist.vendor.camera.flush_watchdog_ms u:object_r:vendor_mindone_camera_prop:s0 exact int
 persist.vendor.camera.gyro_shim u:object_r:vendor_mindone_camera_prop:s0 exact bool
 persist.vendor.camera.hfps60 u:object_r:vendor_mindone_camera_prop:s0 exact bool
 persist.vendor.camera.maxres u:object_r:vendor_mindone_camera_prop:s0 exact int

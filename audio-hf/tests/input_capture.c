@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "sco_codec.h"
 
@@ -42,6 +43,7 @@
 #define IN_DIGITAL_GAIN_Q8 3072
 #define IN_DMIC_MUTE_FRAMES 1920
 #define IN_DMIC_RAMP_FRAMES 480
+#define OUT_SAMPLING_RATE 48000
 #define OUT_CHANNEL_COUNT 2
 
 typedef uint32_t audio_devices_t;
@@ -69,6 +71,15 @@ enum {
     AUDIO_DEVICE_IN_WIRED_HEADSET = AUDIO_DEVICE_BIT_IN | 0x10u,
     AUDIO_DEVICE_IN_VOICE_CALL = AUDIO_DEVICE_BIT_IN | 0x40u,
     AUDIO_DEVICE_IN_BACK_MIC = AUDIO_DEVICE_BIT_IN | 0x80u,
+    AUDIO_DEVICE_OUT_EARPIECE = 0x1u,
+    AUDIO_DEVICE_OUT_SPEAKER = 0x2u,
+    AUDIO_DEVICE_OUT_WIRED_HEADSET = 0x4u,
+    AUDIO_DEVICE_OUT_WIRED_HEADPHONE = 0x8u,
+    AUDIO_DEVICE_OUT_BLUETOOTH_SCO = 0x10u,
+    AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET = 0x20u,
+    AUDIO_DEVICE_OUT_BLUETOOTH_SCO_CARKIT = 0x40u,
+    PCM_STATE_RUNNING = 3,
+    SNDRV_PCM_IOCTL_PAUSE = 1,
 };
 
 struct audio_config {
@@ -163,10 +174,14 @@ static unsigned int g_pcm_opens;
 static unsigned int g_pcm_closes;
 static unsigned int g_pcm_prepares;
 static unsigned int g_pcm_readi_calls;
+static unsigned int g_pcm_writei_calls;
+static unsigned int g_out_standbys;
 static unsigned int g_last_open_flags;
 static unsigned int g_sco_band_writes_at_open;
 static int g_inject_readi_err;
 static unsigned int g_inject_readi_count;
+static int g_inject_writei_err;
+static unsigned int g_inject_writei_count;
 static uint64_t g_fake_pcm_delay_frames;
 static int g_fake_pcm_delay_err;
 
@@ -281,9 +296,130 @@ static int pcm_readi(struct pcm *pcm, void *buf, unsigned int frames)
 
 static int pcm_writei(struct pcm *pcm, const void *buf, unsigned int frames)
 {
-    (void)pcm;
+    assert(pcm && pcm->alive);
     (void)buf;
+    g_pcm_writei_calls++;
+    if (g_inject_writei_count > 0) {
+        g_inject_writei_count--;
+        return g_inject_writei_err;
+    }
     return (int)frames;
+}
+
+static int g_out_aidl_run_err;
+static int g_out_aidl_run_err_count;
+static int g_out_aidl_tail_err;
+static int g_out_aidl_tail_err_count;
+static unsigned int g_out_starts;
+static struct pcm g_mock_out_pcm;
+
+static int do_out_standby(struct mindone_stream_out *out)
+{
+    if (!out || out->standby)
+        return 0;
+    if (out->pcm) {
+        pcm_close(out->pcm);
+        out->pcm = NULL;
+    }
+    if (out->sco_tx)
+        mindone_sco_tx_reset(out->sco_tx, out->hw_config.rate == SCO_RATE_WB);
+    out->sco_staged = 0;
+    out->routed_device = OUT_DEVICE_NONE;
+    out->standby = true;
+    g_out_standbys++;
+    return 0;
+}
+
+static int start_output_stream(struct mindone_stream_out *out)
+{
+    g_out_starts++;
+    g_mock_out_pcm.alive = 1;
+    g_mock_out_pcm.dev_id = PCM_DEVICE_BTCVSD;
+    out->pcm = &g_mock_out_pcm;
+    out->standby = false;
+    out->routed_device = OUT_DEVICE_BT_SCO;
+    out->reopen_pending = false;
+    return 0;
+}
+
+static int aidl_pcm_ioctl(struct pcm *pcm, int request, void *arg)
+{
+    (void)pcm;
+    (void)request;
+    (void)arg;
+    return -ENOSYS;
+}
+
+static int aidl_pcm_state(struct pcm *pcm)
+{
+    return pcm && pcm->alive ? PCM_STATE_RUNNING : -ENODEV;
+}
+
+static int pcm_stop(struct pcm *pcm)
+{
+    return pcm && pcm->alive ? 0 : -ENODEV;
+}
+
+static int out_aidl_position(struct mindone_stream_out *out, uint64_t *frames,
+                             struct timespec *timestamp)
+{
+    if (out->aidl_paused || out->standby) {
+        if (!out->aidl_timestamp.tv_sec && !out->aidl_timestamp.tv_nsec)
+            return -ENODATA;
+        *frames = out->aidl_presented;
+        *timestamp = out->aidl_timestamp;
+        return 0;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, timestamp))
+        return -errno;
+    uint64_t submitted = out->written_frames >= out->aidl_discarded
+                             ? out->written_frames - out->aidl_discarded
+                             : 0;
+    if (submitted > out->aidl_presented)
+        out->aidl_presented = submitted;
+    out->aidl_timestamp = *timestamp;
+    *frames = out->aidl_presented;
+    return 0;
+}
+
+static int out_aidl_run(struct mindone_stream_out *out)
+{
+    (void)out;
+    if (g_out_aidl_run_err_count > 0) {
+        g_out_aidl_run_err_count--;
+        return g_out_aidl_run_err;
+    }
+    return 0;
+}
+
+static int out_aidl_align(struct mindone_stream_out *out)
+{
+    (void)out;
+    return 0;
+}
+
+static int out_aidl_tail(struct mindone_stream_out *out)
+{
+    (void)out;
+    if (g_out_aidl_tail_err_count > 0) {
+        g_out_aidl_tail_err_count--;
+        return g_out_aidl_tail_err;
+    }
+    return 0;
+}
+
+static void output_volume_process(struct mindone_stream_out *out, int16_t *data, size_t frames)
+{
+    (void)out;
+    (void)data;
+    (void)frames;
+}
+
+static void speaker_dsp_process(struct mindone_stream_out *out, int16_t *data, size_t frames)
+{
+    (void)out;
+    (void)data;
+    (void)frames;
 }
 
 PRODUCTION_FUNCTIONS
@@ -300,10 +436,19 @@ static void reset_device(struct mindone_audio_device *adev, struct audio_route *
     g_pcm_closes = 0;
     g_pcm_prepares = 0;
     g_pcm_readi_calls = 0;
+    g_pcm_writei_calls = 0;
+    g_out_standbys = 0;
     g_last_open_flags = 0;
     g_sco_band_writes_at_open = 0;
     g_inject_readi_err = 0;
     g_inject_readi_count = 0;
+    g_inject_writei_err = 0;
+    g_inject_writei_count = 0;
+    g_out_aidl_run_err = 0;
+    g_out_aidl_run_err_count = 0;
+    g_out_aidl_tail_err = 0;
+    g_out_aidl_tail_err_count = 0;
+    g_out_starts = 0;
     g_fake_sco_rx_len = 0;
     g_fake_sco_rx_pos = 0;
 }
@@ -631,6 +776,94 @@ int main(void)
     assert(dmic_mono[959] == 12000);
     close_input_stream(in);
 
-    puts("PASS audio-hf input_capture_check: mono/stereo open, mic-back DMIC2 isolation, stereo camcorder dual-DMIC, headset unity gain vs DMIC boost, BT SCO & voice stereo expansion, SCO config/mute/standby-reopen recovery, capture position timestamps");
+    reset_device(&adev, &route);
+    struct mindone_stream_out sco_out;
+    memset(&sco_out, 0, sizeof(sco_out));
+    pthread_mutex_init(&sco_out.lock, NULL);
+    sco_out.dev = &adev;
+    sco_out.frame_size = sizeof(int16_t) * 2;
+    sco_out.device = AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET;
+    sco_out.standby = true;
+    sco_out.config.rate = OUT_SAMPLING_RATE;
+    sco_out.config.channels = 2;
+    sco_out.hw_config.rate = SCO_RATE_WB;
+    sco_out.volume_left = 1.0f;
+    sco_out.volume_right = 1.0f;
+    sco_out.vol_applied_left = 1.0f;
+    sco_out.vol_applied_right = 1.0f;
+    int16_t sco_tx_pcm[MINDONE_SCO_PACKET_CLIENT_FRAMES_48K * 2] = {0};
+    const size_t burst_frames = MINDONE_SCO_PACKET_CLIENT_FRAMES_48K;
+    const size_t burst_bytes = burst_frames * sco_out.frame_size;
+
+    assert(mindone_audio_output_write(&sco_out, sco_tx_pcm, burst_bytes) == (ssize_t)burst_bytes);
+    assert(!sco_out.standby && !sco_out.sco_transient_standby && g_pcm_writei_calls == 1 && g_pcm_prepares == 0);
+    assert(sco_out.written_frames == burst_frames);
+
+    g_inject_writei_err = -EPIPE;
+    g_inject_writei_count = 1;
+    assert(mindone_audio_output_write(&sco_out, sco_tx_pcm, burst_bytes) == (ssize_t)burst_bytes);
+    assert(!sco_out.standby && !sco_out.sco_transient_standby && g_pcm_prepares == 1 && g_pcm_writei_calls == 3);
+    assert(sco_out.written_frames == burst_frames * 2);
+
+    g_inject_writei_err = -EIO;
+    g_inject_writei_count = 1;
+    unsigned int prepares_before_eio = g_pcm_prepares;
+    assert(mindone_audio_output_write(&sco_out, sco_tx_pcm, burst_bytes) == (ssize_t)burst_bytes);
+    assert(sco_out.standby && sco_out.sco_transient_standby && !sco_out.pcm && g_out_standbys == 1);
+    assert(g_pcm_prepares == prepares_before_eio);
+    assert(sco_out.written_frames == burst_frames * 3);
+    assert(sco_out.aidl_presented == burst_frames * 3);
+    assert(sco_out.aidl_timestamp.tv_sec > 0 || sco_out.aidl_timestamp.tv_nsec > 0);
+
+    g_out_aidl_run_err = -EIO;
+    g_out_aidl_run_err_count = 1;
+    assert(mindone_audio_output_write(&sco_out, sco_tx_pcm, burst_bytes) == (ssize_t)burst_bytes);
+    assert(sco_out.standby && sco_out.sco_transient_standby && !sco_out.pcm);
+    assert(sco_out.written_frames == burst_frames * 4);
+    assert(sco_out.aidl_presented == burst_frames * 4);
+
+    assert(mindone_audio_output_command(&sco_out, MINDONE_AUDIO_DRAIN) == 0);
+    assert(mindone_audio_output_command(&sco_out, MINDONE_AUDIO_PAUSE) == 0);
+    assert(sco_out.aidl_paused && sco_out.sco_transient_standby);
+    assert(mindone_audio_output_command(&sco_out, MINDONE_AUDIO_FLUSH) == 0);
+    assert(!sco_out.aidl_paused && sco_out.sco_transient_standby);
+
+    assert(mindone_audio_output_write(&sco_out, sco_tx_pcm, burst_bytes) == (ssize_t)burst_bytes);
+    assert(!sco_out.standby && !sco_out.sco_transient_standby && sco_out.pcm != NULL);
+    assert(sco_out.written_frames == burst_frames * 5);
+
+    int16_t sco_tx_multi[MINDONE_SCO_PACKET_CLIENT_FRAMES_48K * 5 * 2] = {0};
+    const size_t multi_frames = MINDONE_SCO_PACKET_CLIENT_FRAMES_48K * 5;
+    const size_t multi_bytes = multi_frames * sco_out.frame_size;
+    assert(mindone_audio_output_write(&sco_out, sco_tx_pcm, burst_bytes) == (ssize_t)burst_bytes);
+    sco_out.aidl_presented = sco_out.written_frames - burst_frames;
+    sco_out.aidl_discarded = burst_frames;
+    g_inject_writei_err = -EIO;
+    g_inject_writei_count = 1;
+    assert(mindone_audio_output_write(&sco_out, sco_tx_multi, multi_bytes) == (ssize_t)multi_bytes);
+    assert(sco_out.standby && sco_out.sco_transient_standby);
+    assert(sco_out.aidl_presented == sco_out.written_frames - sco_out.aidl_discarded);
+
+    assert(mindone_audio_output_write(&sco_out, sco_tx_pcm, burst_bytes) == (ssize_t)burst_bytes);
+    assert(!sco_out.standby && !sco_out.sco_transient_standby);
+    assert(sco_out.aidl_discarded == burst_frames);
+
+    g_out_aidl_tail_err = -EIO;
+    g_out_aidl_tail_err_count = 1;
+    assert(mindone_audio_output_command(&sco_out, MINDONE_AUDIO_DRAIN) == 0);
+    assert(sco_out.standby && sco_out.sco_transient_standby);
+
+    assert(mindone_audio_output_command(&sco_out, MINDONE_AUDIO_STANDBY) == 0);
+    assert(sco_out.standby && !sco_out.sco_transient_standby);
+    assert(mindone_audio_output_command(&sco_out, MINDONE_AUDIO_DRAIN) == -ENODEV);
+
+    assert(mindone_audio_output_write(&sco_out, sco_tx_pcm, burst_bytes) == (ssize_t)burst_bytes);
+    g_inject_writei_err = -ENODEV;
+    g_inject_writei_count = 1;
+    assert(mindone_audio_output_write(&sco_out, sco_tx_pcm, burst_bytes) == -ENODEV);
+    assert(!sco_out.standby);
+    mindone_sco_tx_destroy(sco_out.sco_tx);
+
+    puts("PASS audio-hf input_capture_check: mono/stereo open, mic-back DMIC2 isolation, stereo camcorder dual-DMIC, headset unity gain vs DMIC boost, BT SCO & voice stereo expansion, SCO config/mute/standby-reopen recovery, SCO TX AIDL multi-burst EIO + drain/pause/flush/position recovery, capture position timestamps");
     return 0;
 }

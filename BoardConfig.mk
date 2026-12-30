@@ -51,13 +51,15 @@ BOARD_KERNEL_CMDLINE += ramoops.mem_address=0x9f670000 ramoops.mem_size=0xe0000 
 BOARD_KERNEL_CMDLINE += loglevel=5
 BOARD_KERNEL_CMDLINE += cpuidle.governor=teo
 BOARD_KERNEL_CMDLINE += workqueue.power_efficient=1
-BOARD_KERNEL_CMDLINE += log_buf_len=8M
 BOARD_KERNEL_CMDLINE += rcutree.enable_rcu_lazy=1
 BOARD_KERNEL_CMDLINE += rcu_nocbs=0-7
 BOARD_KERNEL_CMDLINE += sysctl.kernel.hung_task_timeout_secs=45
 ifeq ($(MINDONE_PANIC_DIAG),true)
+BOARD_KERNEL_CMDLINE += log_buf_len=8M
 BOARD_KERNEL_CMDLINE += softlockup_panic=1 nmi_watchdog=panic
 BOARD_KERNEL_CMDLINE += panic_sys_info=all_bt,blocked_tasks
+else
+BOARD_KERNEL_CMDLINE += log_buf_len=2M
 endif
 BOARD_KERNEL_CMDLINE += randomize_kstack_offset=on
 BOARD_KERNEL_CMDLINE += pm.dpm_watchdog_enabled=1 pm.dpm_watchdog_all_cpu_backtrace=1
@@ -256,7 +258,7 @@ BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/vendor
 SYSTEM_EXT_PUBLIC_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/system_ext/public
 SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/system_ext/private
 
-BOOT_SECURITY_PATCH := 2026-09-05
+BOOT_SECURITY_PATCH := 2026-12-05
 VENDOR_SECURITY_PATCH := 2026-03-05
 
 BOARD_AVB_ENABLE := true

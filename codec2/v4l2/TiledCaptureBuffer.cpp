@@ -20,14 +20,21 @@ namespace android {
 
 namespace {
 
-constexpr const char* kDmaHeapCandidates[] = {
+constexpr const char* kUncachedDmaHeapCandidates[] = {
         "/dev/dma_heap/mtk_mm-uncached",
         "/dev/dma_heap/mtk_mm",
         "/dev/dma_heap/system",
 };
 
-int allocFromAnyHeap(size_t size) {
-    for (const char* heapPath : kDmaHeapCandidates) {
+constexpr const char* kCachedDmaHeapCandidates[] = {
+        "/dev/dma_heap/mtk_mm",
+        "/dev/dma_heap/system",
+        "/dev/dma_heap/mtk_mm-uncached",
+};
+
+int allocFromAnyHeap(size_t size, bool preferCached) {
+    const auto& candidates = preferCached ? kCachedDmaHeapCandidates : kUncachedDmaHeapCandidates;
+    for (const char* heapPath : candidates) {
         int heapFd = open(heapPath, O_RDONLY | O_CLOEXEC);
         if (heapFd < 0) {
             continue;
@@ -89,17 +96,17 @@ TiledCaptureBuffer& TiledCaptureBuffer::operator=(TiledCaptureBuffer&& other) no
     return *this;
 }
 
-bool TiledCaptureBuffer::allocate(size_t size) {
-    return allocate(size, false);
+bool TiledCaptureBuffer::allocate(size_t size, bool preferCached) {
+    return allocate(size, false, preferCached);
 }
 
-bool TiledCaptureBuffer::allocate(size_t size, bool writable) {
+bool TiledCaptureBuffer::allocate(size_t size, bool writable, bool preferCached) {
     release();
     if (size == 0) {
         return false;
     }
 
-    const int fd = allocFromAnyHeap(size);
+    const int fd = allocFromAnyHeap(size, preferCached);
     if (fd < 0) {
         return false;
     }
@@ -152,7 +159,7 @@ bool TiledCaptureBuffer::copyFrom(const uint8_t* data, size_t size, size_t capac
     if (!data || size == 0 || size > capacity) {
         return false;
     }
-    if ((!isValid() || !mWritable || mSize != capacity) && !allocate(capacity, true)) {
+    if ((!isValid() || !mWritable || mSize != capacity) && !allocate(capacity, true, false)) {
         return false;
     }
     if (!syncDmaBuf(mFd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE)) {
@@ -175,12 +182,12 @@ bool TiledCaptureBuffer::syncEndRead() const {
     return isValid() && syncDmaBuf(mFd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
 }
 
-bool TiledCaptureBufferPool::allocate(size_t count, size_t bufferSize) {
+bool TiledCaptureBufferPool::allocate(size_t count, size_t bufferSize, bool preferCached) {
     reset();
 
     std::vector<TiledCaptureBuffer> buffers(count);
     for (size_t i = 0; i < count; i++) {
-        if (!buffers[i].allocate(bufferSize)) {
+        if (!buffers[i].allocate(bufferSize, preferCached)) {
             ALOGE("Failed to allocate tiled CAPTURE buffer %zu/%zu", i, count);
             return false;
         }

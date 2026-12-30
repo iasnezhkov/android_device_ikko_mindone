@@ -20,9 +20,9 @@ namespace {
 constexpr size_t k1080pArea = 1920 * 1088;
 constexpr size_t k4KArea = 3840 * 2160;
 
-constexpr size_t kInputBufferSizeFor1080p = 16 * 1024 * 1024;
+constexpr size_t kInputBufferSizeFor1080p = 4 * 1024 * 1024;
 
-constexpr size_t kInputBufferSizeFor4K = 4 * kInputBufferSizeFor1080p;
+constexpr size_t kInputBufferSizeFor4K = 4 * 1024 * 1024;
 
 size_t calculateInputBufferSize(size_t area) {
     if (area > k4KArea) {

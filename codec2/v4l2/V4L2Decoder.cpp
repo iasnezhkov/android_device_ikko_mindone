@@ -428,7 +428,9 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
         mCaptureStrideY = static_cast<uint32_t>(mCodedSize.width);
     }
     const uint32_t captureBufferSize = adjustedFormat->fmt.pix_mp.plane_fmt[0].sizeimage;
-    if (!mTiledCaptureBuffers.allocate(adjustedNumOutputBuffers, captureBufferSize)) {
+    const bool preferCachedCapture = mCaptureIsMt10 || mCaptureIsLinearP010;
+    if (!mTiledCaptureBuffers.allocate(adjustedNumOutputBuffers, captureBufferSize,
+                                       preferCachedCapture)) {
         ALOGE("Failed to allocate %zu internal tiled CAPTURE buffers of %u bytes.",
               adjustedNumOutputBuffers, captureBufferSize);
         return false;

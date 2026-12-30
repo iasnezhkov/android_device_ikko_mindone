@@ -755,6 +755,7 @@ using PfnCreateDevice =
     int32_t (*)(VkPhysicalDeviceHandle, const VkDeviceCreateInfoRaw*, const void*, VkDeviceHandle*);
 using PfnDestroyDevice = void (*)(VkDeviceHandle, const void*);
 using PfnDeviceWaitIdle = int32_t (*)(VkDeviceHandle);
+using PfnQueueWaitIdle = int32_t (*)(VkQueueHandle);
 using PfnGetDeviceQueue = void (*)(VkDeviceHandle, uint32_t, uint32_t, VkQueueHandle*);
 using PfnCreateShaderModule =
     int32_t (*)(VkDeviceHandle, const VkShaderModuleCreateInfoRaw*, const void*, VkShaderModuleHandle*);
@@ -1391,6 +1392,8 @@ struct VulkanIspPipeline::ImportedAhbSlot {
 
 struct VulkanIspPipeline::RuntimeHandles {
     std::mutex gpu_mu;
+    std::mutex video_mu;
+    std::atomic<bool> video_has_dedicated_queue{false};
     std::unique_ptr<TileWorkerPool> worker_pool;
     std::vector<float> scratch_homog;
     std::vector<float> cached_vid_lsc;
@@ -1402,6 +1405,7 @@ struct VulkanIspPipeline::RuntimeHandles {
     VkPhysicalDeviceHandle phys = nullptr;
     VkDeviceHandle device = nullptr;
     VkQueueHandle queue = nullptr;
+    VkQueueHandle video_queue = nullptr;
     uint32_t queue_family = 0;
     uint32_t max_storage_buffer_range = 128U * 1024U * 1024U;
     uint64_t non_coherent_atom_size = 64ULL;
@@ -1412,6 +1416,7 @@ struct VulkanIspPipeline::RuntimeHandles {
     PfnDestroyInstance destroy_instance = nullptr;
     PfnDestroyDevice destroy_device = nullptr;
     PfnDeviceWaitIdle device_wait_idle = nullptr;
+    PfnQueueWaitIdle queue_wait_idle = nullptr;
     PfnGetDeviceQueue get_device_queue = nullptr;
     PfnCreateShaderModule create_shader = nullptr;
     PfnDestroyShaderModule destroy_shader = nullptr;
@@ -1478,6 +1483,10 @@ struct VulkanIspPipeline::RuntimeHandles {
     VkCommandBufferHandle cmd_buf = nullptr;
     VkFenceHandle fence = 0;
     VkQueryPoolHandle query_pool = 0;
+    VkCommandPoolHandle video_cmd_pool = 0;
+    VkCommandBufferHandle video_cmd_buf = nullptr;
+    VkFenceHandle video_fence = 0;
+    VkQueryPoolHandle video_query_pool = 0;
     VkPipelineCacheHandle pipeline_cache = 0;
     std::string pipeline_cache_path;
     std::vector<uint8_t> loaded_pipeline_cache_bytes;
@@ -1686,9 +1695,9 @@ struct VulkanIspPipeline::RuntimeHandles {
     GpuBuffer buf_hdr_basis;
 
     bool device_funcs_loaded = false;
-    bool compute_ready = false;
-    bool hdr_ready = false;
-    bool video_ready = false;
+    std::atomic<bool> compute_ready{false};
+    std::atomic<bool> hdr_ready{false};
+    std::atomic<bool> video_ready{false};
     bool descriptors_dirty = true;
     bool video_descriptors_dirty = true;
     bool hdr_descriptors_dirty = true;
@@ -1989,9 +1998,18 @@ struct VulkanIspPipeline::RuntimeHandles {
         slot = {};
     }
 
-    void releaseAhbSlots() {
-        if (!ahb_slots.empty() && device && device_wait_idle) {
+    void waitVideoQueueIdle() const {
+        if (video_has_dedicated_queue.load(std::memory_order_acquire) && video_queue &&
+            queue_wait_idle) {
+            queue_wait_idle(video_queue);
+        } else if (device && device_wait_idle) {
             device_wait_idle(device);
+        }
+    }
+
+    void releaseAhbSlots() {
+        if (!ahb_slots.empty()) {
+            waitVideoQueueIdle();
         }
         for (ImportedAhbSlot& slot : ahb_slots) {
             destroyAhbSlot(slot);
@@ -2011,9 +2029,7 @@ struct VulkanIspPipeline::RuntimeHandles {
         if (!found) {
             return false;
         }
-        if (device && device_wait_idle) {
-            device_wait_idle(device);
-        }
+        waitVideoQueueIdle();
         for (size_t i = ahb_slots.size(); i > 0U; --i) {
             const size_t idx = i - 1U;
             if (ahb_slots[idx].ahb != ahb) {
@@ -2035,9 +2051,7 @@ struct VulkanIspPipeline::RuntimeHandles {
                 oldest = i;
             }
         }
-        if (device && device_wait_idle) {
-            device_wait_idle(device);
-        }
+        waitVideoQueueIdle();
         destroyAhbSlot(ahb_slots[oldest]);
         ahb_slots.erase(ahb_slots.begin() + static_cast<ptrdiff_t>(oldest));
     }
@@ -2864,28 +2878,29 @@ struct VulkanIspPipeline::RuntimeHandles {
     }
 
     template <typename RecordFn>
-    bool submitAndWait(RecordFn&& record_fn) {
-        if (reset_cmd(cmd_buf, 0U) != 0) {
+    bool submitAndWaitOn(VkQueueHandle target_queue, VkCommandBufferHandle target_cb,
+                         VkFenceHandle target_fence, bool is_video, RecordFn&& record_fn) {
+        if (reset_cmd(target_cb, 0U) != 0) {
             return false;
         }
         VkCommandBufferBeginInfoRaw bi{};
         bi.sType = kVkStructureTypeCommandBufferBeginInfo;
         bi.flags = kVkCommandBufferUsageOneTimeSubmitBit;
-        if (begin_cmd(cmd_buf, &bi) != 0) {
+        if (begin_cmd(target_cb, &bi) != 0) {
             return false;
         }
-        record_fn(cmd_buf);
-        if (end_cmd(cmd_buf) != 0) {
+        record_fn(target_cb);
+        if (end_cmd(target_cb) != 0) {
             return false;
         }
-        if (reset_fences(device, 1U, &fence) != 0) {
+        if (reset_fences(device, 1U, &target_fence) != 0) {
             return false;
         }
         VkSubmitInfoRaw si{};
         si.sType = kVkStructureTypeSubmitInfo;
         si.commandBufferCount = 1U;
-        si.pCommandBuffers = &cmd_buf;
-        const int32_t submit_rc = queue_submit(queue, 1U, &si, fence);
+        si.pCommandBuffers = &target_cb;
+        const int32_t submit_rc = queue_submit(target_queue, 1U, &si, target_fence);
         if (submit_rc != kVkSuccess) {
             if (submit_rc == kVkErrorDeviceLost) {
                 compute_ready = false;
@@ -2894,18 +2909,35 @@ struct VulkanIspPipeline::RuntimeHandles {
             }
             return false;
         }
-        const int32_t wait_rc = wait_fences(device, 1U, &fence, 1U, kVkFenceTimeoutNs);
+        const int32_t wait_rc = wait_fences(device, 1U, &target_fence, 1U, kVkFenceTimeoutNs);
         if (wait_rc != kVkSuccess) {
             if (wait_rc == kVkErrorDeviceLost || wait_rc == kVkTimeout) {
                 compute_ready = false;
                 video_ready = false;
                 hdr_ready = false;
+            } else if (is_video && queue_wait_idle) {
+                queue_wait_idle(target_queue);
             } else if (device_wait_idle) {
                 device_wait_idle(device);
             }
             return false;
         }
         return true;
+    }
+
+    template <typename RecordFn>
+    bool submitAndWait(RecordFn&& record_fn) {
+        return submitAndWaitOn(queue, cmd_buf, fence, false, std::forward<RecordFn>(record_fn));
+    }
+
+    template <typename RecordFn>
+    bool submitVideoAndWait(RecordFn&& record_fn) {
+        if (video_has_dedicated_queue.load(std::memory_order_acquire) && video_queue &&
+            video_cmd_buf && video_fence) {
+            return submitAndWaitOn(video_queue, video_cmd_buf, video_fence, true,
+                                   std::forward<RecordFn>(record_fn));
+        }
+        return submitAndWaitOn(queue, cmd_buf, fence, false, std::forward<RecordFn>(record_fn));
     }
 
     void recordHostReadBarrier(VkCommandBufferHandle cb) const {
@@ -2933,12 +2965,22 @@ struct VulkanIspPipeline::RuntimeHandles {
         }
     }
 
-    bool readSingleTimestampRangeMs(double* out_ms) const {
-        if (query_pool == 0 || !get_query_results || timestamp_period_ns <= 0.0f) {
+    void recordVideoTimestamp(VkCommandBufferHandle cb, uint32_t stage, uint32_t query) const {
+        const VkQueryPoolHandle qp =
+            video_has_dedicated_queue.load(std::memory_order_acquire) ? video_query_pool : query_pool;
+        if (qp != 0 && cmd_write_timestamp) {
+            cmd_write_timestamp(cb, stage, qp, query);
+        }
+    }
+
+    bool readVideoTimestampRangeMs(double* out_ms) const {
+        const VkQueryPoolHandle qp =
+            video_has_dedicated_queue.load(std::memory_order_acquire) ? video_query_pool : query_pool;
+        if (qp == 0 || !get_query_results || timestamp_period_ns <= 0.0f) {
             return false;
         }
         std::array<uint64_t, 2> ts{};
-        if (get_query_results(device, query_pool, 0U, 2U, sizeof(ts), ts.data(), sizeof(uint64_t),
+        if (get_query_results(device, qp, 0U, 2U, sizeof(ts), ts.data(), sizeof(uint64_t),
                               kVkQueryResult64Bit | kVkQueryResultWaitBit) != 0) {
             return false;
         }
@@ -2976,6 +3018,18 @@ struct VulkanIspPipeline::RuntimeHandles {
         releasePipelines();
         releaseShaders();
         if (device) {
+            if (video_query_pool && destroy_query_pool) {
+                destroy_query_pool(device, video_query_pool, nullptr);
+            }
+            if (video_fence && destroy_fence) {
+                destroy_fence(device, video_fence, nullptr);
+            }
+            if (video_cmd_buf && video_cmd_pool && free_cmd_bufs) {
+                free_cmd_bufs(device, video_cmd_pool, 1U, &video_cmd_buf);
+            }
+            if (video_cmd_pool && destroy_cmd_pool) {
+                destroy_cmd_pool(device, video_cmd_pool, nullptr);
+            }
             if (pipeline_cache && destroy_pipe_cache) {
                 destroy_pipe_cache(device, pipeline_cache, nullptr);
             }
@@ -2995,6 +3049,12 @@ struct VulkanIspPipeline::RuntimeHandles {
                 destroy_device(device, nullptr);
             }
         }
+        video_has_dedicated_queue.store(false, std::memory_order_release);
+        video_query_pool = 0;
+        video_fence = 0;
+        video_cmd_buf = nullptr;
+        video_cmd_pool = 0;
+        video_queue = nullptr;
         query_pool = 0;
         pipeline_cache = 0;
         pipeline_cache_path.clear();
@@ -3223,6 +3283,7 @@ Status VulkanIspPipeline::probeVulkanDevice() {
     struct DevCandidate {
         VkPhysicalDeviceHandle handle = nullptr;
         uint32_t queue_family = 0;
+        uint32_t queue_count = 1;
         uint32_t ts_valid_bits = 0;
         int score = 0;
         VkPhysicalDevicePropertiesRaw props{};
@@ -3239,6 +3300,7 @@ Status VulkanIspPipeline::probeVulkanDevice() {
                 DevCandidate dc;
                 dc.handle = cand_dev;
                 dc.queue_family = qi;
+                dc.queue_count = std::max<uint32_t>(1U, qprops[qi].queueCount);
                 dc.ts_valid_bits = qprops[qi].timestampValidBits;
                 get_props(cand_dev, &dc.props);
                 if (dc.props.deviceType == 2U) dc.score = 40;
@@ -3286,12 +3348,13 @@ Status VulkanIspPipeline::probeVulkanDevice() {
     };
 
     for (const auto& cand : candidates) {
-        float prio = 1.0f;
+        const uint32_t req_queues = std::min<uint32_t>(2U, cand.queue_count);
+        const float prios[2] = {0.5f, 1.0f};
         VkDeviceQueueCreateInfoRaw qci{};
         qci.sType = kVkStructureTypeDeviceQueueCreateInfo;
         qci.queueFamilyIndex = cand.queue_family;
-        qci.queueCount = 1U;
-        qci.pQueuePriorities = &prio;
+        qci.queueCount = req_queues;
+        qci.pQueuePriorities = prios;
 
         std::vector<const char*> wanted_exts;
         bool ahb_dedicated_only = false;
@@ -3362,6 +3425,7 @@ Status VulkanIspPipeline::probeVulkanDevice() {
 
         rt_->destroy_device = reinterpret_cast<PfnDestroyDevice>(loadDevFn("vkDestroyDevice"));
         rt_->device_wait_idle = reinterpret_cast<PfnDeviceWaitIdle>(loadDevFn("vkDeviceWaitIdle"));
+        rt_->queue_wait_idle = reinterpret_cast<PfnQueueWaitIdle>(loadDevFn("vkQueueWaitIdle"));
         rt_->get_device_queue = reinterpret_cast<PfnGetDeviceQueue>(loadDevFn("vkGetDeviceQueue"));
         rt_->create_shader =
             reinterpret_cast<PfnCreateShaderModule>(loadDevFn("vkCreateShaderModule"));
@@ -3549,6 +3613,42 @@ Status VulkanIspPipeline::probeVulkanDevice() {
             }
         }
 
+        if (req_queues >= 2U) {
+            rt_->get_device_queue(rt_->device, cand.queue_family, 1U, &rt_->video_queue);
+            if (rt_->video_queue) {
+                VkCommandPoolCreateInfoRaw vcpci{};
+                vcpci.sType = kVkStructureTypeCommandPoolCreateInfo;
+                vcpci.flags = kVkCommandPoolCreateResetCommandBufferBit;
+                vcpci.queueFamilyIndex = cand.queue_family;
+                if (rt_->create_cmd_pool(rt_->device, &vcpci, nullptr, &rt_->video_cmd_pool) == 0 &&
+                    rt_->video_cmd_pool != 0) {
+                    VkCommandBufferAllocateInfoRaw vcbai{};
+                    vcbai.sType = kVkStructureTypeCommandBufferAllocateInfo;
+                    vcbai.commandPool = rt_->video_cmd_pool;
+                    vcbai.level = kVkCommandBufferLevelPrimary;
+                    vcbai.commandBufferCount = 1U;
+                    VkFenceCreateInfoRaw vfci{};
+                    vfci.sType = kVkStructureTypeFenceCreateInfo;
+                    if (rt_->alloc_cmd_bufs(rt_->device, &vcbai, &rt_->video_cmd_buf) == 0 &&
+                        rt_->video_cmd_buf &&
+                        rt_->create_fence(rt_->device, &vfci, nullptr, &rt_->video_fence) == 0 &&
+                        rt_->video_fence != 0) {
+                        if (rt_->query_pool != 0 && rt_->create_query_pool) {
+                            VkQueryPoolCreateInfoRaw vqpci{};
+                            vqpci.sType = kVkStructureTypeQueryPoolCreateInfo;
+                            vqpci.queryType = kVkQueryTypeTimestamp;
+                            vqpci.queryCount = 2U;
+                            if (rt_->create_query_pool(rt_->device, &vqpci, nullptr,
+                                                       &rt_->video_query_pool) != 0) {
+                                rt_->video_query_pool = 0;
+                            }
+                        }
+                        rt_->video_has_dedicated_queue.store(true, std::memory_order_release);
+                    }
+                }
+            }
+        }
+
         rt_->device_funcs_loaded = true;
         info_.device_ready = true;
         info_.using_cpu_fallback = true;
@@ -3568,7 +3668,7 @@ Status VulkanIspPipeline::probeVulkanDevice() {
 }
 
 Status VulkanIspPipeline::loadAllShaderAssetsLocked() {
-    std::lock_guard<std::mutex> lock(rt_->gpu_mu);
+    std::scoped_lock<std::mutex, std::mutex> lock(rt_->gpu_mu, rt_->video_mu);
     shaders_.clear();
     if (rt_->device && rt_->device_wait_idle) {
         rt_->device_wait_idle(rt_->device);
@@ -3649,7 +3749,7 @@ Status VulkanIspPipeline::initializeLocked() {
     }
     Status pst;
     {
-        std::lock_guard<std::mutex> glock(rt_->gpu_mu);
+        std::scoped_lock<std::mutex, std::mutex> glock(rt_->gpu_mu, rt_->video_mu);
         pst = probeVulkanDevice();
     }
     if (!pst.ok()) {
@@ -3657,7 +3757,7 @@ Status VulkanIspPipeline::initializeLocked() {
     }
     Status sst = loadAllShaderAssetsLocked();
     if (!sst.ok()) {
-        std::lock_guard<std::mutex> glock(rt_->gpu_mu);
+        std::scoped_lock<std::mutex, std::mutex> glock(rt_->gpu_mu, rt_->video_mu);
         rt_->releaseAll();
         info_ = {};
         info_.using_cpu_fallback = true;
@@ -3684,7 +3784,7 @@ Status VulkanIspPipeline::reloadShaders() {
 void VulkanIspPipeline::shutdown() {
     std::lock_guard<std::mutex> lock(state_mu_);
     if (rt_) {
-        std::lock_guard<std::mutex> glock(rt_->gpu_mu);
+        std::scoped_lock<std::mutex, std::mutex> glock(rt_->gpu_mu, rt_->video_mu);
         rt_->releaseAll();
     }
     shaders_.clear();
@@ -4555,7 +4655,10 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     if (!zero_copy && !host_pixels) {
         return fail(ErrorCode::InvalidArgument, "null RAW16 host plane for the upload video path");
     }
-    std::lock_guard<std::mutex> lock(rt_->gpu_mu);
+    std::mutex& video_lock_mu =
+        rt_->video_has_dedicated_queue.load(std::memory_order_acquire) ? rt_->video_mu
+                                                                       : rt_->gpu_mu;
+    std::lock_guard<std::mutex> lock(video_lock_mu);
     if (!rt_->video_ready) {
         return fail(ErrorCode::InvalidState,
                     "the video ISP and EIS compute pipeline is not ready on this device");
@@ -4834,12 +4937,16 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     } else {
         rt_->vid_ae_initialized = false;
     }
+    const bool want_video_timings = (out_timings != nullptr);
+    const VkQueryPoolHandle vid_qp =
+        rt_->video_has_dedicated_queue.load(std::memory_order_acquire) ? rt_->video_query_pool
+                                                                       : rt_->query_pool;
     auto tg0 = std::chrono::steady_clock::now();
-    if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
-            if (rt_->query_pool != 0 && rt_->cmd_reset_query_pool) {
-                rt_->cmd_reset_query_pool(cb, rt_->query_pool, 0U, 2U);
+    if (!rt_->submitVideoAndWait([&](VkCommandBufferHandle cb) {
+            if (want_video_timings && vid_qp != 0 && rt_->cmd_reset_query_pool) {
+                rt_->cmd_reset_query_pool(cb, vid_qp, 0U, 2U);
+                rt_->recordVideoTimestamp(cb, kVkPipelineStageTopOfPipeBit, 0U);
             }
-            rt_->recordTimestamp(cb, kVkPipelineStageTopOfPipeBit, 0U);
             rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_video_eis, 0U, 1U,
                              &rt_->ds_video_eis, 0U, nullptr);
             if (do_gpu_ae) {
@@ -4855,7 +4962,9 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
                                                    : rt_->pipe_video_eis[0]);
             rt_->cmd_dispatch(cb, gx, gy, 1U);
             rt_->recordHostReadBarrier(cb);
-            rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 1U);
+            if (want_video_timings && vid_qp != 0) {
+                rt_->recordVideoTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 1U);
+            }
         })) {
         rt_->vid_ae_initialized = false;
         return fail(ErrorCode::HardwareError,
@@ -4864,8 +4973,10 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     auto tg1 = std::chrono::steady_clock::now();
 
     double gpu_kernel_ms = 0.0;
-    if (!rt_->readSingleTimestampRangeMs(&gpu_kernel_ms) || gpu_kernel_ms <= 0.0001) {
-        gpu_kernel_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
+    if (want_video_timings) {
+        if (!rt_->readVideoTimestampRangeMs(&gpu_kernel_ms) || gpu_kernel_ms <= 0.0001) {
+            gpu_kernel_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
+        }
     }
 
     auto tr0 = std::chrono::steady_clock::now();
@@ -5393,7 +5504,10 @@ void VulkanIspPipeline::invalidateImportedBuffer(AHardwareBuffer* raw_ahb) {
     if (!rt_ || !raw_ahb) {
         return;
     }
-    std::lock_guard<std::mutex> lock(rt_->gpu_mu);
+    std::mutex& video_lock_mu =
+        rt_->video_has_dedicated_queue.load(std::memory_order_acquire) ? rt_->video_mu
+                                                                       : rt_->gpu_mu;
+    std::lock_guard<std::mutex> lock(video_lock_mu);
     rt_->dropAhbSlot(raw_ahb);
 }
 
@@ -5401,7 +5515,7 @@ void VulkanIspPipeline::clearImportedBuffers() {
     if (!rt_) {
         return;
     }
-    std::lock_guard<std::mutex> lock(rt_->gpu_mu);
+    std::scoped_lock<std::mutex, std::mutex> lock(rt_->gpu_mu, rt_->video_mu);
     rt_->releaseAhbSlots();
 }
 
@@ -5409,7 +5523,10 @@ size_t VulkanIspPipeline::importedBufferCount() const {
     if (!rt_) {
         return 0U;
     }
-    std::lock_guard<std::mutex> lock(rt_->gpu_mu);
+    std::mutex& video_lock_mu =
+        rt_->video_has_dedicated_queue.load(std::memory_order_acquire) ? rt_->video_mu
+                                                                       : rt_->gpu_mu;
+    std::lock_guard<std::mutex> lock(video_lock_mu);
     return rt_->ahb_slots.size();
 }
 

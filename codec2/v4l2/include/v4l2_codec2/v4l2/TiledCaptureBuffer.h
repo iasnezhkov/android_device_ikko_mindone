@@ -20,7 +20,7 @@ public:
     TiledCaptureBuffer(TiledCaptureBuffer&& other) noexcept;
     TiledCaptureBuffer& operator=(TiledCaptureBuffer&& other) noexcept;
 
-    bool allocate(size_t size);
+    bool allocate(size_t size, bool preferCached = false);
     void release();
     bool copyFrom(const uint8_t* data, size_t size, size_t capacity);
 
@@ -33,7 +33,7 @@ public:
     bool syncEndRead() const;
 
 private:
-    bool allocate(size_t size, bool writable);
+    bool allocate(size_t size, bool writable, bool preferCached);
     uint8_t* ensureMapped() const;
     bool mWritable = false;
     int mFd = -1;
@@ -49,7 +49,7 @@ public:
     TiledCaptureBufferPool(const TiledCaptureBufferPool&) = delete;
     TiledCaptureBufferPool& operator=(const TiledCaptureBufferPool&) = delete;
 
-    bool allocate(size_t count, size_t bufferSize);
+    bool allocate(size_t count, size_t bufferSize, bool preferCached = false);
     void reset();
 
     TiledCaptureBuffer* bufferAt(size_t index);

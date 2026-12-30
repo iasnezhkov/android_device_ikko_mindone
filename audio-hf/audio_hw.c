@@ -161,6 +161,7 @@ struct mindone_stream_out {
     bool reopen_pending;
 
     bool standby;
+    bool sco_transient_standby;
     bool aidl_paused;
     bool aidl_hw_paused;
     uint64_t aidl_discarded;
@@ -2003,7 +2004,12 @@ static int pcm_transfer_frames(struct pcm *pcm, const void *buffer, size_t frame
         int rc = input ? pcm_readi(pcm, data, count) : pcm_writei(pcm, data, count);
         if (rc < 0) {
             int err = (rc == -1 && errno > 0) ? -errno : rc;
-            if (!input && !recovered) {
+            if (!input && !recovered &&
+                (err == -EPIPE
+#ifdef ESTRPIPE
+                 || err == -ESTRPIPE
+#endif
+                )) {
                 recovered = true;
                 if (pcm_prepare(pcm) == 0)
                     continue;
@@ -2018,8 +2024,60 @@ static int pcm_transfer_frames(struct pcm *pcm, const void *buffer, size_t frame
     return 0;
 }
 
+static bool sco_tx_error_is_transient(int rc)
+{
+    bool transient = rc == -EIO || rc == -ETIME || rc == -ETIMEDOUT || rc == -EPIPE;
+#ifdef ESTRPIPE
+    transient = transient || rc == -ESTRPIPE;
+#endif
+    return transient;
+}
+
+static void sco_out_pace_transient(struct mindone_stream_out *out, size_t pace_frames,
+                                   size_t total_frames, bool have_t0, const struct timespec *t0)
+{
+    uint32_t rate = out->config.rate ? out->config.rate : OUT_SAMPLING_RATE;
+    uint64_t target_ns = ((uint64_t)pace_frames * 1000000000ULL) / rate;
+    if (target_ns > 50000000ULL)
+        target_ns = 50000000ULL;
+    uint64_t elapsed_ns = 0;
+    struct timespec t1 = {0};
+    if (have_t0 && clock_gettime(CLOCK_MONOTONIC, &t1) == 0) {
+        int64_t ds = (int64_t)t1.tv_sec - (int64_t)t0->tv_sec;
+        int64_t dns = (int64_t)t1.tv_nsec - (int64_t)t0->tv_nsec;
+        int64_t total = ds * 1000000000LL + dns;
+        if (total > 0)
+            elapsed_ns = (uint64_t)total;
+    }
+    if (target_ns > elapsed_ns) {
+        uint64_t rem_ns = target_ns - elapsed_ns;
+        struct timespec ts = {
+            .tv_sec = (time_t)(rem_ns / 1000000000ULL),
+            .tv_nsec = (long)(rem_ns % 1000000000ULL),
+        };
+        nanosleep(&ts, NULL);
+    }
+    uint64_t total_written = out->written_frames + total_frames;
+    uint64_t submitted = total_written >= out->aidl_discarded
+                             ? total_written - out->aidl_discarded
+                             : 0;
+    if (submitted > out->aidl_presented)
+        out->aidl_presented = submitted;
+    struct timespec now = {0};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        if (now.tv_sec > out->aidl_timestamp.tv_sec ||
+            (now.tv_sec == out->aidl_timestamp.tv_sec &&
+             now.tv_nsec > out->aidl_timestamp.tv_nsec))
+            out->aidl_timestamp = now;
+    }
+}
+
 static int sco_out_write_encoded(struct mindone_stream_out *out, const int16_t *in, size_t frames)
 {
+    if (out->standby || !out->pcm) {
+        sco_out_pace_transient(out, frames, frames, false, NULL);
+        return 0;
+    }
     const bool wb = out->hw_config.rate == SCO_RATE_WB;
     if (!out->sco_tx) {
         out->sco_tx = mindone_sco_tx_create(wb);
@@ -2043,9 +2101,17 @@ static int sco_out_write_encoded(struct mindone_stream_out *out, const int16_t *
         }
         out->sco_staged = mindone_sco_tx_staged_frames(out->sco_tx);
         if (out_bytes) {
+            struct timespec t0 = {0};
+            bool have_t0 = clock_gettime(CLOCK_MONOTONIC, &t0) == 0;
             rc = pcm_transfer_frames(out->pcm, pkts, out_bytes / sizeof(int16_t),
                                      sizeof(int16_t), false);
             if (rc) {
+                if (sco_tx_error_is_transient(rc)) {
+                    do_out_standby(out);
+                    out->sco_transient_standby = true;
+                    sco_out_pace_transient(out, frames - offset, frames, have_t0, &t0);
+                    return 0;
+                }
                 mindone_sco_tx_reset(out->sco_tx, wb);
                 out->sco_staged = 0;
                 return rc;
@@ -2298,13 +2364,18 @@ static int out_aidl_state(struct mindone_stream_out *out, enum mindone_audio_com
             out_aidl_position(out, &out->aidl_presented, &out->aidl_timestamp);
         rc = do_out_standby(out);
         if (!rc) {
-            out->aidl_discarded = 0;
+            out->sco_transient_standby = false;
+            out->aidl_discarded = out->written_frames >= out->aidl_presented
+                                      ? out->written_frames - out->aidl_presented
+                                      : 0;
             out->aidl_paused = false;
             out->aidl_hw_paused = false;
         }
     } else if (command == MINDONE_AUDIO_START || command == MINDONE_AUDIO_TRANSFER) {
         pthread_mutex_lock(&out->dev->lock);
         bool reopen = out->reopen_pending;
+        bool sco_route = output_device_from_mask(out->device) == OUT_DEVICE_BT_SCO ||
+                         out->routed_device == OUT_DEVICE_BT_SCO;
         pthread_mutex_unlock(&out->dev->lock);
         if (reopen && !out->standby) {
             out_aidl_position(out, &out->aidl_presented, &out->aidl_timestamp);
@@ -2312,7 +2383,9 @@ static int out_aidl_state(struct mindone_stream_out *out, enum mindone_audio_com
         }
         bool opening = out->standby;
         if (!rc && opening) {
-            out->aidl_discarded = 0;
+            out->aidl_discarded = out->written_frames >= out->aidl_presented
+                                      ? out->written_frames - out->aidl_presented
+                                      : 0;
             out->aidl_paused = false;
             out->aidl_hw_paused = false;
             rc = start_output_stream(out);
@@ -2325,13 +2398,44 @@ static int out_aidl_state(struct mindone_stream_out *out, enum mindone_audio_com
         if (!rc && command == MINDONE_AUDIO_TRANSFER)
             rc = out_aidl_align(out);
         if (!rc) {
+            out->sco_transient_standby = false;
             out->aidl_paused = false;
             out->aidl_hw_paused = false;
         } else {
             do_out_standby(out);
+            if (command == MINDONE_AUDIO_TRANSFER && sco_route &&
+                sco_tx_error_is_transient(rc)) {
+                out->sco_transient_standby = true;
+                rc = 0;
+            } else {
+                out->sco_transient_standby = false;
+            }
         }
     } else if (out->standby || !out->pcm) {
-        rc = -ENODEV;
+        if (out->sco_transient_standby) {
+            if (command == MINDONE_AUDIO_PAUSE) {
+                out->aidl_discarded = out->written_frames >= out->aidl_presented
+                                          ? out->written_frames - out->aidl_presented
+                                          : 0;
+                out->aidl_paused = true;
+                out->aidl_hw_paused = false;
+                rc = 0;
+            } else if (command == MINDONE_AUDIO_FLUSH) {
+                if (out->sco_tx)
+                    mindone_sco_tx_reset(out->sco_tx, out->hw_config.rate == SCO_RATE_WB);
+                out->sco_staged = 0;
+                out->aidl_discarded = out->written_frames >= out->aidl_presented
+                                          ? out->written_frames - out->aidl_presented
+                                          : 0;
+                out->aidl_paused = false;
+                out->aidl_hw_paused = false;
+                rc = 0;
+            } else {
+                rc = 0;
+            }
+        } else {
+            rc = -ENODEV;
+        }
     } else if (command == MINDONE_AUDIO_PAUSE || command == MINDONE_AUDIO_FLUSH) {
         uint64_t frames;
         struct timespec timestamp;
@@ -2365,6 +2469,7 @@ static int out_aidl_state(struct mindone_stream_out *out, enum mindone_audio_com
             }
         }
     } else {
+        bool sco_drain = out->routed_device == OUT_DEVICE_BT_SCO;
         rc = out_aidl_align(out);
         if (!rc)
             rc = out_aidl_tail(out);
@@ -2382,6 +2487,11 @@ static int out_aidl_state(struct mindone_stream_out *out, enum mindone_audio_com
                 break;
             }
             usleep(5000);
+        }
+        if (rc && sco_drain && sco_tx_error_is_transient(rc)) {
+            do_out_standby(out);
+            out->sco_transient_standby = true;
+            rc = 0;
         }
     }
     pthread_mutex_unlock(&out->lock);
@@ -2414,16 +2524,19 @@ static ssize_t out_write(struct mindone_stream_out *out, const void *buffer,
         ret = do_out_standby(out);
         if (ret)
             goto written;
+        out->sco_transient_standby = false;
     }
 
-    if (out->standby) {
+    if (out->standby && !out->sco_transient_standby) {
         ret = start_output_stream(out);
         if (ret != 0)
             goto written;
     }
 
     pthread_mutex_lock(&out->dev->lock);
-    routed_device = out->routed_device;
+    routed_device = (out->standby && out->sco_transient_standby)
+                        ? OUT_DEVICE_BT_SCO
+                        : out->routed_device;
     pthread_mutex_unlock(&out->dev->lock);
 
     ssize_t written_bytes = (ret == 0) ? (ssize_t)bytes : (ssize_t)ret;

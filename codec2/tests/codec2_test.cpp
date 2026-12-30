@@ -38,6 +38,7 @@
 #include <v4l2_codec2/v4l2/DecoderPolicy.h>
 #include <v4l2_codec2/components/VideoFramePool.h>
 #include <v4l2_codec2/v4l2/MdpDirectBlit.h>
+#include <v4l2_codec2/v4l2/MdpImageValidation.h>
 #include <v4l2_codec2/v4l2/MdpReplay.h>
 
 #include <atomic>
@@ -1724,6 +1725,63 @@ void testDvfsColorDescCacheFlagsAndPoolSizing() {
     assert(partial.fullRange == 1u);
 }
 
+void testMdpZeroCopyValidation() {
+    const int width = 768;
+    const int height = 1024;
+    const size_t yBytes = static_cast<size_t>(width) * height;
+    const size_t uvBytes = static_cast<size_t>(width) * (height / 2);
+
+    android::TiledMM21Image src{};
+    src.strideY = width;
+    src.strideUV = width;
+    src.dmaBufFd = 42;
+    src.dmaBufSize = yBytes + uvBytes;
+
+    android::NV12WritableImage dst{};
+    dst.dmaBufFd = 43;
+    dst.strideY = width;
+    dst.strideUV = width;
+    dst.strideV = width;
+    dst.offsetY = 0;
+    dst.offsetUV = yBytes;
+    dst.offsetV = yBytes + 1;
+    dst.sizeY = yBytes;
+    dst.sizeUV = uvBytes;
+    dst.sizeV = uvBytes - 1;
+    dst.dmaBufSize = yBytes + uvBytes;
+    dst.chromaStep = 2;
+
+    android::ValidatedMdpMM21Layout layout{};
+    assert(android::validateMdpMM21ToNV12Args(src, dst, width, height, false, &layout));
+    assert(layout.yBytes == yBytes && layout.uvBytes == uvBytes);
+    assert(layout.dstFormat == mdpdirect::OutputFormat::kNV12);
+    assert(layout.dstOffsetC == yBytes);
+
+    assert(android::validateMdpMM21ToNV12Args(src, dst, width, height, true, &layout));
+
+    android::TiledMM21Image halfNull = src;
+    uint8_t dummy[16] = {};
+    halfNull.y = dummy;
+    assert(!android::validateMdpMM21ToNV12Args(halfNull, dst, width, height, false, &layout));
+    assert(!android::validateMdpMM21ToNV12Args(halfNull, dst, width, height, true, &layout));
+
+    std::vector<uint8_t> mapped(yBytes + uvBytes, 0);
+    android::TiledMM21Image mappedSrc = src;
+    mappedSrc.y = mapped.data();
+    mappedSrc.uv = mapped.data() + yBytes;
+    assert(android::validateMdpMM21ToNV12Args(mappedSrc, dst, width, height, false, &layout));
+
+    mappedSrc.uv = mapped.data() + yBytes - 16;
+    assert(!android::validateMdpMM21ToNV12Args(mappedSrc, dst, width, height, false, &layout));
+
+    android::TiledMM21Image paddedSrc = src;
+    paddedSrc.strideY = width + 16;
+    paddedSrc.strideUV = width + 16;
+    paddedSrc.dmaBufSize = static_cast<size_t>(width + 16) * height * 3 / 2;
+    assert(!android::validateMdpMM21ToNV12Args(paddedSrc, dst, width, height, false, &layout));
+    assert(android::validateMdpMM21ToNV12Args(paddedSrc, dst, width, height, true, &layout));
+}
+
 }
 
 int main() {
@@ -1742,5 +1800,6 @@ int main() {
     testDecoderPolicyAndTrackers();
     testEncodeInputLayoutClamping();
     testDvfsColorDescCacheFlagsAndPoolSizing();
+    testMdpZeroCopyValidation();
     return 0;
 }

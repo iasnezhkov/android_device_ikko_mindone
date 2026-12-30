@@ -5,6 +5,7 @@
 
 #include "mindone/cam/hal/OisController.h"
 
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -372,16 +373,49 @@ void OisController::pushRingSample(const OisRawTelemetry& sample) {
 void OisController::pollLoop(uint32_t target_hz) {
     const uint32_t clamped_hz = std::clamp(target_hz, 10U, 500U);
     const auto period = std::chrono::microseconds(1000000U / clamped_hz);
+    const std::string pos_path = sysfs_root_ + "/pos_xy";
+    const std::string tel_path = sysfs_root_ + "/telemetry";
+    int poll_fd = ::open(pos_path.c_str(), O_RDONLY | O_CLOEXEC);
+    bool using_pos = (poll_fd >= 0);
+    if (poll_fd < 0) {
+        poll_fd = ::open(tel_path.c_str(), O_RDONLY | O_CLOEXEC);
+    }
+    char buf[256];
     auto next_tick = std::chrono::steady_clock::now();
     while (poll_running_.load(std::memory_order_acquire)) {
         OisRawTelemetry raw;
-        std::string text;
         Status st;
-        if (readFileText(sysfs_root_ + "/pos_xy", &text)) {
-            st = parseTelemetryText(text, 0ULL, &raw);
+        if (poll_fd >= 0) {
+            const ssize_t n = ::pread(poll_fd, buf, sizeof(buf) - 1U, 0);
+            if (n > 0) {
+                buf[n] = '\0';
+                st = parseTelemetryText(std::string(buf, static_cast<size_t>(n)), 0ULL, &raw);
+            } else {
+                ::close(poll_fd);
+                poll_fd = -1;
+                st = Status::Error(ErrorCode::IoError, "OIS pread failed");
+            }
         } else {
-            st = readTelemetry(&raw, 0ULL);
+            poll_fd = ::open(pos_path.c_str(), O_RDONLY | O_CLOEXEC);
+            using_pos = (poll_fd >= 0);
+            if (poll_fd < 0) {
+                poll_fd = ::open(tel_path.c_str(), O_RDONLY | O_CLOEXEC);
+            }
+            if (poll_fd >= 0) {
+                const ssize_t n = ::pread(poll_fd, buf, sizeof(buf) - 1U, 0);
+                if (n > 0) {
+                    buf[n] = '\0';
+                    st = parseTelemetryText(std::string(buf, static_cast<size_t>(n)), 0ULL, &raw);
+                } else {
+                    ::close(poll_fd);
+                    poll_fd = -1;
+                    st = Status::Error(ErrorCode::IoError, "OIS pread failed");
+                }
+            } else {
+                st = readTelemetry(&raw, 0ULL);
+            }
         }
+        (void)using_pos;
         total_reads_.fetch_add(1ULL, std::memory_order_relaxed);
         if (st.ok()) {
             if (raw.online) {
@@ -398,6 +432,9 @@ void OisController::pollLoop(uint32_t target_hz) {
         } else {
             next_tick = now;
         }
+    }
+    if (poll_fd >= 0) {
+        ::close(poll_fd);
     }
 }
 

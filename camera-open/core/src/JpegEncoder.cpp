@@ -6,6 +6,10 @@
 #include "mindone/cam/JpegEncoder.h"
 #include "mindone/cam/TileWorkerPool.h"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -118,7 +122,117 @@ void buildAanInvQuantTable(const uint8_t qtable_zz[64], float inv_q_zz[64]) {
     }
 }
 
+#if defined(__aarch64__)
+inline void transpose4x4Neon(float32x4_t& r0, float32x4_t& r1,
+                             float32x4_t& r2, float32x4_t& r3) {
+    const float32x4_t t0 = vtrn1q_f32(r0, r1);
+    const float32x4_t t1 = vtrn2q_f32(r0, r1);
+    const float32x4_t t2 = vtrn1q_f32(r2, r3);
+    const float32x4_t t3 = vtrn2q_f32(r2, r3);
+    r0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+    r1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+    r2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+    r3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+}
+
+inline void aan8ColNeon(float32x4_t& r0, float32x4_t& r1, float32x4_t& r2, float32x4_t& r3,
+                        float32x4_t& r4, float32x4_t& r5, float32x4_t& r6, float32x4_t& r7) {
+    constexpr float kC1 = 0.707106781f;
+    constexpr float kC2 = 0.382683433f;
+    constexpr float kC3 = 0.541196100f;
+    constexpr float kC4 = 1.306562965f;
+
+    const float32x4_t t0 = vaddq_f32(r0, r7);
+    const float32x4_t t7 = vsubq_f32(r0, r7);
+    const float32x4_t t1 = vaddq_f32(r1, r6);
+    const float32x4_t t6 = vsubq_f32(r1, r6);
+    const float32x4_t t2 = vaddq_f32(r2, r5);
+    const float32x4_t t5 = vsubq_f32(r2, r5);
+    const float32x4_t t3 = vaddq_f32(r3, r4);
+    const float32x4_t t4 = vsubq_f32(r3, r4);
+
+    const float32x4_t t10 = vaddq_f32(t0, t3);
+    const float32x4_t t13 = vsubq_f32(t0, t3);
+    const float32x4_t t11 = vaddq_f32(t1, t2);
+    const float32x4_t t12 = vsubq_f32(t1, t2);
+
+    r0 = vaddq_f32(t10, t11);
+    r4 = vsubq_f32(t10, t11);
+    const float32x4_t z1 = vmulq_n_f32(vaddq_f32(t12, t13), kC1);
+    r2 = vaddq_f32(t13, z1);
+    r6 = vsubq_f32(t13, z1);
+
+    const float32x4_t u10 = vaddq_f32(t4, t5);
+    const float32x4_t u11 = vaddq_f32(t5, t6);
+    const float32x4_t u12 = vaddq_f32(t6, t7);
+    const float32x4_t z5 = vmulq_n_f32(vsubq_f32(u10, u12), kC2);
+    const float32x4_t z2 = vfmaq_n_f32(z5, u10, kC3);
+    const float32x4_t z4 = vfmaq_n_f32(z5, u12, kC4);
+    const float32x4_t z3 = vmulq_n_f32(u11, kC1);
+    const float32x4_t z11 = vaddq_f32(t7, z3);
+    const float32x4_t z13 = vsubq_f32(t7, z3);
+
+    r5 = vaddq_f32(z13, z2);
+    r3 = vsubq_f32(z13, z2);
+    r1 = vaddq_f32(z11, z4);
+    r7 = vsubq_f32(z11, z4);
+}
+#endif
+
 void fdct8x8Aan(const float in[64], float out[64]) {
+#if defined(__aarch64__)
+    float32x4_t a0 = vld1q_f32(in + 0 * 8);
+    float32x4_t a1 = vld1q_f32(in + 1 * 8);
+    float32x4_t a2 = vld1q_f32(in + 2 * 8);
+    float32x4_t a3 = vld1q_f32(in + 3 * 8);
+    float32x4_t a4 = vld1q_f32(in + 4 * 8);
+    float32x4_t a5 = vld1q_f32(in + 5 * 8);
+    float32x4_t a6 = vld1q_f32(in + 6 * 8);
+    float32x4_t a7 = vld1q_f32(in + 7 * 8);
+
+    float32x4_t b0 = vld1q_f32(in + 0 * 8 + 4);
+    float32x4_t b1 = vld1q_f32(in + 1 * 8 + 4);
+    float32x4_t b2 = vld1q_f32(in + 2 * 8 + 4);
+    float32x4_t b3 = vld1q_f32(in + 3 * 8 + 4);
+    float32x4_t b4 = vld1q_f32(in + 4 * 8 + 4);
+    float32x4_t b5 = vld1q_f32(in + 5 * 8 + 4);
+    float32x4_t b6 = vld1q_f32(in + 6 * 8 + 4);
+    float32x4_t b7 = vld1q_f32(in + 7 * 8 + 4);
+
+    aan8ColNeon(a0, a1, a2, a3, a4, a5, a6, a7);
+    aan8ColNeon(b0, b1, b2, b3, b4, b5, b6, b7);
+
+    transpose4x4Neon(a0, a1, a2, a3);
+    transpose4x4Neon(a4, a5, a6, a7);
+    transpose4x4Neon(b0, b1, b2, b3);
+    transpose4x4Neon(b4, b5, b6, b7);
+
+    aan8ColNeon(a0, a1, a2, a3, b0, b1, b2, b3);
+    aan8ColNeon(a4, a5, a6, a7, b4, b5, b6, b7);
+
+    transpose4x4Neon(a0, a1, a2, a3);
+    transpose4x4Neon(a4, a5, a6, a7);
+    transpose4x4Neon(b0, b1, b2, b3);
+    transpose4x4Neon(b4, b5, b6, b7);
+
+    vst1q_f32(out + 0 * 8, a0);
+    vst1q_f32(out + 1 * 8, a1);
+    vst1q_f32(out + 2 * 8, a2);
+    vst1q_f32(out + 3 * 8, a3);
+    vst1q_f32(out + 4 * 8, a4);
+    vst1q_f32(out + 5 * 8, a5);
+    vst1q_f32(out + 6 * 8, a6);
+    vst1q_f32(out + 7 * 8, a7);
+
+    vst1q_f32(out + 0 * 8 + 4, b0);
+    vst1q_f32(out + 1 * 8 + 4, b1);
+    vst1q_f32(out + 2 * 8 + 4, b2);
+    vst1q_f32(out + 3 * 8 + 4, b3);
+    vst1q_f32(out + 4 * 8 + 4, b4);
+    vst1q_f32(out + 5 * 8 + 4, b5);
+    vst1q_f32(out + 6 * 8 + 4, b6);
+    vst1q_f32(out + 7 * 8 + 4, b7);
+#else
     constexpr float kC1 = 0.707106781f;
     constexpr float kC2 = 0.382683433f;
     constexpr float kC3 = 0.541196100f;
@@ -200,11 +314,14 @@ void fdct8x8Aan(const float in[64], float out[64]) {
         out[1 * 8 + c] = z11 + z4;
         out[7 * 8 + c] = z11 - z4;
     }
+#endif
 }
 
 class BitWriter {
   public:
     explicit BitWriter(std::vector<uint8_t>* dst) : dst_(dst) {}
+
+    ~BitWriter() { flushBytes(); }
 
     inline void putBits(uint32_t value, uint8_t nbits) {
         bit_buf_ = (bit_buf_ << nbits) | static_cast<uint64_t>(value & ((1U << nbits) - 1U));
@@ -212,9 +329,9 @@ class BitWriter {
         while (bit_cnt_ >= 8) {
             bit_cnt_ -= 8;
             uint8_t b = static_cast<uint8_t>((bit_buf_ >> bit_cnt_) & 0xFFU);
-            dst_->push_back(b);
+            emitByte(b);
             if (b == 0xFFU) {
-                dst_->push_back(0x00U);
+                emitByte(0x00U);
             }
         }
     }
@@ -224,12 +341,29 @@ class BitWriter {
             uint8_t pad = static_cast<uint8_t>(8 - bit_cnt_);
             putBits((1U << pad) - 1U, pad);
         }
+        flushBytes();
     }
 
   private:
+    inline void emitByte(uint8_t b) {
+        buf_[buf_pos_++] = b;
+        if (buf_pos_ == sizeof(buf_)) {
+            flushBytes();
+        }
+    }
+
+    inline void flushBytes() {
+        if (buf_pos_ > 0U) {
+            dst_->insert(dst_->end(), buf_, buf_ + buf_pos_);
+            buf_pos_ = 0U;
+        }
+    }
+
     std::vector<uint8_t>* dst_;
     uint64_t bit_buf_ = 0;
     int bit_cnt_ = 0;
+    size_t buf_pos_ = 0;
+    uint8_t buf_[256];
 };
 
 inline uint8_t bitCategory(int32_t v) {
@@ -739,6 +873,88 @@ Status encodeRgbJpegBody(const RgbImageU8& img, const JpegEncodeOptions& opts,
             }
             for (uint32_t mx = 0; mx < w; mx += 16U) {
                 const bool full_x = (mx + 16U <= w);
+#if defined(__aarch64__)
+                if (full_x) {
+                    const float32x4_t v_neg128 = vdupq_n_f32(-128.0f);
+                    const float32x4_t v_yr = vdupq_n_f32(0.299000f);
+                    const float32x4_t v_yg = vdupq_n_f32(0.587000f);
+                    const float32x4_t v_yb = vdupq_n_f32(0.114000f);
+                    const float32x4_t v_cbr = vdupq_n_f32(-0.168736f * 0.25f);
+                    const float32x4_t v_cbg = vdupq_n_f32(-0.331264f * 0.25f);
+                    const float32x4_t v_cbb = vdupq_n_f32(0.500000f * 0.25f);
+                    const float32x4_t v_crr = vdupq_n_f32(0.500000f * 0.25f);
+                    const float32x4_t v_crg = vdupq_n_f32(-0.418688f * 0.25f);
+                    const float32x4_t v_crb = vdupq_n_f32(-0.081312f * 0.25f);
+                    auto storeY8 = [&](const uint8x8_t r8, const uint8x8_t g8, const uint8x8_t b8,
+                                       float* dst_y) {
+                        const uint16x8_t r16 = vmovl_u8(r8);
+                        const uint16x8_t g16 = vmovl_u8(g8);
+                        const uint16x8_t b16 = vmovl_u8(b8);
+                        const float32x4_t rlo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16)));
+                        const float32x4_t glo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16)));
+                        const float32x4_t blo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16)));
+                        const float32x4_t ylo =
+                            vfmaq_f32(vfmaq_f32(vfmaq_f32(v_neg128, rlo, v_yr), glo, v_yg), blo,
+                                      v_yb);
+                        vst1q_f32(dst_y, ylo);
+                        const float32x4_t rhi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16)));
+                        const float32x4_t ghi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16)));
+                        const float32x4_t bhi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(b16)));
+                        const float32x4_t yhi =
+                            vfmaq_f32(vfmaq_f32(vfmaq_f32(v_neg128, rhi, v_yr), ghi, v_yg), bhi,
+                                      v_yb);
+                        vst1q_f32(dst_y + 4, yhi);
+                    };
+                    for (uint32_t by = 0; by < 8U; ++by) {
+                        const uint8x16x3_t row0 = vld3q_u8(row_ptrs[by * 2U] + mx * 3U);
+                        const uint8x16x3_t row1 = vld3q_u8(row_ptrs[by * 2U + 1U] + mx * 3U);
+                        const uint32_t qy = (by >= 4U) ? 2U : 0U;
+                        const uint32_t ly0 = (by & 3U) * 2U;
+                        const uint32_t ly1 = ly0 + 1U;
+                        storeY8(vget_low_u8(row0.val[0]), vget_low_u8(row0.val[1]),
+                                vget_low_u8(row0.val[2]), y_blk[qy] + ly0 * 8U);
+                        storeY8(vget_high_u8(row0.val[0]), vget_high_u8(row0.val[1]),
+                                vget_high_u8(row0.val[2]), y_blk[qy + 1U] + ly0 * 8U);
+                        storeY8(vget_low_u8(row1.val[0]), vget_low_u8(row1.val[1]),
+                                vget_low_u8(row1.val[2]), y_blk[qy] + ly1 * 8U);
+                        storeY8(vget_high_u8(row1.val[0]), vget_high_u8(row1.val[1]),
+                                vget_high_u8(row1.val[2]), y_blk[qy + 1U] + ly1 * 8U);
+
+                        const uint16x8_t rsum =
+                            vaddq_u16(vpaddlq_u8(row0.val[0]), vpaddlq_u8(row1.val[0]));
+                        const uint16x8_t gsum =
+                            vaddq_u16(vpaddlq_u8(row0.val[1]), vpaddlq_u8(row1.val[1]));
+                        const uint16x8_t bsum =
+                            vaddq_u16(vpaddlq_u8(row0.val[2]), vpaddlq_u8(row1.val[2]));
+
+                        const float32x4_t rlo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(rsum)));
+                        const float32x4_t glo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(gsum)));
+                        const float32x4_t blo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(bsum)));
+                        const float32x4_t cblo =
+                            vfmaq_f32(vfmaq_f32(vmulq_f32(rlo, v_cbr), glo, v_cbg), blo, v_cbb);
+                        const float32x4_t crlo =
+                            vfmaq_f32(vfmaq_f32(vmulq_f32(rlo, v_crr), glo, v_crg), blo, v_crb);
+                        vst1q_f32(cb_blk + by * 8U, cblo);
+                        vst1q_f32(cr_blk + by * 8U, crlo);
+
+                        const float32x4_t rhi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(rsum)));
+                        const float32x4_t ghi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(gsum)));
+                        const float32x4_t bhi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(bsum)));
+                        const float32x4_t cbhi =
+                            vfmaq_f32(vfmaq_f32(vmulq_f32(rhi, v_cbr), ghi, v_cbg), bhi, v_cbb);
+                        const float32x4_t crhi =
+                            vfmaq_f32(vfmaq_f32(vmulq_f32(rhi, v_crr), ghi, v_crg), bhi, v_crb);
+                        vst1q_f32(cb_blk + by * 8U + 4U, cbhi);
+                        vst1q_f32(cr_blk + by * 8U + 4U, crhi);
+                    }
+                    for (uint32_t q = 0; q < 4U; ++q) {
+                        encodeBlock(y_blk[q], inv_q_lum, kDcLumTbl, kAcLumTbl, dc_y, bw);
+                    }
+                    encodeBlock(cb_blk, inv_q_chr, kDcChrTbl, kAcChrTbl, dc_cb, bw);
+                    encodeBlock(cr_blk, inv_q_chr, kDcChrTbl, kAcChrTbl, dc_cr, bw);
+                    continue;
+                }
+#endif
                 for (uint32_t by = 0; by < 8U; ++by) {
                     const uint8_t* r0 = row_ptrs[by * 2U];
                     const uint8_t* r1 = row_ptrs[by * 2U + 1U];

@@ -44,14 +44,16 @@ def main():
     tests_dir = Path(__file__).resolve().parent
     audio_hf_dir = tests_dir.parent
     audio_hw = (audio_hf_dir / "audio_hw.c").read_text(encoding="utf-8")
+    audio_backend = (audio_hf_dir / "AudioBackend.h").read_text(encoding="utf-8")
     harness = (tests_dir / "input_capture.c").read_text(encoding="utf-8")
+    cmd_enum = re.search(r"enum mindone_audio_command \{.*?\n\};", audio_backend, re.S).group()
     out_enum = re.search(r"enum output_device \{.*?\n\};", audio_hw, re.S).group()
     out_count = re.search(r"^#define OUT_DEVICE_COUNT .+$", audio_hw, re.M).group()
     in_enum = re.search(r"enum input_device \{.*?\n\};", audio_hw, re.S).group()
     in_count = re.search(r"^#define IN_DEVICE_COUNT .+$", audio_hw, re.M).group()
     structs = "\n\n".join(
         re.search(r"struct " + name + r" \{.*?\n\};", audio_hw, re.S).group()
-        for name in ("mindone_audio_device", "mindone_stream_in")
+        for name in ("mindone_audio_device", "mindone_stream_out", "mindone_stream_in")
     )
     sco_defs = "\n".join(
         re.search(r"^#define " + name + r" .+$", audio_hw, re.M).group()
@@ -60,10 +62,19 @@ def main():
     )
     fns = [
         sco_defs,
+        extract(audio_hw, "static enum output_device output_device_from_mask("),
         extract(audio_hw, "static uint32_t sco_rate("),
         extract(audio_hw, "static void sco_pcm_config("),
         extract(audio_hw, "static void bt_sco_configure("),
         extract(audio_hw, "static int pcm_transfer_frames("),
+        extract(audio_hw, "static bool sco_tx_error_is_transient("),
+        extract(audio_hw, "static void sco_out_pace_transient("),
+        extract(audio_hw, "static int sco_out_write_encoded("),
+        extract(audio_hw, "static int pcm_write_recovering("),
+        extract(audio_hw, "static int out_aidl_state(struct mindone_stream_out *out, enum mindone_audio_command command)\n{"),
+        extract(audio_hw, "static ssize_t out_write("),
+        extract(audio_hw, "int mindone_audio_output_command("),
+        extract(audio_hw, "ssize_t mindone_audio_output_write("),
         extract(audio_hw, "static enum input_device input_device_from_mask("),
         extract(audio_hw, "static int input_pcm_device("),
         extract(audio_hw, "static const char *input_path_name("),
@@ -86,7 +97,7 @@ def main():
     ]
     code = (
         harness
-        .replace("PRODUCTION_ENUMS", "\n".join([out_enum, out_count, in_enum, in_count]))
+        .replace("PRODUCTION_ENUMS", "\n".join([cmd_enum, out_enum, out_count, in_enum, in_count]))
         .replace("PRODUCTION_STRUCTS", structs)
         .replace("PRODUCTION_FUNCTIONS", "\n\n".join(fns))
     )

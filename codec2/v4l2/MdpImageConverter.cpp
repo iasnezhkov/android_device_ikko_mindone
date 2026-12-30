@@ -4,6 +4,7 @@
 #define LOG_TAG "MdpImageConverter"
 
 #include <v4l2_codec2/v4l2/MdpImageConverter.h>
+#include <v4l2_codec2/v4l2/MdpImageValidation.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -214,60 +215,15 @@ bool MdpImageConverter::convertMM21ToNV12(const TiledMM21Image& src, const NV12W
         return false;
     }
 
-    if (!src.y || !src.uv || src.strideY > UINT32_MAX || src.strideUV > UINT32_MAX) {
-        return false;
-    }
-    const uint64_t yBytes = static_cast<uint64_t>(src.strideY) * height;
-    const uint64_t uvBytes = static_cast<uint64_t>(src.strideUV) * (height / 2);
-    const bool validSrcStride = mUseDirect
-                                        ? (src.strideY >= static_cast<size_t>(width) &&
-                                           (src.strideY % 16) == 0)
-                                        : (src.strideY == static_cast<size_t>(width));
-    if (width % 16 || height % 32 || !validSrcStride ||
-        src.strideUV != src.strideY || yBytes > UINT32_MAX || uvBytes > UINT32_MAX ||
-        yBytes + uvBytes > src.dmaBufSize ||
-        reinterpret_cast<uintptr_t>(src.uv) < reinterpret_cast<uintptr_t>(src.y) ||
-        reinterpret_cast<uintptr_t>(src.uv) - reinterpret_cast<uintptr_t>(src.y) != yBytes ||
-        dst.offsetY != 0 ||
-        dst.strideY < static_cast<size_t>(width) || dst.strideY > INT32_MAX ||
-        dst.strideUV > INT32_MAX || dst.strideV != dst.strideUV ||
-        (dst.chromaStep != 1 && dst.chromaStep != 2)) {
-        return false;
-    }
-    const uint64_t chromaWidth = (static_cast<uint64_t>(width) + 1) / 2;
-    const uint64_t chromaRows = (static_cast<uint64_t>(height) + 1) / 2;
-    const uint64_t dstYBytes = static_cast<uint64_t>(dst.strideY) * height;
-    const uint64_t dstChromaBytes = static_cast<uint64_t>(dst.strideUV) * chromaRows;
-    const size_t first = std::min(dst.offsetUV, dst.offsetV);
-    const size_t second = std::max(dst.offsetUV, dst.offsetV);
-    if (dst.strideUV < chromaWidth * dst.chromaStep || first < dstYBytes ||
-        first > UINT32_MAX || second >= dst.dmaBufSize ||
-        dstYBytes > dst.sizeY || dstChromaBytes > UINT32_MAX) {
+    ValidatedMdpMM21Layout layout{};
+    if (!validateMdpMM21ToNV12Args(src, dst, width, height, mUseDirect, &layout)) {
         return false;
     }
 
-    mdpdirect::OutputFormat dstFormat;
-    size_t dstOffsetC = 0;
-    size_t dstOffsetV = 0;
-    if (dst.chromaStep == 2) {
-        if (second - first != 1 || dstChromaBytes > dst.dmaBufSize - first ||
-            dstChromaBytes > (dst.offsetUV == first ? dst.sizeUV : dst.sizeV)) {
-            return false;
-        }
-        dstFormat = dst.offsetUV == first ? mdpdirect::OutputFormat::kNV12
-                                          : mdpdirect::OutputFormat::kNV21;
-        dstOffsetC = first;
-    } else {
-        if (second - first < dstChromaBytes || second - first > UINT32_MAX ||
-            dstChromaBytes > dst.dmaBufSize - second ||
-            dstChromaBytes > dst.sizeUV || dstChromaBytes > dst.sizeV) {
-            return false;
-        }
-        dstFormat = dst.offsetUV == first ? mdpdirect::OutputFormat::kI420
-                                          : mdpdirect::OutputFormat::kYV12;
-        dstOffsetC = dst.offsetUV;
-        dstOffsetV = dst.offsetV;
-    }
+    const uint64_t yBytes = layout.yBytes;
+    const mdpdirect::OutputFormat dstFormat = layout.dstFormat;
+    const size_t dstOffsetC = layout.dstOffsetC;
+    const size_t dstOffsetV = layout.dstOffsetV;
 
     if (mUseDirect) {
         mdpdirect::BlitParams params{};
@@ -295,6 +251,10 @@ bool MdpImageConverter::convertMM21ToNV12(const TiledMM21Image& src, const NV12W
     }
 
 #ifndef MINDONE_CODEC2_NO_DPFRAMEWORK
+    const uint64_t uvBytes = layout.uvBytes;
+    const uint64_t dstChromaBytes = layout.dstChromaBytes;
+    const size_t first = layout.first;
+    const size_t second = layout.second;
     unsigned int srcPlaneSizes[2] = {static_cast<unsigned int>(yBytes),
                                      static_cast<unsigned int>(uvBytes)};
     unsigned int dstPlaneSizes[3] = {static_cast<unsigned int>(first), 0, 0};

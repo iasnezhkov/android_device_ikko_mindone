@@ -68,7 +68,11 @@
             <Limit name="performance-point-1920x1088" value="60" />
         </MediaCodec>
         <MediaCodec name="c2.v4l2.h263.decoder" type="video/3gpp" rank="1">
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
             <Limit name="size" min="128x96" max="1408x1152" />
+            <Limit name="block-count" range="48-6336" />
+            <Limit name="blocks-per-second" range="48-380160" />
             <Limit name="bitrate" range="1-60000000" />
             <Feature name="adaptive-playback" />
             <Limit name="concurrent-instances" max="16" />
