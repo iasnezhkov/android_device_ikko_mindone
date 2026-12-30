@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace mindone::cam {
@@ -149,24 +150,38 @@ StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t r
                                      : min_packed_stride;
     const uint16_t* raw_pixels = raw.pixels.empty() ? nullptr : raw.pixels.data();
     const uint32_t raw_w = raw.width;
-    auto sampleFast = [use_packed_mtk, packed_base, packed_stride, raw_pixels, raw_w](
+
+    auto loadMtkGroup = [packed_base, packed_stride](uint32_t px, uint32_t py) -> uint64_t {
+        const uint8_t* grp =
+            packed_base + static_cast<size_t>(py) * packed_stride + static_cast<size_t>(px >> 2U) * 5U;
+        uint32_t lo = 0U;
+        std::memcpy(&lo, grp, sizeof(lo));
+        return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(grp[4]) << 32U);
+    };
+
+    auto sampleFast = [use_packed_mtk, raw_pixels, raw_w, &loadMtkGroup](
                           uint32_t px, uint32_t py) -> uint16_t {
         if (raw_pixels) {
             return raw_pixels[static_cast<size_t>(py) * raw_w + px];
         }
         if (use_packed_mtk) {
-            const uint8_t* row = packed_base + static_cast<size_t>(py) * packed_stride;
-            const size_t boff = static_cast<size_t>(px >> 2U) * 5U;
-            const uint32_t sub = px & 3U;
-            const uint64_t w = static_cast<uint64_t>(row[boff + 0U]) |
-                               (static_cast<uint64_t>(row[boff + 1U]) << 8U) |
-                               (static_cast<uint64_t>(row[boff + 2U]) << 16U) |
-                               (static_cast<uint64_t>(row[boff + 3U]) << 24U) |
-                               (static_cast<uint64_t>(row[boff + 4U]) << 32U);
-            return static_cast<uint16_t>((w >> (sub * 10U)) & 0x03FFU);
+            const uint64_t w = loadMtkGroup(px, py);
+            return static_cast<uint16_t>((w >> ((px & 3U) * 10U)) & 0x03FFU);
         }
         return 0U;
     };
+
+    float bl_ch[4];
+    float inv_denom[4];
+    for (uint32_t c = 0U; c < 4U; ++c) {
+        bl_ch[c] = raw.black_level[c];
+        inv_denom[c] = 1.0f / std::max(raw.white_level - bl_ch[c], 1.0f);
+    }
+    const uint8_t ch00 = cfaChannelAt(raw.cfa, 0U, 0U);
+    const uint8_t ch10 = cfaChannelAt(raw.cfa, 1U, 0U);
+    const uint8_t ch01 = cfaChannelAt(raw.cfa, 0U, 1U);
+    const uint8_t ch11 = cfaChannelAt(raw.cfa, 1U, 1U);
+
     const uint32_t full_w =
         raw.sensor_full_width >= raw.width ? raw.sensor_full_width : raw.width;
     const uint32_t full_h =
@@ -177,109 +192,185 @@ StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t r
     const uint32_t sub_sx = std::max(cell, (step_x / sub_n) & align_mask);
     const uint32_t sub_sy = std::max(cell, (step_y / sub_n) & align_mask);
 
+    struct CachedLscGrid {
+        uint64_t gen = 0ULL;
+        uint32_t grid_w = 0U;
+        uint32_t grid_h = 0U;
+        float max_clamp = 0.0f;
+        uint32_t raw_w = 0U;
+        uint32_t raw_h = 0U;
+        uint32_t crop_x = 0U;
+        uint32_t crop_y = 0U;
+        uint32_t full_w = 0U;
+        uint32_t full_h = 0U;
+        uint32_t cols = 0U;
+        uint32_t rows = 0U;
+        std::vector<float> table;
+    };
+    thread_local CachedLscGrid tls_lsc_cache;
+    const float* cached_lsc_ptr = nullptr;
+    if (use_lsc && lsc->generation != 0ULL) {
+        if (tls_lsc_cache.gen != lsc->generation || tls_lsc_cache.grid_w != lsc->grid_w ||
+            tls_lsc_cache.grid_h != lsc->grid_h ||
+            tls_lsc_cache.max_clamp != lsc->max_gain_clamp || tls_lsc_cache.raw_w != raw.width ||
+            tls_lsc_cache.raw_h != raw.height || tls_lsc_cache.crop_x != raw.sensor_crop_x ||
+            tls_lsc_cache.crop_y != raw.sensor_crop_y || tls_lsc_cache.full_w != full_w ||
+            tls_lsc_cache.full_h != full_h || tls_lsc_cache.cols != g.cols ||
+            tls_lsc_cache.rows != g.rows) {
+            tls_lsc_cache.table.resize(ncells * 4U);
+            for (uint32_t cy = 0; cy < g.rows; ++cy) {
+                const uint32_t y = std::min(cy * step_y, raw.height - cell) & align_mask;
+                const float ny = std::clamp(
+                    static_cast<float>(raw.sensor_crop_y + y + step_y / 2U) * full_h_inv, 0.0f,
+                    1.0f);
+                for (uint32_t cx = 0; cx < g.cols; ++cx) {
+                    const uint32_t x = std::min(cx * step_x, raw.width - cell) & align_mask;
+                    const float nx = std::clamp(
+                        static_cast<float>(raw.sensor_crop_x + x + step_x / 2U) * full_w_inv,
+                        0.0f, 1.0f);
+                    lsc->sampleQuad(
+                        nx, ny,
+                        tls_lsc_cache.table.data() + (static_cast<size_t>(cy) * g.cols + cx) * 4U);
+                }
+            }
+            tls_lsc_cache.gen = lsc->generation;
+            tls_lsc_cache.grid_w = lsc->grid_w;
+            tls_lsc_cache.grid_h = lsc->grid_h;
+            tls_lsc_cache.max_clamp = lsc->max_gain_clamp;
+            tls_lsc_cache.raw_w = raw.width;
+            tls_lsc_cache.raw_h = raw.height;
+            tls_lsc_cache.crop_x = raw.sensor_crop_x;
+            tls_lsc_cache.crop_y = raw.sensor_crop_y;
+            tls_lsc_cache.full_w = full_w;
+            tls_lsc_cache.full_h = full_h;
+            tls_lsc_cache.cols = g.cols;
+            tls_lsc_cache.rows = g.rows;
+        }
+        cached_lsc_ptr = tls_lsc_cache.table.data();
+    }
+
+    const uint32_t g_off_x = (ch00 == 1U || ch00 == 2U) ? 0U : half;
+    const float bl_g = 0.5f * (raw.black_level[1] + raw.black_level[2]);
+    const float inv_g = 1.0f / std::max(raw.white_level - bl_g, 1.0f);
+    const uint32_t p_step = cell;
+
     for (uint32_t cy = 0; cy < g.rows; ++cy) {
-        uint32_t y = std::min(cy * step_y, raw.height - cell) & align_mask;
+        const uint32_t y = std::min(cy * step_y, raw.height - cell) & align_mask;
         for (uint32_t cx = 0; cx < g.cols; ++cx) {
-            uint32_t x = std::min(cx * step_x, raw.width - cell) & align_mask;
-            double ch_sum[4] = {0.0, 0.0, 0.0, 0.0};
+            const uint32_t x = std::min(cx * step_x, raw.width - cell) & align_mask;
+            float ch_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             uint32_t qcnt = 0U;
             for (uint32_t sy_i = 0U; sy_i < sub_n; ++sy_i) {
-                uint32_t qy = std::min(y + sy_i * sub_sy, raw.height - cell) & align_mask;
+                const uint32_t qy = std::min(y + sy_i * sub_sy, raw.height - cell) & align_mask;
                 for (uint32_t sx_i = 0U; sx_i < sub_n; ++sx_i) {
-                    uint32_t qx = std::min(x + sx_i * sub_sx, raw.width - cell) & align_mask;
-                    for (uint32_t dy = 0; dy < 2U; ++dy) {
-                        for (uint32_t dx = 0; dx < 2U; ++dx) {
-                            uint32_t px = qx + dx * half;
-                            uint32_t py = qy + dy * half;
-                            uint8_t ch = cfaChannelAt(raw.cfa, dx, dy);
-                            float bl = raw.black_level[ch];
-                            float denom = std::max(raw.white_level - bl, 1.0f);
-                            ch_sum[ch] += static_cast<double>(
-                                              static_cast<float>(sampleFast(px, py)) - bl) /
-                                          static_cast<double>(denom);
-                        }
+                    const uint32_t qx = std::min(x + sx_i * sub_sx, raw.width - cell) & align_mask;
+                    uint16_t p00;
+                    uint16_t p10;
+                    uint16_t p01;
+                    uint16_t p11;
+                    if (use_packed_mtk && half == 1U) {
+                        const uint32_t sh = (qx & 3U) * 10U;
+                        const uint64_t w0 = loadMtkGroup(qx, qy);
+                        const uint64_t w1 = loadMtkGroup(qx, qy + 1U);
+                        p00 = static_cast<uint16_t>((w0 >> sh) & 0x03FFU);
+                        p10 = static_cast<uint16_t>((w0 >> (sh + 10U)) & 0x03FFU);
+                        p01 = static_cast<uint16_t>((w1 >> sh) & 0x03FFU);
+                        p11 = static_cast<uint16_t>((w1 >> (sh + 10U)) & 0x03FFU);
+                    } else if (raw_pixels && half == 1U) {
+                        const uint16_t* row0 = raw_pixels + static_cast<size_t>(qy) * raw_w + qx;
+                        const uint16_t* row1 = row0 + raw_w;
+                        p00 = row0[0];
+                        p10 = row0[1];
+                        p01 = row1[0];
+                        p11 = row1[1];
+                    } else {
+                        p00 = sampleFast(qx, qy);
+                        p10 = sampleFast(qx + half, qy);
+                        p01 = sampleFast(qx, qy + half);
+                        p11 = sampleFast(qx + half, qy + half);
                     }
+                    ch_sum[ch00] += (static_cast<float>(p00) - bl_ch[ch00]) * inv_denom[ch00];
+                    ch_sum[ch10] += (static_cast<float>(p10) - bl_ch[ch10]) * inv_denom[ch10];
+                    ch_sum[ch01] += (static_cast<float>(p01) - bl_ch[ch01]) * inv_denom[ch01];
+                    ch_sum[ch11] += (static_cast<float>(p11) - bl_ch[ch11]) * inv_denom[ch11];
                     ++qcnt;
                 }
             }
             const float inv_q = 1.0f / static_cast<float>(std::max(qcnt, 1U));
-            float r = std::max(0.0f, static_cast<float>(ch_sum[0]) * inv_q);
-            float g1 = std::max(0.0f, static_cast<float>(ch_sum[1]) * inv_q);
-            float g2 = std::max(0.0f, static_cast<float>(ch_sum[2]) * inv_q);
-            float b = std::max(0.0f, static_cast<float>(ch_sum[3]) * inv_q);
+            float r = std::max(0.0f, ch_sum[0] * inv_q);
+            float g1 = std::max(0.0f, ch_sum[1] * inv_q);
+            float g2 = std::max(0.0f, ch_sum[2] * inv_q);
+            float b = std::max(0.0f, ch_sum[3] * inv_q);
             const bool raw_clipped = (r >= 0.98f || g1 >= 0.98f || g2 >= 0.98f || b >= 0.98f);
+            const size_t idx = static_cast<size_t>(cy) * g.cols + cx;
             if (use_lsc) {
-                const float nx = std::clamp(
-                    static_cast<float>(raw.sensor_crop_x + x + step_x / 2U) * full_w_inv, 0.0f,
-                    1.0f);
-                const float ny = std::clamp(
-                    static_cast<float>(raw.sensor_crop_y + y + step_y / 2U) * full_h_inv, 0.0f,
-                    1.0f);
-                r = std::min(r * lsc->sample(nx, ny, 0U), 1.0f);
-                g1 = std::min(g1 * lsc->sample(nx, ny, 1U), 1.0f);
-                g2 = std::min(g2 * lsc->sample(nx, ny, 2U), 1.0f);
-                b = std::min(b * lsc->sample(nx, ny, 3U), 1.0f);
+                float lg[4];
+                const float* lgp = lg;
+                if (cached_lsc_ptr) {
+                    lgp = cached_lsc_ptr + idx * 4U;
+                } else {
+                    const float nx = std::clamp(
+                        static_cast<float>(raw.sensor_crop_x + x + step_x / 2U) * full_w_inv,
+                        0.0f, 1.0f);
+                    const float ny = std::clamp(
+                        static_cast<float>(raw.sensor_crop_y + y + step_y / 2U) * full_h_inv,
+                        0.0f, 1.0f);
+                    lsc->sampleQuad(nx, ny, lg);
+                }
+                r = std::min(r * lgp[0], 1.0f);
+                g1 = std::min(g1 * lgp[1], 1.0f);
+                g2 = std::min(g2 * lgp[2], 1.0f);
+                b = std::min(b * lgp[3], 1.0f);
             }
-            float gr = 0.5f * (g1 + g2);
-            size_t idx = static_cast<size_t>(cy) * g.cols + cx;
+            const float gr = 0.5f * (g1 + g2);
             g.linear_rgb[idx] = {r, gr, b};
             float grad_acc = 0.0f;
             float luma_acc = 0.0f;
             uint32_t gcnt = 0U;
-            const uint32_t p_step = cell;
             if (compute_sharpness && x >= p_step && x + cell + p_step <= raw.width && y >= p_step &&
                 y + cell + p_step <= raw.height) {
-                const uint32_t g_off_x = (cfaChannelAt(raw.cfa, 0U, 0U) == 1U ||
-                                          cfaChannelAt(raw.cfa, 0U, 0U) == 2U)
-                                             ? 0U
-                                             : half;
-                const uint32_t g_off_y = 0U;
-                const uint32_t rad = (step_x >= p_step * 4U && step_y >= p_step * 4U) ? 2U : 1U;
-                const float bl_g = 0.5f * (raw.black_level[1] + raw.black_level[2]);
-                const float inv_g = 1.0f / std::max(raw.white_level - bl_g, 1.0f);
-                for (int32_t oy = -static_cast<int32_t>(rad); oy <= static_cast<int32_t>(rad);
-                     ++oy) {
-                    const int32_t sy = static_cast<int32_t>(y + g_off_y) + oy * static_cast<int32_t>(p_step);
-                    if (sy < static_cast<int32_t>(p_step) ||
-                        sy + static_cast<int32_t>(p_step) >= static_cast<int32_t>(raw.height)) {
-                        continue;
+                const int32_t ps = static_cast<int32_t>(p_step);
+                const int32_t bx = static_cast<int32_t>(x + g_off_x);
+                const int32_t by = static_cast<int32_t>(y);
+                int32_t oy_min = 2;
+                int32_t oy_max = -2;
+                for (int32_t oy = -1; oy <= 1; ++oy) {
+                    const int32_t sy = by + oy * ps;
+                    if (sy >= ps && sy + ps < static_cast<int32_t>(raw.height)) {
+                        oy_min = std::min(oy_min, oy);
+                        oy_max = std::max(oy_max, oy);
                     }
-                    const uint32_t sy_u = static_cast<uint32_t>(sy);
-                    const uint32_t sy_up = sy_u - p_step;
-                    const uint32_t sy_dn = sy_u + p_step;
-                    for (int32_t ox = -static_cast<int32_t>(rad); ox <= static_cast<int32_t>(rad);
-                         ++ox) {
-                        const int32_t sx =
-                            static_cast<int32_t>(x + g_off_x) + ox * static_cast<int32_t>(p_step);
-                        if (sx < static_cast<int32_t>(p_step) ||
-                            sx + static_cast<int32_t>(p_step) >= static_cast<int32_t>(raw.width)) {
-                            continue;
+                }
+                int32_t ox_min = 2;
+                int32_t ox_max = -2;
+                for (int32_t ox = -1; ox <= 1; ++ox) {
+                    const int32_t sx = bx + ox * ps;
+                    if (sx >= ps && sx + ps < static_cast<int32_t>(raw.width)) {
+                        ox_min = std::min(ox_min, ox);
+                        ox_max = std::max(ox_max, ox);
+                    }
+                }
+                if (oy_min <= oy_max && ox_min <= ox_max) {
+                    float patch[5][5];
+                    for (int32_t py_i = oy_min + 1; py_i <= oy_max + 3; ++py_i) {
+                        const uint32_t sy_u = static_cast<uint32_t>(by + (py_i - 2) * ps);
+                        for (int32_t px_i = ox_min + 1; px_i <= ox_max + 3; ++px_i) {
+                            const uint32_t sx_u = static_cast<uint32_t>(bx + (px_i - 2) * ps);
+                            patch[py_i][px_i] =
+                                std::max(static_cast<float>(sampleFast(sx_u, sy_u)) - bl_g, 0.0f) *
+                                inv_g;
                         }
-                        const uint32_t sx_u = static_cast<uint32_t>(sx);
-                        const float gc =
-                            std::max(static_cast<float>(sampleFast(sx_u, sy_u)) - bl_g, 0.0f) *
-                            inv_g;
-                        const float gl =
-                            std::max(static_cast<float>(sampleFast(sx_u - p_step, sy_u)) - bl_g,
-                                     0.0f) *
-                            inv_g;
-                        const float grn =
-                            std::max(static_cast<float>(sampleFast(sx_u + p_step, sy_u)) - bl_g,
-                                     0.0f) *
-                            inv_g;
-                        const float gu =
-                            std::max(static_cast<float>(sampleFast(sx_u, sy_up)) - bl_g,
-                                     0.0f) *
-                            inv_g;
-                        const float gd =
-                            std::max(static_cast<float>(sampleFast(sx_u, sy_dn)) - bl_g,
-                                     0.0f) *
-                            inv_g;
-                        const float gx_d = grn - gl;
-                        const float gy_d = gd - gu;
-                        grad_acc += gx_d * gx_d + gy_d * gy_d;
-                        luma_acc += gc;
-                        ++gcnt;
+                    }
+                    for (int32_t oy = oy_min; oy <= oy_max; ++oy) {
+                        const int32_t ry = oy + 2;
+                        for (int32_t ox = ox_min; ox <= ox_max; ++ox) {
+                            const int32_t rx = ox + 2;
+                            const float gx_d = patch[ry][rx + 1] - patch[ry][rx - 1];
+                            const float gy_d = patch[ry + 1][rx] - patch[ry - 1][rx];
+                            grad_acc += gx_d * gx_d + gy_d * gy_d;
+                            luma_acc += patch[ry][rx];
+                            ++gcnt;
+                        }
                     }
                 }
             }
@@ -353,33 +444,50 @@ PdafResult OpenThreeAEngine::solvePdafPhase(const PdafRoiSamples& samples, int32
         return out;
     }
 
-    int32_t num_lags = 2 * lag_lim + 1;
-    std::vector<float> costs(static_cast<size_t>(num_lags), 0.0f);
+    const int32_t num_lags = 2 * lag_lim + 1;
+    float stack_costs[65];
+    std::vector<float> heap_costs;
+    float* costs = stack_costs;
+    if (num_lags > 65) {
+        heap_costs.assign(static_cast<size_t>(num_lags), 0.0f);
+        costs = heap_costs.data();
+    }
+    const int32_t x_end = static_cast<int32_t>(samples.width) - lag_lim;
+    const int32_t x_span = x_end - lag_lim;
     double texture_energy = 0.0;
-    uint64_t texture_cnt = 0;
+    const uint64_t texture_cnt =
+        (x_span > 1) ? static_cast<uint64_t>(samples.height) * static_cast<uint64_t>(x_span - 1)
+                     : 0ULL;
 
     for (uint32_t y = 0; y < samples.height; ++y) {
         const float* lrow = samples.left.data() + static_cast<size_t>(y) * samples.width;
-        for (int32_t x = lag_lim; x < static_cast<int32_t>(samples.width) - lag_lim - 1; ++x) {
-            float d = lrow[x + 1] - lrow[x];
-            texture_energy += static_cast<double>(d * d);
-            texture_cnt++;
+        float row_e = 0.0f;
+        for (int32_t x = lag_lim; x < x_end - 1; ++x) {
+            const float d = lrow[x + 1] - lrow[x];
+            row_e += d * d;
         }
+        texture_energy += static_cast<double>(row_e);
     }
 
+    const uint64_t total_cnt =
+        (x_span > 0) ? static_cast<uint64_t>(samples.height) * static_cast<uint64_t>(x_span) : 0ULL;
+    const float inv_cnt = total_cnt > 0ULL ? (1.0f / static_cast<float>(total_cnt)) : 0.0f;
+
     for (int32_t lag = -lag_lim; lag <= lag_lim; ++lag) {
-        double sad = 0.0;
-        uint64_t cnt = 0;
+        float sad = 0.0f;
+        const size_t r_off = static_cast<size_t>(lag_lim + lag);
+        const size_t l_off = static_cast<size_t>(lag_lim);
         for (uint32_t y = 0; y < samples.height; ++y) {
-            const float* lrow = samples.left.data() + static_cast<size_t>(y) * samples.width;
-            const float* rrow = samples.right.data() + static_cast<size_t>(y) * samples.width;
-            for (int32_t x = lag_lim; x < static_cast<int32_t>(samples.width) - lag_lim; ++x) {
-                sad += std::abs(lrow[x] - rrow[x + lag]);
-                cnt++;
+            const size_t row_off = static_cast<size_t>(y) * samples.width;
+            const float* lptr = samples.left.data() + row_off + l_off;
+            const float* rptr = samples.right.data() + row_off + r_off;
+            float row_sad = 0.0f;
+            for (int32_t i = 0; i < x_span; ++i) {
+                row_sad += std::fabs(lptr[i] - rptr[i]);
             }
+            sad += row_sad;
         }
-        costs[static_cast<size_t>(lag + lag_lim)] =
-            cnt > 0 ? static_cast<float>(sad / static_cast<double>(cnt)) : 1e9f;
+        costs[static_cast<size_t>(lag + lag_lim)] = total_cnt > 0ULL ? (sad * inv_cnt) : 1e9f;
     }
 
     int32_t best_idx = 0;
@@ -799,13 +907,13 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
         const float prev_user_ev = last_user_ev_;
         ae_was_locked_ = false;
         last_user_ev_ = user_ev;
-        std::vector<float> y_vals;
-        y_vals.reserve(input.stats.linear_rgb.size());
-        std::vector<float> roi_y_vals;
+        ae_y_scratch_.clear();
+        ae_y_scratch_.reserve(input.stats.linear_rgb.size());
+        ae_roi_y_scratch_.clear();
         const bool use_ae_roi =
             input.has_ae_roi && input.stats.cols >= 2U && input.stats.rows >= 2U;
         if (use_ae_roi) {
-            roi_y_vals.reserve(input.stats.linear_rgb.size() / 4U + 4U);
+            ae_roi_y_scratch_.reserve(input.stats.linear_rgb.size() / 4U + 4U);
         }
         const float rx0 = std::clamp(input.ae_roi_norm[0], 0.0f, 1.0f);
         const float ry0 = std::clamp(input.ae_roi_norm[1], 0.0f, 1.0f);
@@ -817,21 +925,27 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
                 const auto& c = input.stats.linear_rgb[static_cast<size_t>(r) * input.stats.cols + c_idx];
                 float raw_y = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
                 float safe_y = std::isfinite(raw_y) ? std::max(1e-5f, raw_y) : 1e-5f;
-                y_vals.push_back(safe_y);
+                ae_y_scratch_.push_back(safe_y);
                 if (use_ae_roi) {
                     const float nx =
                         (static_cast<float>(c_idx) + 0.5f) / static_cast<float>(input.stats.cols);
                     if (nx >= rx0 && nx <= rx1 && ny >= ry0 && ny <= ry1) {
-                        roi_y_vals.push_back(safe_y);
+                        ae_roi_y_scratch_.push_back(safe_y);
                     }
                 }
             }
         }
-        std::sort(y_vals.begin(), y_vals.end());
-        float median_y = y_vals[y_vals.size() / 2];
-        if (!roi_y_vals.empty()) {
-            std::sort(roi_y_vals.begin(), roi_y_vals.end());
-            const float roi_median_y = roi_y_vals[roi_y_vals.size() / 2];
+        const size_t mid_y = ae_y_scratch_.size() / 2U;
+        std::nth_element(ae_y_scratch_.begin(),
+                         ae_y_scratch_.begin() + static_cast<std::ptrdiff_t>(mid_y),
+                         ae_y_scratch_.end());
+        float median_y = ae_y_scratch_[mid_y];
+        if (!ae_roi_y_scratch_.empty()) {
+            const size_t mid_roi = ae_roi_y_scratch_.size() / 2U;
+            std::nth_element(ae_roi_y_scratch_.begin(),
+                             ae_roi_y_scratch_.begin() + static_cast<std::ptrdiff_t>(mid_roi),
+                             ae_roi_y_scratch_.end());
+            const float roi_median_y = ae_roi_y_scratch_[mid_roi];
             median_y = std::exp(0.75f * std::log(std::max(roi_median_y, 1e-5f)) +
                                 0.25f * std::log(std::max(median_y, 1e-5f)));
         }

@@ -51,6 +51,7 @@ struct LscTable {
     uint32_t grid_w = 17;
     uint32_t grid_h = 13;
     float max_gain_clamp = 4.5f;
+    uint64_t generation = 0ULL;
     std::vector<float> gains;
 
     bool valid() const {
@@ -58,7 +59,9 @@ struct LscTable {
                gains.size() == static_cast<size_t>(grid_w) * grid_h * 4;
     }
 
+    void bumpGeneration();
     float sample(float norm_x, float norm_y, uint8_t channel) const;
+    void sampleQuad(float norm_x, float norm_y, float out_gains[4]) const;
 };
 
 struct IlluminantCalibration {

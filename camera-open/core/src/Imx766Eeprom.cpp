@@ -107,6 +107,7 @@ Status parseImx766Eeprom(const std::vector<uint8_t>& blob, Imx766EepromData* out
                     tbl.gains[i] = g;
                 }
                 if (ok_vals) {
+                    tbl.bumpGeneration();
                     out->lsc_valid = true;
                     out->lsc_payload_bytes = lsc_len;
                     out->lsc = std::move(tbl);

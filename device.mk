@@ -457,8 +457,6 @@ PRODUCT_SYSTEM_PROPERTIES += \
     dalvik.vm.usap_pool_size_min=1 \
     dalvik.vm.usap_refill_threshold=1
 
-PRODUCT_DEXPREOPT_SPEED_APPS += Settings
-
 PRODUCT_HIDL_ENABLED := true
 PRODUCT_PACKAGES += \
     hwservicemanager \

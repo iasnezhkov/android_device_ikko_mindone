@@ -192,6 +192,8 @@ class OpenThreeAEngine : public IThreeAEngine {
     float ae_locked_last_user_ev_ = 0.0f;
     uint64_t ae_locked_exp_ns_ = 10000000ULL;
     float ae_locked_gain_ = 1.0f;
+    std::vector<float> ae_y_scratch_;
+    std::vector<float> ae_roi_y_scratch_;
 };
 
 }

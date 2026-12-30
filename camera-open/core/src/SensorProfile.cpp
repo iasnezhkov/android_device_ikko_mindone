@@ -7,6 +7,7 @@
 #include "mindone/cam/Imx766Profile.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -248,9 +249,15 @@ LscTable buildRadialLscFromCorners(uint32_t gw, uint32_t gh, float max_clamp,
             }
         }
     }
+    tbl.bumpGeneration();
     return tbl;
 }
 
+}
+
+void LscTable::bumpGeneration() {
+    static std::atomic<uint64_t> next_gen{1ULL};
+    generation = next_gen.fetch_add(1ULL, std::memory_order_relaxed);
 }
 
 float NoiseModel::variance(float linear_signal, float analog_gain, float temp_c) const {
@@ -284,6 +291,37 @@ float LscTable::sample(float norm_x, float norm_y, uint8_t channel) const {
     float bot = at(x0, y1) * (1.0f - tx) + at(x1, y1) * tx;
     float val = top * (1.0f - ty) + bot * ty;
     return std::clamp(val, 1.0f, max_gain_clamp);
+}
+
+void LscTable::sampleQuad(float norm_x, float norm_y, float out_gains[4]) const {
+    if (!valid()) {
+        out_gains[0] = 1.0f;
+        out_gains[1] = 1.0f;
+        out_gains[2] = 1.0f;
+        out_gains[3] = 1.0f;
+        return;
+    }
+    const float nx = std::isfinite(norm_x) ? norm_x : 0.0f;
+    const float ny = std::isfinite(norm_y) ? norm_y : 0.0f;
+    const float fx = std::clamp(nx, 0.0f, 1.0f) * static_cast<float>(grid_w - 1);
+    const float fy = std::clamp(ny, 0.0f, 1.0f) * static_cast<float>(grid_h - 1);
+    const uint32_t x0 = static_cast<uint32_t>(fx);
+    const uint32_t y0 = static_cast<uint32_t>(fy);
+    const uint32_t x1 = std::min(x0 + 1U, grid_w - 1U);
+    const uint32_t y1 = std::min(y0 + 1U, grid_h - 1U);
+    const float tx = fx - static_cast<float>(x0);
+    const float ty = fy - static_cast<float>(y0);
+    const float omt_x = 1.0f - tx;
+    const float omt_y = 1.0f - ty;
+    const float* g00 = gains.data() + (static_cast<size_t>(y0) * grid_w + x0) * 4U;
+    const float* g10 = gains.data() + (static_cast<size_t>(y0) * grid_w + x1) * 4U;
+    const float* g01 = gains.data() + (static_cast<size_t>(y1) * grid_w + x0) * 4U;
+    const float* g11 = gains.data() + (static_cast<size_t>(y1) * grid_w + x1) * 4U;
+    for (uint32_t c = 0U; c < 4U; ++c) {
+        const float top = g00[c] * omt_x + g10[c] * tx;
+        const float bot = g01[c] * omt_x + g11[c] * tx;
+        out_gains[c] = std::clamp(top * omt_y + bot * ty, 1.0f, max_gain_clamp);
+    }
 }
 
 uint16_t VcmGravityModel::compensateCode(uint16_t horiz_code, const Vec3f& gravity_unit,

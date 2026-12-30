@@ -18,6 +18,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(MINDONE_ANDROID_SOONG_BUILD)
@@ -210,6 +211,8 @@ class OpenCameraProviderService {
 
     std::shared_ptr<CameraProviderCore> core_;
     std::shared_ptr<AsyncCallbackState> cb_state_;
+    mutable std::mutex chars_cache_mu_;
+    mutable std::unordered_map<std::string, StaticCameraCharacteristics> chars_cache_;
 };
 
 #if defined(MINDONE_ANDROID_SOONG_BUILD)

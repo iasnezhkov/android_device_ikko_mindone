@@ -1,20 +1,21 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 74ce2dd55c45baf3d10345bdfcdc983df3814703 Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Wed, 30 Dec 2026 22:49:53 +0700
 Subject: [PATCH] drm_hwcomposer: bottom black solid-color offload, scroll-safe
- MDP blitter, nonblock wake config drop, and lower async worker RT priority
+ MDP blitter, bounded MDP pool reaping, nonblock wake config drop, seamless
+ VFP applied_ts fix, and lower async worker RT priority
 
 ---
  backend/MediatekBackend.cpp    |  72 +++++++++----
- backend/MediatekMdpBlitter.cpp | 188 ++++++++++++++++++++++-----------
+ backend/MediatekMdpBlitter.cpp | 192 ++++++++++++++++++++++-----------
  compositor/LayerData.h         |   7 ++
- drm/DrmAtomicStateManager.cpp  |   4 +-
+ drm/DrmAtomicStateManager.cpp  |   7 +-
  drm/VSyncWorker.cpp            |   2 +-
- hwc/HwcDisplay.cpp             |  12 ++-
+ hwc/HwcDisplay.cpp             |  13 ++-
  hwc/HwcLayer.cpp               |  25 +++++
  hwc/HwcLayer.h                 |   5 +
  hwc3/ComposerClient.cpp        |  28 +++++
- 9 files changed, 257 insertions(+), 86 deletions(-)
+ 9 files changed, 262 insertions(+), 89 deletions(-)
 
 diff --git a/backend/MediatekBackend.cpp b/backend/MediatekBackend.cpp
 index 9767992..009c166 100644
@@ -200,9 +201,20 @@ index 9767992..009c166 100644
    }
  
 diff --git a/backend/MediatekMdpBlitter.cpp b/backend/MediatekMdpBlitter.cpp
-index c1ecb13..54fb21b 100644
+index c1ecb13..17e7823 100644
 --- a/backend/MediatekMdpBlitter.cpp
 +++ b/backend/MediatekMdpBlitter.cpp
+@@ -31,8 +31,8 @@ namespace android::drm_hwcomposer {
+ 
+ namespace {
+ 
+-constexpr size_t kMaxPoolGeometries = 4;
+-constexpr size_t kMaxSlotsPerGeometry = 4;
++constexpr size_t kMaxPoolGeometries = 2;
++constexpr size_t kMaxSlotsPerGeometry = 3;
+ constexpr size_t kMaxSrcIovaCache = 24;
+ constexpr uint32_t kMinMdpDim = 16;
+ constexpr uint32_t kMaxMdpDim = 4096;
 @@ -203,17 +203,8 @@ uint64_t AlignUp64(uint64_t value, uint64_t align) {
    return (value + align - 1ULL) & ~(align - 1ULL);
  }
@@ -488,7 +500,7 @@ index 004c17a..1a0d821 100644
  
  struct PresentInfo {
 diff --git a/drm/DrmAtomicStateManager.cpp b/drm/DrmAtomicStateManager.cpp
-index 5caa9fe..21a03ed 100644
+index 5caa9fe..c6d0ffa 100644
 --- a/drm/DrmAtomicStateManager.cpp
 +++ b/drm/DrmAtomicStateManager.cpp
 @@ -307,7 +307,7 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
@@ -500,7 +512,19 @@ index 5caa9fe..21a03ed 100644
    } else {
      const std::lock_guard lock(mutex_);
      last_present_fence_ = {};
-@@ -745,7 +745,7 @@ void DrmAtomicStateManager::StopThread() {
+@@ -320,9 +320,10 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+     if (args.teardown ||
+         (args.power_mode && *args.power_mode == HwcDisplay::PowerMode::kOff)) {
+       non_mdp_frames_ = 0;
++      pipe_->layer_preprocessor->ReapIdlePools();
+     } else if (used_mdp_this_frame) {
+       non_mdp_frames_ = 0;
+-    } else if (++non_mdp_frames_ == 120U) {
++    } else if (++non_mdp_frames_ == 30U) {
+       pipe_->layer_preprocessor->ReapIdlePools();
+     }
+   }
+@@ -745,7 +746,7 @@ void DrmAtomicStateManager::StopThread() {
  void DrmAtomicStateManager::ThreadFn() {
    pthread_setname_np(pthread_self(), "hwc-atomic");
    struct sched_param sp {};
@@ -523,7 +547,7 @@ index 8f9d068..530d1a1 100644
      setpriority(PRIO_PROCESS, 0, -8);
    }
 diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
-index 52f4371..9fc5abe 100644
+index 52f4371..c1092d2 100644
 --- a/hwc/HwcDisplay.cpp
 +++ b/hwc/HwcDisplay.cpp
 @@ -631,6 +631,15 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
@@ -552,6 +576,14 @@ index 52f4371..9fc5abe 100644
          all_client_layers = false;
          break;
        }
+@@ -1433,6 +1443,7 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args,
+       if (last_vsync_ts == 0 || applied_ts <= now_ns) {
+         applied_ts = vsync_worker_->GetNextVsyncTimestamp(now_ns);
+       }
++      applied_ts += prev_vperiod_ns;
+       hwc_->SendVsyncPeriodTimingChangedEventToClient(handle_, applied_ts);
+     }
+ 
 diff --git a/hwc/HwcLayer.cpp b/hwc/HwcLayer.cpp
 index a9a1159..89de8b0 100644
 --- a/hwc/HwcLayer.cpp

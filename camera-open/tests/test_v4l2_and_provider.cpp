@@ -2904,8 +2904,8 @@ void testDeferredPackedRaw10AndSquareVideoMode() {
          false},
     };
     CHECK(sess3->configureStreams(wide_video).ok());
-    CHECK(sess3->activeMode().id == 2U);
-    CHECK(sess3->activeMode().width == 2048U && sess3->activeMode().height == 1152U);
+    CHECK(sess3->activeMode().id == 1U);
+    CHECK(sess3->activeMode().width == 4096U && sess3->activeMode().height == 2304U);
 
     std::vector<StreamConfig> qhd_video = {
         {1, 1920, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},
@@ -3059,6 +3059,41 @@ void testV4l2ExpbufZeroCopyLeaseAndLifetime() {
     CHECK(mock_zsl->qbuf_after_streamoff_calls_ == 0U);
     CHECK(mock_zsl->openFdCount() == 0U);
 
+    SensorProfile prof_12m = profile;
+    for (auto& m : prof_12m.modes) {
+        m.has_pdaf = false;
+    }
+    SensorRegistry full_reg_12m;
+    full_reg_12m.registerProfile(prof_12m);
+    auto mock_12m = std::make_shared<MockMindOneKernelDriver>();
+    mock_12m->enable_expbuf_ = true;
+    auto backend_12m = std::make_shared<V4l2CaptureBackend>(zc_paths, mock_12m);
+    auto core_12m = std::make_shared<CameraProviderCore>(full_reg_12m, backend_12m);
+    core_12m->setWarmStandbyMs(0U);
+    std::shared_ptr<CameraSessionCore> sess_12m;
+    CHECK(core_12m->openSession("0", &sess_12m).ok());
+    std::vector<StreamConfig> photo_12m_streams = {
+        {1, 128, 96, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+        {2, 4096, 3072, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
+    };
+    CHECK(sess_12m->configureStreams(photo_12m_streams).ok());
+    CHECK(sess_12m->activeMode().id == 0U);
+    CHECK(mock_12m->expbuf_calls_ == 7U);
+    for (uint32_t fn = 1; fn <= 5; ++fn) {
+        CaptureRequest req;
+        req.frame_number = fn;
+        req.output_stream_ids = {1};
+        CaptureResult res;
+        CHECK(sess_12m->processCaptureRequest(req, &res).ok());
+        CHECK(res.outputs.size() == 1U && res.outputs[0].nv12.valid());
+    }
+    CHECK(sess_12m->zslBufferedFrames() == 4U);
+    CHECK(mock_12m->dqbuf_calls_ == 5U);
+    CHECK(mock_12m->qbuf_calls_ == 8U);
+    core_12m->closeSession("0");
+    CHECK(mock_12m->expbuf_close_calls_ == mock_12m->expbuf_calls_);
+    CHECK(mock_12m->openFdCount() == 0U);
+
     SensorRegistry full_reg_snap;
     full_reg_snap.registerProfile(profile);
     auto mock_snap = std::make_shared<MockMindOneKernelDriver>();
@@ -3075,7 +3110,7 @@ void testV4l2ExpbufZeroCopyLeaseAndLifetime() {
         {3, 4096, 3072, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
     };
     CHECK(sess_snap->configureStreams(video_with_blob).ok());
-    CHECK(sess_snap->activeMode().id == 2U);
+    CHECK(sess_snap->activeMode().id == 1U);
 
     mindone::cam::gpu::DirectNv12DmabufTarget zc_t{};
     CHECK(!zc_t.valid());

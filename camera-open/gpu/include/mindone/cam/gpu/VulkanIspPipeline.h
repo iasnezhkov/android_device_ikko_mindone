@@ -103,6 +103,7 @@ struct VideoGpuTimings {
     bool zero_copy_ahb = false;
     bool zero_copy_dmabuf = false;
     bool zero_copy_out_dmabuf = false;
+    bool collect_gpu_timestamps = false;
 };
 
 class VulkanIspPipeline : public IIspPipeline {

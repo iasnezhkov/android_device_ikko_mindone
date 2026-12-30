@@ -673,14 +673,27 @@ void testVulkanRuntimeAndSpirvAssets() {
     RawImage lamp_raw = tex_raw;
     lamp_raw.width = 64U;
     lamp_raw.height = 48U;
-    lamp_raw.pixels.assign(64U * 48U, 200U);
+    lamp_raw.pixels.assign(64U * 48U, 64U);
+    const std::array<float, 3> lamp_wb = {2.05f, 1.0f, 2.35f};
+    const uint8_t lamp_cfa = static_cast<uint8_t>(lamp_raw.cfa);
+    for (uint32_t y = 0U; y < 48U; ++y) {
+        for (uint32_t x = 0U; x < 64U; ++x) {
+            const uint8_t q = static_cast<uint8_t>(((y & 1U) << 1U) | (x & 1U));
+            const uint8_t ch = static_cast<uint8_t>(q ^ lamp_cfa);
+            const float wb = (ch == 0U) ? lamp_wb[0] : ((ch == 3U) ? lamp_wb[2] : lamp_wb[1]);
+            const float bl = lamp_raw.black_level[ch];
+            const float span = static_cast<float>(lamp_raw.white_level) - bl;
+            lamp_raw.pixels[static_cast<size_t>(y) * 64U + x] =
+                static_cast<uint16_t>(std::lround(bl + 0.14f * span / wb));
+        }
+    }
     for (uint32_t y = 14U; y < 34U; ++y) {
         for (uint32_t x = 18U; x < 46U; ++x) {
             lamp_raw.pixels[static_cast<size_t>(y) * 64U + x] = 1023U;
         }
     }
     LinearIspConfig lamp_cfg = icfg;
-    lamp_cfg.wb_gains = {2.05f, 1.0f, 2.35f};
+    lamp_cfg.wb_gains = lamp_wb;
     lamp_cfg.cct_kelvin = 3400.0f;
     lamp_cfg.exposure_ev_offset = -0.35f;
     lamp_cfg.enable_highlight_magenta_despill = true;
@@ -688,7 +701,10 @@ void testVulkanRuntimeAndSpirvAssets() {
     id_mesh.width = 64U;
     id_mesh.height = 48U;
     id_mesh.num_slices = 1U;
-    id_mesh.homographies = {Matrix3x3{}};
+    Matrix3x3 subpx_h{};
+    subpx_h.m[2] = 0.5f;
+    subpx_h.m[5] = 0.5f;
+    id_mesh.homographies = {subpx_h};
     for (bool mhc_mode : {false, true}) {
         const uint32_t ow = mhc_mode ? 64U : 32U;
         const uint32_t oh = mhc_mode ? 48U : 24U;
@@ -716,6 +732,15 @@ void testVulkanRuntimeAndSpirvAssets() {
             const int b = img->rgb[c_idx + 2U];
             CHECK(std::min({r, g, b}) >= 210);
             CHECK(std::min(r, b) - g <= 4);
+            for (uint32_t y = 0; y < oh; ++y) {
+                for (uint32_t x = 0; x < ow; ++x) {
+                    const size_t p = (static_cast<size_t>(y) * ow + x) * 3U;
+                    const int pr = img->rgb[p + 0U];
+                    const int pg = img->rgb[p + 1U];
+                    const int pb = img->rgb[p + 2U];
+                    CHECK(std::min(pr, pb) - pg <= 14);
+                }
+            }
         }
     }
 

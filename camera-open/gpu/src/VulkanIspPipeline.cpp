@@ -1433,6 +1433,7 @@ struct VulkanIspPipeline::RuntimeHandles {
     std::unique_ptr<TileWorkerPool> worker_pool;
     std::vector<float> scratch_homog;
     std::vector<float> cached_vid_lsc;
+    uint64_t cached_vid_lsc_gen = 0ULL;
     float cached_vid_lsc_clamp = -1.0f;
     uint32_t cached_vid_lsc_grid_w = 0U;
     uint32_t cached_vid_lsc_grid_h = 0U;
@@ -2492,6 +2493,7 @@ struct VulkanIspPipeline::RuntimeHandles {
         destroyBuffer(buf_vid_ae);
         cached_vid_lsc.clear();
         cached_vid_lsc.shrink_to_fit();
+        cached_vid_lsc_gen = 0ULL;
         cached_vid_lsc_grid_w = 0U;
         cached_vid_lsc_grid_h = 0U;
         cached_vid_lsc_clamp = -1.0f;
@@ -3117,16 +3119,21 @@ struct VulkanIspPipeline::RuntimeHandles {
                                 uint64_t out_y_off, uint64_t out_y_range,
                                 VkBufferHandle out_uv_buf, uint64_t out_uv_off,
                                 uint64_t out_uv_range) {
-        if (!video_descriptors_dirty && bound_vid_input == input_buf &&
-            bound_vid_out_y == out_y_buf && bound_vid_out_y_off == out_y_off &&
-            bound_vid_out_y_range == out_y_range && bound_vid_out_uv == out_uv_buf &&
-            bound_vid_out_uv_off == out_uv_off && bound_vid_out_uv_range == out_uv_range) {
+        const bool in_changed = (bound_vid_input != input_buf);
+        const bool y_changed = (bound_vid_out_y != out_y_buf || bound_vid_out_y_off != out_y_off ||
+                                bound_vid_out_y_range != out_y_range);
+        const bool uv_changed =
+            (bound_vid_out_uv != out_uv_buf || bound_vid_out_uv_off != out_uv_off ||
+             bound_vid_out_uv_range != out_uv_range);
+        if (!video_descriptors_dirty && !in_changed && !y_changed && !uv_changed) {
             return;
         }
         std::array<VkDescriptorBufferInfoRaw, 7> infos{};
         std::array<VkWriteDescriptorSetRaw, 7> writes{};
-        auto bindRaw = [&](uint32_t idx, uint32_t binding, VkBufferHandle handle, uint64_t offset,
+        uint32_t write_cnt = 0U;
+        auto bindRaw = [&](uint32_t binding, VkBufferHandle handle, uint64_t offset,
                            uint64_t range, uint32_t type) {
+            const uint32_t idx = write_cnt++;
             infos[idx] = {handle, offset, range};
             VkWriteDescriptorSetRaw& w = writes[idx];
             w = {};
@@ -3137,14 +3144,26 @@ struct VulkanIspPipeline::RuntimeHandles {
             w.descriptorType = type;
             w.pBufferInfo = &infos[idx];
         };
-        bindRaw(0U, 0U, input_buf, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
-        bindRaw(1U, 1U, buf_vid_lsc.buffer, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
-        bindRaw(2U, 2U, buf_vid_homog.buffer, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
-        bindRaw(3U, 3U, out_y_buf, out_y_off, out_y_range, kVkDescriptorTypeStorageBuffer);
-        bindRaw(4U, 4U, out_uv_buf, out_uv_off, out_uv_range, kVkDescriptorTypeStorageBuffer);
-        bindRaw(5U, 5U, buf_vid_ubo.buffer, 0ULL, kVkWholeSize, kVkDescriptorTypeUniformBuffer);
-        bindRaw(6U, 6U, buf_vid_ae.buffer, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
-        update_ds(device, 7U, writes.data(), 0U, nullptr);
+        if (video_descriptors_dirty) {
+            bindRaw(0U, input_buf, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
+            bindRaw(1U, buf_vid_lsc.buffer, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
+            bindRaw(2U, buf_vid_homog.buffer, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
+            bindRaw(3U, out_y_buf, out_y_off, out_y_range, kVkDescriptorTypeStorageBuffer);
+            bindRaw(4U, out_uv_buf, out_uv_off, out_uv_range, kVkDescriptorTypeStorageBuffer);
+            bindRaw(5U, buf_vid_ubo.buffer, 0ULL, kVkWholeSize, kVkDescriptorTypeUniformBuffer);
+            bindRaw(6U, buf_vid_ae.buffer, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
+        } else {
+            if (in_changed) {
+                bindRaw(0U, input_buf, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
+            }
+            if (y_changed) {
+                bindRaw(3U, out_y_buf, out_y_off, out_y_range, kVkDescriptorTypeStorageBuffer);
+            }
+            if (uv_changed) {
+                bindRaw(4U, out_uv_buf, out_uv_off, out_uv_range, kVkDescriptorTypeStorageBuffer);
+            }
+        }
+        update_ds(device, write_cnt, writes.data(), 0U, nullptr);
         bound_vid_input = input_buf;
         bound_vid_out_y = out_y_buf;
         bound_vid_out_y_off = out_y_off;
@@ -5200,18 +5219,23 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     }
 
     if (do_lsc) {
-        const bool lsc_changed = rt_->buf_vid_lsc.buffer != prev_lsc_buf ||
-                                 rt_->cached_vid_lsc.size() != lsc.gains.size() ||
-                                 rt_->cached_vid_lsc_grid_w != lsc.grid_w ||
-                                 rt_->cached_vid_lsc_grid_h != lsc.grid_h ||
-                                 rt_->cached_vid_lsc_clamp != lsc.max_gain_clamp ||
-                                 !std::equal(rt_->cached_vid_lsc.begin(), rt_->cached_vid_lsc.end(),
-                                             lsc.gains.begin());
+        const bool lsc_meta_same = rt_->buf_vid_lsc.buffer == prev_lsc_buf &&
+                                   rt_->cached_vid_lsc.size() == lsc.gains.size() &&
+                                   rt_->cached_vid_lsc_grid_w == lsc.grid_w &&
+                                   rt_->cached_vid_lsc_grid_h == lsc.grid_h &&
+                                   rt_->cached_vid_lsc_clamp == lsc.max_gain_clamp;
+        const bool lsc_fast_same =
+            lsc_meta_same && lsc.generation != 0ULL && rt_->cached_vid_lsc_gen == lsc.generation;
+        const bool lsc_changed = !lsc_fast_same &&
+                                 (!lsc_meta_same ||
+                                  !std::equal(rt_->cached_vid_lsc.begin(),
+                                              rt_->cached_vid_lsc.end(), lsc.gains.begin()));
         if (lsc_changed) {
             std::memcpy(rt_->buf_vid_lsc.mapped, lsc.gains.data(),
                         lsc.gains.size() * sizeof(float));
             rt_->flushBuffer(rt_->buf_vid_lsc, lsc.gains.size() * sizeof(float));
             rt_->cached_vid_lsc = lsc.gains;
+            rt_->cached_vid_lsc_gen = lsc.generation;
             rt_->cached_vid_lsc_grid_w = lsc.grid_w;
             rt_->cached_vid_lsc_grid_h = lsc.grid_h;
             rt_->cached_vid_lsc_clamp = lsc.max_gain_clamp;
@@ -5397,7 +5421,7 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
         do_full_res_mhc ? rt_->pipe_video_eis_mhc[packed_mtk ? 1U : 0U]
                         : rt_->pipe_video_eis_quad[spec_idx];
     const VkPipelineHandle ae1_pipe = rt_->pipe_video_eis_ae1[spec_idx];
-    const bool want_video_timings = (out_timings != nullptr);
+    const bool want_video_timings = (out_timings != nullptr && out_timings->collect_gpu_timestamps);
     const VkQueryPoolHandle vid_qp =
         rt_->video_has_dedicated_queue.load(std::memory_order_acquire) ? rt_->video_query_pool
                                                                        : rt_->query_pool;
@@ -5419,7 +5443,9 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
             }
             rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, main_pipe);
             rt_->cmd_dispatch(cb, gx, gy, 1U);
-            rt_->recordHostReadBarrier(cb);
+            if (!zero_copy_out_dmabuf) {
+                rt_->recordHostReadBarrier(cb);
+            }
             if (want_video_timings && vid_qp != 0) {
                 rt_->recordVideoTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 1U);
             }
@@ -5612,15 +5638,24 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
     const float despill_thresh = std::max(cfg.highlight_despill_luma, 0.101f);
     const float despill_gate = despillLinearGate(despill_thresh);
 
+    auto reflectIdx = [](int v, int mx) -> uint32_t {
+        if (v < 0) {
+            v = -v;
+        } else if (v > mx) {
+            v = 2 * mx - v;
+        }
+        return static_cast<uint32_t>(std::clamp(v, 0, mx));
+    };
+
     auto loadRawAt = [&](int x, int y) -> float {
-        const uint32_t cx = static_cast<uint32_t>(std::clamp(x, 0, static_cast<int>(max_px)));
-        const uint32_t cy = static_cast<uint32_t>(std::clamp(y, 0, static_cast<int>(max_py)));
+        const uint32_t cx = reflectIdx(x, static_cast<int>(max_px));
+        const uint32_t cy = reflectIdx(y, static_cast<int>(max_py));
         return static_cast<float>(raw.pixels[static_cast<size_t>(cy) * raw.width + cx]);
     };
 
     auto loadNormRaw = [&](int x, int y, const std::array<float, 4>& lg) -> float {
-        const uint32_t cx = static_cast<uint32_t>(std::clamp(x, 0, static_cast<int>(max_px)));
-        const uint32_t cy = static_cast<uint32_t>(std::clamp(y, 0, static_cast<int>(max_py)));
+        const uint32_t cx = reflectIdx(x, static_cast<int>(max_px));
+        const uint32_t cy = reflectIdx(y, static_cast<int>(max_py));
         const uint32_t ch = (((cy & 1U) << 1U) | (cx & 1U)) ^ (cfa & 3U);
         const float pv = static_cast<float>(raw.pixels[static_cast<size_t>(cy) * raw.width + cx]);
         return (pv - raw.black_level[ch]) * inv_span_arr[ch] * lg[ch];
@@ -5648,13 +5683,20 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
             {loadRawAt(px, py), loadRawAt(px - 1, py), loadRawAt(px + 1, py), loadRawAt(px, py - 1),
              loadRawAt(px, py + 1), loadRawAt(px - 1, py - 1), loadRawAt(px + 1, py - 1),
              loadRawAt(px - 1, py + 1), loadRawAt(px + 1, py + 1)});
+        const float max_raw5 = std::max(
+            max_raw, std::max({loadRawAt(px, py - 2), loadRawAt(px, py + 2), loadRawAt(px - 2, py),
+                               loadRawAt(px + 2, py)}));
+        const bool use_bilin = (max_raw5 > sat_lo * wl);
         float r = 0.0f;
         float g = 0.0f;
         float b = 0.0f;
         if (ch == 0U || ch == 3U) {
-            g = (4.0f * c + 2.0f * (n1 + s1 + w1 + e1) - (n2 + s2 + w2 + e2)) * 0.125f;
+            g = use_bilin ? (n1 + s1 + w1 + e1) * 0.25f
+                          : (4.0f * c + 2.0f * (n1 + s1 + w1 + e1) - (n2 + s2 + w2 + e2)) * 0.125f;
             const float opp =
-                (6.0f * c + 2.0f * (nw + ne + sw + se) - 1.5f * (n2 + s2 + w2 + e2)) * 0.125f;
+                use_bilin
+                    ? (nw + ne + sw + se) * 0.25f
+                    : (6.0f * c + 2.0f * (nw + ne + sw + se) - 1.5f * (n2 + s2 + w2 + e2)) * 0.125f;
             if (ch == 0U) {
                 r = c;
                 b = opp;
@@ -5666,9 +5708,13 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
             g = c;
             const float diag = nw + ne + sw + se;
             const float h_col =
-                (5.0f * c + 4.0f * (w1 + e1) - (diag + w2 + e2) + 0.5f * (n2 + s2)) * 0.125f;
+                use_bilin
+                    ? (w1 + e1) * 0.5f
+                    : (5.0f * c + 4.0f * (w1 + e1) - (diag + w2 + e2) + 0.5f * (n2 + s2)) * 0.125f;
             const float v_col =
-                (5.0f * c + 4.0f * (n1 + s1) - (diag + n2 + s2) + 0.5f * (w2 + e2)) * 0.125f;
+                use_bilin
+                    ? (n1 + s1) * 0.5f
+                    : (5.0f * c + 4.0f * (n1 + s1) - (diag + n2 + s2) + 0.5f * (w2 + e2)) * 0.125f;
             if (ch == 1U) {
                 r = h_col;
                 b = v_col;

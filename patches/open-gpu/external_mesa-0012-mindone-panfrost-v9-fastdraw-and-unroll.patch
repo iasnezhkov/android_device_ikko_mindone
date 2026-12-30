@@ -1,0 +1,296 @@
+From 7df2143c6314cb41cde82766b731e213615868b1 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Thu, 31 Dec 2026 01:01:06 +0700
+Subject: [PATCH] mesa/panfrost: add Valhall const-only direct draw fastpath,
+ 48-iter loop unroll, and LUT fsincos constants
+
+---
+ src/gallium/drivers/panfrost/pan_cmdstream.c  | 156 +++++++++++++++++-
+ src/gallium/drivers/panfrost/pan_context.h    |   9 +
+ src/gallium/drivers/panfrost/pan_helpers.c    |   9 +
+ .../compiler/bifrost/bifrost_compile.c        |  14 +-
+ .../compiler/bifrost/bifrost_compile.h        |   2 +-
+ 5 files changed, 185 insertions(+), 5 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index c9764e8..c65e38a 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -3668,6 +3668,155 @@ panfrost_multi_draw_direct(struct pipe_context *pipe,
+    }
+ }
+ 
++#if PAN_ARCH == 9
++static bool
++panfrost_v9_draw_const_only_fast(struct panfrost_context *ctx,
++                                 const struct pipe_draw_info *info,
++                                 unsigned drawid_offset,
++                                 const struct pipe_draw_start_count_bias *draw)
++{
++   struct panfrost_batch *batch = ctx->batch;
++   struct panfrost_device *dev = pan_device(ctx->base.screen);
++
++   if (!batch || !batch->mvj_cache.valid || batch->draw_count >= 10000)
++      return false;
++
++   if (info->index_size || info->instance_count != 1 || info->start_instance ||
++       !draw->count)
++      return false;
++
++   if (ctx->dirty ||
++       (ctx->dirty_shader[MESA_SHADER_VERTEX] & ~PAN_DIRTY_STAGE_CONST) ||
++       (ctx->dirty_shader[MESA_SHADER_FRAGMENT] & ~PAN_DIRTY_STAGE_CONST))
++      return false;
++
++   if (ctx->active_prim_queries || ctx->streamout.num_targets ||
++       ctx->occlusion_query || (dev->debug & PAN_DBG_DIRTY))
++      return false;
++
++   if (!ctx->uncompiled[MESA_SHADER_VERTEX] ||
++       ctx->uncompiled[MESA_SHADER_VERTEX]->xfb ||
++       !ctx->rasterizer || ctx->rasterizer->base.rasterizer_discard ||
++       batch->scissor_culls_everything)
++      return false;
++
++   struct panfrost_compiled_shader *vs = ctx->prog[MESA_SHADER_VERTEX];
++   struct panfrost_compiled_shader *fs = ctx->prog[MESA_SHADER_FRAGMENT];
++   bool fs_required = batch->mvj_cache.fs_required;
++
++   if (!vs || vs != batch->mvj_cache.vs || fs != batch->mvj_cache.fs ||
++       !vs->fast_const_only || (fs_required && (!fs || !fs->fast_const_only)))
++      return false;
++
++   if (info->mode != batch->mvj_cache.mode || ctx->active_prim != info->mode ||
++       draw->count != batch->mvj_cache.count ||
++       draw->start != batch->mvj_cache.start ||
++       batch->mvj_cache.index_size != 0 ||
++       batch->mvj_cache.instance_count != 1 ||
++       info->primitive_restart != batch->mvj_cache.primitive_restart)
++      return false;
++
++   bool dirty_vs =
++      (ctx->dirty_shader[MESA_SHADER_VERTEX] & PAN_DIRTY_STAGE_CONST) &&
++      vs->info.fau.count > 0;
++   bool dirty_fs =
++      fs_required &&
++      (ctx->dirty_shader[MESA_SHADER_FRAGMENT] & PAN_DIRTY_STAGE_CONST) &&
++      fs->info.fau.count > 0;
++
++   const struct pipe_constant_buffer *cb_vs =
++      &ctx->constant_buffer[MESA_SHADER_VERTEX].cb[0];
++   const struct pipe_constant_buffer *cb_fs =
++      &ctx->constant_buffer[MESA_SHADER_FRAGMENT].cb[0];
++   size_t vs_fau_sz = dirty_vs ? vs->info.fau.count * sizeof(uint32_t) : 0;
++   size_t fs_fau_sz = dirty_fs ? fs->info.fau.count * sizeof(uint32_t) : 0;
++
++   if (dirty_vs &&
++       (cb_vs->buffer || !cb_vs->user_buffer ||
++        vs->fau_cb0_offset > cb_vs->buffer_size ||
++        vs_fau_sz > cb_vs->buffer_size - vs->fau_cb0_offset))
++      return false;
++
++   if (dirty_fs &&
++       (cb_fs->buffer || !cb_fs->user_buffer ||
++        fs->fau_cb0_offset > cb_fs->buffer_size ||
++        fs_fau_sz > cb_fs->buffer_size - fs->fau_cb0_offset))
++      return false;
++
++   STATIC_ASSERT(sizeof(batch->mvj_cache.job) ==
++                 sizeof(struct mali_malloc_vertex_job_packed));
++   STATIC_ASSERT(sizeof(struct mali_shader_environment_packed) == 64);
++   STATIC_ASSERT(sizeof(struct mali_draw_packed) == 128);
++   STATIC_ASSERT(pan_size(MALLOC_VERTEX_JOB) % 16 == 0);
++
++   size_t mvj_sz = pan_size(MALLOC_VERTEX_JOB);
++   size_t vs_fau_off = mvj_sz;
++   size_t fs_fau_off = ALIGN_POT(vs_fau_off + vs_fau_sz, 16);
++   size_t total_sz = fs_fau_off + fs_fau_sz;
++
++   struct pan_ptr alloc = panfrost_pool_alloc_aligned_fast(
++      &batch->pool, total_sz, pan_alignment(MALLOC_VERTEX_JOB));
++   if (unlikely(!alloc.cpu))
++      return false;
++
++   void *cached = batch->mvj_cache.job;
++
++   if (dirty_vs) {
++      memcpy((uint8_t *)alloc.cpu + vs_fau_off,
++             (const uint8_t *)cb_vs->user_buffer + cb_vs->buffer_offset +
++                vs->fau_cb0_offset,
++             vs_fau_sz);
++      uint64_t vs_fau = alloc.gpu + vs_fau_off;
++      batch->push_uniforms[MESA_SHADER_VERTEX] = vs_fau;
++      struct mali_shader_environment_packed *pos_env =
++         pan_section_ptr(cached, MALLOC_VERTEX_JOB, POSITION);
++      pos_env->opaque[14] = (uint32_t)vs_fau;
++      pos_env->opaque[15] = (uint32_t)(vs_fau >> 32);
++      if (batch->mvj_cache.secondary_shader) {
++         struct mali_shader_environment_packed *var_env =
++            pan_section_ptr(cached, MALLOC_VERTEX_JOB, VARYING);
++         var_env->opaque[14] = (uint32_t)vs_fau;
++         var_env->opaque[15] = (uint32_t)(vs_fau >> 32);
++      }
++   }
++
++   if (dirty_fs) {
++      memcpy((uint8_t *)alloc.cpu + fs_fau_off,
++             (const uint8_t *)cb_fs->user_buffer + cb_fs->buffer_offset +
++                fs->fau_cb0_offset,
++             fs_fau_sz);
++      uint64_t fs_fau = alloc.gpu + fs_fau_off;
++      batch->push_uniforms[MESA_SHADER_FRAGMENT] = fs_fau;
++      struct mali_draw_packed *draw_desc =
++         pan_section_ptr(cached, MALLOC_VERTEX_JOB, DRAW);
++      draw_desc->opaque[16 + 14] = (uint32_t)fs_fau;
++      draw_desc->opaque[16 + 15] = (uint32_t)(fs_fau >> 32);
++   }
++
++   memcpy((uint8_t *)alloc.cpu + pan_size(JOB_HEADER),
++          (const uint8_t *)cached + pan_size(JOB_HEADER),
++          sizeof(batch->mvj_cache.job) - pan_size(JOB_HEADER));
++
++   ctx->dirty_shader[MESA_SHADER_VERTEX] = 0;
++   if (fs_required)
++      ctx->dirty_shader[MESA_SHADER_FRAGMENT] = 0;
++
++   ctx->vertex_count = draw->count;
++   ctx->instance_count = 1;
++   ctx->base_vertex = 0;
++   ctx->base_instance = 0;
++   ctx->offset_start = draw->start;
++   ctx->padded_count = draw->count;
++   ctx->drawid = drawid_offset;
++
++   panfrost_increase_vertex_count(batch, draw->count);
++   pan_jc_add_job(&batch->jm.jobs.vtc_jc, MALI_JOB_TYPE_MALLOC_VERTEX, false,
++                  false, 0, 0, &alloc, false);
++   batch->draw_count++;
++   return true;
++}
++#endif
++
+ static void
+ panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
+                   unsigned drawid_offset,
+@@ -3679,7 +3828,7 @@ panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
+ 
+    struct panfrost_context *ctx = pan_context(pipe);
+ 
+-   if (!panfrost_render_condition_check(ctx))
++   if (!panfrost_render_condition_check_fast(ctx))
+       return;
+ 
+    ctx->draw_calls++;
+@@ -3688,6 +3837,11 @@ panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
+       assert(num_draws == 1);
+       panfrost_draw_indirect(pipe, info, drawid_offset, indirect);
+    } else {
++#if PAN_ARCH == 9
++      if (likely(num_draws == 1) &&
++          panfrost_v9_draw_const_only_fast(ctx, info, drawid_offset, &draws[0]))
++         return;
++#endif
+       panfrost_multi_draw_direct(pipe, info, drawid_offset, draws, num_draws);
+    }
+ }
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+index 468b854..75b2712 100644
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -417,6 +417,7 @@ struct panfrost_compiled_shader {
+    /* Mask of state that dirties the sysvals */
+    unsigned dirty_3d, dirty_shader;
+    bool fau_contiguous_cb0;
++   bool fast_const_only;
+    uint32_t fau_cb0_offset;
+ };
+ 
+@@ -543,6 +544,14 @@ void panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
+ 
+ bool panfrost_render_condition_check(struct panfrost_context *ctx);
+ 
++static inline bool
++panfrost_render_condition_check_fast(struct panfrost_context *ctx)
++{
++   if (likely(!ctx->cond_query))
++      return true;
++   return panfrost_render_condition_check(ctx);
++}
++
+ void panfrost_update_shader_variant(struct panfrost_context *ctx,
+                                     mesa_shader_stage type);
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_helpers.c b/src/gallium/drivers/panfrost/pan_helpers.c
+index 0a1ec32..a4ce84d 100644
+--- a/src/gallium/drivers/panfrost/pan_helpers.c
++++ b/src/gallium/drivers/panfrost/pan_helpers.c
+@@ -71,6 +71,7 @@ panfrost_analyze_sysvals(struct panfrost_compiled_shader *ss)
+    ss->dirty_3d = dirty;
+    ss->dirty_shader = dirty_shader;
+    ss->fau_contiguous_cb0 = false;
++   ss->fast_const_only = false;
+    ss->fau_cb0_offset = 0;
+ 
+    const struct pan_fau_layout *fau = &ss->info.fau;
+@@ -99,6 +100,14 @@ panfrost_analyze_sysvals(struct panfrost_compiled_shader *ss)
+          ss->fau_cb0_offset = base_off;
+       }
+    }
++
++   unsigned user_ubo_mask =
++      ss->info.ubo_mask & BITFIELD_MASK(ss->info.ubo_count);
++   ss->fast_const_only =
++      ss->sysvals.sysval_count == 0 && user_ubo_mask == 0 &&
++      (fau->count == 0 || ss->fau_contiguous_cb0) &&
++      !(dirty & (PAN_DIRTY_PARAMS | PAN_DIRTY_DRAWID)) &&
++      !(dirty_shader & ~(PAN_DIRTY_STAGE_SHADER | PAN_DIRTY_STAGE_CONST));
+ }
+ 
+ /*
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
+index 55e6e2d..1d4dcbf 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -2551,15 +2551,23 @@ bi_fpow_32(bi_builder *b, bi_index dst, bi_index base, bi_index exp)
+ #define MPI_OVER_TWO bi_imm_f32(-3.14159f / 2.0)
+ #define SINCOS_BIAS  bi_imm_u32(0x49400000)
+ 
++#define ONE_OVER_PI_V9 bi_imm_u32(0x3EA2F983)
++#define MINUS_PI_V9    bi_imm_u32(0xC0490FDB)
++#define SINCOS_BIAS_V9 bi_imm_u32(0x48C00000)
++
+ static void
+ bi_lower_fsincos_32(bi_builder *b, bi_index dst, bi_index s0, bool cos)
+ {
++   bi_index scale = b->shader->arch >= 9 ? ONE_OVER_PI_V9 : TWO_OVER_PI;
++   bi_index neg_period = b->shader->arch >= 9 ? MINUS_PI_V9 : MPI_OVER_TWO;
++   bi_index bias = b->shader->arch >= 9 ? SINCOS_BIAS_V9 : SINCOS_BIAS;
++
+    /* bottom 6-bits of result times pi/32 approximately s0 mod 2pi */
+-   bi_index x_u6 = bi_fma_f32(b, s0, TWO_OVER_PI, SINCOS_BIAS);
++   bi_index x_u6 = bi_fma_f32(b, s0, scale, bias);
+ 
+    /* Approximate domain error (small) */
+-   bi_index e = bi_fma_f32(b, bi_fadd_f32(b, x_u6, bi_neg(SINCOS_BIAS)),
+-                           MPI_OVER_TWO, s0);
++   bi_index e = bi_fma_f32(b, bi_fadd_f32(b, x_u6, bi_neg(bias)),
++                           neg_period, s0);
+ 
+    bi_index sinx = bi_fsin_table_u6(b, x_u6, false);
+    bi_index cosx = bi_fcos_table_u6(b, x_u6, false);
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.h b/src/panfrost/compiler/bifrost/bifrost_compile.h
+index b75f9d3..4ada6c0 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.h
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.h
+@@ -137,7 +137,7 @@ bool valhall_can_merge_workgroups(nir_shader *nir);
+       .has_cs_global_id = true,                                                \
+       .lower_cs_local_index_to_id = true,                                      \
+       .lower_device_index_to_zero = true,                                      \
+-      .max_unroll_iterations = 32,                                             \
++      .max_unroll_iterations = arch >= 9 ? 48 : 32,                            \
+       .max_samples = 16,                                                       \
+       .force_indirect_unrolling =                                              \
+          (nir_var_shader_in | nir_var_shader_out | nir_var_function_temp),     \
+-- 
+2.54.0 (Apple Git-157)
+

@@ -822,9 +822,6 @@ const SensorMode* CameraSessionCore::selectModeForStreams(const std::vector<Stre
         }
     }
     bool video_16_9 = false;
-    bool has_large_non_video = false;
-    uint32_t max_video_w = 0U;
-    uint32_t max_video_h = 0U;
     uint32_t requested_max_fps = 0U;
     for (const auto& s : streams) {
         if (s.target_max_fps > requested_max_fps) {
@@ -836,11 +833,6 @@ const SensorMode* CameraSessionCore::selectModeForStreams(const std::vector<Stre
             if (static_cast<uint64_t>(big) * 100ULL >= static_cast<uint64_t>(small) * 155ULL) {
                 video_16_9 = true;
             }
-            if (s.width > max_video_w) max_video_w = s.width;
-            if (s.height > max_video_h) max_video_h = s.height;
-        } else if (s.format != StreamFormat::Blob && s.format != StreamFormat::JpegR &&
-                   (s.width > 2048U || s.height > 1152U)) {
-            has_large_non_video = true;
         }
     }
     if (requested_max_fps > 60U) {
@@ -850,9 +842,6 @@ const SensorMode* CameraSessionCore::selectModeForStreams(const std::vector<Stre
         if (const SensorMode* m = profile_.findMode(2)) return m;
     }
     if (video_16_9) {
-        if (!has_large_non_video && max_video_w <= 2048U && max_video_h <= 1152U) {
-            if (const SensorMode* m = profile_.findMode(2)) return m;
-        }
         if (const SensorMode* m = profile_.findMode(1)) return m;
     }
     return profile_.modes.empty() ? nullptr : &profile_.modes[0];
@@ -1329,7 +1318,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
         request.android_capture_intent == 3U ||
         request.android_capture_intent == 4U ||
         request.af_mode == AfMode::ContinuousVideo ||
-        request.android_video_stabilization_mode == 1;
+        request.android_video_stabilization_mode > 0;
     in_3a.video_mode = is_video_req;
     in_3a.night_scene = night_scene;
     in_3a.antiflicker_hz = request.antiflicker_hz;
@@ -2170,8 +2159,9 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 };
             }
             const bool allow_mhc =
-                !is_video_req || frame.raw.width < sc.width * 2U ||
-                frame.raw.height < sc.height * 2U;
+                !is_video_req ||
+                (request.target_fps_max <= 30U &&
+                 (frame.raw.width < sc.width * 2U || frame.raw.height < sc.height * 2U));
             Status vst = vk_isp_->processVideoFrame(
                 frame.raw, profile_, isp_cfg, mesh, sc.width, sc.height, &out_f.nv12, &vtimings,
                 yuv_std, yuv_range, frame_raw_token, direct_sink, allow_mhc, zc_out_ptr);

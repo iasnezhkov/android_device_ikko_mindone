@@ -237,7 +237,7 @@ void testV4l2BackendAndSessionLifecycle() {
         {2, 1920, 1080, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, false, 30},
     };
     CHECK(session.configureStreams(streams_1080p30).ok());
-    CHECK(transport->last_mode_id == 2);
+    CHECK(transport->last_mode_id == 1);
 
     std::vector<StreamConfig> streams_qhd30 = {
         {1, 1440, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},

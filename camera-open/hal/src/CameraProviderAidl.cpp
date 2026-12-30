@@ -784,7 +784,29 @@ void OpenCameraProviderService::setTorchStatusCallback(TorchStatusCallback cb) {
 
 Status OpenCameraProviderService::getCharacteristics(const std::string& aidl_name,
                                                      StaticCameraCharacteristics* out_chars) const {
-    return core_->getCharacteristics(fromAidlDeviceName(aidl_name), out_chars);
+    if (!out_chars) {
+        return Status::Error(ErrorCode::InvalidArgument, "out_chars is null");
+    }
+    const std::string id = fromAidlDeviceName(aidl_name);
+    {
+        std::lock_guard<std::mutex> lk(chars_cache_mu_);
+        auto it = chars_cache_.find(id);
+        if (it != chars_cache_.end()) {
+            *out_chars = it->second;
+            return Status::Ok();
+        }
+    }
+    StaticCameraCharacteristics built;
+    Status st = core_->getCharacteristics(id, &built);
+    if (!st.ok()) {
+        return st;
+    }
+    {
+        std::lock_guard<std::mutex> lk(chars_cache_mu_);
+        chars_cache_[id] = built;
+    }
+    *out_chars = std::move(built);
+    return Status::Ok();
 }
 
 Status OpenCameraProviderService::getResourceCost(const std::string& aidl_name,
@@ -794,7 +816,7 @@ Status OpenCameraProviderService::getResourceCost(const std::string& aidl_name,
     }
     std::string id = fromAidlDeviceName(aidl_name);
     StaticCameraCharacteristics chars;
-    Status st = core_->getCharacteristics(id, &chars);
+    Status st = getCharacteristics(aidl_name, &chars);
     if (!st.ok()) {
         return st;
     }
@@ -2177,6 +2199,7 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         clearBufferCacheLocked();
         stream_configs_ = std::move(next_stream_configs);
         last_settings_.clear();
+        has_cached_req_ = false;
         *hal_streams = std::move(next_hal_streams);
         return ScopedAStatus::ok();
     }
@@ -2442,12 +2465,12 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                 }
                 if (!settings_bytes.empty()) {
                     last_settings_ = settings_bytes;
+                    has_cached_req_ = false;
                 }
 
                 QueuedJob job;
                 job.frame_number = req.frameNumber;
                 job.iso_base = iso_base;
-                job.internal.frame_number = static_cast<uint32_t>(req.frameNumber);
                 bool has_max_res_stream = false;
                 for (const auto& ob : req.outputBuffers) {
                     auto sit = stream_configs_.find(ob.streamId);
@@ -2457,11 +2480,18 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                     }
                 }
                 if (!last_settings_.empty()) {
-                    applyRequestMetadata(last_settings_, iso_base, chars_.active_array_width,
-                                         chars_.active_array_height,
-                                         chars_.max_res_active_array_width,
-                                         chars_.max_res_active_array_height, &job.internal);
+                    if (!has_cached_req_ || cached_req_iso_base_ != iso_base) {
+                        cached_req_ = CaptureRequest{};
+                        applyRequestMetadata(last_settings_, iso_base, chars_.active_array_width,
+                                             chars_.active_array_height,
+                                             chars_.max_res_active_array_width,
+                                             chars_.max_res_active_array_height, &cached_req_);
+                        cached_req_iso_base_ = iso_base;
+                        has_cached_req_ = true;
+                    }
+                    job.internal = cached_req_;
                 }
+                job.internal.frame_number = static_cast<uint32_t>(req.frameNumber);
                 if (has_max_res_stream) {
                     job.internal.request_max_resolution = true;
                 }
@@ -3736,6 +3766,9 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
     std::unordered_map<BufferKey, CachedBuffer, BufferKeyHash> buffer_cache_;
     uint64_t next_out_dmabuf_key_ = (1ULL << 63U) | 1ULL;
     std::vector<uint8_t> last_settings_;
+    CaptureRequest cached_req_;
+    int32_t cached_req_iso_base_ = 100;
+    bool has_cached_req_ = false;
     std::deque<QueuedJob> pending_jobs_;
     bool worker_busy_ = false;
     bool stop_worker_ = false;
@@ -3753,21 +3786,43 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
     std::thread still_worker_;
 };
 
+struct SharedSerializedCharsCache {
+    std::mutex mu;
+    std::unordered_map<std::string, ad::CameraMetadata> by_name;
+};
+
 class OpenCameraDeviceAidl : public ad::BnCameraDevice {
   public:
-    OpenCameraDeviceAidl(std::shared_ptr<OpenCameraProviderService> service, std::string aidl_name)
-        : service_(std::move(service)), aidl_name_(std::move(aidl_name)) {}
+    OpenCameraDeviceAidl(std::shared_ptr<OpenCameraProviderService> service, std::string aidl_name,
+                         std::shared_ptr<SharedSerializedCharsCache> chars_cache)
+        : service_(std::move(service)),
+          aidl_name_(std::move(aidl_name)),
+          shared_chars_cache_(std::move(chars_cache)) {}
 
     ScopedAStatus getCameraCharacteristics(ad::CameraMetadata* metadata) override {
         if (!metadata) {
             return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
+        }
+        if (shared_chars_cache_) {
+            std::lock_guard<std::mutex> lk(shared_chars_cache_->mu);
+            auto it = shared_chars_cache_->by_name.find(aidl_name_);
+            if (it != shared_chars_cache_->by_name.end()) {
+                *metadata = it->second;
+                return ScopedAStatus::ok();
+            }
         }
         StaticCameraCharacteristics chars;
         Status st = service_->getCharacteristics(aidl_name_, &chars);
         if (!st.ok()) {
             return toAidlStatus(st);
         }
-        serializeCharacteristics(chars, metadata);
+        ad::CameraMetadata serialized;
+        serializeCharacteristics(chars, &serialized);
+        if (shared_chars_cache_) {
+            std::lock_guard<std::mutex> lk(shared_chars_cache_->mu);
+            shared_chars_cache_->by_name[aidl_name_] = serialized;
+        }
+        *metadata = std::move(serialized);
         return ScopedAStatus::ok();
     }
 
@@ -3892,13 +3947,15 @@ class OpenCameraDeviceAidl : public ad::BnCameraDevice {
   private:
     std::shared_ptr<OpenCameraProviderService> service_;
     std::string aidl_name_;
+    std::shared_ptr<SharedSerializedCharsCache> shared_chars_cache_;
 };
 
 class OpenCameraProviderAidl : public ap::BnCameraProvider {
   public:
     explicit OpenCameraProviderAidl(std::shared_ptr<CameraProviderCore> core)
         : service_(std::make_shared<OpenCameraProviderService>(std::move(core))),
-          cb_state_(std::make_shared<AidlCallbackState>()) {}
+          cb_state_(std::make_shared<AidlCallbackState>()),
+          chars_cache_(std::make_shared<SharedSerializedCharsCache>()) {}
 
     ~OpenCameraProviderAidl() override {
         {
@@ -3988,7 +4045,7 @@ class OpenCameraProviderAidl : public ap::BnCameraProvider {
             return toAidlStatus(st);
         }
         *device = ndk::SharedRefBase::make<OpenCameraDeviceAidl>(
-            service_, OpenCameraProviderService::toAidlDeviceName(chars.camera_id));
+            service_, OpenCameraProviderService::toAidlDeviceName(chars.camera_id), chars_cache_);
         return ScopedAStatus::ok();
     }
 
@@ -4018,6 +4075,7 @@ class OpenCameraProviderAidl : public ap::BnCameraProvider {
 
     std::shared_ptr<OpenCameraProviderService> service_;
     std::shared_ptr<AidlCallbackState> cb_state_;
+    std::shared_ptr<SharedSerializedCharsCache> chars_cache_;
 };
 
 }

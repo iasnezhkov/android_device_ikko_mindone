@@ -59,7 +59,6 @@ shared uint s_uv[256];
 shared uint s_blk[16];
 shared vec4 s_lsc[4];
 shared vec2 s_sp[4];
-shared uint s_mhc[900];
 
 vec4 sampleLscQuad(float nx, float ny) {
     uint lw = u.meta.z;
@@ -174,7 +173,7 @@ mediump vec4 loadQuadRaw(uint qx, uint qy) {
     return vec4(float(w0 & 0xFFFFu), float(w0 >> 16u), float(w1 & 0xFFFFu), float(w1 >> 16u));
 }
 
-mediump vec4 sampleQuadRgbScale(uint qx, uint qy, uint sc0_pk, uint sc1_pk) {
+mediump vec4 sampleQuadRgbScale(uint qx, uint qy, mediump vec4 sc) {
     uint in_w = u.dims.x;
     uint in_h = u.dims.y;
     uint w0;
@@ -217,21 +216,10 @@ mediump vec4 sampleQuadRgbScale(uint qx, uint qy, uint sc0_pk, uint sc1_pk) {
     float g1_raw = float(w1 & 0xFFFFu);
     float b_raw = float(w1 >> 16u);
     float max_q = max(max(r_raw, g0_raw), max(g1_raw, b_raw));
-    vec2 sc0 = unpackHalf2x16(sc0_pk);
-    mediump float r = (r_raw - u.black_level.x) * sc0.x;
-    mediump float g = (g0_raw - u.black_level.y) * sc0.y;
-    vec2 sc1 = unpackHalf2x16(sc1_pk);
-    g += (g1_raw - u.black_level.z) * sc1.x;
-    mediump float b = (b_raw - u.black_level.w) * sc1.y;
-    mediump vec3 cam = clamp(vec3(r, g, b), vec3(-0.25), vec3(3.0));
-    mediump float sm_raw =
-        smoothstep(u.ae_params.x, u.ae_params.y, max_q / max(u.lsc_white.x, 1.0));
-    if (sm_raw > 0.0) {
-        mediump float y_c = dot(cam, vec3(0.2126, 0.7152, 0.0722));
-        mediump float neu = max(y_c, max(cam.g, min(cam.r, cam.b)));
-        cam = mix(cam, vec3(neu), sm_raw);
-    }
-    return vec4(cam, sm_raw);
+    mediump float r = (r_raw - u.black_level.x) * sc.x;
+    mediump float g = (g0_raw - u.black_level.y) * sc.y + (g1_raw - u.black_level.z) * sc.z;
+    mediump float b = (b_raw - u.black_level.w) * sc.w;
+    return vec4(r, g, b, max_q);
 }
 
 int reflectIdx(int v, int mx) {
@@ -247,60 +235,54 @@ mediump float loadRawU16(uint row_y, int x) {
     return float(((idx & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu));
 }
 
+float loadMhcTile(uint idx) {
+    uint w = s_hist[idx >> 1u];
+    return float(((idx & 1u) != 0u) ? (w >> 16u) : (w & 0xFFFFu));
+}
+
 mediump vec4 finishMhcRgbScale(int cx, int cy, mediump float rc, mediump float rh1,
                                mediump float rh2, mediump float rv1, mediump float rv2,
-                               mediump float rdg, float max_raw, uint sc0_pk, uint sc1_pk) {
+                               mediump float rdg, float max_raw, bool use_bilin, mediump vec4 sc) {
     uint ch = ((uint(cy & 1) << 1u) | uint(cx & 1)) ^ (u.meta.y & 3u);
     vec4 bl = u.black_level;
     if ((ch & 2u) != 0u) {
         bl = bl.zwxy;
-        uint tmp = sc0_pk;
-        sc0_pk = sc1_pk;
-        sc1_pk = tmp;
+        sc = sc.zwxy;
     }
     if ((ch & 1u) != 0u) {
         bl = bl.yxwz;
-        sc0_pk = (sc0_pk >> 16u) | (sc0_pk << 16u);
-        sc1_pk = (sc1_pk >> 16u) | (sc1_pk << 16u);
+        sc = sc.yxwz;
     }
-    vec2 s0 = unpackHalf2x16(sc0_pk);
-    vec2 s1 = unpackHalf2x16(sc1_pk);
-    mediump float c = (rc - bl.x) * s0.x;
-    mediump float h1 = (rh1 - 2.0 * bl.y) * s0.y;
-    mediump float v1 = (rv1 - 2.0 * bl.z) * s1.x;
-    mediump float h2 = (rh2 - 2.0 * bl.x) * s0.x;
-    mediump float v2 = (rv2 - 2.0 * bl.x) * s0.x;
-    mediump float dg = (rdg - 4.0 * bl.w) * s1.y;
+    mediump float c = (rc - bl.x) * sc.x;
+    mediump float h1 = (rh1 - 2.0 * bl.y) * sc.y;
+    mediump float v1 = (rv1 - 2.0 * bl.z) * sc.z;
+    mediump float h2 = (rh2 - 2.0 * bl.x) * sc.x;
+    mediump float v2 = (rv2 - 2.0 * bl.x) * sc.x;
+    mediump float dg = (rdg - 4.0 * bl.w) * sc.w;
 
     mediump float r;
     mediump float g;
     mediump float b;
     if (ch == 0u || ch == 3u) {
         mediump float c2 = h2 + v2;
-        g = (4.0 * c + 2.0 * (h1 + v1) - c2) * 0.125;
-        mediump float opp = (6.0 * c + 2.0 * dg - 1.5 * c2) * 0.125;
+        g = use_bilin ? (0.25 * (h1 + v1)) : ((4.0 * c + 2.0 * (h1 + v1) - c2) * 0.125);
+        mediump float opp = use_bilin ? (0.25 * dg) : ((6.0 * c + 2.0 * dg - 1.5 * c2) * 0.125);
         r = (ch == 0u) ? c : opp;
         b = (ch == 0u) ? opp : c;
     } else {
         g = c;
-        mediump float h_col = (5.0 * c + 4.0 * h1 - (dg + h2) + 0.5 * v2) * 0.125;
-        mediump float v_col = (5.0 * c + 4.0 * v1 - (dg + v2) + 0.5 * h2) * 0.125;
+        mediump float h_col =
+            use_bilin ? (0.5 * h1) : ((5.0 * c + 4.0 * h1 - (dg + h2) + 0.5 * v2) * 0.125);
+        mediump float v_col =
+            use_bilin ? (0.5 * v1) : ((5.0 * c + 4.0 * v1 - (dg + v2) + 0.5 * h2) * 0.125);
         r = (ch == 1u) ? h_col : v_col;
         b = (ch == 1u) ? v_col : h_col;
     }
-    mediump vec3 cam = clamp(vec3(r, g, b) * (u.wb_ev.rgb * u.wb_ev.w), vec3(-0.25), vec3(3.0));
-    mediump float sm_raw =
-        smoothstep(u.ae_params.x, u.ae_params.y, max_raw / max(u.lsc_white.x, 1.0));
-    if (sm_raw > 0.0) {
-        mediump float y_c = dot(cam, vec3(0.2126, 0.7152, 0.0722));
-        mediump float neu = max(y_c, max(cam.g, min(cam.r, cam.b)));
-        cam = mix(cam, vec3(neu), sm_raw);
-    }
-    return vec4(cam, sm_raw);
+    return vec4(r, g, b, max_raw);
 }
 
 mediump vec4 sampleMhcRgbScaleTile(int px, int py, int x_min, int y_min, uint tile_w,
-                                   uint sc0_pk, uint sc1_pk) {
+                                   float sat_lo_raw, mediump vec4 sc) {
     int max_x = int(u.dims.x) - 1;
     int max_y = int(u.dims.y) - 1;
     int cx = clamp(px, 0, max_x);
@@ -315,26 +297,32 @@ mediump vec4 sampleMhcRgbScaleTile(int px, int py, int x_min, int y_min, uint ti
     uint rp1 = uint(reflectIdx(cy + 1, max_y) - y_min) * tile_w;
     uint rm2 = uint(reflectIdx(cy - 2, max_y) - y_min) * tile_w;
     uint rp2 = uint(reflectIdx(cy + 2, max_y) - y_min) * tile_w;
-    float rc = float(s_mhc[r0 + tx]);
-    float h1a = float(s_mhc[r0 + txm1]);
-    float h1b = float(s_mhc[r0 + txp1]);
+    float rc = loadMhcTile(r0 + tx);
+    float h1a = loadMhcTile(r0 + txm1);
+    float h1b = loadMhcTile(r0 + txp1);
     float rh1 = h1a + h1b;
-    float rh2 = float(s_mhc[r0 + txm2]) + float(s_mhc[r0 + txp2]);
-    float v1a = float(s_mhc[rm1 + tx]);
-    float v1b = float(s_mhc[rp1 + tx]);
+    float h2a = loadMhcTile(r0 + txm2);
+    float h2b = loadMhcTile(r0 + txp2);
+    float rh2 = h2a + h2b;
+    float v1a = loadMhcTile(rm1 + tx);
+    float v1b = loadMhcTile(rp1 + tx);
     float rv1 = v1a + v1b;
-    float rv2 = float(s_mhc[rm2 + tx]) + float(s_mhc[rp2 + tx]);
-    float d0 = float(s_mhc[rm1 + txm1]);
-    float d1 = float(s_mhc[rm1 + txp1]);
-    float d2 = float(s_mhc[rp1 + txm1]);
-    float d3 = float(s_mhc[rp1 + txp1]);
+    float v2a = loadMhcTile(rm2 + tx);
+    float v2b = loadMhcTile(rp2 + tx);
+    float rv2 = v2a + v2b;
+    float d0 = loadMhcTile(rm1 + txm1);
+    float d1 = loadMhcTile(rm1 + txp1);
+    float d2 = loadMhcTile(rp1 + txm1);
+    float d3 = loadMhcTile(rp1 + txp1);
     float rdg = d0 + d1 + d2 + d3;
     float max_raw =
         max(rc, max(max(h1a, h1b), max(max(v1a, v1b), max(max(d0, d1), max(d2, d3)))));
-    return finishMhcRgbScale(cx, cy, rc, rh1, rh2, rv1, rv2, rdg, max_raw, sc0_pk, sc1_pk);
+    float max_raw5 = max(max_raw, max(max(h2a, h2b), max(v2a, v2b)));
+    return finishMhcRgbScale(cx, cy, rc, rh1, rh2, rv1, rv2, rdg, max_raw, max_raw5 > sat_lo_raw,
+                             sc);
 }
 
-mediump vec4 sampleMhcRgbScale(int px, int py, uint sc0_pk, uint sc1_pk) {
+mediump vec4 sampleMhcRgbScale(int px, int py, float sat_lo_raw, mediump vec4 sc) {
     uint in_w = u.dims.x;
     int max_x = int(in_w) - 1;
     int max_y = int(u.dims.y) - 1;
@@ -349,6 +337,7 @@ mediump vec4 sampleMhcRgbScale(int px, int py, uint sc0_pk, uint sc1_pk) {
     mediump float rv1;
     mediump float rdg;
     float max_raw;
+    float h2_max;
     if (kPackedMtk == 0u && cx >= 2 && cx <= max_x - 2) {
         uint r0 = y0 * in_w;
         uint rm1 = ym1 * in_w;
@@ -361,19 +350,26 @@ mediump vec4 sampleMhcRgbScale(int px, int py, uint sc0_pk, uint sc1_pk) {
         uint wp = raw_packed[w0 + xw + 1u];
         float h1a;
         float h1b;
+        float h2a;
+        float h2b;
         if (odd == 0u) {
             rc = float(wc & 0xFFFFu);
             h1a = float(wm >> 16u);
             h1b = float(wc >> 16u);
             rh1 = h1a + h1b;
-            rh2 = float(wm & 0xFFFFu) + float(wp & 0xFFFFu);
+            h2a = float(wm & 0xFFFFu);
+            h2b = float(wp & 0xFFFFu);
+            rh2 = h2a + h2b;
         } else {
             rc = float(wc >> 16u);
             h1a = float(wc & 0xFFFFu);
             h1b = float(wp & 0xFFFFu);
             rh1 = h1a + h1b;
-            rh2 = float(wm >> 16u) + float(wp >> 16u);
+            h2a = float(wm >> 16u);
+            h2b = float(wp >> 16u);
+            rh2 = h2a + h2b;
         }
+        h2_max = max(h2a, h2b);
         uint wa = raw_packed[(rm1 >> 1u) + xw - (1u - odd)];
         uint wb = raw_packed[(rm1 >> 1u) + xw + odd];
         float v1a = float((odd == 0u) ? (wb & 0xFFFFu) : (wa >> 16u));
@@ -395,7 +391,10 @@ mediump vec4 sampleMhcRgbScale(int px, int py, uint sc0_pk, uint sc1_pk) {
         float h1a = float(loadRawU16(y0, xm1));
         float h1b = float(loadRawU16(y0, xp1));
         rh1 = h1a + h1b;
-        rh2 = loadRawU16(y0, reflectIdx(cx - 2, max_x)) + loadRawU16(y0, reflectIdx(cx + 2, max_x));
+        float h2a = float(loadRawU16(y0, reflectIdx(cx - 2, max_x)));
+        float h2b = float(loadRawU16(y0, reflectIdx(cx + 2, max_x)));
+        rh2 = h2a + h2b;
+        h2_max = max(h2a, h2b);
         float v1a = float(loadRawU16(ym1, cx));
         float v1b = float(loadRawU16(yp1, cx));
         rv1 = v1a + v1b;
@@ -407,9 +406,12 @@ mediump vec4 sampleMhcRgbScale(int px, int py, uint sc0_pk, uint sc1_pk) {
         max_raw = max(float(rc),
                       max(max(h1a, h1b), max(max(v1a, v1b), max(max(d0, d1), max(d2, d3)))));
     }
-    mediump float rv2 = loadRawU16(uint(reflectIdx(cy - 2, max_y)), cx) +
-                        loadRawU16(uint(reflectIdx(cy + 2, max_y)), cx);
-    return finishMhcRgbScale(cx, cy, rc, rh1, rh2, rv1, rv2, rdg, max_raw, sc0_pk, sc1_pk);
+    float v2a = float(loadRawU16(uint(reflectIdx(cy - 2, max_y)), cx));
+    float v2b = float(loadRawU16(uint(reflectIdx(cy + 2, max_y)), cx));
+    mediump float rv2 = v2a + v2b;
+    float max_raw5 = max(max_raw, max(h2_max, max(v2a, v2b)));
+    return finishMhcRgbScale(cx, cy, rc, rh1, rh2, rv1, rv2, rdg, max_raw, max_raw5 > sat_lo_raw,
+                             sc);
 }
 
 vec2 projectSlice(uint slice_idx, float fx, float fy) {
@@ -463,9 +465,9 @@ mediump vec3 shadeVideoRgb(mediump vec3 cam, mediump float sm_raw, float ae_gain
     }
     float hdr_y = max(dot(sat_c, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
     float ys = hdr_y * ae_gain;
-    float sh_boost = 1.0 + u.lsc_white.w * 0.85 * exp(-ys * 7.5);
+    float sh_boost = 1.0 + u.lsc_white.w * 0.85 * exp2(-ys * 10.8202124);
     if (backlit_k > 0.0) {
-        sh_boost += backlit_k * smoothstep(0.008, 0.032, ys) * exp(-ys * 4.0);
+        sh_boost += backlit_k * smoothstep(0.008, 0.032, ys) * exp2(-ys * 5.77078016);
     }
     float gain = ae_gain * sh_boost;
     float x = hdr_y * gain;
@@ -719,7 +721,9 @@ void main() {
 
     mediump vec3 cam = vec3(0.0);
     mediump float sm_raw = 0.0;
-    uint k_end = (u.dims.x > 0u) ? 4u : 0u;
+    float wl_safe = max(u.lsc_white.x, 1.0);
+    float inv_wl = 1.0 / wl_safe;
+    float sat_lo_raw = u.ae_params.x * wl_safe;
     if (kMode == 3u) {
         int max_xi = int(u.dims.x) - 1;
         int max_yi = int(u.dims.y) - 1;
@@ -738,39 +742,85 @@ void main() {
                          tile_n <= 900u);
         if (use_tile) {
             uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
-            for (uint idx = tid; idx < tile_n; idx += 256u) {
-                uint ty = idx / tile_w;
-                uint tx = idx - ty * tile_w;
-                s_mhc[idx] = uint(loadRawU16(uint(y_min) + ty, x_min + int(tx)));
+            uint pairs = (tile_n + 1u) >> 1u;
+            for (uint p = tid; p < pairs; p += 256u) {
+                uint i0 = p << 1u;
+                uint ty0 = i0 / tile_w;
+                uint tx0 = i0 - ty0 * tile_w;
+                uint v0 = uint(loadRawU16(uint(y_min) + ty0, x_min + int(tx0)));
+                uint v1 = 0u;
+                uint i1 = i0 + 1u;
+                if (i1 < tile_n) {
+                    uint ty1 = i1 / tile_w;
+                    uint tx1 = i1 - ty1 * tile_w;
+                    v1 = uint(loadRawU16(uint(y_min) + ty1, x_min + int(tx1)));
+                }
+                s_hist[p] = (v0 & 0xFFFFu) | ((v1 & 0xFFFFu) << 16u);
             }
             barrier();
         }
-        uint max_px = max(u.dims.x - 1u, 1u);
-        uint max_py = max(u.dims.y - 1u, 1u);
-        float pfx = clamp(sp.x, 0.0, float(max_px));
-        float pfy = clamp(sp.y, 0.0, float(max_py));
-        uint px0 = uint(pfx);
-        uint py0 = uint(pfy);
-        uint p0_pk = px0 | (py0 << 16u);
-        uint p1_pk = min(px0 + 1u, max_px) | (min(py0 + 1u, max_py) << 16u);
-        uint t_pk = packHalf2x16(vec2(pfx - float(px0), pfy - float(py0)));
-        uint sc0_pk = packHalf2x16(lsc_scale.xy);
-        uint sc1_pk = packHalf2x16(lsc_scale.zw);
-        for (uint k = 0u; k < k_end; ++k) {
-            int sx = int(((k & 2u) != 0u) ? (p1_pk & 0xFFFFu) : (p0_pk & 0xFFFFu));
-            int sy = int(((k & 1u) != 0u) ? (p1_pk >> 16u) : (p0_pk >> 16u));
-            bool in_tile = use_tile &&
-                           (sx >= x_min + 2 || x_min == 0) && (sx <= x_max - 2 || x_max == max_xi) &&
-                           (sy >= y_min + 2 || y_min == 0) && (sy <= y_max - 2 || y_max == max_yi);
-            mediump vec4 c = in_tile ? sampleMhcRgbScaleTile(sx, sy, x_min, y_min, tile_w, sc0_pk, sc1_pk)
-                                     : sampleMhcRgbScale(sx, sy, sc0_pk, sc1_pk);
-            vec2 t = unpackHalf2x16(t_pk);
-            mediump float w = (((k & 2u) != 0u) ? t.x : (1.0 - t.x)) *
-                              (((k & 1u) != 0u) ? t.y : (1.0 - t.y));
-            cam += c.rgb * w;
-            sm_raw += c.a * w;
+        if (u.dims.x > 0u) {
+            uint max_px = max(u.dims.x - 1u, 1u);
+            uint max_py = max(u.dims.y - 1u, 1u);
+            float pfx = clamp(sp.x, 0.0, float(max_px));
+            float pfy = clamp(sp.y, 0.0, float(max_py));
+            uint px0 = uint(pfx);
+            uint py0 = uint(pfy);
+            uint px1 = min(px0 + 1u, max_px);
+            uint py1 = min(py0 + 1u, max_py);
+            mediump float tx = pfx - float(px0);
+            mediump float ty = pfy - float(py0);
+            mediump float wx0 = 1.0 - tx;
+            mediump float wy0 = 1.0 - ty;
+            mediump vec3 wb_ev = u.wb_ev.rgb * u.wb_ev.w;
+            bool all_in_tile =
+                use_tile &&
+                (int(px0) >= x_min + 2 || x_min == 0) && (int(px1) <= x_max - 2 || x_max == max_xi) &&
+                (int(py0) >= y_min + 2 || y_min == 0) && (int(py1) <= y_max - 2 || y_max == max_yi);
+            if (all_in_tile) {
+                for (uint k = 0u; k < 4u; ++k) {
+                    int sx = int(((k & 2u) != 0u) ? px1 : px0);
+                    int sy = int(((k & 1u) != 0u) ? py1 : py0);
+                    mediump vec4 c =
+                        sampleMhcRgbScaleTile(sx, sy, x_min, y_min, tile_w, sat_lo_raw, lsc_scale);
+                    mediump float w = (((k & 2u) != 0u) ? tx : wx0) *
+                                      (((k & 1u) != 0u) ? ty : wy0);
+                    mediump vec3 tap = c.rgb * wb_ev;
+                    if (c.a > sat_lo_raw) {
+                        tap = clamp(tap, vec3(-0.25), vec3(3.0));
+                        mediump float tap_sm = smoothstep(u.ae_params.x, u.ae_params.y, c.a * inv_wl);
+                        mediump float y_c = dot(tap, vec3(0.2126, 0.7152, 0.0722));
+                        mediump float neu = max(y_c, max(tap.g, min(tap.r, tap.b)));
+                        tap = mix(tap, vec3(neu), tap_sm);
+                        sm_raw += tap_sm * w;
+                    }
+                    cam += tap * w;
+                }
+            } else {
+                for (uint k = 0u; k < 4u; ++k) {
+                    int sx = int(((k & 2u) != 0u) ? px1 : px0);
+                    int sy = int(((k & 1u) != 0u) ? py1 : py0);
+                    mediump vec4 c = sampleMhcRgbScale(sx, sy, sat_lo_raw, lsc_scale);
+                    mediump float w = (((k & 2u) != 0u) ? tx : wx0) *
+                                      (((k & 1u) != 0u) ? ty : wy0);
+                    mediump vec3 tap = c.rgb * wb_ev;
+                    if (c.a > sat_lo_raw) {
+                        tap = clamp(tap, vec3(-0.25), vec3(3.0));
+                        mediump float tap_sm = smoothstep(u.ae_params.x, u.ae_params.y, c.a * inv_wl);
+                        mediump float y_c = dot(tap, vec3(0.2126, 0.7152, 0.0722));
+                        mediump float neu = max(y_c, max(tap.g, min(tap.r, tap.b)));
+                        tap = mix(tap, vec3(neu), tap_sm);
+                        sm_raw += tap_sm * w;
+                    }
+                    cam += tap * w;
+                }
+            }
+            cam = clamp(cam, vec3(-0.25), vec3(3.0));
         }
-    } else {
+        if (use_tile) {
+            barrier();
+        }
+    } else if (u.dims.x > 0u) {
         uint g_shift = (kQuadBayer != 0u) ? 2u : 1u;
         float g_off = (kQuadBayer != 0u) ? 1.5 : 0.5;
         float g_inv_step = (kQuadBayer != 0u) ? 0.25 : 0.5;
@@ -780,21 +830,30 @@ void main() {
         float qfy = clamp((sp.y - g_off) * g_inv_step, 0.0, float(max_qy));
         uint qx0 = uint(qfx);
         uint qy0 = uint(qfy);
-        uint q0_pk = qx0 | (qy0 << 16u);
-        uint q1_pk = min(qx0 + 1u, max_qx) | (min(qy0 + 1u, max_qy) << 16u);
-        uint t_pk = packHalf2x16(vec2(qfx - float(qx0), qfy - float(qy0)));
-        uint sc0_pk = packHalf2x16(lsc_scale.xy);
-        uint sc1_pk = packHalf2x16(lsc_scale.zw);
-        for (uint k = 0u; k < k_end; ++k) {
-            uint sx = ((k & 2u) != 0u) ? (q1_pk & 0xFFFFu) : (q0_pk & 0xFFFFu);
-            uint sy = ((k & 1u) != 0u) ? (q1_pk >> 16u) : (q0_pk >> 16u);
-            mediump vec4 c = sampleQuadRgbScale(sx, sy, sc0_pk, sc1_pk);
-            vec2 t = unpackHalf2x16(t_pk);
-            mediump float w = (((k & 2u) != 0u) ? t.x : (1.0 - t.x)) *
-                              (((k & 1u) != 0u) ? t.y : (1.0 - t.y));
-            cam += c.rgb * w;
-            sm_raw += c.a * w;
+        uint qx1 = min(qx0 + 1u, max_qx);
+        uint qy1 = min(qy0 + 1u, max_qy);
+        mediump float tx = qfx - float(qx0);
+        mediump float ty = qfy - float(qy0);
+        mediump float wx0 = 1.0 - tx;
+        mediump float wy0 = 1.0 - ty;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint sx = ((k & 2u) != 0u) ? qx1 : qx0;
+            uint sy = ((k & 1u) != 0u) ? qy1 : qy0;
+            mediump vec4 c = sampleQuadRgbScale(sx, sy, lsc_scale);
+            mediump float w = (((k & 2u) != 0u) ? tx : wx0) *
+                              (((k & 1u) != 0u) ? ty : wy0);
+            mediump vec3 tap = c.rgb;
+            if (c.a > sat_lo_raw) {
+                tap = clamp(tap, vec3(-0.25), vec3(3.0));
+                mediump float tap_sm = smoothstep(u.ae_params.x, u.ae_params.y, c.a * inv_wl);
+                mediump float y_c = dot(tap, vec3(0.2126, 0.7152, 0.0722));
+                mediump float neu = max(y_c, max(tap.g, min(tap.r, tap.b)));
+                tap = mix(tap, vec3(neu), tap_sm);
+                sm_raw += tap_sm * w;
+            }
+            cam += tap * w;
         }
+        cam = clamp(cam, vec3(-0.25), vec3(3.0));
     }
 
     float ae_gain = ((u.flags.w & 4u) != 0u) ? uintBitsToFloat(ae_data[0u])

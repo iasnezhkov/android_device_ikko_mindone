@@ -1672,6 +1672,7 @@ int runAhbVideoBench(const std::string& in_path, const RawImage& raw, const Sens
     bool used_gpu = false;
     for (uint32_t f = 0; f < frames; ++f) {
         VideoGpuTimings vt{};
+        vt.collect_gpu_timestamps = true;
         st = runAhbFrame(meshes[f], &ahb_nv12, &vt);
         if (!st.ok() || !ahb_nv12.valid()) {
             std::cerr << "AHB video frame " << f << " failed: " << st.message << "\n";

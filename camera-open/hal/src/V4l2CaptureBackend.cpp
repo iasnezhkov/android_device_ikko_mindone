@@ -622,11 +622,15 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         out_frame->raw.releaseBorrowed();
 
         auto requeueBuf = [&](struct v4l2_buffer& b) {
+            b.flags = 0;
             if (active_memory_type_ == V4L2_MEMORY_DMABUF && b.index < dmabuf_slots_.size()) {
                 b.m.fd = dmabuf_slots_[b.index].dmabuf_fd;
                 b.length = static_cast<uint32_t>(dmabuf_slots_[b.index].length);
+            } else if (active_memory_type_ == V4L2_MEMORY_MMAP) {
+#ifdef V4L2_BUF_FLAG_NO_CACHE_CLEAN
+                b.flags = V4L2_BUF_FLAG_NO_CACHE_CLEAN;
+#endif
             }
-            b.flags = 0;
             (void)ioctlRetry(active_fd_, VIDIOC_QBUF, &b);
         };
 
@@ -835,6 +839,9 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 out_frame->raw.borrowed_mapped_ptr = src_ptr;
                 struct v4l2_buffer qbuf = buf;
                 qbuf.flags = 0;
+#ifdef V4L2_BUF_FLAG_NO_CACHE_CLEAN
+                qbuf.flags = V4L2_BUF_FLAG_NO_CACHE_CLEAN;
+#endif
                 out_frame->raw.borrowed_lease =
                     std::make_shared<V4l2BufLease>(lease_guard_, fd_ops_, active_fd_, qbuf);
                 borrowed_zero_copy = true;
@@ -920,6 +927,9 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                         &out_frame->pdaf);
                 }
                 pbuf.flags = 0;
+#ifdef V4L2_BUF_FLAG_NO_CACHE_CLEAN
+                pbuf.flags = V4L2_BUF_FLAG_NO_CACHE_CLEAN;
+#endif
                 (void)ioctlRetry(pdaf_fd_, VIDIOC_QBUF, &pbuf);
                 if (!stale) {
                     break;
@@ -1587,8 +1597,14 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             return Status::Ok();
         }
 
+        const uint32_t target_bufs =
+            (active_mode_.width >= 8192U || active_mode_.height >= 6144U)
+                ? std::min<uint32_t>(paths_.buffer_count, 5U)
+                : ((active_mode_.width >= 4096U && active_mode_.height >= 3072U)
+                       ? std::min<uint32_t>(paths_.buffer_count, 7U)
+                       : paths_.buffer_count);
         struct v4l2_requestbuffers req{};
-        req.count = std::max<uint32_t>(paths_.buffer_count, 3U);
+        req.count = std::max<uint32_t>(target_bufs, 3U);
         req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         req.memory = V4L2_MEMORY_MMAP;
 #ifdef V4L2_MEMORY_FLAG_NON_COHERENT
@@ -1596,7 +1612,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
 #endif
         if (fd_ops_->ioctl(active_fd_, VIDIOC_REQBUFS, &req) < 0 || req.count == 0U) {
             req = {};
-            req.count = std::max<uint32_t>(paths_.buffer_count, 3U);
+            req.count = std::max<uint32_t>(target_bufs, 3U);
             req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
             req.memory = V4L2_MEMORY_MMAP;
             if (fd_ops_->ioctl(active_fd_, VIDIOC_REQBUFS, &req) < 0 || req.count == 0U) {
@@ -1647,7 +1663,8 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             return Status::Error(ErrorCode::InvalidState, "PDAF node not ready");
         }
         struct v4l2_requestbuffers req{};
-        req.count = std::max<uint32_t>(paths_.buffer_count, 3U);
+        const uint32_t pdaf_target_bufs = std::min<uint32_t>(paths_.buffer_count, 4U);
+        req.count = std::max<uint32_t>(pdaf_target_bufs, 3U);
         req.type = V4L2_BUF_TYPE_META_CAPTURE;
         req.memory = V4L2_MEMORY_MMAP;
 #ifdef V4L2_MEMORY_FLAG_NON_COHERENT
@@ -1655,7 +1672,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
 #endif
         if (fd_ops_->ioctl(pdaf_fd_, VIDIOC_REQBUFS, &req) < 0 || req.count == 0U) {
             req = {};
-            req.count = std::max<uint32_t>(paths_.buffer_count, 3U);
+            req.count = std::max<uint32_t>(pdaf_target_bufs, 3U);
             req.type = V4L2_BUF_TYPE_META_CAPTURE;
             req.memory = V4L2_MEMORY_MMAP;
             if (fd_ops_->ioctl(pdaf_fd_, VIDIOC_REQBUFS, &req) < 0 || req.count == 0U) {

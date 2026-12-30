@@ -1,0 +1,411 @@
+From 1d95b2bd774b1c305bd811c75fa09b981c5cbd29 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Thu, 31 Dec 2026 00:59:23 +0700
+Subject: [PATCH] mesa/panfrost: enable WB mmap on batch pool, AArch64 fcvt
+ fp16, and cut per-draw constant/query overhead
+
+---
+ src/gallium/drivers/panfrost/pan_bo.c        |  2 +
+ src/gallium/drivers/panfrost/pan_bo.h        |  2 +
+ src/gallium/drivers/panfrost/pan_cmdstream.c |  6 ++-
+ src/gallium/drivers/panfrost/pan_context.c   | 37 +++++++++++++++-
+ src/gallium/drivers/panfrost/pan_context.h   |  2 +
+ src/gallium/drivers/panfrost/pan_job.c       | 13 +++++-
+ src/gallium/drivers/panfrost/pan_mempool.c   | 28 +++++++++++++
+ src/gallium/drivers/panfrost/pan_mempool.h   |  2 +
+ src/mesa/main/uniform_query.cpp              | 44 +++++++++++++++++---
+ src/mesa/state_tracker/st_atom_constbuf.c    | 12 ++++--
+ src/util/half_float.h                        |  9 ++++
+ src/util/u_range_remap.c                     |  2 +-
+ src/util/u_range_remap.h                     | 13 +++++-
+ 13 files changed, 156 insertions(+), 16 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index 97eacb3..39404c2 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -46,6 +46,8 @@ to_kmod_bo_flags(uint32_t flags)
+       kmod_bo_flags |= PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT;
+    if (flags & PAN_BO_INVISIBLE)
+       kmod_bo_flags |= PAN_KMOD_BO_FLAG_NO_MMAP;
++   if (flags & PAN_BO_WB_MMAP)
++      kmod_bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
+ 
+    return kmod_bo_flags;
+ }
+diff --git a/src/gallium/drivers/panfrost/pan_bo.h b/src/gallium/drivers/panfrost/pan_bo.h
+index 0372c05..725cbab 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.h
++++ b/src/gallium/drivers/panfrost/pan_bo.h
+@@ -38,6 +38,8 @@
+  * PAN_BO_SHARED if the BO has not been exported yet */
+ #define PAN_BO_SHAREABLE (1 << 5)
+ 
++#define PAN_BO_WB_MMAP (1 << 6)
++
+ /* GPU access flags */
+ 
+ /* BO is either shared (can be accessed by more than one GPU batch) or private
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 9c88ad6..c9764e8 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -3046,7 +3046,7 @@ panfrost_statistics_record(struct panfrost_context *ctx,
+                            const struct pipe_draw_info *info,
+                            const struct pipe_draw_start_count_bias *draw)
+ {
+-   if (!ctx->active_queries)
++   if (likely(!ctx->active_prim_queries) || !ctx->active_queries)
+       return;
+ 
+    uint32_t prims = u_prims_for_vertices(info->mode, draw->count);
+@@ -3062,6 +3062,9 @@ panfrost_statistics_record(struct panfrost_context *ctx,
+ static void
+ panfrost_update_streamout_offsets(struct panfrost_context *ctx)
+ {
++   if (likely(!ctx->streamout.num_targets))
++      return;
++
+    unsigned count =
+       u_stream_outputs_for_vertices(ctx->active_prim, ctx->vertex_count);
+ 
+@@ -4735,6 +4738,7 @@ submit_batch(struct panfrost_batch *batch, struct pan_fb_info *fb)
+ #endif
+    }
+ 
++   panfrost_pool_flush_maps(&batch->pool);
+    return JOBX(submit_batch)(batch);
+ }
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+index f8425d4..bdcdedc 100644
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -346,10 +346,16 @@ panfrost_set_constant_buffer(struct pipe_context *pctx,
+ {
+    struct panfrost_context *ctx = pan_context(pctx);
+    struct panfrost_constant_buffer *pbuf = &ctx->constant_buffer[shader];
++   unsigned mask = (1 << index);
+ 
+-   util_copy_constant_buffer(&pbuf->cb[index], buf);
++   if (likely(buf && !buf->buffer && !pbuf->cb[index].buffer)) {
++      pbuf->cb[index] = *buf;
++      pbuf->enabled_mask |= mask;
++      ctx->dirty_shader[shader] |= PAN_DIRTY_STAGE_CONST;
++      return;
++   }
+ 
+-   unsigned mask = (1 << index);
++   util_copy_constant_buffer(&pbuf->cb[index], buf);
+ 
+    if (unlikely(!buf)) {
+       pbuf->enabled_mask &= ~mask;
+@@ -720,8 +726,17 @@ panfrost_create_query(struct pipe_context *pipe, unsigned type, unsigned index)
+ static void
+ panfrost_destroy_query(struct pipe_context *pipe, struct pipe_query *q)
+ {
++   struct panfrost_context *ctx = pan_context(pipe);
+    struct panfrost_query *query = (struct panfrost_query *)q;
+ 
++   if (query->active &&
++       (query->type == PIPE_QUERY_PRIMITIVES_GENERATED ||
++        query->type == PIPE_QUERY_PRIMITIVES_EMITTED)) {
++      query->active = false;
++      assert(ctx->active_prim_queries > 0);
++      ctx->active_prim_queries--;
++   }
++
+    if (query->rsrc)
+       pipe_resource_reference(&query->rsrc, NULL);
+ 
+@@ -779,9 +794,17 @@ panfrost_begin_query(struct pipe_context *pipe, struct pipe_query *q)
+ 
+    case PIPE_QUERY_PRIMITIVES_GENERATED:
+       query->start = ctx->prims_generated;
++      if (!query->active) {
++         query->active = true;
++         ctx->active_prim_queries++;
++      }
+       break;
+    case PIPE_QUERY_PRIMITIVES_EMITTED:
+       query->start = ctx->tf_prims_generated;
++      if (!query->active) {
++         query->active = true;
++         ctx->active_prim_queries++;
++      }
+       break;
+ 
+    case PAN_QUERY_DRAW_CALLS:
+@@ -824,9 +847,19 @@ panfrost_end_query(struct pipe_context *pipe, struct pipe_query *q)
+    }
+    case PIPE_QUERY_PRIMITIVES_GENERATED:
+       query->end = ctx->prims_generated;
++      if (query->active) {
++         query->active = false;
++         assert(ctx->active_prim_queries > 0);
++         ctx->active_prim_queries--;
++      }
+       break;
+    case PIPE_QUERY_PRIMITIVES_EMITTED:
+       query->end = ctx->tf_prims_generated;
++      if (query->active) {
++         query->active = false;
++         assert(ctx->active_prim_queries > 0);
++         ctx->active_prim_queries--;
++      }
+       break;
+    case PAN_QUERY_DRAW_CALLS:
+       query->end = ctx->draw_calls;
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+index f65f3da..468b854 100644
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -101,6 +101,7 @@ struct panfrost_query {
+ 
+    /* Whether an occlusion query is for a MSAA framebuffer */
+    bool msaa;
++   bool active;
+ };
+ 
+ struct panfrost_streamout_target {
+@@ -156,6 +157,7 @@ struct panfrost_context {
+    struct panfrost_streamout streamout;
+ 
+    bool active_queries;
++   unsigned active_prim_queries;
+    uint64_t prims_generated;
+    uint64_t tf_prims_generated;
+    uint64_t draw_calls;
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+index 23a8b49..31fbca4 100644
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -76,8 +76,17 @@ panfrost_batch_init(struct panfrost_context *ctx,
+     * structure so it will be used */
+    size_t slab_sz =
+       ctx->batch_pool_slab_size ? ctx->batch_pool_slab_size : 262144;
+-   if (panfrost_pool_init(&batch->pool, NULL, dev, 0, slab_sz, "Batch pool",
+-                          true, true))
++   unsigned pool_flags = 0;
++   if (dev->arch < 10 &&
++       (dev->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_WB_MMAP) &&
++       !(dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC | PAN_DBG_DUMP))) {
++#ifdef PAN_DBG_OVERFLOW
++      if (!(dev->debug & PAN_DBG_OVERFLOW))
++#endif
++         pool_flags |= PAN_BO_WB_MMAP;
++   }
++   if (panfrost_pool_init(&batch->pool, NULL, dev, pool_flags, slab_sz,
++                          "Batch pool", true, true))
+       return -1;
+ 
+    /* Don't preallocate the invisible pool, since not every batch will use
+diff --git a/src/gallium/drivers/panfrost/pan_mempool.c b/src/gallium/drivers/panfrost/pan_mempool.c
+index 44df8f0..538e0f4 100644
+--- a/src/gallium/drivers/panfrost/pan_mempool.c
++++ b/src/gallium/drivers/panfrost/pan_mempool.c
+@@ -122,6 +122,34 @@ panfrost_pool_get_bo_handles(struct panfrost_pool *pool, uint32_t *handles)
+    }
+ }
+ 
++void
++panfrost_pool_flush_maps(struct panfrost_pool *pool)
++{
++   if (!(pool->create_flags & PAN_BO_WB_MMAP))
++      return;
++
++   assert(pool->owned && "pool does not track BOs in unowned mode");
++
++   bool flushed = false;
++   util_dynarray_foreach(&pool->bos, struct panfrost_bo *, bo) {
++      if (!(*bo)->ptr.cpu)
++         continue;
++
++      size_t bo_sz = panfrost_bo_size(*bo);
++      size_t used = (*bo == pool->transient_bo) ?
++                    MIN2((size_t)pool->transient_offset, bo_sz) : bo_sz;
++      if (!used)
++         continue;
++
++      pan_kmod_queue_bo_map_sync((*bo)->kmod_bo, 0, (*bo)->ptr.cpu, used,
++                                 PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
++      flushed = true;
++   }
++
++   if (flushed)
++      pan_kmod_flush_bo_map_syncs(pool->dev->kmod.dev);
++}
++
+ #define PAN_GUARD_SIZE 4096
+ 
+ static struct pan_ptr
+diff --git a/src/gallium/drivers/panfrost/pan_mempool.h b/src/gallium/drivers/panfrost/pan_mempool.h
+index c118161..79e998b 100644
+--- a/src/gallium/drivers/panfrost/pan_mempool.h
++++ b/src/gallium/drivers/panfrost/pan_mempool.h
+@@ -89,6 +89,8 @@ panfrost_pool_num_bos(struct panfrost_pool *pool)
+ void panfrost_pool_get_bo_handles(struct panfrost_pool *pool,
+                                   uint32_t *handles);
+ 
++void panfrost_pool_flush_maps(struct panfrost_pool *pool);
++
+ static inline struct pan_ptr
+ panfrost_pool_alloc_aligned_fast(struct panfrost_pool *pool, size_t sz,
+                                  unsigned alignment)
+diff --git a/src/mesa/main/uniform_query.cpp b/src/mesa/main/uniform_query.cpp
+index 8903191..27af27b 100644
+--- a/src/mesa/main/uniform_query.cpp
++++ b/src/mesa/main/uniform_query.cpp
+@@ -1271,18 +1271,31 @@ _mesa_flush_vertices_for_uniforms(struct gl_context *ctx,
+       return;
+    }
+ 
+-   st_state_bitset new_driver_state = {0};
+    unsigned mask = uni->active_shader_mask;
+ 
+-   while (mask) {
++   if (util_is_power_of_two_nonzero(mask)) {
+       unsigned index = u_bit_scan(&mask);
+ 
+       assert(index < MESA_SHADER_MESH_STAGES);
+-      ST_SET_STATES(new_driver_state, ctx->DriverFlags.NewShaderConstants[index]);
+-   }
++      FLUSH_VERTICES(ctx,
++                     BITSET_IS_EMPTY(ctx->DriverFlags.NewShaderConstants[index])
++                        ? _NEW_PROGRAM_CONSTANTS : 0, 0);
++      ST_SET_STATES(ctx->NewDriverState,
++                    ctx->DriverFlags.NewShaderConstants[index]);
++   } else {
++      st_state_bitset new_driver_state = {0};
++
++      while (mask) {
++         unsigned index = u_bit_scan(&mask);
+ 
+-   FLUSH_VERTICES(ctx, BITSET_IS_EMPTY(new_driver_state) ? _NEW_PROGRAM_CONSTANTS : 0, 0);
+-   ST_SET_STATES(ctx->NewDriverState, new_driver_state);
++         assert(index < MESA_SHADER_MESH_STAGES);
++         ST_SET_STATES(new_driver_state,
++                       ctx->DriverFlags.NewShaderConstants[index]);
++      }
++
++      FLUSH_VERTICES(ctx, BITSET_IS_EMPTY(new_driver_state) ? _NEW_PROGRAM_CONSTANTS : 0, 0);
++      ST_SET_STATES(ctx->NewDriverState, new_driver_state);
++   }
+ 
+    /* If we are updating the uniform from multiple contexts we cant be sure
+     * if a context needs to be flushed so set the unknown_src_ctx flag which
+@@ -1329,6 +1342,25 @@ copy_uniforms_to_storage(gl_constant_value *storage,
+       const unsigned dst_components = align(components, 2);
+       uint16_t *dst = (uint16_t*)storage;
+ 
++      if (likely(count == 1 && components <= 4)) {
++         uint16_t tmp[4];
++         bool changed = !flush;
++
++         for (unsigned c = 0; c < components; c++) {
++            uint16_t h = _mesa_float_to_half(src[c].f);
++            tmp[c] = h;
++            if (dst[c] != h)
++               changed = true;
++         }
++         if (!changed)
++            return false;
++         if (flush)
++            _mesa_flush_vertices_for_uniforms(ctx, uni);
++         for (unsigned c = 0; c < components; c++)
++            dst[c] = tmp[c];
++         return true;
++      }
++
+       int i = 0;
+       unsigned c = 0;
+ 
+diff --git a/src/mesa/state_tracker/st_atom_constbuf.c b/src/mesa/state_tracker/st_atom_constbuf.c
+index 4759c34..ea44852 100644
+--- a/src/mesa/state_tracker/st_atom_constbuf.c
++++ b/src/mesa/state_tracker/st_atom_constbuf.c
+@@ -105,15 +105,21 @@ st_upload_constants(struct st_context *st, struct gl_program *prog, mesa_shader_
+    /* Make all bindless samplers/images bound texture/image units resident in
+     * the context.
+     */
+-   st_make_bound_samplers_resident(st, prog);
+-   st_make_bound_images_resident(st, prog);
++   if (unlikely(st->bound_texture_handles[stage].num_handles ||
++                prog->sh.HasBoundBindlessSampler))
++      st_make_bound_samplers_resident(st, prog);
++   if (unlikely(st->bound_image_handles[stage].num_handles ||
++                prog->sh.HasBoundBindlessImage))
++      st_make_bound_images_resident(st, prog);
+ 
+    /* update constants */
+    if (params && params->NumParameters) {
+       struct pipe_constant_buffer cb;
+       const uint paramBytes = params->NumParameterValues * sizeof(GLfloat);
+ 
+-      _mesa_shader_write_subroutine_indices(st->ctx, stage);
++      struct gl_program *sub_prog = st->ctx->_Shader->CurrentProgram[stage];
++      if (unlikely(sub_prog && sub_prog->sh.NumSubroutineUniformRemapTable))
++         _mesa_shader_write_subroutine_indices(st->ctx, stage);
+ 
+       cb.buffer = NULL;
+       cb.user_buffer = NULL;
+diff --git a/src/util/half_float.h b/src/util/half_float.h
+index 3ed4798..b558338 100644
+--- a/src/util/half_float.h
++++ b/src/util/half_float.h
+@@ -70,6 +70,15 @@ _mesa_float_to_half(float val)
+       __asm volatile("vcvtps2ph $0, %1, %0" : "=v"(out) : "v"(in));
+       return out[0];
+    }
++#elif DETECT_ARCH_AARCH64 && DETECT_CC_GCC
++   uint16_t result;
++
++   __asm volatile(
++     "fcvt %h0, %s1\n"
++     : "=w"(result)
++     : "w"(val)
++   );
++   return result;
+ #endif
+    return _mesa_float_to_half_slow(val);
+ }
+diff --git a/src/util/u_range_remap.c b/src/util/u_range_remap.c
+index cc279d4..1d83eda 100644
+--- a/src/util/u_range_remap.c
++++ b/src/util/u_range_remap.c
+@@ -196,7 +196,7 @@ util_range_switch_to_sorted_array(struct range_remap *r_remap)
+ 
+ /* Return the range entry that maps to n or NULL if no match found. */
+ struct range_entry *
+-util_range_remap(unsigned n, const struct range_remap *r_remap)
++util_range_remap_slow(unsigned n, const struct range_remap *r_remap)
+ {
+    return get_range_entry(n, r_remap);
+ }
+diff --git a/src/util/u_range_remap.h b/src/util/u_range_remap.h
+index 55d9032..9768fb7 100644
+--- a/src/util/u_range_remap.h
++++ b/src/util/u_range_remap.h
+@@ -54,7 +54,18 @@ util_range_insert_remap(unsigned start, unsigned end,
+                         bool allow_range_truncation);
+ 
+ struct range_entry *
+-util_range_remap(unsigned n, const struct range_remap *r_remap);
++util_range_remap_slow(unsigned n, const struct range_remap *r_remap);
++
++static inline struct range_entry *
++util_range_remap(unsigned n, const struct range_remap *r_remap)
++{
++   if (r_remap && r_remap->sorted_array && n < r_remap->sorted_array_length) {
++      struct range_entry *e = &r_remap->sorted_array[n];
++      if (e->start == n && e->end == n)
++         return e;
++   }
++   return util_range_remap_slow(n, r_remap);
++}
+ 
+ struct range_remap *
+ util_create_range_remap(void);
+-- 
+2.54.0 (Apple Git-157)
+

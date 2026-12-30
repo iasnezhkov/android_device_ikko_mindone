@@ -35,6 +35,7 @@ LscTable buildDefaultImx766Lsc() {
             }
         }
     }
+    tbl.bumpGeneration();
     return tbl;
 }
 
