@@ -244,6 +244,8 @@ ifeq ($(MINDONE_OPEN_GPU),panfrost)
 TARGET_VENDOR_PROP += $(DEVICE_PATH)/vendor-open-gpu.prop
 ifeq ($(MINDONE_OPEN_GPU_VULKAN),panvk)
 TARGET_VENDOR_PROP += $(DEVICE_PATH)/vendor-open-gpu-vulkan.prop
+else
+TARGET_VENDOR_PROP += $(DEVICE_PATH)/vendor-open-gpu-gles.prop
 endif
 else
 TARGET_VENDOR_PROP += $(DEVICE_PATH)/vendor-mali-ddk.prop

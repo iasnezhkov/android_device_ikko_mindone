@@ -2365,11 +2365,36 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
             to_enqueue.clear();
             *processed = 0;
         };
+        std::vector<uint64_t> evicted_vk_keys;
+        std::vector<AHardwareBuffer*> evicted_ahwbs;
+        std::shared_ptr<CameraSessionCore> sess_for_evict;
+        struct EvictGuard {
+            std::shared_ptr<CameraSessionCore>* sess = nullptr;
+            std::vector<uint64_t>* keys = nullptr;
+            std::vector<AHardwareBuffer*>* ahwbs = nullptr;
+            ~EvictGuard() {
+                if (sess && *sess && keys) {
+                    for (uint64_t k : *keys) {
+                        if (k != 0ULL) {
+                            (*sess)->invalidateImportedDmabuf(k);
+                        }
+                    }
+                }
+                if (ahwbs) {
+                    for (AHardwareBuffer* b : *ahwbs) {
+                        if (b) {
+                            AHardwareBuffer_release(b);
+                        }
+                    }
+                }
+            }
+        } evict_guard{&sess_for_evict, &evicted_vk_keys, &evicted_ahwbs};
         {
             std::lock_guard<std::mutex> lock(state_mu_);
             if (!session_) {
                 return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
             }
+            sess_for_evict = session_;
             for (const auto& c : caches_to_remove) {
                 if (c.bufferId == 0) {
                     continue;
@@ -2377,8 +2402,11 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                 BufferKey key{c.streamId, c.bufferId};
                 auto it = buffer_cache_.find(key);
                 if (it != buffer_cache_.end()) {
+                    if (it->second.vk_dmabuf_key != 0ULL) {
+                        evicted_vk_keys.push_back(it->second.vk_dmabuf_key);
+                    }
                     if (it->second.ahwb) {
-                        AHardwareBuffer_release(it->second.ahwb);
+                        evicted_ahwbs.push_back(it->second.ahwb);
                     }
                     buffer_cache_.erase(it);
                 }
@@ -2460,7 +2488,9 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                             native_handle_delete(fnh);
                         }
                     }
-                    (void)acquireOutputBufferLocked(ob, sit->second, &qob.ahwb, &qob.dmabuf_bytes);
+                    (void)acquireOutputBufferLocked(ob, sit->second, &qob.ahwb, &qob.dmabuf_bytes,
+                                                    &qob.vk_dmabuf_key, &evicted_vk_keys,
+                                                    &evicted_ahwbs);
                     job.output_buffers.push_back(std::move(qob));
                 }
                 to_enqueue.push_back(std::move(job));
@@ -2515,6 +2545,13 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         uint32_t height = 0;
         uint32_t format = 0;
         size_t dmabuf_bytes = 0;
+        uint64_t vk_dmabuf_key = 0ULL;
+        bool nv12_probed = false;
+        bool nv12_direct_ok = false;
+        uint32_t nv12_y_offset = 0U;
+        uint32_t nv12_y_stride = 0U;
+        uint32_t nv12_uv_offset = 0U;
+        uint32_t nv12_uv_stride = 0U;
     };
 
     struct QueuedOutputBuffer {
@@ -2523,9 +2560,11 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         int acquire_fence_fd = -1;
         int32_t direct_release_fence_fd = -1;
         bool direct_written = false;
+        bool direct_gpu_attempted = false;
         bool direct_fence_failed = false;
         AHardwareBuffer* ahwb = nullptr;
         size_t dmabuf_bytes = 0;
+        uint64_t vk_dmabuf_key = 0ULL;
         bool has_meta = false;
         StreamMeta meta;
     };
@@ -2761,6 +2800,9 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
     }
 
     void clearBufferCacheLocked() {
+        if (session_) {
+            session_->clearImportedDmabufs();
+        }
         for (auto& kv : buffer_cache_) {
             if (kv.second.ahwb) {
                 AHardwareBuffer_release(kv.second.ahwb);
@@ -2847,6 +2889,113 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                     }
                     CaptureResult res;
                     std::unique_ptr<DeferredStillTask> deferred_still;
+                    job.internal.acquire_direct_nv12_target =
+                        [this, &job](int32_t stream_id, uint32_t width, uint32_t height,
+                                     CaptureRequest::DirectNv12OutputTarget* out_target,
+                                     bool* out_fence_failed) -> bool {
+                        if (!out_target) {
+                            return false;
+                        }
+                        if (out_fence_failed) {
+                            *out_fence_failed = false;
+                        }
+                        for (auto& qob : job.output_buffers) {
+                            if (qob.stream_id != stream_id || !qob.has_meta || !qob.ahwb) {
+                                continue;
+                            }
+                            if (qob.acquire_fence_fd >= 0) {
+                                if (sync_wait(qob.acquire_fence_fd, kAcquireFenceTimeoutMs) != 0) {
+                                    qob.direct_fence_failed = true;
+                                    if (out_fence_failed) {
+                                        *out_fence_failed = true;
+                                    }
+                                    return false;
+                                }
+                                ::close(qob.acquire_fence_fd);
+                                qob.acquire_fence_fd = -1;
+                            }
+                            if ((qob.meta.usage & AHARDWAREBUFFER_USAGE_CPU_READ_MASK) != 0ULL ||
+                                (width & 3U) != 0U || (height & 1U) != 0U || width < 4U ||
+                                height < 2U || qob.vk_dmabuf_key == 0ULL) {
+                                return false;
+                            }
+                            const native_handle_t* nh = AHardwareBuffer_getNativeHandle(qob.ahwb);
+                            if (!nh || nh->numFds < 1 || nh->data[0] < 0) {
+                                return false;
+                            }
+                            bool in_cache = false;
+                            bool probed = false;
+                            bool direct_ok = false;
+                            uint32_t y_off = 0U;
+                            uint32_t y_stride = 0U;
+                            uint32_t uv_off = 0U;
+                            uint32_t uv_stride = 0U;
+                            uint64_t buf_sz = qob.dmabuf_bytes;
+                            const BufferKey bkey{qob.stream_id, qob.buffer_id};
+                            {
+                                std::lock_guard<std::mutex> lock(state_mu_);
+                                auto it = buffer_cache_.find(bkey);
+                                if (it != buffer_cache_.end() &&
+                                    it->second.vk_dmabuf_key == qob.vk_dmabuf_key) {
+                                    in_cache = true;
+                                    if (it->second.nv12_probed) {
+                                        probed = true;
+                                        direct_ok = it->second.nv12_direct_ok;
+                                        y_off = it->second.nv12_y_offset;
+                                        y_stride = it->second.nv12_y_stride;
+                                        uv_off = it->second.nv12_uv_offset;
+                                        uv_stride = it->second.nv12_uv_stride;
+                                        buf_sz = it->second.dmabuf_bytes;
+                                    }
+                                }
+                            }
+                            if (!in_cache) {
+                                return false;
+                            }
+                            if (!probed) {
+                                direct_ok = probeAhbNv12Layout(qob.ahwb, nh, width, height, &buf_sz,
+                                                               &y_off, &y_stride, &uv_off,
+                                                               &uv_stride);
+                                std::lock_guard<std::mutex> lock(state_mu_);
+                                auto it = buffer_cache_.find(bkey);
+                                if (it != buffer_cache_.end() &&
+                                    it->second.vk_dmabuf_key == qob.vk_dmabuf_key) {
+                                    it->second.nv12_probed = true;
+                                    it->second.nv12_direct_ok = direct_ok;
+                                    it->second.nv12_y_offset = y_off;
+                                    it->second.nv12_y_stride = y_stride;
+                                    it->second.nv12_uv_offset = uv_off;
+                                    it->second.nv12_uv_stride = uv_stride;
+                                    if (buf_sz > 0ULL) {
+                                        it->second.dmabuf_bytes = static_cast<size_t>(buf_sz);
+                                    }
+                                } else {
+                                    return false;
+                                }
+                            }
+                            if (!direct_ok || buf_sz == 0ULL) {
+                                return false;
+                            }
+                            out_target->key = qob.vk_dmabuf_key;
+                            out_target->dmabuf_fd = nh->data[0];
+                            out_target->buf_size = buf_sz;
+                            out_target->y_offset = y_off;
+                            out_target->y_stride = y_stride;
+                            out_target->uv_offset = uv_off;
+                            out_target->uv_stride = uv_stride;
+                            qob.direct_gpu_attempted = true;
+                            return true;
+                        }
+                        return false;
+                    };
+                    job.internal.mark_direct_nv12_written = [&job](int32_t stream_id) {
+                        for (auto& qob : job.output_buffers) {
+                            if (qob.stream_id == stream_id && qob.has_meta && qob.ahwb) {
+                                qob.direct_written = true;
+                                return;
+                            }
+                        }
+                    };
                     job.internal.direct_yuv_sink =
                         [&job](int32_t stream_id, const uint8_t* src_y, const uint8_t* src_uv,
                                uint32_t src_pitch, uint32_t width, uint32_t height) -> bool {
@@ -2878,7 +3027,28 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                             ? sess_copy->processCaptureRequestSplit(job.internal, &res,
                                                                     &deferred_still)
                             : Status::Error(ErrorCode::Disconnected, "session closed");
+                    job.internal.acquire_direct_nv12_target = nullptr;
+                    job.internal.mark_direct_nv12_written = nullptr;
                     job.internal.direct_yuv_sink = nullptr;
+                    if (sess_copy) {
+                        std::vector<uint64_t> stale_vk_keys;
+                        {
+                            std::lock_guard<std::mutex> lock(state_mu_);
+                            for (const auto& qob : job.output_buffers) {
+                                if (!qob.direct_gpu_attempted || qob.vk_dmabuf_key == 0ULL) {
+                                    continue;
+                                }
+                                auto it = buffer_cache_.find(BufferKey{qob.stream_id, qob.buffer_id});
+                                if (it == buffer_cache_.end() ||
+                                    it->second.vk_dmabuf_key != qob.vk_dmabuf_key) {
+                                    stale_vk_keys.push_back(qob.vk_dmabuf_key);
+                                }
+                            }
+                        }
+                        for (uint64_t k : stale_vk_keys) {
+                            sess_copy->invalidateImportedDmabuf(k);
+                        }
+                    }
                     if (!st.ok() || flushing_.load(std::memory_order_acquire) ||
                         closed_.load(std::memory_order_acquire)) {
                         waitForStillDrain();
@@ -3129,12 +3299,18 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
     }
 
     bool acquireOutputBufferLocked(const ad::StreamBuffer& ob, const StreamMeta& sm,
-                                   AHardwareBuffer** out_ahwb, size_t* out_dmabuf_bytes) {
+                                   AHardwareBuffer** out_ahwb, size_t* out_dmabuf_bytes,
+                                   uint64_t* out_vk_dmabuf_key,
+                                   std::vector<uint64_t>* evicted_vk_keys,
+                                   std::vector<AHardwareBuffer*>* evicted_ahwbs) {
         if (!out_ahwb || !out_dmabuf_bytes) {
             return false;
         }
         *out_ahwb = nullptr;
         *out_dmabuf_bytes = 0U;
+        if (out_vk_dmabuf_key) {
+            *out_vk_dmabuf_key = 0ULL;
+        }
 
         const bool cacheable = (ob.bufferId != 0);
         BufferKey key{ob.streamId, ob.bufferId};
@@ -3144,6 +3320,9 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                 AHardwareBuffer_acquire(it->second.ahwb);
                 *out_ahwb = it->second.ahwb;
                 *out_dmabuf_bytes = it->second.dmabuf_bytes;
+                if (out_vk_dmabuf_key) {
+                    *out_vk_dmabuf_key = it->second.vk_dmabuf_key;
+                }
                 return true;
             }
         }
@@ -3205,23 +3384,113 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         if (rc != 0 || !ahwb) {
             return false;
         }
+        uint64_t vk_key = 0ULL;
         if (cacheable) {
             auto existing = buffer_cache_.find(key);
             if (existing != buffer_cache_.end()) {
-                if (existing->second.ahwb) {
-                    AHardwareBuffer_release(existing->second.ahwb);
+                if (existing->second.vk_dmabuf_key != 0ULL && evicted_vk_keys) {
+                    evicted_vk_keys->push_back(existing->second.vk_dmabuf_key);
                 }
-                existing->second =
-                    CachedBuffer{ahwb, desc.width, desc.height, desc.format, dmabuf_bytes};
+                if (existing->second.ahwb) {
+                    if (evicted_ahwbs) {
+                        evicted_ahwbs->push_back(existing->second.ahwb);
+                    } else {
+                        AHardwareBuffer_release(existing->second.ahwb);
+                    }
+                }
+                vk_key = next_out_dmabuf_key_++;
+                existing->second = CachedBuffer{ahwb, desc.width, desc.height, desc.format,
+                                                dmabuf_bytes, vk_key};
                 AHardwareBuffer_acquire(ahwb);
             } else if (buffer_cache_.size() < kMaxBufferCacheEntries) {
+                vk_key = next_out_dmabuf_key_++;
                 buffer_cache_.emplace(
-                    key, CachedBuffer{ahwb, desc.width, desc.height, desc.format, dmabuf_bytes});
+                    key, CachedBuffer{ahwb, desc.width, desc.height, desc.format, dmabuf_bytes,
+                                      vk_key});
                 AHardwareBuffer_acquire(ahwb);
             }
         }
         *out_ahwb = ahwb;
         *out_dmabuf_bytes = dmabuf_bytes;
+        if (out_vk_dmabuf_key) {
+            *out_vk_dmabuf_key = vk_key;
+        }
+        return true;
+    }
+
+    static bool probeAhbNv12Layout(AHardwareBuffer* ahwb, const native_handle_t* nh, uint32_t width,
+                                   uint32_t height, uint64_t* out_buf_size, uint32_t* out_y_offset,
+                                   uint32_t* out_y_stride, uint32_t* out_uv_offset,
+                                   uint32_t* out_uv_stride) {
+        if (!ahwb || !nh || nh->numFds < 1 || nh->data[0] < 0 || !out_buf_size || !out_y_offset ||
+            !out_y_stride || !out_uv_offset || !out_uv_stride) {
+            return false;
+        }
+        struct stat st0{};
+        if (::fstat(nh->data[0], &st0) != 0 || st0.st_size <= 0) {
+            return false;
+        }
+        for (int fi = 1; fi < nh->numFds; ++fi) {
+            if (nh->data[fi] < 0) {
+                return false;
+            }
+            struct stat sti{};
+            if (::fstat(nh->data[fi], &sti) != 0 || sti.st_dev != st0.st_dev ||
+                sti.st_ino != st0.st_ino) {
+                return false;
+            }
+        }
+        const uint64_t buf_size = static_cast<uint64_t>(st0.st_size);
+        AHardwareBuffer_Desc desc{};
+        AHardwareBuffer_describe(ahwb, &desc);
+        if (desc.width != width || desc.height != height) {
+            return false;
+        }
+        AHardwareBuffer_Planes planes{};
+        if (AHardwareBuffer_lockPlanes(ahwb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, nullptr,
+                                       &planes) != 0) {
+            return false;
+        }
+        bool ok = false;
+        uint32_t y_stride = 0U;
+        uint32_t uv_offset = 0U;
+        if (planes.planeCount >= 3U && planes.planes[0].data && planes.planes[1].data &&
+            planes.planes[2].data) {
+            const uint32_t u_pstride = planes.planes[1].pixelStride;
+            const uint32_t v_pstride = planes.planes[2].pixelStride;
+            const uintptr_t y_addr = reinterpret_cast<uintptr_t>(planes.planes[0].data);
+            const uintptr_t u_addr = reinterpret_cast<uintptr_t>(planes.planes[1].data);
+            const uintptr_t v_addr = reinterpret_cast<uintptr_t>(planes.planes[2].data);
+            const bool is_nv12 = (planes.planes[0].pixelStride == 1U && (y_addr & 4095U) == 0U &&
+                                  u_pstride == 2U && v_pstride == 2U && v_addr == u_addr + 1U &&
+                                  planes.planes[0].rowStride == planes.planes[1].rowStride &&
+                                  planes.planes[1].rowStride == planes.planes[2].rowStride);
+            y_stride = planes.planes[0].rowStride;
+            if (is_nv12 && y_stride >= width && (y_stride & 3U) == 0U && u_addr > y_addr) {
+                const uint64_t y_bytes = static_cast<uint64_t>(y_stride) * height;
+                const uint64_t uv_bytes = static_cast<uint64_t>(y_stride) * (height / 2U);
+                const uintptr_t uv_diff = u_addr - y_addr;
+                if (uv_diff >= y_bytes && uv_diff <= UINT32_MAX && (uv_diff & 3U) == 0U &&
+                    static_cast<uint64_t>(uv_diff) + uv_bytes <= buf_size) {
+                    uv_offset = static_cast<uint32_t>(uv_diff);
+                    ok = true;
+                }
+            }
+        }
+        int32_t probe_fence = -1;
+        const int urc = AHardwareBuffer_unlock(ahwb, &probe_fence);
+        if (probe_fence >= 0) {
+            (void)sync_wait(probe_fence, kAcquireFenceTimeoutMs);
+            ::close(probe_fence);
+        }
+        if (!ok || urc != 0) {
+            return false;
+        }
+        *out_buf_size = buf_size;
+        *out_y_offset = 0U;
+        *out_y_stride = y_stride;
+        *out_uv_offset = uv_offset;
+        *out_uv_stride = y_stride;
         return true;
     }
 
@@ -3465,6 +3734,7 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
     StaticCameraCharacteristics chars_;
     std::unordered_map<int32_t, StreamMeta> stream_configs_;
     std::unordered_map<BufferKey, CachedBuffer, BufferKeyHash> buffer_cache_;
+    uint64_t next_out_dmabuf_key_ = (1ULL << 63U) | 1ULL;
     std::vector<uint8_t> last_settings_;
     std::deque<QueuedJob> pending_jobs_;
     bool worker_busy_ = false;

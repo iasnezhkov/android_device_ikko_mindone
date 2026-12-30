@@ -92,27 +92,6 @@ class PosixV4l2FdOps : public V4l2FdOps {
         if (dev_major == 0U && dev_minor == 0U) {
             return {};
         }
-        auto probePrefix = [&](const char* prefix, uint32_t limit) -> std::string {
-            for (uint32_t i = 0; i < limit; ++i) {
-                std::string cand = std::string(prefix) + std::to_string(i);
-                struct stat st{};
-                if (::stat(cand.c_str(), &st) == 0 && S_ISCHR(st.st_mode) &&
-                    static_cast<uint32_t>(major(st.st_rdev)) == dev_major &&
-                    static_cast<uint32_t>(minor(st.st_rdev)) == dev_minor) {
-                    return cand;
-                }
-            }
-            return {};
-        };
-        if (auto p = probePrefix("/dev/video", 32U); !p.empty()) {
-            return p;
-        }
-        if (auto p = probePrefix("/dev/v4l-subdev", 32U); !p.empty()) {
-            return p;
-        }
-        if (auto p = probePrefix("/dev/media", 8U); !p.empty()) {
-            return p;
-        }
         std::string uevent =
             "/sys/dev/char/" + std::to_string(dev_major) + ":" + std::to_string(dev_minor) +
             "/uevent";
@@ -134,6 +113,27 @@ class PosixV4l2FdOps : public V4l2FdOps {
                     }
                 }
             }
+        }
+        auto probePrefix = [&](const char* prefix, uint32_t limit) -> std::string {
+            for (uint32_t i = 0; i < limit; ++i) {
+                std::string cand = std::string(prefix) + std::to_string(i);
+                struct stat st{};
+                if (::stat(cand.c_str(), &st) == 0 && S_ISCHR(st.st_mode) &&
+                    static_cast<uint32_t>(major(st.st_rdev)) == dev_major &&
+                    static_cast<uint32_t>(minor(st.st_rdev)) == dev_minor) {
+                    return cand;
+                }
+            }
+            return {};
+        };
+        if (auto p = probePrefix("/dev/video", 32U); !p.empty()) {
+            return p;
+        }
+        if (auto p = probePrefix("/dev/v4l-subdev", 32U); !p.empty()) {
+            return p;
+        }
+        if (auto p = probePrefix("/dev/media", 8U); !p.empty()) {
+            return p;
         }
         return {};
     }
@@ -1164,6 +1164,9 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         if (!fd_ops_ || sensor_fd_ < 0) {
             return Status::Error(ErrorCode::InvalidState, "sensor subdev not open");
         }
+        if (has_last_flips_ && last_hflip_ == hflip && last_vflip_ == vflip) {
+            return Status::Ok();
+        }
         struct v4l2_ext_control ctrls[2]{};
         ctrls[0].id = V4L2_CID_HFLIP;
         ctrls[0].value = hflip ? 1 : 0;
@@ -1174,8 +1177,12 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         ext.count = 2;
         ext.controls = ctrls;
         if (fd_ops_->ioctl(sensor_fd_, VIDIOC_S_EXT_CTRLS, &ext) < 0) {
+            has_last_flips_ = false;
             return Status::Error(ErrorCode::HardwareError, "sensor flip VIDIOC_S_EXT_CTRLS failed");
         }
+        has_last_flips_ = true;
+        last_hflip_ = hflip;
+        last_vflip_ = vflip;
         struct v4l2_subdev_format gfmt{};
         gfmt.which = V4L2_SUBDEV_FORMAT_ACTIVE;
         gfmt.pad = 0;
@@ -1245,6 +1252,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         pdaf_buffers_queued_ = false;
         has_last_exposure_ = false;
         has_last_vcm_ = false;
+        has_last_flips_ = false;
         links_.clear();
     }
 
@@ -1797,6 +1805,9 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
     uint32_t last_gain_64_ = 0U;
     bool has_last_vcm_ = false;
     uint16_t last_vcm_code_ = 0U;
+    bool has_last_flips_ = false;
+    bool last_hflip_ = false;
+    bool last_vflip_ = false;
     int media_fd_ = -1;
     int sensor_fd_ = -1;
     int seninf_fd_ = -1;

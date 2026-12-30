@@ -121,6 +121,19 @@ struct CaptureRequest {
     bool request_lsc_map = false;
     float zoom_ratio = 1.0f;
     std::vector<int32_t> output_stream_ids;
+    struct DirectNv12OutputTarget {
+        uint64_t key = 0ULL;
+        int dmabuf_fd = -1;
+        uint64_t buf_size = 0ULL;
+        uint32_t y_offset = 0U;
+        uint32_t y_stride = 0U;
+        uint32_t uv_offset = 0U;
+        uint32_t uv_stride = 0U;
+    };
+    std::function<bool(int32_t stream_id, uint32_t width, uint32_t height,
+                       DirectNv12OutputTarget* out_target, bool* out_fence_failed)>
+        acquire_direct_nv12_target;
+    std::function<void(int32_t stream_id)> mark_direct_nv12_written;
     std::function<bool(int32_t stream_id, const uint8_t* src_y, const uint8_t* src_uv,
                        uint32_t src_pitch, uint32_t width, uint32_t height)>
         direct_yuv_sink;

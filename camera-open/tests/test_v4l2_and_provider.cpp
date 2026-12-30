@@ -3013,6 +3013,140 @@ void testV4l2ExpbufZeroCopyLeaseAndLifetime() {
     CHECK(mock_sess->expbuf_close_calls_ == mock_sess->expbuf_calls_);
     CHECK(mock_sess->qbuf_after_streamoff_calls_ == 0U);
     CHECK(mock_sess->openFdCount() == 0U);
+
+    V4l2DevicePaths zc_paths = paths;
+    zc_paths.buffer_count = 8;
+    auto mock_zsl = std::make_shared<MockMindOneKernelDriver>();
+    mock_zsl->enable_expbuf_ = true;
+    auto backend_zsl = std::make_shared<V4l2CaptureBackend>(zc_paths, mock_zsl);
+    auto core_zsl = std::make_shared<CameraProviderCore>(reg, backend_zsl);
+    core_zsl->setWarmStandbyMs(0U);
+    std::shared_ptr<CameraSessionCore> sess_zsl;
+    CHECK(core_zsl->openSession("0", &sess_zsl).ok());
+    CHECK(sess_zsl->configureStreams(photo_streams).ok());
+    CHECK(mock_zsl->expbuf_calls_ == 8U);
+    for (uint32_t fn = 1; fn <= 12; ++fn) {
+        CaptureRequest req;
+        req.frame_number = fn;
+        req.output_stream_ids = {1};
+        CaptureResult res;
+        CHECK(sess_zsl->processCaptureRequest(req, &res).ok());
+        CHECK(res.outputs.size() == 1U && res.outputs[0].nv12.valid());
+    }
+    CHECK(sess_zsl->zslBufferedFrames() == 4U);
+    CHECK(mock_zsl->dqbuf_calls_ == 12U);
+    CHECK(mock_zsl->qbuf_calls_ == 16U);
+
+    CaptureRequest burst_req;
+    burst_req.frame_number = 13;
+    burst_req.is_still_capture = true;
+    burst_req.enable_hdr_plus = true;
+    burst_req.hdr_burst_frames = 4;
+    burst_req.output_stream_ids = {1, 2};
+    CaptureResult burst_res;
+    CHECK(sess_zsl->processCaptureRequest(burst_req, &burst_res).ok());
+    CHECK(mock_zsl->dqbuf_calls_ == 13U);
+    CHECK(burst_res.used_hdr_plus_burst && burst_res.hdr_frames_merged == 4U);
+    bool got_zsl_jpeg = false;
+    for (const auto& out : burst_res.outputs) {
+        if (out.format == StreamFormat::Blob && out.jpeg_bytes.size() > 100U) {
+            got_zsl_jpeg = true;
+        }
+    }
+    CHECK(got_zsl_jpeg);
+    core_zsl->closeSession("0");
+    CHECK(mock_zsl->expbuf_close_calls_ == mock_zsl->expbuf_calls_);
+    CHECK(mock_zsl->qbuf_after_streamoff_calls_ == 0U);
+    CHECK(mock_zsl->openFdCount() == 0U);
+
+    SensorRegistry full_reg_snap;
+    full_reg_snap.registerProfile(profile);
+    auto mock_snap = std::make_shared<MockMindOneKernelDriver>();
+    auto backend_snap = std::make_shared<V4l2CaptureBackend>(zc_paths, mock_snap);
+    auto core_snap = std::make_shared<CameraProviderCore>(full_reg_snap, backend_snap);
+    core_snap->setWarmStandbyMs(0U);
+    std::shared_ptr<CameraSessionCore> sess_snap;
+    CHECK(core_snap->openSession("0", &sess_snap).ok());
+    sess_snap->setPreferNv12Preview(true);
+    std::vector<StreamConfig> video_with_blob = {
+        {1, 1920, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},
+        {2, 1920, 1080, StreamFormat::ImplementationDefined, StreamUseCase::VideoRecord, false,
+         false, 30},
+        {3, 4096, 3072, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
+    };
+    CHECK(sess_snap->configureStreams(video_with_blob).ok());
+    CHECK(sess_snap->activeMode().id == 2U);
+
+    mindone::cam::gpu::DirectNv12DmabufTarget zc_t{};
+    CHECK(!zc_t.valid());
+    zc_t.key = (1ULL << 63U) | 7ULL;
+    zc_t.dmabuf_fd = 3;
+    zc_t.buf_size = 1920ULL * 1088ULL * 3ULL / 2ULL;
+    zc_t.y_offset = 0U;
+    zc_t.y_stride = 1920U;
+    zc_t.uv_offset = 1920U * 1088U;
+    zc_t.uv_stride = 1920U;
+    CHECK(zc_t.valid());
+    zc_t.uv_stride = 1984U;
+    CHECK(!zc_t.valid());
+
+    bool direct_target_probed = false;
+    bool direct_sink_fallback_called = false;
+    CaptureRequest fb_req;
+    fb_req.frame_number = 1;
+    fb_req.output_stream_ids = {1};
+    fb_req.acquire_direct_nv12_target = [&](int32_t sid, uint32_t w, uint32_t h,
+                                            CaptureRequest::DirectNv12OutputTarget* out_t,
+                                            bool* fence_failed) -> bool {
+        CHECK(sid == 1 && w == 1920U && h == 1080U);
+        if (fence_failed) {
+            *fence_failed = false;
+        }
+        direct_target_probed = true;
+        out_t->key = (1ULL << 63U) | 9ULL;
+        out_t->dmabuf_fd = 0;
+        out_t->buf_size = 4096ULL * 1024ULL;
+        out_t->y_offset = 0U;
+        out_t->y_stride = 1920U;
+        out_t->uv_offset = 1920U * 1088U;
+        out_t->uv_stride = 1920U;
+        return true;
+    };
+    fb_req.direct_yuv_sink = [&](int32_t sid, const uint8_t* sy, const uint8_t* suv, uint32_t pitch,
+                                 uint32_t w, uint32_t h) -> bool {
+        CHECK(sid == 1 && sy != nullptr && suv != nullptr && pitch >= w && w == 1920U &&
+              h == 1080U);
+        direct_sink_fallback_called = true;
+        return true;
+    };
+    CaptureResult fb_res;
+    CHECK(sess_snap->processCaptureRequest(fb_req, &fb_res).ok());
+    CHECK(direct_target_probed && direct_sink_fallback_called);
+    CHECK(fb_res.outputs.size() == 1U && fb_res.outputs[0].written_direct);
+
+    bool sink_called_on_fence_fail = false;
+    CaptureRequest ff_req;
+    ff_req.frame_number = 2;
+    ff_req.output_stream_ids = {1};
+    ff_req.acquire_direct_nv12_target = [&](int32_t, uint32_t, uint32_t,
+                                            CaptureRequest::DirectNv12OutputTarget*,
+                                            bool* fence_failed) -> bool {
+        if (fence_failed) {
+            *fence_failed = true;
+        }
+        return false;
+    };
+    ff_req.direct_yuv_sink = [&](int32_t, const uint8_t*, const uint8_t*, uint32_t, uint32_t,
+                                 uint32_t) -> bool {
+        sink_called_on_fence_fail = true;
+        return true;
+    };
+    CaptureResult ff_res;
+    CHECK(sess_snap->processCaptureRequest(ff_req, &ff_res).ok());
+    CHECK(!sink_called_on_fence_fail);
+    CHECK(ff_res.outputs.size() == 1U && ff_res.outputs[0].written_direct);
+    sess_snap->invalidateImportedDmabuf((1ULL << 63U) | 9ULL);
+    core_snap->closeSession("0");
 }
 
 }

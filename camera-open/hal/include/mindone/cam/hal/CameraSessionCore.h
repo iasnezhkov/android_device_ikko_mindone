@@ -163,6 +163,16 @@ class CameraSessionCore {
         return active_mode_;
     }
     std::shared_ptr<gpu::VulkanIspPipeline> vulkanPipeline() const { return vk_isp_; }
+    void invalidateImportedDmabuf(uint64_t key) {
+        if (vk_isp_) {
+            vk_isp_->invalidateImportedDmabuf(key);
+        }
+    }
+    void clearImportedDmabufs() {
+        if (vk_isp_) {
+            vk_isp_->clearImportedDmabufs();
+        }
+    }
 
   private:
     const SensorMode* selectModeForStreams(const std::vector<StreamConfig>& streams,

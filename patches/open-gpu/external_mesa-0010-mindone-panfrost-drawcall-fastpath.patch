@@ -6,6 +6,7 @@ Subject: [PATCH] mesa/panfrost: inline pool fastpath, adaptive slab growth,
 
 Add an inline bump-pointer fastpath for panfrost_pool_alloc_aligned, double owned batch pool slabs up to 1 MiB and retain the context high-water slab size across batches, copy contiguous user CB0 FAU layouts in a single memcpy, and cache Valhall v9 MALLOC_VERTEX_JOB descriptors across uniform-only draw sequences by patching only FAU pointers in L1 memory.
 ---
+ src/gallium/drivers/panfrost/pan_bo.c        |   4 +-
  src/gallium/drivers/panfrost/pan_cmdstream.c |  27 ++++-
  src/gallium/drivers/panfrost/pan_context.h   |   3 +
  src/gallium/drivers/panfrost/pan_helpers.c   |  29 +++++
@@ -14,8 +15,30 @@ Add an inline bump-pointer fastpath for panfrost_pool_alloc_aligned, double owne
  src/gallium/drivers/panfrost/pan_job.h       |  30 ++++++
  src/gallium/drivers/panfrost/pan_mempool.c   |  16 ++-
  src/gallium/drivers/panfrost/pan_mempool.h   |  23 ++++
- 8 files changed, 232 insertions(+), 11 deletions(-)
+ 9 files changed, 234 insertions(+), 13 deletions(-)
 
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index fac8403..97eacb3 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -103,7 +103,7 @@ err_alloc:
+ }
+ 
+ #define PAN_BO_CACHE_MAX_MAPPED_SIZE  (1024 * 1024)
+-#define PAN_BO_CACHE_MAX_MAPPED_BYTES (12 * 1024 * 1024)
++#define PAN_BO_CACHE_MAX_MAPPED_BYTES (4 * 1024 * 1024)
+ 
+ static void panfrost_bo_munmap(struct panfrost_bo *bo);
+ 
+@@ -256,7 +256,7 @@ panfrost_bo_cache_evict_stale_bos(struct panfrost_device *dev)
+        * seconds old, but we don't really care, as long as unused BOs
+        * are dropped at some point.
+        */
+-      if (time.tv_sec - entry->last_used <= 2)
++      if (time.tv_sec - entry->last_used <= 1)
+          break;
+ 
+       list_del(&entry->bucket_link);
 diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
 index 544b1a7..9c88ad6 100644
 --- a/src/gallium/drivers/panfrost/pan_cmdstream.c

@@ -79,6 +79,21 @@ struct VulkanPassTimings {
 
 using VulkanStageTimings = VulkanPassTimings;
 
+struct DirectNv12DmabufTarget {
+    uint64_t key = 0ULL;
+    int dmabuf_fd = -1;
+    uint64_t buf_size = 0ULL;
+    uint32_t y_offset = 0U;
+    uint32_t y_stride = 0U;
+    uint32_t uv_offset = 0U;
+    uint32_t uv_stride = 0U;
+    bool valid() const {
+        return key != 0ULL && dmabuf_fd >= 0 && buf_size > 0ULL && y_stride > 0U &&
+               y_stride == uv_stride && (y_stride & 3U) == 0U && (y_offset & 3U) == 0U &&
+               (uv_offset & 3U) == 0U;
+    }
+};
+
 struct VideoGpuTimings {
     double upload_ms = 0.0;
     double gpu_kernel_ms = 0.0;
@@ -87,6 +102,7 @@ struct VideoGpuTimings {
     bool used_gpu_device = false;
     bool zero_copy_ahb = false;
     bool zero_copy_dmabuf = false;
+    bool zero_copy_out_dmabuf = false;
 };
 
 class VulkanIspPipeline : public IIspPipeline {
@@ -108,7 +124,8 @@ class VulkanIspPipeline : public IIspPipeline {
                              YuvColorStandard standard = YuvColorStandard::Bt709,
                              YuvRange range = YuvRange::Full, uint64_t raw_frame_token = 0ULL,
                              const DirectYuvWriteFn& direct_sink = nullptr,
-                             bool allow_full_res_mhc = true);
+                             bool allow_full_res_mhc = true,
+                             const DirectNv12DmabufTarget* direct_out_dmabuf = nullptr);
 
     Status processVideoFrameAhb(AHardwareBuffer* raw_ahb, uint32_t raw_width, uint32_t raw_height,
                                 CfaPattern bayer, uint16_t white_level,
@@ -119,6 +136,7 @@ class VulkanIspPipeline : public IIspPipeline {
                                 YuvRange range = YuvRange::Full);
 
     void invalidateImportedBuffer(AHardwareBuffer* raw_ahb);
+    void invalidateImportedDmabuf(uint64_t key);
     void clearImportedBuffers();
     void clearImportedDmabufs();
     void releaseVideoBuffers();
@@ -175,7 +193,8 @@ class VulkanIspPipeline : public IIspPipeline {
                               YuvRange range, Nv12Image* out_nv12, VideoGpuTimings* out_timings,
                               Status* out_error = nullptr, uint64_t raw_frame_token = 0ULL,
                               const DirectYuvWriteFn& direct_sink = nullptr,
-                              bool allow_full_res_mhc = true);
+                              bool allow_full_res_mhc = true,
+                              const DirectNv12DmabufTarget* direct_out_dmabuf = nullptr);
     Status processVideoFrameCpu(const RawImage& raw, const SensorProfile& profile,
                                 const LinearIspConfig& cfg, const RollingShutterMesh& eis_mesh,
                                 uint32_t out_w, uint32_t out_h, YuvColorStandard standard,

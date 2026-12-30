@@ -838,7 +838,8 @@ const SensorMode* CameraSessionCore::selectModeForStreams(const std::vector<Stre
             }
             if (s.width > max_video_w) max_video_w = s.width;
             if (s.height > max_video_h) max_video_h = s.height;
-        } else if (s.width > 2048U || s.height > 1152U) {
+        } else if (s.format != StreamFormat::Blob && s.format != StreamFormat::JpegR &&
+                   (s.width > 2048U || s.height > 1152U)) {
             has_large_non_video = true;
         }
     }
@@ -925,6 +926,7 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
         return Status::Error(ErrorCode::HardwareError, "no matching sensor mode available");
     }
 
+    zsl_.clear();
     if (vk_isp_) {
         vk_isp_->clearImportedDmabufs();
     }
@@ -1097,6 +1099,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
             if (!active || !self || !self->backend_) {
                 return;
             }
+            self->zsl_.clear();
             if (self->vk_isp_) {
                 self->vk_isp_->clearImportedDmabufs();
             }
@@ -1132,6 +1135,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
     if (req_uses_max_res && !active_mode_.is_quad_bayer &&
         characteristics_.supports_ultra_high_res) {
         if (const SensorMode* m50 = selectModeForStreams({}, true)) {
+            zsl_.clear();
             if (vk_isp_) {
                 vk_isp_->clearImportedDmabufs();
             }
@@ -1877,7 +1881,13 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 for (const auto& cf : snap) {
                     float sc = 1.0f;
                     if (cf && matchesBurstFrame(*cf, &sc)) {
-                        task->burst_holders.push_back(cf);
+                        if (cf->raw.hasBorrowedDmabuf()) {
+                            auto copy = std::make_shared<CapturedFrame>(*cf);
+                            materializeAndReleaseBorrowed(&copy->raw);
+                            task->burst_holders.push_back(std::move(copy));
+                        } else {
+                            task->burst_holders.push_back(cf);
+                        }
                         task->burst_scales.push_back(sc);
                     }
                 }
@@ -2124,6 +2134,30 @@ Status CameraSessionCore::processCaptureRequestInternal(
             const bool need_rgb_preview =
                 (!prefer_nv12_preview_ && sc.use_case != StreamUseCase::VideoRecord) ||
                 (sc.use_case == StreamUseCase::VideoRecord && video_bridge_);
+            gpu::DirectNv12DmabufTarget zc_out_target{};
+            const gpu::DirectNv12DmabufTarget* zc_out_ptr = nullptr;
+            bool zc_fence_failed = false;
+            if (!need_rgb_preview && request.acquire_direct_nv12_target) {
+                CaptureRequest::DirectNv12OutputTarget hal_target{};
+                if (request.acquire_direct_nv12_target(sid, sc.width, sc.height, &hal_target,
+                                                       &zc_fence_failed)) {
+                    zc_out_target.key = hal_target.key;
+                    zc_out_target.dmabuf_fd = hal_target.dmabuf_fd;
+                    zc_out_target.buf_size = hal_target.buf_size;
+                    zc_out_target.y_offset = hal_target.y_offset;
+                    zc_out_target.y_stride = hal_target.y_stride;
+                    zc_out_target.uv_offset = hal_target.uv_offset;
+                    zc_out_target.uv_stride = hal_target.uv_stride;
+                    if (zc_out_target.valid()) {
+                        zc_out_ptr = &zc_out_target;
+                    }
+                }
+            }
+            if (zc_fence_failed) {
+                out_f.written_direct = true;
+                out_result->outputs.push_back(std::move(out_f));
+                continue;
+            }
             gpu::DirectYuvWriteFn direct_sink;
             if (!need_rgb_preview && request.direct_yuv_sink) {
                 direct_sink = [&](const uint8_t* src_y, const uint8_t* src_uv, uint32_t src_pitch,
@@ -2140,9 +2174,15 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 frame.raw.height < sc.height * 2U;
             Status vst = vk_isp_->processVideoFrame(
                 frame.raw, profile_, isp_cfg, mesh, sc.width, sc.height, &out_f.nv12, &vtimings,
-                yuv_std, yuv_range, frame_raw_token, direct_sink, allow_mhc);
+                yuv_std, yuv_range, frame_raw_token, direct_sink, allow_mhc, zc_out_ptr);
             if (!vst.ok()) {
                 return vst;
+            }
+            if (vtimings.zero_copy_out_dmabuf) {
+                out_f.written_direct = true;
+                if (request.mark_direct_nv12_written) {
+                    request.mark_direct_nv12_written(sid);
+                }
             }
             out_result->used_vulkan_gpu = out_result->used_vulkan_gpu || vtimings.used_gpu_device;
             if (need_rgb_preview) {
@@ -2212,7 +2252,20 @@ Status CameraSessionCore::processCaptureRequestInternal(
 
     if (!eager_materialize) {
         if (pushed_to_zsl) {
-            materializeAndReleaseBorrowed(&frame_ptr->raw);
+            bool hold_borrowed_in_zsl = false;
+            if (frame_ptr->raw.hasBorrowedDmabuf()) {
+                if (auto v4l2 = std::dynamic_pointer_cast<V4l2CaptureBackend>(backend_)) {
+                    const uint32_t v4l2_bufs = v4l2->negotiatedFormat().buffer_count;
+                    if (v4l2_bufs >= static_cast<uint32_t>(zsl_.capacity()) + 3U) {
+                        hold_borrowed_in_zsl = true;
+                    }
+                }
+            }
+            if (!hold_borrowed_in_zsl) {
+                materializeAndReleaseBorrowed(&frame_ptr->raw);
+            } else {
+                borrowed_frame_guard.fp = nullptr;
+            }
             zsl_.push(frame_ptr);
         } else {
             frame_ptr->raw.releaseBorrowed();
@@ -2231,6 +2284,7 @@ void CameraSessionCore::requestFlushAbort() {
 Status CameraSessionCore::flush() {
     flush_flag_->store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(mu_);
+    zsl_.clear();
     if (vk_isp_) {
         vk_isp_->clearImportedDmabufs();
     }
@@ -2266,6 +2320,7 @@ void CameraSessionCore::close() {
     if (ois_) {
         (void)ois_->setMode(OisRequestMode::Center);
     }
+    zsl_.clear();
     if (vk_isp_) {
         vk_isp_->clearImportedDmabufs();
     }
@@ -2362,6 +2417,7 @@ void CameraSessionCore::closeWarm() {
     if (ois_) {
         (void)ois_->setMode(OisRequestMode::Center);
     }
+    zsl_.clear();
     if (vk_isp_) {
         vk_isp_->clearImportedDmabufs();
     }

@@ -109,7 +109,7 @@ constexpr uint32_t kVkMaxExtensionNameSize = 256U;
 constexpr uint32_t kAhbFormatBlob = 0x21U;
 constexpr uint64_t kAhbUsageGpuDataBuffer = 1ULL << 24U;
 constexpr size_t kMaxImportedAhbSlots = 16U;
-constexpr size_t kMaxImportedDmabufSlots = 16U;
+constexpr size_t kMaxImportedDmabufSlots = 32U;
 
 constexpr const char* kAhbExtensionName = "VK_ANDROID_external_memory_android_hardware_buffer";
 constexpr const char* kQueueFamilyForeignExtensionName = "VK_EXT_queue_family_foreign";
@@ -1444,6 +1444,7 @@ struct VulkanIspPipeline::RuntimeHandles {
     VkQueueHandle video_queue = nullptr;
     uint32_t queue_family = 0;
     uint32_t max_storage_buffer_range = 128U * 1024U * 1024U;
+    uint64_t min_ssbo_offset_align = 256ULL;
     uint64_t non_coherent_atom_size = 64ULL;
     float timestamp_period_ns = 0.0f;
     uint64_t timestamp_mask = 0ULL;
@@ -1516,6 +1517,12 @@ struct VulkanIspPipeline::RuntimeHandles {
     uint64_t ahb_stamp = 0;
     uint64_t dmabuf_stamp = 0;
     VkBufferHandle bound_vid_input = 0;
+    VkBufferHandle bound_vid_out_y = 0;
+    uint64_t bound_vid_out_y_off = 0ULL;
+    uint64_t bound_vid_out_y_range = 0ULL;
+    VkBufferHandle bound_vid_out_uv = 0;
+    uint64_t bound_vid_out_uv_off = 0ULL;
+    uint64_t bound_vid_out_uv_range = 0ULL;
     VkBufferHandle bound_black_lsc_raw_buf = 0;
     uint64_t bound_black_lsc_raw_off = 0ULL;
     uint64_t bound_black_lsc_raw_range = 0ULL;
@@ -2066,8 +2073,22 @@ struct VulkanIspPipeline::RuntimeHandles {
     }
 
     void destroyDmabufSlot(ImportedDmabufSlot& slot) {
-        if (bound_vid_input != 0 && bound_vid_input == slot.buffer) {
-            bound_vid_input = 0;
+        if (slot.buffer != 0 &&
+            (bound_vid_input == slot.buffer || bound_vid_out_y == slot.buffer ||
+             bound_vid_out_uv == slot.buffer)) {
+            if (bound_vid_input == slot.buffer) {
+                bound_vid_input = 0;
+            }
+            if (bound_vid_out_y == slot.buffer) {
+                bound_vid_out_y = 0;
+                bound_vid_out_y_off = 0ULL;
+                bound_vid_out_y_range = 0ULL;
+            }
+            if (bound_vid_out_uv == slot.buffer) {
+                bound_vid_out_uv = 0;
+                bound_vid_out_uv_off = 0ULL;
+                bound_vid_out_uv_range = 0ULL;
+            }
             video_descriptors_dirty = true;
         }
         if (device) {
@@ -2081,6 +2102,21 @@ struct VulkanIspPipeline::RuntimeHandles {
         slot = {};
     }
 
+    bool dropDmabufSlot(uint64_t key) {
+        if (key == 0ULL) {
+            return false;
+        }
+        for (size_t i = 0; i < dmabuf_slots.size(); ++i) {
+            if (dmabuf_slots[i].key == key) {
+                waitVideoQueueIdle();
+                destroyDmabufSlot(dmabuf_slots[i]);
+                dmabuf_slots.erase(dmabuf_slots.begin() + static_cast<ptrdiff_t>(i));
+                return true;
+            }
+        }
+        return false;
+    }
+
     void releaseDmabufSlots() {
         if (!dmabuf_slots.empty()) {
             waitVideoQueueIdle();
@@ -2092,15 +2128,22 @@ struct VulkanIspPipeline::RuntimeHandles {
         dmabuf_slots.reserve(kMaxImportedDmabufSlots);
     }
 
-    void evictOldestDmabufSlot() {
+    void evictOldestDmabufSlot(uint64_t protected_key = 0ULL) {
         if (dmabuf_slots.empty()) {
             return;
         }
-        size_t oldest = 0;
-        for (size_t i = 1; i < dmabuf_slots.size(); ++i) {
-            if (dmabuf_slots[i].stamp < dmabuf_slots[oldest].stamp) {
+        size_t oldest = dmabuf_slots.size();
+        for (size_t i = 0; i < dmabuf_slots.size(); ++i) {
+            if (protected_key != 0ULL && dmabuf_slots[i].key == protected_key) {
+                continue;
+            }
+            if (oldest == dmabuf_slots.size() ||
+                dmabuf_slots[i].stamp < dmabuf_slots[oldest].stamp) {
                 oldest = i;
             }
+        }
+        if (oldest >= dmabuf_slots.size()) {
+            return;
         }
         waitVideoQueueIdle();
         destroyDmabufSlot(dmabuf_slots[oldest]);
@@ -2108,7 +2151,7 @@ struct VulkanIspPipeline::RuntimeHandles {
     }
 
     ImportedDmabufSlot* importDmabuf(uint64_t key, int dmabuf_fd, uint64_t buf_size,
-                                     uint64_t req_bytes) {
+                                     uint64_t req_bytes, uint64_t protected_key = 0ULL) {
         if (!dmabuf_import_supported || key == 0ULL || dmabuf_fd < 0 || req_bytes == 0ULL ||
             buf_size < req_bytes || !device || !get_mem_fd_props) {
             return nullptr;
@@ -2214,7 +2257,7 @@ struct VulkanIspPipeline::RuntimeHandles {
         }
 
         if (dmabuf_slots.size() >= kMaxImportedDmabufSlots) {
-            evictOldestDmabufSlot();
+            evictOldestDmabufSlot(protected_key);
         }
         ImportedDmabufSlot slot{};
         slot.key = key;
@@ -2453,6 +2496,12 @@ struct VulkanIspPipeline::RuntimeHandles {
         cached_vid_lsc_grid_h = 0U;
         cached_vid_lsc_clamp = -1.0f;
         bound_vid_input = 0;
+        bound_vid_out_y = 0;
+        bound_vid_out_y_off = 0ULL;
+        bound_vid_out_y_range = 0ULL;
+        bound_vid_out_uv = 0;
+        bound_vid_out_uv_off = 0ULL;
+        bound_vid_out_uv_range = 0ULL;
         video_descriptors_dirty = true;
         vid_ae_initialized = false;
         ae_frame_counter = 0U;
@@ -2595,6 +2644,12 @@ struct VulkanIspPipeline::RuntimeHandles {
         ds_hdr_merge = 0;
         ds_video_eis = 0;
         bound_vid_input = 0;
+        bound_vid_out_y = 0;
+        bound_vid_out_y_off = 0ULL;
+        bound_vid_out_y_range = 0ULL;
+        bound_vid_out_uv = 0;
+        bound_vid_out_uv_off = 0ULL;
+        bound_vid_out_uv_range = 0ULL;
         bound_black_lsc_raw_buf = 0;
         bound_black_lsc_raw_off = 0ULL;
         bound_black_lsc_raw_range = 0ULL;
@@ -3058,14 +3113,21 @@ struct VulkanIspPipeline::RuntimeHandles {
         bound_black_lsc_raw_range = range;
     }
 
-    void updateVideoDescriptors(VkBufferHandle input_buf) {
-        if (!video_descriptors_dirty && bound_vid_input == input_buf) {
+    void updateVideoDescriptors(VkBufferHandle input_buf, VkBufferHandle out_y_buf,
+                                uint64_t out_y_off, uint64_t out_y_range,
+                                VkBufferHandle out_uv_buf, uint64_t out_uv_off,
+                                uint64_t out_uv_range) {
+        if (!video_descriptors_dirty && bound_vid_input == input_buf &&
+            bound_vid_out_y == out_y_buf && bound_vid_out_y_off == out_y_off &&
+            bound_vid_out_y_range == out_y_range && bound_vid_out_uv == out_uv_buf &&
+            bound_vid_out_uv_off == out_uv_off && bound_vid_out_uv_range == out_uv_range) {
             return;
         }
         std::array<VkDescriptorBufferInfoRaw, 7> infos{};
         std::array<VkWriteDescriptorSetRaw, 7> writes{};
-        auto bindRaw = [&](uint32_t idx, uint32_t binding, VkBufferHandle handle, uint32_t type) {
-            infos[idx] = {handle, 0ULL, kVkWholeSize};
+        auto bindRaw = [&](uint32_t idx, uint32_t binding, VkBufferHandle handle, uint64_t offset,
+                           uint64_t range, uint32_t type) {
+            infos[idx] = {handle, offset, range};
             VkWriteDescriptorSetRaw& w = writes[idx];
             w = {};
             w.sType = kVkStructureTypeWriteDescriptorSet;
@@ -3075,15 +3137,21 @@ struct VulkanIspPipeline::RuntimeHandles {
             w.descriptorType = type;
             w.pBufferInfo = &infos[idx];
         };
-        bindRaw(0U, 0U, input_buf, kVkDescriptorTypeStorageBuffer);
-        bindRaw(1U, 1U, buf_vid_lsc.buffer, kVkDescriptorTypeStorageBuffer);
-        bindRaw(2U, 2U, buf_vid_homog.buffer, kVkDescriptorTypeStorageBuffer);
-        bindRaw(3U, 3U, buf_vid_y.buffer, kVkDescriptorTypeStorageBuffer);
-        bindRaw(4U, 4U, buf_vid_uv.buffer, kVkDescriptorTypeStorageBuffer);
-        bindRaw(5U, 5U, buf_vid_ubo.buffer, kVkDescriptorTypeUniformBuffer);
-        bindRaw(6U, 6U, buf_vid_ae.buffer, kVkDescriptorTypeStorageBuffer);
+        bindRaw(0U, 0U, input_buf, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
+        bindRaw(1U, 1U, buf_vid_lsc.buffer, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
+        bindRaw(2U, 2U, buf_vid_homog.buffer, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
+        bindRaw(3U, 3U, out_y_buf, out_y_off, out_y_range, kVkDescriptorTypeStorageBuffer);
+        bindRaw(4U, 4U, out_uv_buf, out_uv_off, out_uv_range, kVkDescriptorTypeStorageBuffer);
+        bindRaw(5U, 5U, buf_vid_ubo.buffer, 0ULL, kVkWholeSize, kVkDescriptorTypeUniformBuffer);
+        bindRaw(6U, 6U, buf_vid_ae.buffer, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
         update_ds(device, 7U, writes.data(), 0U, nullptr);
         bound_vid_input = input_buf;
+        bound_vid_out_y = out_y_buf;
+        bound_vid_out_y_off = out_y_off;
+        bound_vid_out_y_range = out_y_range;
+        bound_vid_out_uv = out_uv_buf;
+        bound_vid_out_uv_off = out_uv_off;
+        bound_vid_out_uv_range = out_uv_range;
         video_descriptors_dirty = false;
     }
 
@@ -3678,16 +3746,19 @@ Status VulkanIspPipeline::probeVulkanDevice() {
 
         const uint8_t* prop_bytes = reinterpret_cast<const uint8_t*>(&cand.props);
         uint32_t max_ssbo = 0;
+        uint64_t min_ssbo_align = 0;
         uint32_t ts_compute = 0;
         float ts_period = 0.0f;
         uint64_t atom_sz = 0;
         std::memcpy(&max_ssbo, prop_bytes + 324U, sizeof(uint32_t));
+        std::memcpy(&min_ssbo_align, prop_bytes + 624U, sizeof(uint64_t));
         std::memcpy(&ts_compute, prop_bytes + 716U, sizeof(uint32_t));
         std::memcpy(&ts_period, prop_bytes + 720U, sizeof(float));
         std::memcpy(&atom_sz, prop_bytes + 792U, sizeof(uint64_t));
         rt_->max_storage_buffer_range = max_ssbo >= (16U * 1024U * 1024U)
                                             ? max_ssbo
                                             : (128U * 1024U * 1024U);
+        rt_->min_ssbo_offset_align = min_ssbo_align > 0ULL ? min_ssbo_align : 256ULL;
         rt_->non_coherent_atom_size = atom_sz > 0ULL ? atom_sz : 64ULL;
 
         rt_->destroy_device = reinterpret_cast<PfnDestroyDevice>(loadDevFn("vkDestroyDevice"));
@@ -4908,7 +4979,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
                                              VideoGpuTimings* out_timings, Status* out_error,
                                              uint64_t raw_frame_token,
                                              const DirectYuvWriteFn& direct_sink,
-                                             bool allow_full_res_mhc) {
+                                             bool allow_full_res_mhc,
+                                             const DirectNv12DmabufTarget* direct_out_dmabuf) {
     const uint32_t min_raw_dim = raw.is_quad_bayer ? 4U : 2U;
     const uint32_t raw_dim_mask = raw.is_quad_bayer ? 3U : 1U;
     const bool zero_copy = raw_ahb != nullptr;
@@ -4992,7 +5064,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     const uint64_t homog_bytes = static_cast<uint64_t>(homog_vec4.size()) * sizeof(float);
 
     ImportedAhbSlot* ahb_slot = nullptr;
-    ImportedDmabufSlot* dmabuf_slot = nullptr;
+    VkBufferHandle in_dmabuf_buf = 0;
+    uint64_t in_dmabuf_key = 0ULL;
     if (zero_copy) {
         bool newly_imported = false;
         ahb_slot = rt_->importAhb(raw_ahb, raw_packed_bytes, &newly_imported);
@@ -5003,11 +5076,53 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     } else if (packed_mtk && raw.hasBorrowedDmabuf() && rt_->dmabuf_import_supported) {
         const uint64_t dmabuf_req_bytes = (packed_copy_bytes + 3ULL) & ~3ULL;
         if (raw.borrowed_dmabuf_size >= dmabuf_req_bytes) {
-            dmabuf_slot = rt_->importDmabuf(raw.borrowed_dmabuf_key, raw.borrowed_dmabuf_fd,
-                                            raw.borrowed_dmabuf_size, dmabuf_req_bytes);
+            if (ImportedDmabufSlot* dmabuf_slot =
+                    rt_->importDmabuf(raw.borrowed_dmabuf_key, raw.borrowed_dmabuf_fd,
+                                      raw.borrowed_dmabuf_size, dmabuf_req_bytes)) {
+                in_dmabuf_buf = dmabuf_slot->buffer;
+                in_dmabuf_key = raw.borrowed_dmabuf_key;
+            }
         }
     }
-    const bool zero_copy_dmabuf = (dmabuf_slot != nullptr);
+    const bool zero_copy_dmabuf = (in_dmabuf_buf != 0);
+
+    VkBufferHandle out_dmabuf_buf = 0;
+    uint32_t eff_stride_u32 = stride_u32;
+    uint64_t out_y_off = 0ULL;
+    uint64_t out_y_range = kVkWholeSize;
+    uint64_t out_uv_off = 0ULL;
+    uint64_t out_uv_range = kVkWholeSize;
+    if (direct_out_dmabuf && direct_out_dmabuf->valid() && rt_->dmabuf_import_supported &&
+        (out_w & 3U) == 0U && direct_out_dmabuf->y_stride >= out_w &&
+        direct_out_dmabuf->key != in_dmabuf_key &&
+        (static_cast<uint64_t>(direct_out_dmabuf->y_offset) % rt_->min_ssbo_offset_align) == 0ULL &&
+        (static_cast<uint64_t>(direct_out_dmabuf->uv_offset) % rt_->min_ssbo_offset_align) ==
+            0ULL) {
+        const uint64_t zc_y_bytes = static_cast<uint64_t>(direct_out_dmabuf->y_stride) * out_h;
+        const uint64_t zc_uv_bytes =
+            static_cast<uint64_t>(direct_out_dmabuf->uv_stride) * (out_h / 2U);
+        const uint64_t zc_y_end = static_cast<uint64_t>(direct_out_dmabuf->y_offset) + zc_y_bytes;
+        const uint64_t zc_uv_end =
+            static_cast<uint64_t>(direct_out_dmabuf->uv_offset) + zc_uv_bytes;
+        const bool non_overlap = (zc_y_end <= direct_out_dmabuf->uv_offset) ||
+                                 (zc_uv_end <= direct_out_dmabuf->y_offset);
+        const uint64_t zc_req_bytes = std::max(zc_y_end, zc_uv_end);
+        if (non_overlap && zc_y_bytes > 0ULL && zc_uv_bytes > 0ULL && zc_y_bytes <= ssbo_limit &&
+            zc_uv_bytes <= ssbo_limit && zc_req_bytes <= direct_out_dmabuf->buf_size &&
+            zc_req_bytes <= ssbo_limit) {
+            if (ImportedDmabufSlot* out_slot = rt_->importDmabuf(
+                    direct_out_dmabuf->key, direct_out_dmabuf->dmabuf_fd,
+                    direct_out_dmabuf->buf_size, zc_req_bytes, in_dmabuf_key)) {
+                out_dmabuf_buf = out_slot->buffer;
+                eff_stride_u32 = direct_out_dmabuf->y_stride >> 2U;
+                out_y_off = direct_out_dmabuf->y_offset;
+                out_y_range = zc_y_bytes;
+                out_uv_off = direct_out_dmabuf->uv_offset;
+                out_uv_range = zc_uv_bytes;
+            }
+        }
+    }
+    const bool zero_copy_out_dmabuf = (out_dmabuf_buf != 0);
 
     const VkBufferHandle prev_lsc_buf = rt_->buf_vid_lsc.buffer;
     const VkBufferHandle prev_ae_buf = rt_->buf_vid_ae.buffer;
@@ -5019,10 +5134,12 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
                            BufferAccess::Upload, &rt_->video_descriptors_dirty) ||
         !rt_->ensureBuffer(rt_->buf_vid_homog, homog_bytes, kVkBufferUsageStorageBufferBit,
                            BufferAccess::Upload, &rt_->video_descriptors_dirty) ||
-        !rt_->ensureBuffer(rt_->buf_vid_y, y_bytes, kVkBufferUsageStorageBufferBit,
-                           BufferAccess::Readback, &rt_->video_descriptors_dirty) ||
-        !rt_->ensureBuffer(rt_->buf_vid_uv, uv_bytes, kVkBufferUsageStorageBufferBit,
-                           BufferAccess::Readback, &rt_->video_descriptors_dirty) ||
+        (!zero_copy_out_dmabuf &&
+         !rt_->ensureBuffer(rt_->buf_vid_y, y_bytes, kVkBufferUsageStorageBufferBit,
+                            BufferAccess::Readback, &rt_->video_descriptors_dirty)) ||
+        (!zero_copy_out_dmabuf &&
+         !rt_->ensureBuffer(rt_->buf_vid_uv, uv_bytes, kVkBufferUsageStorageBufferBit,
+                            BufferAccess::Readback, &rt_->video_descriptors_dirty)) ||
         !rt_->ensureBuffer(rt_->buf_vid_ubo, sizeof(VideoParamsUbo), kVkBufferUsageUniformBufferBit,
                            BufferAccess::Upload, &rt_->video_descriptors_dirty) ||
         !rt_->ensureBuffer(rt_->buf_vid_ae, kVideoAeBufBytes, kVkBufferUsageStorageBufferBit,
@@ -5033,11 +5150,18 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     }
     const VkBufferHandle input_buf =
         zero_copy ? ahb_slot->buffer
-                  : (zero_copy_dmabuf ? dmabuf_slot->buffer : rt_->buf_vid_raw.buffer);
+                  : (zero_copy_dmabuf ? in_dmabuf_buf : rt_->buf_vid_raw.buffer);
     if (input_buf == 0) {
         return fail(ErrorCode::UnsupportedFormat, "video ISP input storage buffer is not bound");
     }
-    rt_->updateVideoDescriptors(input_buf);
+    const VkBufferHandle out_y_buf = zero_copy_out_dmabuf ? out_dmabuf_buf : rt_->buf_vid_y.buffer;
+    const VkBufferHandle out_uv_buf =
+        zero_copy_out_dmabuf ? out_dmabuf_buf : rt_->buf_vid_uv.buffer;
+    if (out_y_buf == 0 || out_uv_buf == 0) {
+        return fail(ErrorCode::UnsupportedFormat, "video ISP output storage buffer is not bound");
+    }
+    rt_->updateVideoDescriptors(input_buf, out_y_buf, out_y_off, out_y_range, out_uv_buf,
+                                out_uv_off, out_uv_range);
 
     auto tu0 = std::chrono::steady_clock::now();
     bool reuse_uploaded_raw = false;
@@ -5194,7 +5318,7 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     ubo.meta[3] = do_lsc ? lsc.grid_h : 0U;
     ubo.flags[0] = do_lsc ? 1U : 0U;
     ubo.flags[1] = raw.is_quad_bayer ? 1U : 0U;
-    ubo.flags[2] = stride_u32;
+    ubo.flags[2] = eff_stride_u32;
     ubo.flags[3] = yuv_flags;
     ubo.inv_bl_span[0] = 1.0f / std::max(wl - raw.black_level[0], 1.0f);
     ubo.inv_bl_span[1] = 1.0f / std::max(wl - raw.black_level[1], 1.0f);
@@ -5326,39 +5450,44 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     }
 
     auto tr0 = std::chrono::steady_clock::now();
-    rt_->invalidateBuffer(rt_->buf_vid_y);
-    rt_->invalidateBuffer(rt_->buf_vid_uv);
     out_nv12->width = out_w;
     out_nv12->height = out_h;
-    out_nv12->y_stride = out_w;
-    out_nv12->uv_stride = out_w;
+    out_nv12->y_stride = zero_copy_out_dmabuf ? direct_out_dmabuf->y_stride : out_w;
+    out_nv12->uv_stride = zero_copy_out_dmabuf ? direct_out_dmabuf->uv_stride : out_w;
     out_nv12->standard = standard;
     out_nv12->range = range;
 
-    const uint8_t* src_y = static_cast<const uint8_t*>(rt_->buf_vid_y.mapped);
-    const uint8_t* src_uv = static_cast<const uint8_t*>(rt_->buf_vid_uv.mapped);
-    const size_t src_pitch = static_cast<size_t>(stride_u32) * 4U;
-    const bool consumed_direct =
-        direct_sink && direct_sink(src_y, src_uv, static_cast<uint32_t>(src_pitch), out_w, out_h);
-    if (!consumed_direct) {
-        out_nv12->y_plane.resize(static_cast<size_t>(out_w) * out_h);
-        out_nv12->uv_plane.resize(static_cast<size_t>(out_w) * (out_h / 2U));
-        if (src_pitch == out_w) {
-            std::memcpy(out_nv12->y_plane.data(), src_y, out_nv12->y_plane.size());
-            std::memcpy(out_nv12->uv_plane.data(), src_uv, out_nv12->uv_plane.size());
-        } else {
-            for (uint32_t y = 0; y < out_h; ++y) {
-                std::memcpy(out_nv12->y_plane.data() + static_cast<size_t>(y) * out_w,
-                            src_y + static_cast<size_t>(y) * src_pitch, out_w);
-            }
-            for (uint32_t y = 0; y < out_h / 2U; ++y) {
-                std::memcpy(out_nv12->uv_plane.data() + static_cast<size_t>(y) * out_w,
-                            src_uv + static_cast<size_t>(y) * src_pitch, out_w);
-            }
-        }
-    } else {
+    if (zero_copy_out_dmabuf) {
         out_nv12->y_plane.clear();
         out_nv12->uv_plane.clear();
+    } else {
+        rt_->invalidateBuffer(rt_->buf_vid_y);
+        rt_->invalidateBuffer(rt_->buf_vid_uv);
+        const uint8_t* src_y = static_cast<const uint8_t*>(rt_->buf_vid_y.mapped);
+        const uint8_t* src_uv = static_cast<const uint8_t*>(rt_->buf_vid_uv.mapped);
+        const size_t src_pitch = static_cast<size_t>(stride_u32) * 4U;
+        const bool consumed_direct =
+            direct_sink && direct_sink(src_y, src_uv, static_cast<uint32_t>(src_pitch), out_w, out_h);
+        if (!consumed_direct) {
+            out_nv12->y_plane.resize(static_cast<size_t>(out_w) * out_h);
+            out_nv12->uv_plane.resize(static_cast<size_t>(out_w) * (out_h / 2U));
+            if (src_pitch == out_w) {
+                std::memcpy(out_nv12->y_plane.data(), src_y, out_nv12->y_plane.size());
+                std::memcpy(out_nv12->uv_plane.data(), src_uv, out_nv12->uv_plane.size());
+            } else {
+                for (uint32_t y = 0; y < out_h; ++y) {
+                    std::memcpy(out_nv12->y_plane.data() + static_cast<size_t>(y) * out_w,
+                                src_y + static_cast<size_t>(y) * src_pitch, out_w);
+                }
+                for (uint32_t y = 0; y < out_h / 2U; ++y) {
+                    std::memcpy(out_nv12->uv_plane.data() + static_cast<size_t>(y) * out_w,
+                                src_uv + static_cast<size_t>(y) * src_pitch, out_w);
+                }
+            }
+        } else {
+            out_nv12->y_plane.clear();
+            out_nv12->uv_plane.clear();
+        }
     }
     auto tr1 = std::chrono::steady_clock::now();
 
@@ -5369,6 +5498,7 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
         out_timings->used_gpu_device = true;
         out_timings->zero_copy_ahb = zero_copy;
         out_timings->zero_copy_dmabuf = zero_copy_dmabuf;
+        out_timings->zero_copy_out_dmabuf = zero_copy_out_dmabuf;
     }
     return true;
 }
@@ -5803,7 +5933,8 @@ Status VulkanIspPipeline::processVideoFrame(const RawImage& raw, const SensorPro
                                             YuvColorStandard standard, YuvRange range,
                                             uint64_t raw_frame_token,
                                             const DirectYuvWriteFn& direct_sink,
-                                            bool allow_full_res_mhc) {
+                                            bool allow_full_res_mhc,
+                                            const DirectNv12DmabufTarget* direct_out_dmabuf) {
     const uint32_t min_raw_dim = raw.is_quad_bayer ? 4U : 2U;
     if (!raw.valid() || !out_nv12 || raw.width < min_raw_dim || raw.height < min_raw_dim ||
         out_w < 2U || out_h < 2U || (out_w & 1U) != 0U || (out_h & 1U) != 0U) {
@@ -5821,7 +5952,7 @@ Status VulkanIspPipeline::processVideoFrame(const RawImage& raw, const SensorPro
     const uint16_t* host_pixels = raw.pixels.empty() ? nullptr : raw.pixels.data();
     if (processVideoFrameGpu(raw, host_pixels, nullptr, profile, cfg, eis_mesh, out_w, out_h,
                              standard, range, out_nv12, &vt, nullptr, raw_frame_token,
-                             direct_sink, allow_full_res_mhc)) {
+                             direct_sink, allow_full_res_mhc, direct_out_dmabuf)) {
         auto t1 = std::chrono::steady_clock::now();
         vt.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         if (out_timings) {
@@ -5932,6 +6063,17 @@ void VulkanIspPipeline::invalidateImportedBuffer(AHardwareBuffer* raw_ahb) {
                                                                        : rt_->gpu_mu;
     std::lock_guard<std::mutex> lock(video_lock_mu);
     rt_->dropAhbSlot(raw_ahb);
+}
+
+void VulkanIspPipeline::invalidateImportedDmabuf(uint64_t key) {
+    if (!rt_ || key == 0ULL) {
+        return;
+    }
+    std::mutex& video_lock_mu =
+        rt_->video_has_dedicated_queue.load(std::memory_order_acquire) ? rt_->video_mu
+                                                                       : rt_->gpu_mu;
+    std::lock_guard<std::mutex> lock(video_lock_mu);
+    rt_->dropDmabufSlot(key);
 }
 
 void VulkanIspPipeline::clearImportedBuffers() {

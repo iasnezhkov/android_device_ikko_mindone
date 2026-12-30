@@ -23,6 +23,7 @@ VENDOR_PROP = DEVICE_DIR / 'vendor.prop'
 MALI_DDK_PROP = DEVICE_DIR / 'vendor-mali-ddk.prop'
 MTK_HWC_PROP = DEVICE_DIR / 'vendor-mtk-hwc.prop'
 OPEN_GPU_PROP = DEVICE_DIR / 'vendor-open-gpu.prop'
+OPEN_GPU_GLES_PROP = DEVICE_DIR / 'vendor-open-gpu-gles.prop'
 OPEN_GPU_VULKAN_PROP = DEVICE_DIR / 'vendor-open-gpu-vulkan.prop'
 OPEN_HWC_PROP = DEVICE_DIR / 'vendor-open-hwc.prop'
 PUB_LIBS_DEFAULT = DEVICE_DIR / 'configs/public.libraries.txt'
@@ -99,14 +100,18 @@ SHIPPING_GPU_PROPS = {
 }
 
 REQUIRED_OPEN_GPU_PROPS = {
-    'debug.hwui.renderer': 'skiagl',
     'debug.renderengine.backend': 'skiaglthreaded',
     'ro.hardware.egl': 'mesa',
     'ro.opengles.version': '196609',
     'ro.vendor.mindone.ged_kpi': 'false',
 }
 
+REQUIRED_OPEN_GPU_GLES_PROPS = {
+    'debug.hwui.renderer': 'skiagl',
+}
+
 REQUIRED_OPEN_GPU_VULKAN_PROPS = {
+    'debug.hwui.renderer': 'skiavk',
     'ro.hardware.vulkan': 'panfrost',
 }
 
@@ -292,7 +297,7 @@ def check_files(errors):
     for path in (
         BOARD_CONFIG, DEVICE_MK, LINEAGE_MK, EXTRACT_FILES, APPLY_PATCHES,
         UEVENTD_RC, DONOR_GRAPHICS, STOCK_LIST, VENDOR_PROP, MALI_DDK_PROP,
-        MTK_HWC_PROP, OPEN_GPU_PROP, OPEN_GPU_VULKAN_PROP, OPEN_HWC_PROP,
+        MTK_HWC_PROP, OPEN_GPU_PROP, OPEN_GPU_GLES_PROP, OPEN_GPU_VULKAN_PROP, OPEN_HWC_PROP,
         PUB_LIBS_DEFAULT,
         PUB_LIBS_OPEN_GPU, POWERHINT_DEFAULT, POWERHINT_OPEN_GPU,
         INIT_OPEN_GPU_RC, ROOTDIR_BP, CI_RUNNER_TOOLS, CI_RUNNER_DEVICE,
@@ -312,10 +317,12 @@ def check_props(errors):
     mali, mali_dup = read_props(MALI_DDK_PROP)
     mtk_hwc, _ = read_props(MTK_HWC_PROP)
     opn, open_dup = read_props(OPEN_GPU_PROP)
+    gles, gles_dup = read_props(OPEN_GPU_GLES_PROP)
     vk, vk_dup = read_props(OPEN_GPU_VULKAN_PROP)
     hwc, _ = read_props(OPEN_HWC_PROP)
     for name, dups in (('vendor.prop', base_dup), ('vendor-mali-ddk.prop', mali_dup),
                        ('vendor-open-gpu.prop', open_dup),
+                       ('vendor-open-gpu-gles.prop', gles_dup),
                        ('vendor-open-gpu-vulkan.prop', vk_dup)):
         if dups:
             errors.append(f'{name} defines duplicate keys: {sorted(set(dups))}')
@@ -323,6 +330,8 @@ def check_props(errors):
         errors.append(f'vendor-mali-ddk.prop mismatch: expected {SHIPPING_GPU_PROPS}, got {mali}')
     if opn != REQUIRED_OPEN_GPU_PROPS:
         errors.append(f'vendor-open-gpu.prop mismatch: expected {REQUIRED_OPEN_GPU_PROPS}, got {opn}')
+    if gles != REQUIRED_OPEN_GPU_GLES_PROPS:
+        errors.append(f'vendor-open-gpu-gles.prop mismatch: expected {REQUIRED_OPEN_GPU_GLES_PROPS}, got {gles}')
     if vk != REQUIRED_OPEN_GPU_VULKAN_PROPS:
         errors.append(f'vendor-open-gpu-vulkan.prop mismatch: expected {REQUIRED_OPEN_GPU_VULKAN_PROPS}, got {vk}')
     for key in SHIPPING_GPU_PROPS:
@@ -335,21 +344,27 @@ def check_props(errors):
     afrc_keys = sorted(k for k in mali if k.startswith('ro.vendor.arm.gralloc.afrc_'))
     if afrc_keys:
         errors.append(f'vendor-mali-ddk.prop sets unsupported AFRC keys on Mali-G57: {afrc_keys}')
-    open_arm_keys = sorted(k for k in set(opn) | set(vk) if k.startswith('ro.vendor.arm.'))
+    open_arm_keys = sorted(k for k in set(opn) | set(gles) | set(vk) if k.startswith('ro.vendor.arm.'))
     if open_arm_keys:
         errors.append(f'open GPU prop files leak Mali DDK keys: {open_arm_keys}')
     if set(base) & set(opn):
         errors.append(f'vendor-open-gpu.prop collides with vendor.prop: {sorted(set(base) & set(opn))}')
     if set(hwc) & set(opn):
         errors.append(f'vendor-open-gpu.prop collides with vendor-open-hwc.prop: {sorted(set(hwc) & set(opn))}')
+    if set(base) & set(gles):
+        errors.append(f'vendor-open-gpu-gles.prop collides with vendor.prop: {sorted(set(base) & set(gles))}')
+    if set(opn) & set(gles):
+        errors.append(f'vendor-open-gpu-gles.prop collides with vendor-open-gpu.prop: {sorted(set(opn) & set(gles))}')
+    if set(hwc) & set(gles):
+        errors.append(f'vendor-open-gpu-gles.prop collides with vendor-open-hwc.prop: {sorted(set(hwc) & set(gles))}')
     if set(base) & set(vk):
         errors.append(f'vendor-open-gpu-vulkan.prop collides with vendor.prop: {sorted(set(base) & set(vk))}')
     if set(opn) & set(vk):
         errors.append(f'vendor-open-gpu-vulkan.prop collides with vendor-open-gpu.prop: {sorted(set(opn) & set(vk))}')
     if set(hwc) & set(vk):
         errors.append(f'vendor-open-gpu-vulkan.prop collides with vendor-open-hwc.prop: {sorted(set(hwc) & set(vk))}')
-    if 'ro.hardware.vulkan' in opn:
-        errors.append('vendor-open-gpu.prop must not set ro.hardware.vulkan in Phase 1 GLES 3.1')
+    if 'ro.hardware.vulkan' in opn or 'ro.hardware.vulkan' in gles:
+        errors.append('vendor-open-gpu*.prop must not set ro.hardware.vulkan in Phase 1 GLES 3.1')
 
 
 def check_makefiles(errors):
@@ -398,11 +413,14 @@ def check_makefiles(errors):
         '-Dzstd=enabled',
         'sepolicy/open-gpu',
         'vendor-open-gpu.prop',
+        'vendor-open-gpu-gles.prop',
     ):
         if marker not in b_p1:
             errors.append(f'BoardConfig.mk missing {marker} in panfrost+none mode')
         if marker in b_mali:
             errors.append(f'BoardConfig.mk leaks {marker} into shipping mode')
+    if 'vendor-open-gpu-gles.prop' in b_p2:
+        errors.append('BoardConfig.mk leaks vendor-open-gpu-gles.prop into panfrost+panvk mode')
     if 'vendor-open-gpu-vulkan.prop' in b_mali or 'vendor-open-gpu-vulkan.prop' in b_p1:
         errors.append('BoardConfig.mk leaks vendor-open-gpu-vulkan.prop outside panfrost+panvk mode')
     if 'BOARD_MESA3D_VULKAN_DRIVERS := panfrost' in b_mali or 'BOARD_MESA3D_VULKAN_DRIVERS := panfrost' in b_p1:
@@ -666,7 +684,7 @@ def check_patches_and_ci(errors):
         'external_mesa-0006-': ('batch->resources[stage]', 'PAN_BO_CACHE_MAX_MAPPED_BYTES', 'push_staging[PAN_MAX_PUSH]', 'pan_fau_emit_const(fau, 0)', 'bi_imm_f32(-0.5f)', '-O2 -Os'),
         'external_mesa-0007-': ('st_link_pipe_shaders', 'panfrost_preprocess_shader_nir', 'nir_preprocessed', 'res.info.varyings.formats', '262144'),
         'external_mesa-0008-': ('panfrost_release_uncompiled_nir', 'panfrost_store_serialized_nir', 'nir_deserialize', 'serialized_nir', 'serialized_preprocessed'),
-        'external_mesa-0009-': ('AFBC_PARTIAL_CONVERT_THRESHOLD 2', 'afbc_partial_updates', 'PIPE_CONTEXT_REALTIME_PRIORITY', 'job_staging', '0.15915494309189535f', '-mtune=cortex-a76'),
+        'external_mesa-0009-': ('AFBC_PARTIAL_CONVERT_THRESHOLD 2', 'afbc_partial_updates', 'PIPE_CONTEXT_REALTIME_PRIORITY', 'job_staging', '-mtune=cortex-a76'),
         'external_mesa-0010-': ('panfrost_pool_alloc_aligned_fast', 'batch_pool_slab_size', 'fau_contiguous_cb0', 'mvj_cache'),
     }
     if len(mesa_patches) != len(expected_mesa):
