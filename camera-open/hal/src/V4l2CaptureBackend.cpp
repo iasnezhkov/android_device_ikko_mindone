@@ -5,6 +5,7 @@
 
 #include "mindone/cam/hal/V4l2CaptureBackend.h"
 #include "mindone/cam/RawUnpacker.h"
+#include "mindone/cam/TileWorkerPool.h"
 
 #include <algorithm>
 #include <array>
@@ -116,23 +117,21 @@ class PosixV4l2FdOps : public V4l2FdOps {
             "/sys/dev/char/" + std::to_string(dev_major) + ":" + std::to_string(dev_minor) +
             "/uevent";
         std::error_code ec;
-        if (!fs::exists(uevent, ec) || ec) {
-            return {};
-        }
-        std::ifstream f(uevent);
-        if (!f.is_open()) {
-            return {};
-        }
-        std::string line;
-        while (std::getline(f, line)) {
-            constexpr const char* kPrefix = "DEVNAME=";
-            if (line.rfind(kPrefix, 0) == 0) {
-                std::string dev = line.substr(std::strlen(kPrefix));
-                while (!dev.empty() && (dev.back() == '\r' || dev.back() == '\n')) {
-                    dev.pop_back();
-                }
-                if (!dev.empty()) {
-                    return dev[0] == '/' ? dev : ("/dev/" + dev);
+        if (fs::exists(uevent, ec) && !ec) {
+            std::ifstream f(uevent);
+            if (f.is_open()) {
+                std::string line;
+                while (std::getline(f, line)) {
+                    constexpr const char* kPrefix = "DEVNAME=";
+                    if (line.rfind(kPrefix, 0) == 0) {
+                        std::string dev = line.substr(std::strlen(kPrefix));
+                        while (!dev.empty() && (dev.back() == '\r' || dev.back() == '\n')) {
+                            dev.pop_back();
+                        }
+                        if (!dev.empty()) {
+                            return dev[0] == '/' ? dev : ("/dev/" + dev);
+                        }
+                    }
                 }
             }
         }
@@ -315,6 +314,8 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         resumed_from_warm_standby_ = false;
         buffers_queued_ = false;
         pdaf_buffers_queued_ = false;
+        has_last_exposure_ = false;
+        has_last_vcm_ = false;
         return Status::Ok();
     }
 
@@ -352,6 +353,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         if (vcm_fd_ >= 0) {
             (void)fd_ops_->close(vcm_fd_);
             vcm_fd_ = -1;
+            has_last_vcm_ = false;
         }
         warm_standby_ = true;
         resumed_from_warm_standby_ = false;
@@ -808,11 +810,41 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             (void)fd_ops_->ioctl(sync_dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_start);
         }
         size_t payload = buf.bytesused > 0U ? std::min<size_t>(buf.bytesused, src_cap) : src_cap;
-        Status ust = uses_mtk_raw10_packing_
-                         ? unpackMtkRaw10(src_ptr, payload, negotiated_.width, negotiated_.height,
-                                          negotiated_.bytes_per_line, &out_frame->raw.pixels)
-                         : unpackMipiRaw10(src_ptr, payload, negotiated_.width, negotiated_.height,
-                                           negotiated_.bytes_per_line, &out_frame->raw.pixels);
+        Status ust = Status::Ok();
+        const size_t min_stride = static_cast<size_t>(negotiated_.width / 4U) * 5U;
+        const size_t stride =
+            negotiated_.bytes_per_line >= min_stride ? negotiated_.bytes_per_line : min_stride;
+        const size_t need_bytes = stride * static_cast<size_t>(negotiated_.height);
+        if (paths_.defer_raw10_unpack && uses_mtk_raw10_packing_ &&
+            negotiated_.width >= 4U && negotiated_.height >= 4U &&
+            (negotiated_.width % 4U) == 0U && (stride & 3U) == 0U && payload >= need_bytes) {
+            out_frame->raw.pixels.clear();
+            if (out_frame->raw.packed_raw10.size() != need_bytes) {
+                out_frame->raw.packed_raw10.resize(need_bytes);
+            }
+            out_frame->raw.packed_stride_bytes = static_cast<uint32_t>(stride);
+            out_frame->raw.packed_is_mtk_raw10 = true;
+            uint8_t* dst_ptr = out_frame->raw.packed_raw10.data();
+            if (need_bytes >= 1048576U && negotiated_.height >= 256U) {
+                TileWorkerPool::shared().parallelFor(
+                    0U, negotiated_.height, 256U, [&](uint32_t y0, uint32_t y1, uint32_t) {
+                        const size_t off = static_cast<size_t>(y0) * stride;
+                        const size_t len = static_cast<size_t>(y1 - y0) * stride;
+                        std::memcpy(dst_ptr + off, src_ptr + off, len);
+                    });
+            } else {
+                std::memcpy(dst_ptr, src_ptr, need_bytes);
+            }
+        } else {
+            out_frame->raw.packed_raw10.clear();
+            out_frame->raw.packed_stride_bytes = 0U;
+            out_frame->raw.packed_is_mtk_raw10 = false;
+            ust = uses_mtk_raw10_packing_
+                      ? unpackMtkRaw10(src_ptr, payload, negotiated_.width, negotiated_.height,
+                                       negotiated_.bytes_per_line, &out_frame->raw.pixels)
+                      : unpackMipiRaw10(src_ptr, payload, negotiated_.width, negotiated_.height,
+                                        negotiated_.bytes_per_line, &out_frame->raw.pixels);
+        }
         if (sync_dmabuf_fd >= 0) {
             struct dma_buf_sync sync_end{};
             sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
@@ -955,6 +987,11 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                              static_cast<long>(kImx766MinGain64),
                              static_cast<long>(max_gain_64)));
 
+        if (has_last_exposure_ && last_vblank_ == vblank && last_shutter_ == shutter &&
+            last_gain_64_ == gain_64) {
+            return Status::Ok();
+        }
+
         struct v4l2_ext_control ctrls[3]{};
         ctrls[0].id = V4L2_CID_VBLANK;
         ctrls[0].value = vblank;
@@ -968,8 +1005,13 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         ext.count = 3;
         ext.controls = ctrls;
         if (fd_ops_->ioctl(sensor_fd_, VIDIOC_S_EXT_CTRLS, &ext) < 0) {
+            has_last_exposure_ = false;
             return Status::Error(ErrorCode::HardwareError, "sensor VIDIOC_S_EXT_CTRLS failed");
         }
+        has_last_exposure_ = true;
+        last_vblank_ = vblank;
+        last_shutter_ = shutter;
+        last_gain_64_ = gain_64;
         return Status::Ok();
     }
 
@@ -977,16 +1019,23 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         if (!fd_ops_ || vcm_fd_ < 0) {
             return Status::Error(ErrorCode::NotFound, "VCM subdev not open");
         }
+        const uint16_t clamped = std::min<uint16_t>(code, kDw9800wMaxFocus);
+        if (has_last_vcm_ && last_vcm_code_ == clamped) {
+            return Status::Ok();
+        }
         struct v4l2_ext_control ctrl{};
         ctrl.id = V4L2_CID_FOCUS_ABSOLUTE;
-        ctrl.value = static_cast<int32_t>(std::min<uint16_t>(code, kDw9800wMaxFocus));
+        ctrl.value = static_cast<int32_t>(clamped);
         struct v4l2_ext_controls ext{};
         ext.which = V4L2_CTRL_WHICH_CUR_VAL;
         ext.count = 1;
         ext.controls = &ctrl;
         if (fd_ops_->ioctl(vcm_fd_, VIDIOC_S_EXT_CTRLS, &ext) < 0) {
+            has_last_vcm_ = false;
             return Status::Error(ErrorCode::HardwareError, "VCM VIDIOC_S_EXT_CTRLS failed");
         }
+        has_last_vcm_ = true;
+        last_vcm_code_ = clamped;
         return Status::Ok();
     }
 
@@ -1173,6 +1222,8 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         resumed_from_warm_standby_ = false;
         buffers_queued_ = false;
         pdaf_buffers_queued_ = false;
+        has_last_exposure_ = false;
+        has_last_vcm_ = false;
         links_.clear();
     }
 
@@ -1343,6 +1394,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         if (fd_ops_->ioctl(sensor_fd_, VIDIOC_SUBDEV_S_FMT, &sfmt) < 0) {
             return Status::Error(ErrorCode::HardwareError, "sensor VIDIOC_SUBDEV_S_FMT failed");
         }
+        has_last_exposure_ = false;
         if (sfmt.format.code != 0U) {
             expected->mbus_code = sfmt.format.code;
         }
@@ -1466,8 +1518,17 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         req.count = std::max<uint32_t>(paths_.buffer_count, 3U);
         req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         req.memory = V4L2_MEMORY_MMAP;
+#ifdef V4L2_MEMORY_FLAG_NON_COHERENT
+        req.flags = V4L2_MEMORY_FLAG_NON_COHERENT;
+#endif
         if (fd_ops_->ioctl(active_fd_, VIDIOC_REQBUFS, &req) < 0 || req.count == 0U) {
-            return Status::Error(ErrorCode::HardwareError, "MMAP VIDIOC_REQBUFS failed");
+            req = {};
+            req.count = std::max<uint32_t>(paths_.buffer_count, 3U);
+            req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            req.memory = V4L2_MEMORY_MMAP;
+            if (fd_ops_->ioctl(active_fd_, VIDIOC_REQBUFS, &req) < 0 || req.count == 0U) {
+                return Status::Error(ErrorCode::HardwareError, "MMAP VIDIOC_REQBUFS failed");
+            }
         }
         active_memory_type_ = V4L2_MEMORY_MMAP;
         active_buf_count_ = req.count;
@@ -1507,8 +1568,17 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         req.count = std::max<uint32_t>(paths_.buffer_count, 3U);
         req.type = V4L2_BUF_TYPE_META_CAPTURE;
         req.memory = V4L2_MEMORY_MMAP;
+#ifdef V4L2_MEMORY_FLAG_NON_COHERENT
+        req.flags = V4L2_MEMORY_FLAG_NON_COHERENT;
+#endif
         if (fd_ops_->ioctl(pdaf_fd_, VIDIOC_REQBUFS, &req) < 0 || req.count == 0U) {
-            return Status::Error(ErrorCode::HardwareError, "PDAF VIDIOC_REQBUFS failed");
+            req = {};
+            req.count = std::max<uint32_t>(paths_.buffer_count, 3U);
+            req.type = V4L2_BUF_TYPE_META_CAPTURE;
+            req.memory = V4L2_MEMORY_MMAP;
+            if (fd_ops_->ioctl(pdaf_fd_, VIDIOC_REQBUFS, &req) < 0 || req.count == 0U) {
+                return Status::Error(ErrorCode::HardwareError, "PDAF VIDIOC_REQBUFS failed");
+            }
         }
         pdaf_bufs_.resize(req.count);
         for (uint32_t i = 0; i < req.count; ++i) {
@@ -1639,6 +1709,12 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
     bool warm_standby_ = false;
     bool resumed_from_warm_standby_ = false;
     bool uses_mtk_raw10_packing_ = false;
+    bool has_last_exposure_ = false;
+    int32_t last_vblank_ = 0;
+    uint32_t last_shutter_ = 0U;
+    uint32_t last_gain_64_ = 0U;
+    bool has_last_vcm_ = false;
+    uint16_t last_vcm_code_ = 0U;
     int media_fd_ = -1;
     int sensor_fd_ = -1;
     int seninf_fd_ = -1;

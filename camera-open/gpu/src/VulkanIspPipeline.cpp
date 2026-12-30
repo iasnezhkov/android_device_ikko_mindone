@@ -4,6 +4,7 @@
  */
 
 #include "mindone/cam/gpu/VulkanIspPipeline.h"
+#include "mindone/cam/RawUnpacker.h"
 #include "mindone/cam/TileWorkerPool.h"
 
 #if defined(__aarch64__)
@@ -1702,6 +1703,7 @@ struct VulkanIspPipeline::RuntimeHandles {
     bool video_descriptors_dirty = true;
     bool hdr_descriptors_dirty = true;
     bool vid_ae_initialized = false;
+    uint64_t ae_vid_raw_token = 0ULL;
     uint64_t uploaded_vid_raw_token = 0ULL;
     uint64_t uploaded_vid_raw_bytes = 0ULL;
     VkBufferHandle uploaded_vid_raw_buf = 0;
@@ -2246,6 +2248,7 @@ struct VulkanIspPipeline::RuntimeHandles {
         bound_vid_input = 0;
         video_descriptors_dirty = true;
         vid_ae_initialized = false;
+        ae_vid_raw_token = 0ULL;
         uploaded_vid_raw_token = 0ULL;
         uploaded_vid_raw_bytes = 0ULL;
         uploaded_vid_raw_buf = 0;
@@ -2660,7 +2663,7 @@ struct VulkanIspPipeline::RuntimeHandles {
                            &dsl_video_eis, &pl_video_eis) &&
                 makeVidSpec(0U, 16U, 16U, &pipe_video_eis[0]) &&
                 makeVidSpec(1U, 16U, 16U, &pipe_video_eis[1]) &&
-                makeVidSpec(2U, 1U, 1U, &pipe_video_eis[2]) &&
+                makeVidSpec(2U, 256U, 1U, &pipe_video_eis[2]) &&
                 makeVidSpec(3U, 16U, 16U, &pipe_video_eis[3]);
             if (vid_ok) {
                 VkDescriptorSetAllocateInfoRaw dsai{};
@@ -3816,7 +3819,9 @@ bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& pro
         return false;
     }
     std::lock_guard<std::mutex> lock(rt_->gpu_mu);
-    return processGpuLocked(raw, profile, cfg, out_linear, out_srgb, out_timings, false);
+    const bool ok = processGpuLocked(raw, profile, cfg, out_linear, out_srgb, out_timings, false);
+    rt_->releaseIspBuffers();
+    return ok;
 }
 
 bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfile& profile,
@@ -4586,7 +4591,7 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
 Status VulkanIspPipeline::process(const RawImage& raw, const SensorProfile& profile,
                                   const LinearIspConfig& cfg, RgbImageF32* out_linear,
                                   RgbImageU8* out_srgb) {
-    if (!raw.valid()) {
+    if (!raw.hasUnpackedRaw16()) {
         return Status::Error(ErrorCode::InvalidArgument, "invalid input RawImage");
     }
     if (!initialized_.load(std::memory_order_acquire)) {
@@ -4629,10 +4634,15 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
                                              YuvRange range, Nv12Image* out_nv12,
                                              VideoGpuTimings* out_timings, Status* out_error,
                                              uint64_t raw_frame_token,
-                                             const DirectYuvWriteFn& direct_sink) {
+                                             const DirectYuvWriteFn& direct_sink,
+                                             bool allow_full_res_mhc) {
     const uint32_t min_raw_dim = raw.is_quad_bayer ? 4U : 2U;
     const uint32_t raw_dim_mask = raw.is_quad_bayer ? 3U : 1U;
     const bool zero_copy = raw_ahb != nullptr;
+    const uint32_t packed_stride =
+        raw.packed_stride_bytes > 0U ? raw.packed_stride_bytes : (raw.width / 4U) * 5U;
+    const bool packed_mtk = !zero_copy && !host_pixels && raw.hasPackedMtkRaw10() &&
+                            (packed_stride & 3U) == 0U;
     auto fail = [out_error](ErrorCode code, const char* msg) -> bool {
         if (out_error) {
             *out_error = Status::Error(code, msg);
@@ -4652,8 +4662,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
         out_h < 2U || (out_w & 1U) != 0U || (out_h & 1U) != 0U) {
         return fail(ErrorCode::InvalidArgument, "invalid video frame input or output dimensions");
     }
-    if (!zero_copy && !host_pixels) {
-        return fail(ErrorCode::InvalidArgument, "null RAW16 host plane for the upload video path");
+    if (!zero_copy && !host_pixels && !packed_mtk) {
+        return fail(ErrorCode::InvalidArgument, "null RAW host plane for the upload video path");
     }
     std::mutex& video_lock_mu =
         rt_->video_has_dedicated_queue.load(std::memory_order_acquire) ? rt_->video_mu
@@ -4679,7 +4689,11 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
                     "NV12 output width overflows the 32-bit row stride");
     }
     const uint64_t raw_npix = static_cast<uint64_t>(raw.width) * raw.height;
-    const uint64_t raw_packed_bytes = ((raw_npix + 1ULL) / 2ULL) * 4ULL;
+    const uint64_t packed_copy_bytes =
+        packed_mtk ? static_cast<uint64_t>(packed_stride) * raw.height : raw_npix * sizeof(uint16_t);
+    const uint64_t raw_packed_bytes =
+        packed_mtk ? (((packed_copy_bytes + 3ULL) & ~3ULL) + 4ULL)
+                   : (((raw_npix + 1ULL) / 2ULL) * 4ULL);
     const uint64_t stride_u32_64 = (static_cast<uint64_t>(out_w) + 3ULL) / 4ULL;
     const uint64_t row_bytes = stride_u32_64 * 4ULL;
     if (row_bytes == 0ULL || row_bytes > ssbo_limit / out_h) {
@@ -4743,19 +4757,29 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     rt_->updateVideoDescriptors(input_buf);
 
     auto tu0 = std::chrono::steady_clock::now();
+    bool reuse_uploaded_raw = false;
     if (!zero_copy) {
-        const bool reuse_uploaded_raw =
+        reuse_uploaded_raw =
             raw_frame_token != 0ULL && raw_frame_token == rt_->uploaded_vid_raw_token &&
             raw_packed_bytes == rt_->uploaded_vid_raw_bytes &&
             rt_->buf_vid_raw.buffer == rt_->uploaded_vid_raw_buf;
         if (!reuse_uploaded_raw) {
-            const uint64_t copy_bytes = raw_npix * sizeof(uint16_t);
-            rt_->parallelMemcpy(rt_->buf_vid_raw.mapped, host_pixels,
-                                static_cast<size_t>(copy_bytes));
-            if ((raw_npix & 1ULL) != 0ULL) {
-                uint8_t* tail = static_cast<uint8_t*>(rt_->buf_vid_raw.mapped) + copy_bytes;
-                tail[0] = 0U;
-                tail[1] = 0U;
+            if (packed_mtk) {
+                rt_->parallelMemcpy(rt_->buf_vid_raw.mapped, raw.packed_raw10.data(),
+                                    static_cast<size_t>(packed_copy_bytes));
+                if (raw_packed_bytes > packed_copy_bytes) {
+                    std::memset(static_cast<uint8_t*>(rt_->buf_vid_raw.mapped) + packed_copy_bytes,
+                                0, static_cast<size_t>(raw_packed_bytes - packed_copy_bytes));
+                }
+            } else {
+                const uint64_t copy_bytes = raw_npix * sizeof(uint16_t);
+                rt_->parallelMemcpy(rt_->buf_vid_raw.mapped, host_pixels,
+                                    static_cast<size_t>(copy_bytes));
+                if ((raw_npix & 1ULL) != 0ULL) {
+                    uint8_t* tail = static_cast<uint8_t*>(rt_->buf_vid_raw.mapped) + copy_bytes;
+                    tail[0] = 0U;
+                    tail[1] = 0U;
+                }
             }
             rt_->flushBuffer(rt_->buf_vid_raw, raw_packed_bytes);
             rt_->uploaded_vid_raw_token = raw_frame_token;
@@ -4841,11 +4865,12 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     const float* mh = homog_vec4.data() + static_cast<size_t>(mid_s) * 12U;
     const float eff_scale_x = std::hypot(mh[0], mh[1]) * scale_x;
     const float eff_scale_y = std::hypot(mh[4], mh[5]) * scale_y;
-    const bool do_full_res_mhc = !raw.is_quad_bayer && raw.width >= 8U && raw.height >= 8U &&
-                                 std::min(eff_scale_x, eff_scale_y) < 1.9f;
+    const bool do_full_res_mhc = allow_full_res_mhc && !raw.is_quad_bayer && raw.width >= 8U &&
+                                 raw.height >= 8U && std::min(eff_scale_x, eff_scale_y) < 1.35f;
 
     const uint32_t yuv_flags = (bt709 ? 1U : 0U) | (full_range ? 2U : 0U) |
-                               (do_gpu_ae ? 4U : 0U) | (do_full_res_mhc ? 8U : 0U);
+                               (do_gpu_ae ? 4U : 0U) | (do_full_res_mhc ? 8U : 0U) |
+                               (packed_mtk ? 16U : 0U);
     VideoParamsUbo ubo{};
     ubo.ccm_row0[0] = ccm.m[0];
     ubo.ccm_row0[1] = ccm.m[1];
@@ -4919,7 +4944,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     ubo.ae_grid[0] = ae_step;
     ubo.ae_grid[1] = ae_ncols;
     ubo.ae_grid[2] = ae_nrows;
-    ubo.ae_grid[3] = cfg.enable_highlight_magenta_despill ? 1U : 0U;
+    ubo.ae_grid[3] = (cfg.enable_highlight_magenta_despill ? 1U : 0U) |
+                     (packed_mtk ? ((packed_stride >> 2U) << 1U) : 0U);
     std::memcpy(rt_->buf_vid_ubo.mapped, &ubo, sizeof(VideoParamsUbo));
     rt_->flushBuffer(rt_->buf_vid_ubo, sizeof(VideoParamsUbo));
     auto tu1 = std::chrono::steady_clock::now();
@@ -4928,14 +4954,20 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     const uint32_t gy = (out_h + 15U) / 16U;
     const uint32_t ae_gx = (ae_ncols + 15U) / 16U;
     const uint32_t ae_gy = (ae_nrows + 15U) / 16U;
+    bool run_ae_dispatch = false;
     if (do_gpu_ae) {
         if (!rt_->vid_ae_initialized || rt_->buf_vid_ae.buffer != prev_ae_buf) {
             std::memset(rt_->buf_vid_ae.mapped, 0, static_cast<size_t>(kVideoAeBufBytes));
             rt_->flushBuffer(rt_->buf_vid_ae, kVideoAeBufBytes);
             rt_->vid_ae_initialized = true;
+            rt_->ae_vid_raw_token = 0ULL;
         }
+        const bool reuse_ae_for_frame = reuse_uploaded_raw && raw_frame_token != 0ULL &&
+                                        raw_frame_token == rt_->ae_vid_raw_token;
+        run_ae_dispatch = !reuse_ae_for_frame;
     } else {
         rt_->vid_ae_initialized = false;
+        rt_->ae_vid_raw_token = 0ULL;
     }
     const bool want_video_timings = (out_timings != nullptr);
     const VkQueryPoolHandle vid_qp =
@@ -4949,7 +4981,7 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
             }
             rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_video_eis, 0U, 1U,
                              &rt_->ds_video_eis, 0U, nullptr);
-            if (do_gpu_ae) {
+            if (run_ae_dispatch) {
                 rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_video_eis[1]);
                 rt_->cmd_dispatch(cb, ae_gx, ae_gy, 1U);
                 rt_->recordComputeBarrier(cb);
@@ -4967,8 +4999,12 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
             }
         })) {
         rt_->vid_ae_initialized = false;
+        rt_->ae_vid_raw_token = 0ULL;
         return fail(ErrorCode::HardwareError,
                     "video ISP and EIS compute dispatch did not complete on this device");
+    }
+    if (run_ae_dispatch && raw_frame_token != 0ULL) {
+        rt_->ae_vid_raw_token = raw_frame_token;
     }
     auto tg1 = std::chrono::steady_clock::now();
 
@@ -5026,11 +5062,23 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     return true;
 }
 
-Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const SensorProfile& profile,
+Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const SensorProfile& profile,
                                                const LinearIspConfig& cfg,
                                                const RollingShutterMesh& eis_mesh, uint32_t out_w,
                                                uint32_t out_h, YuvColorStandard standard,
-                                               YuvRange range, Nv12Image* out_nv12) {
+                                               YuvRange range, Nv12Image* out_nv12,
+                                               bool allow_full_res_mhc) {
+    RawImage unpacked_holder;
+    const RawImage* raw_ptr = &raw_in;
+    if (raw_in.pixels.empty() && raw_in.hasPackedMtkRaw10()) {
+        unpacked_holder = raw_in;
+        Status ust = ensureUnpackedRaw16(&unpacked_holder);
+        if (!ust.ok()) {
+            return ust;
+        }
+        raw_ptr = &unpacked_holder;
+    }
+    const RawImage& raw = *raw_ptr;
     if (cfg.use_custom_tonemap_curve) {
         RgbImageU8 full_srgb;
         Status st = cpu_fallback_.process(raw, profile, cfg, nullptr, &full_srgb);
@@ -5099,8 +5147,8 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const Sensor
     const float* mh = homog_vec4.data() + static_cast<size_t>(mid_s) * 12U;
     const float eff_scale_x = std::hypot(mh[0], mh[1]) * scale_x;
     const float eff_scale_y = std::hypot(mh[4], mh[5]) * scale_y;
-    const bool do_full_res_mhc = !raw.is_quad_bayer && raw.width >= 8U && raw.height >= 8U &&
-                                 std::min(eff_scale_x, eff_scale_y) < 1.9f;
+    const bool do_full_res_mhc = allow_full_res_mhc && !raw.is_quad_bayer && raw.width >= 8U &&
+                                 raw.height >= 8U && std::min(eff_scale_x, eff_scale_y) < 1.35f;
     const uint32_t shift = raw.is_quad_bayer ? 2U : 1U;
     const float inv_step = raw.is_quad_bayer ? 0.25f : 0.5f;
     const float off = raw.is_quad_bayer ? 1.5f : 0.5f;
@@ -5118,6 +5166,16 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const Sensor
     const float knee = 0.62f;
     const float w_span = std::max(cfg.highlight_rolloff * 2.2f - knee, 0.45f);
     const float alpha = (1.0f - knee) / w_span;
+    const float sat_lo = std::clamp(cfg.highlight_sat_threshold, 0.70f, 0.94f);
+    const float sat_hi = std::min(sat_lo + 0.08f, 0.97f);
+    const float despill_thresh = std::max(cfg.highlight_despill_luma, 0.101f);
+    const float despill_gate = despillLinearGate(despill_thresh);
+
+    auto loadRawAt = [&](int x, int y) -> float {
+        const uint32_t cx = static_cast<uint32_t>(std::clamp(x, 0, static_cast<int>(max_px)));
+        const uint32_t cy = static_cast<uint32_t>(std::clamp(y, 0, static_cast<int>(max_py)));
+        return static_cast<float>(raw.pixels[static_cast<size_t>(cy) * raw.width + cx]);
+    };
 
     auto loadNormRaw = [&](int x, int y, const std::array<float, 4>& lg) -> float {
         const uint32_t cx = static_cast<uint32_t>(std::clamp(x, 0, static_cast<int>(max_px)));
@@ -5128,7 +5186,7 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const Sensor
     };
 
     auto sampleMhc = [&](int px, int py, const std::array<float, 4>& lg,
-                         std::array<float, 3>* out_rgb) {
+                         std::array<float, 4>* out_rgba) {
         const uint32_t cx = static_cast<uint32_t>(std::clamp(px, 0, static_cast<int>(max_px)));
         const uint32_t cy = static_cast<uint32_t>(std::clamp(py, 0, static_cast<int>(max_py)));
         const uint32_t ch = (((cy & 1U) << 1U) | (cx & 1U)) ^ (cfa & 3U);
@@ -5145,6 +5203,10 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const Sensor
         const float ne = loadNormRaw(px + 1, py - 1, lg);
         const float sw = loadNormRaw(px - 1, py + 1, lg);
         const float se = loadNormRaw(px + 1, py + 1, lg);
+        const float max_raw = std::max(
+            {loadRawAt(px, py), loadRawAt(px - 1, py), loadRawAt(px + 1, py), loadRawAt(px, py - 1),
+             loadRawAt(px, py + 1), loadRawAt(px - 1, py - 1), loadRawAt(px + 1, py - 1),
+             loadRawAt(px - 1, py + 1), loadRawAt(px + 1, py + 1)});
         float r = 0.0f;
         float g = 0.0f;
         float b = 0.0f;
@@ -5174,13 +5236,25 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const Sensor
                 r = v_col;
             }
         }
-        (*out_rgb)[0] = std::clamp(r * cfg.wb_gains[0] * ev_scale, -0.25f, 3.0f);
-        (*out_rgb)[1] = std::clamp(g * cfg.wb_gains[1] * ev_scale, -0.25f, 3.0f);
-        (*out_rgb)[2] = std::clamp(b * cfg.wb_gains[2] * ev_scale, -0.25f, 3.0f);
+        float cr = std::clamp(r * cfg.wb_gains[0] * ev_scale, -0.25f, 3.0f);
+        float cg = std::clamp(g * cfg.wb_gains[1] * ev_scale, -0.25f, 3.0f);
+        float cb = std::clamp(b * cfg.wb_gains[2] * ev_scale, -0.25f, 3.0f);
+        const float sm_raw = smoothstepf(sat_lo, sat_hi, max_raw / wl);
+        if (sm_raw > 0.0f) {
+            const float y_c = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+            const float neu = std::max(y_c, std::max(cg, std::min(cr, cb)));
+            cr = cr * (1.0f - sm_raw) + neu * sm_raw;
+            cg = cg * (1.0f - sm_raw) + neu * sm_raw;
+            cb = cb * (1.0f - sm_raw) + neu * sm_raw;
+        }
+        (*out_rgba)[0] = cr;
+        (*out_rgba)[1] = cg;
+        (*out_rgba)[2] = cb;
+        (*out_rgba)[3] = sm_raw;
     };
 
     auto sampleQuad = [&](uint32_t qx, uint32_t qy, const std::array<float, 4>& lg,
-                          std::array<float, 3>* out_rgb) {
+                          std::array<float, 4>* out_rgba) {
         float p00 = 0.0f;
         float p10 = 0.0f;
         float p01 = 0.0f;
@@ -5203,6 +5277,7 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const Sensor
             p01 = static_cast<float>(r1[0]);
             p11 = static_cast<float>(r1[1]);
         }
+        const float max_q = std::max({p00, p10, p01, p11});
         float r_raw = p00;
         float g0_raw = p10;
         float g1_raw = p01;
@@ -5227,9 +5302,21 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const Sensor
         float g0 = (g0_raw - raw.black_level[1]) * inv_g0 * lg[1];
         float g1 = (g1_raw - raw.black_level[2]) * inv_g1 * lg[2];
         float b = (b_raw - raw.black_level[3]) * inv_b * lg[3];
-        (*out_rgb)[0] = std::clamp(r * cfg.wb_gains[0] * ev_scale, -0.25f, 3.0f);
-        (*out_rgb)[1] = std::clamp(0.5f * (g0 + g1) * cfg.wb_gains[1] * ev_scale, -0.25f, 3.0f);
-        (*out_rgb)[2] = std::clamp(b * cfg.wb_gains[2] * ev_scale, -0.25f, 3.0f);
+        float cr = std::clamp(r * cfg.wb_gains[0] * ev_scale, -0.25f, 3.0f);
+        float cg = std::clamp(0.5f * (g0 + g1) * cfg.wb_gains[1] * ev_scale, -0.25f, 3.0f);
+        float cb = std::clamp(b * cfg.wb_gains[2] * ev_scale, -0.25f, 3.0f);
+        const float sm_raw = smoothstepf(sat_lo, sat_hi, max_q / wl);
+        if (sm_raw > 0.0f) {
+            const float y_c = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+            const float neu = std::max(y_c, std::max(cg, std::min(cr, cb)));
+            cr = cr * (1.0f - sm_raw) + neu * sm_raw;
+            cg = cg * (1.0f - sm_raw) + neu * sm_raw;
+            cb = cb * (1.0f - sm_raw) + neu * sm_raw;
+        }
+        (*out_rgba)[0] = cr;
+        (*out_rgba)[1] = cg;
+        (*out_rgba)[2] = cb;
+        (*out_rgba)[3] = sm_raw;
     };
 
     RgbImageU8 rgb;
@@ -5262,10 +5349,10 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const Sensor
                     }
                 }
 
-                std::array<float, 3> c00{};
-                std::array<float, 3> c10{};
-                std::array<float, 3> c01{};
-                std::array<float, 3> c11{};
+                std::array<float, 4> c00{};
+                std::array<float, 4> c10{};
+                std::array<float, 4> c01{};
+                std::array<float, 4> c11{};
                 float tx = 0.0f;
                 float ty = 0.0f;
                 if (do_full_res_mhc) {
@@ -5303,6 +5390,8 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const Sensor
                               (c01[1] * (1.0f - tx) + c11[1] * tx) * ty;
                 float cam_b = (c00[2] * (1.0f - tx) + c10[2] * tx) * (1.0f - ty) +
                               (c01[2] * (1.0f - tx) + c11[2] * tx) * ty;
+                float sm_raw = (c00[3] * (1.0f - tx) + c10[3] * tx) * (1.0f - ty) +
+                               (c01[3] * (1.0f - tx) + c11[3] * tx) * ty;
 
                 float cr = ccm.m[0] * cam_r + ccm.m[1] * cam_g + ccm.m[2] * cam_b;
                 float cg = ccm.m[3] * cam_r + ccm.m[4] * cam_g + ccm.m[5] * cam_b;
@@ -5329,11 +5418,32 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw, const Sensor
                 float c_max = std::max({sr, sg, sb});
                 float c_min = std::min({sr, sg, sb});
                 float hi_sh = smoothstepf(0.92f, 1.38f, c_max) * smoothstepf(0.45f, 0.85f, c_min);
-                if (hi_sh > 0.0f) {
+                float sm = std::max(sm_raw, hi_sh);
+                if (sm > 0.0f) {
                     float neu = std::max({y_lin, sg, c_min});
-                    sr = sr * (1.0f - hi_sh) + neu * hi_sh;
-                    sg = sg * (1.0f - hi_sh) + neu * hi_sh;
-                    sb = sb * (1.0f - hi_sh) + neu * hi_sh;
+                    sr = sr * (1.0f - sm) + neu * sm;
+                    sg = sg * (1.0f - sm) + neu * sm;
+                    sb = sb * (1.0f - sm) + neu * sm;
+                }
+                if (cfg.enable_highlight_magenta_despill) {
+                    const float y_post = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
+                    if (std::min(sr, sb) > sg && y_post > despill_gate) {
+                        const float srgb_l = srgbOetfScalar(y_post);
+                        if (srgb_l > despill_thresh) {
+                            const float sc_r = srgbOetfScalar(sr);
+                            const float sc_g = srgbOetfScalar(sg);
+                            const float sc_b = srgbOetfScalar(sb);
+                            const float smax = std::max({sc_r, sc_g, sc_b, 1e-4f});
+                            const float smin = std::min({sc_r, sc_g, sc_b});
+                            const float chroma = (smax - smin) / smax;
+                            const float luma_hi = std::max(0.83f, despill_thresh + 0.02f);
+                            const float w = smoothstepf(despill_thresh, luma_hi, srgb_l) *
+                                            (1.0f - smoothstepf(0.22f, 0.38f, chroma)) * 0.92f;
+                            sr = sr * (1.0f - w) + y_post * w;
+                            sg = sg * (1.0f - w) + y_post * w;
+                            sb = sb * (1.0f - w) + y_post * w;
+                        }
+                    }
                 }
 
                 float hdr_y = std::max(0.2126f * sr + 0.7152f * sg + 0.0722f * sb, 1e-6f);
@@ -5381,7 +5491,8 @@ Status VulkanIspPipeline::processVideoFrame(const RawImage& raw, const SensorPro
                                             VideoGpuTimings* out_timings,
                                             YuvColorStandard standard, YuvRange range,
                                             uint64_t raw_frame_token,
-                                            const DirectYuvWriteFn& direct_sink) {
+                                            const DirectYuvWriteFn& direct_sink,
+                                            bool allow_full_res_mhc) {
     const uint32_t min_raw_dim = raw.is_quad_bayer ? 4U : 2U;
     if (!raw.valid() || !out_nv12 || raw.width < min_raw_dim || raw.height < min_raw_dim ||
         out_w < 2U || out_h < 2U || (out_w & 1U) != 0U || (out_h & 1U) != 0U) {
@@ -5396,9 +5507,10 @@ Status VulkanIspPipeline::processVideoFrame(const RawImage& raw, const SensorPro
     }
     auto t0 = std::chrono::steady_clock::now();
     VideoGpuTimings vt{};
-    if (processVideoFrameGpu(raw, raw.pixels.data(), nullptr, profile, cfg, eis_mesh, out_w, out_h,
+    const uint16_t* host_pixels = raw.pixels.empty() ? nullptr : raw.pixels.data();
+    if (processVideoFrameGpu(raw, host_pixels, nullptr, profile, cfg, eis_mesh, out_w, out_h,
                              standard, range, out_nv12, &vt, nullptr, raw_frame_token,
-                             direct_sink)) {
+                             direct_sink, allow_full_res_mhc)) {
         auto t1 = std::chrono::steady_clock::now();
         vt.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         if (out_timings) {
@@ -5407,7 +5519,7 @@ Status VulkanIspPipeline::processVideoFrame(const RawImage& raw, const SensorPro
         return Status::Ok();
     }
     Status st = processVideoFrameCpu(raw, profile, cfg, eis_mesh, out_w, out_h, standard, range,
-                                     out_nv12);
+                                     out_nv12, allow_full_res_mhc);
     if (st.ok() && direct_sink && out_nv12->valid()) {
         const uint32_t pitch =
             out_nv12->y_stride >= out_nv12->width ? out_nv12->y_stride : out_nv12->width;
@@ -5519,6 +5631,17 @@ void VulkanIspPipeline::clearImportedBuffers() {
     rt_->releaseAhbSlots();
 }
 
+void VulkanIspPipeline::releaseVideoBuffers() {
+    if (!rt_) {
+        return;
+    }
+    std::mutex& video_lock_mu =
+        rt_->video_has_dedicated_queue.load(std::memory_order_acquire) ? rt_->video_mu
+                                                                       : rt_->gpu_mu;
+    std::lock_guard<std::mutex> lock(video_lock_mu);
+    rt_->releaseVideoBuffers();
+}
+
 size_t VulkanIspPipeline::importedBufferCount() const {
     if (!rt_) {
         return 0U;
@@ -5550,12 +5673,12 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
         return false;
     }
     const RawImage& first = *burst[0];
-    if (!first.valid() || (first.width & 1U) != 0U || (first.height & 1U) != 0U ||
+    if (!first.hasUnpackedRaw16() || (first.width & 1U) != 0U || (first.height & 1U) != 0U ||
         first.is_quad_bayer || first.width < 32U || first.height < 32U) {
         return false;
     }
     for (size_t i = 1; i < burst.size(); ++i) {
-        if (!burst[i] || !burst[i]->valid() || burst[i]->width != first.width ||
+        if (!burst[i] || !burst[i]->hasUnpackedRaw16() || burst[i]->width != first.width ||
             burst[i]->height != first.height || burst[i]->is_quad_bayer ||
             burst[i]->cfa != first.cfa || burst[i]->black_level != first.black_level ||
             burst[i]->white_level != first.white_level) {
@@ -6232,6 +6355,8 @@ Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<const RawImage*>
                 merged.merged_raw = std::move(fallback_raw);
             }
         }
+        rt_->releaseIspBuffers();
+        rt_->releaseHdrBuffers();
     }
 
     Status st = Status::Ok();

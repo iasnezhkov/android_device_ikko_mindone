@@ -333,13 +333,13 @@ Status runWronskiMfsr(const std::vector<RawImage>& burst, const SensorProfile& p
         return Status::Error(ErrorCode::InvalidArgument, "invalid MFSR burst input");
     }
     const RawImage& first = burst[0];
-    if (!first.valid() || first.is_quad_bayer || !std::isfinite(mfsr_cfg.scale) ||
+    if (!first.hasUnpackedRaw16() || first.is_quad_bayer || !std::isfinite(mfsr_cfg.scale) ||
         mfsr_cfg.scale < 1.0f || mfsr_cfg.scale > 4.0f) {
         return Status::Error(ErrorCode::InvalidArgument,
                              "invalid MFSR dimensions, scale, or quad-bayer input");
     }
     for (size_t i = 1; i < burst.size(); ++i) {
-        if (!burst[i].valid() || burst[i].is_quad_bayer || burst[i].width != first.width ||
+        if (!burst[i].hasUnpackedRaw16() || burst[i].is_quad_bayer || burst[i].width != first.width ||
             burst[i].height != first.height) {
             return Status::Error(ErrorCode::InvalidArgument, "mismatched MFSR burst frames");
         }

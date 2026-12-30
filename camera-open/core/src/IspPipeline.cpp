@@ -2740,7 +2740,7 @@ std::array<float, 8> estimateQuadRowFpn8(const RawImage& raw, const NoiseModel& 
 Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& profile,
                                   const LinearIspConfig& cfg, RgbImageF32* out_linear,
                                   RgbImageU8* out_srgb) {
-    if (!raw.valid()) {
+    if (!raw.hasUnpackedRaw16()) {
         return Status::Error(ErrorCode::InvalidArgument, "invalid input RawImage");
     }
     const uint32_t w = raw.width;

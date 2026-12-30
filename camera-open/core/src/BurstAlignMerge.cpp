@@ -897,11 +897,10 @@ uint32_t selectSharpestReferenceFrame(const std::vector<const RawImage*>& burst,
         double energy = 0.0;
         uint64_t cnt = 0;
         for (uint32_t y = y0; y + 2U < y1; y += 2U) {
-            size_t row = static_cast<size_t>(y) * r.width;
             for (uint32_t x = x0; x + 2U < x1; x += 2U) {
-                const float c = static_cast<float>(r.pixels[row + x]);
-                const float rx = static_cast<float>(r.pixels[row + x + 2U]);
-                const float ry = static_cast<float>(r.pixels[row + 2U * r.width + x]);
+                const float c = static_cast<float>(r.samplePixel(x, y));
+                const float rx = static_cast<float>(r.samplePixel(x + 2U, y));
+                const float ry = static_cast<float>(r.samplePixel(x, y + 2U));
                 if (has_scales && (c >= clip_dn || rx >= clip_dn || ry >= clip_dn)) {
                     continue;
                 }
@@ -958,13 +957,13 @@ Status mergeHdrPlusBurst(const std::vector<const RawImage*>& burst, const Sensor
         return Status::Error(ErrorCode::InvalidArgument, "empty burst or null output");
     }
     const RawImage& first = *burst[0];
-    if (!first.valid() || (first.width & 1U) != 0 || (first.height & 1U) != 0 ||
+    if (!first.hasUnpackedRaw16() || (first.width & 1U) != 0 || (first.height & 1U) != 0 ||
         first.is_quad_bayer) {
         return Status::Error(ErrorCode::InvalidArgument,
                              "invalid burst frame dimensions or unsupported quad-bayer burst");
     }
     for (size_t i = 1; i < burst.size(); ++i) {
-        if (!burst[i] || !burst[i]->valid() || burst[i]->width != first.width ||
+        if (!burst[i] || !burst[i]->hasUnpackedRaw16() || burst[i]->width != first.width ||
             burst[i]->height != first.height || burst[i]->is_quad_bayer) {
             return Status::Error(ErrorCode::InvalidArgument, "mismatched burst frame dimensions");
         }

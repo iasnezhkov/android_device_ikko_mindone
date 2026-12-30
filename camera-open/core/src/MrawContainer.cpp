@@ -54,7 +54,7 @@ Status writeMrawFile(const std::string& path, const MrawBurstContainer& burst) {
 
     std::vector<uint8_t> packed;
     for (const auto& rec : burst.frames) {
-        if (!rec.raw.valid()) {
+        if (!rec.raw.hasUnpackedRaw16()) {
             return Status::Error(ErrorCode::InvalidArgument, "invalid frame inside MRAW burst");
         }
         writePod(f, rec.sequence);

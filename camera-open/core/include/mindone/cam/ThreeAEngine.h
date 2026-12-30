@@ -90,7 +90,7 @@ struct StatsGrid {
 };
 
 StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols = 32U, uint32_t rows = 24U,
-                                  const LscTable* lsc = nullptr);
+                                  const LscTable* lsc = nullptr, bool compute_sharpness = true);
 
 struct ThreeAInput {
     uint64_t frame_number = 0;
@@ -119,6 +119,8 @@ struct ThreeAInput {
     Vec3f gyro_rps = {0.0f, 0.0f, 0.0f};
     StatsGrid stats;
     PdafRoiSamples pdaf;
+    bool has_pdaf_result = false;
+    PdafResult pdaf_result;
 };
 
 struct ThreeAOutput {

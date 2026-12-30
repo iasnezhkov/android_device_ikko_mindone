@@ -201,7 +201,7 @@ constexpr unsigned int kCmdqIoctlIovaCache =
 constexpr int kMaxJobs = 4;
 constexpr int kMaxMetasPerJob = 512;
 constexpr int kMaxHwMeta = 64;
-constexpr int kMaxTrackedFds = 16;
+constexpr int kMaxTrackedFds = 64;
 constexpr size_t kReasonBufSize = 256;
 constexpr int kMaxConsecutiveReplayFailures = 3;
 

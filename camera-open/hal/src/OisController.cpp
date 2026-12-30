@@ -9,9 +9,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -261,7 +263,7 @@ Status OisController::parseStatusText(const std::string& text, OisStatusSnapshot
     return Status::Ok();
 }
 
-Status OisController::parseTelemetryText(const std::string& text, uint64_t timestamp_ns,
+Status OisController::parseTelemetryText(std::string_view text, uint64_t timestamp_ns,
                                          OisRawTelemetry* out_telemetry) {
     if (!out_telemetry) {
         return Status::Error(ErrorCode::InvalidArgument, "out_telemetry is null");
@@ -269,43 +271,99 @@ Status OisController::parseTelemetryText(const std::string& text, uint64_t times
     *out_telemetry = {};
     out_telemetry->timestamp_ns = timestamp_ns > 0ULL ? timestamp_ns : nowBoottimeNs();
 
-    std::string trimmed = trimWhitespace(text);
-    if (trimmed.empty() || trimmed == "offline") {
+    const char* p = text.data();
+    const char* end = p + text.size();
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
+        ++p;
+    }
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) {
+        --end;
+    }
+    if (p == end || (static_cast<size_t>(end - p) == 7U && std::memcmp(p, "offline", 7U) == 0)) {
         out_telemetry->online = false;
         return Status::Ok();
     }
 
-    std::istringstream iss(trimmed);
-    std::string tok;
+    auto parseI64 = [](const char* vs, const char* ve, int64_t* out_v) -> bool {
+        if (vs >= ve) {
+            return false;
+        }
+        char tmp[32];
+        const size_t n = static_cast<size_t>(ve - vs);
+        if (n >= sizeof(tmp)) {
+            return false;
+        }
+        std::memcpy(tmp, vs, n);
+        tmp[n] = '\0';
+        char* ep = nullptr;
+        errno = 0;
+        long long v = std::strtoll(tmp, &ep, 0);
+        if (errno != 0 || ep != tmp + n) {
+            return false;
+        }
+        *out_v = static_cast<int64_t>(v);
+        return true;
+    };
+    auto parseU64 = [](const char* vs, const char* ve, uint64_t* out_v) -> bool {
+        if (vs >= ve || *vs == '-') {
+            return false;
+        }
+        char tmp[32];
+        const size_t n = static_cast<size_t>(ve - vs);
+        if (n >= sizeof(tmp)) {
+            return false;
+        }
+        std::memcpy(tmp, vs, n);
+        tmp[n] = '\0';
+        char* ep = nullptr;
+        errno = 0;
+        unsigned long long v = std::strtoull(tmp, &ep, 0);
+        if (errno != 0 || ep != tmp + n) {
+            return false;
+        }
+        *out_v = static_cast<uint64_t>(v);
+        return true;
+    };
+
     bool has_x = false;
     bool has_y = false;
     bool has_tick = false;
-    while (iss >> tok) {
-        size_t eq = tok.find('=');
-        if (eq == std::string::npos || eq == 0 || eq + 1 >= tok.size()) {
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
+            ++p;
+        }
+        const char* ts = p;
+        while (p < end && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+            ++p;
+        }
+        const char* te = p;
+        const char* eq = static_cast<const char*>(std::memchr(ts, '=', static_cast<size_t>(te - ts)));
+        if (!eq || eq == ts || eq + 1 >= te) {
             continue;
         }
-        std::string key = tok.substr(0, eq);
-        std::string val = tok.substr(eq + 1);
+        const size_t klen = static_cast<size_t>(eq - ts);
+        const char* vs = eq + 1;
         int64_t sv = 0;
         uint64_t uv = 0;
-        if (key == "id" && parseUnsignedInt(val, &uv)) {
+        if (klen == 2U && std::memcmp(ts, "id", 2U) == 0 && parseU64(vs, te, &uv)) {
             out_telemetry->chip_id = static_cast<uint16_t>(uv & 0xFFFFU);
-        } else if ((key == "x" || key == "px") && parseSignedInt(val, &sv)) {
+        } else if (((klen == 1U && ts[0] == 'x') || (klen == 2U && std::memcmp(ts, "px", 2U) == 0)) &&
+                   parseI64(vs, te, &sv)) {
             out_telemetry->px = static_cast<int16_t>(std::clamp<int64_t>(sv, -32768, 32767));
             has_x = true;
-        } else if ((key == "y" || key == "py") && parseSignedInt(val, &sv)) {
+        } else if (((klen == 1U && ts[0] == 'y') || (klen == 2U && std::memcmp(ts, "py", 2U) == 0)) &&
+                   parseI64(vs, te, &sv)) {
             out_telemetry->py = static_cast<int16_t>(std::clamp<int64_t>(sv, -32768, 32767));
             has_y = true;
-        } else if (key == "gx" && parseSignedInt(val, &sv)) {
+        } else if (klen == 2U && std::memcmp(ts, "gx", 2U) == 0 && parseI64(vs, te, &sv)) {
             out_telemetry->gx = static_cast<int16_t>(std::clamp<int64_t>(sv, -32768, 32767));
-        } else if (key == "gy" && parseSignedInt(val, &sv)) {
+        } else if (klen == 2U && std::memcmp(ts, "gy", 2U) == 0 && parseI64(vs, te, &sv)) {
             out_telemetry->gy = static_cast<int16_t>(std::clamp<int64_t>(sv, -32768, 32767));
-        } else if (key == "fx" && parseUnsignedInt(val, &uv)) {
+        } else if (klen == 2U && std::memcmp(ts, "fx", 2U) == 0 && parseU64(vs, te, &uv)) {
             out_telemetry->fx = static_cast<uint32_t>(uv & 0xFFFFFFFFULL);
-        } else if (key == "fy" && parseUnsignedInt(val, &uv)) {
+        } else if (klen == 2U && std::memcmp(ts, "fy", 2U) == 0 && parseU64(vs, te, &uv)) {
             out_telemetry->fy = static_cast<uint32_t>(uv & 0xFFFFFFFFULL);
-        } else if (key == "tick" && parseUnsignedInt(val, &uv)) {
+        } else if (klen == 4U && std::memcmp(ts, "tick", 4U) == 0 && parseU64(vs, te, &uv)) {
             out_telemetry->tick = static_cast<uint32_t>(uv & 0xFFFFFFFFULL);
             has_tick = true;
         }
@@ -389,7 +447,7 @@ void OisController::pollLoop(uint32_t target_hz) {
             const ssize_t n = ::pread(poll_fd, buf, sizeof(buf) - 1U, 0);
             if (n > 0) {
                 buf[n] = '\0';
-                st = parseTelemetryText(std::string(buf, static_cast<size_t>(n)), 0ULL, &raw);
+                st = parseTelemetryText(std::string_view(buf, static_cast<size_t>(n)), 0ULL, &raw);
             } else {
                 ::close(poll_fd);
                 poll_fd = -1;
@@ -405,7 +463,8 @@ void OisController::pollLoop(uint32_t target_hz) {
                 const ssize_t n = ::pread(poll_fd, buf, sizeof(buf) - 1U, 0);
                 if (n > 0) {
                     buf[n] = '\0';
-                    st = parseTelemetryText(std::string(buf, static_cast<size_t>(n)), 0ULL, &raw);
+                    st = parseTelemetryText(std::string_view(buf, static_cast<size_t>(n)), 0ULL,
+                                            &raw);
                 } else {
                     ::close(poll_fd);
                     poll_fd = -1;

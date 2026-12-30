@@ -638,10 +638,10 @@ def check_sepolicy(errors):
 
 
 def check_patches_and_ci(errors):
-    minigbm_patches = sorted(OPEN_GPU_PATCHES.glob('external_minigbm-upstream-0001-*.patch'))
+    minigbm_patches = sorted(OPEN_GPU_PATCHES.glob('external_minigbm-upstream-*.patch'))
     mesa_patches = sorted(OPEN_GPU_PATCHES.glob('external_mesa-*.patch'))
-    if len(minigbm_patches) != 1:
-        errors.append('expected exactly 1 minigbm-upstream patch in patches/open-gpu/')
+    if len(minigbm_patches) != 2:
+        errors.append(f'expected 2 minigbm-upstream patches in patches/open-gpu/, got {len(minigbm_patches)}')
     else:
         txt = minigbm_patches[0].read_text(encoding='utf-8')
         for marker in ('-DMTK_MT6789', 'MTK_MT6789_AFBC_MOD', 'SYSTEM_DMA_HEAP_PATH',
@@ -652,12 +652,21 @@ def check_patches_and_ci(errors):
                        'BO_USE_CURSOR'):
             if marker not in txt:
                 errors.append(f'{minigbm_patches[0].name} missing {marker}')
+        txt2 = minigbm_patches[1].read_text(encoding='utf-8')
+        for marker in ('MTK_MT6789_AFBC_16X16_MOD', 'AFBC_FORMAT_MOD_BLOCK_SIZE_16x16',
+                       'mtk_mt6789_compute_afbc_16x16_metadata'):
+            if marker not in txt2:
+                errors.append(f'{minigbm_patches[1].name} missing {marker}')
     expected_mesa = {
         'external_mesa-0001-': ('AFBC_FORMAT_MOD_BLOCK_SIZE_32x8', 'align < 1024u ? 1024u : align'),
         'external_mesa-0002-': ('VA_MEMORY_ACCESS_FORCE', 'panlib_v9_draw_indirect_patch', 'index_max_count', 'bi_emit_shift64'),
         'external_mesa-0003-': ('jm_archs = [6, 7, 9]', 'MALI_JOB_TYPE_MALLOC_VERTEX', 'PANFROST_JD_REQ_CYCLE_COUNT', 'v9_emit_malloc_vertex_job', 'need_cycle_count', 'render_target_mask = rt_written | rt_read', 'index_max_count', 'if (PAN_ARCH >= 9)'),
         'external_mesa-0004-': ('PANVK_POOL_CACHE_MAX_MB', 'DEBUG_GET_ONCE_NUM_OPTION(pool_cache_max_mb', 'pool_cached_bytes', 'panvk_pool_return_bos'),
         'external_mesa-0005-': ('MESON_GEN_PKGCONFIGS += ui libzstd:1.5.7',),
+        'external_mesa-0006-': ('batch->resources[stage]', 'PAN_BO_CACHE_MAX_MAPPED_BYTES', 'push_staging[PAN_MAX_PUSH]', 'pan_fau_emit_const(fau, 0)', 'bi_imm_f32(-0.5f)', '-O2 -Os'),
+        'external_mesa-0007-': ('st_link_pipe_shaders', 'panfrost_preprocess_shader_nir', 'nir_preprocessed', 'res.info.varyings.formats', '262144'),
+        'external_mesa-0008-': ('panfrost_release_uncompiled_nir', 'panfrost_store_serialized_nir', 'nir_deserialize', 'serialized_nir', 'serialized_preprocessed'),
+        'external_mesa-0009-': ('AFBC_PARTIAL_CONVERT_THRESHOLD 2', 'afbc_partial_updates', 'PIPE_CONTEXT_REALTIME_PRIORITY', 'job_staging', '0.15915494309189535f', '-mtune=cortex-a76'),
     }
     if len(mesa_patches) != len(expected_mesa):
         errors.append(f'expected {len(expected_mesa)} mesa patches in patches/open-gpu/, got {len(mesa_patches)}')
@@ -702,7 +711,10 @@ def check_patches_and_ci(errors):
         'gpu-sched.ko',
         'panfrost_mt6789.ko',
         'mindone-panfrost.dtbo',
-        'mindone-lk-open-camera.dtbo',
+        'mindone-camera-open.dtbo',
+        'bl2_ext-compatible open-camera dtbo.img',
+        'non-bl2_ext fixups',
+        'gpio_init_default',
         'experimental rom_only requires kernel_release_tag',
         'fdtoverlay',
         '/__symbols__',
@@ -784,11 +796,12 @@ def main():
             print(f'- {e}')
         return 1
 
+    mesa_count = len(list(OPEN_GPU_PATCHES.glob('external_mesa-*.patch')))
     print(
         f'PASS open_gpu_wiring_check: default Mali DDK/vendor-gralloc invariance verified '
         f'({len(SHIPPING_GPU_PROPS)} shipping GPU props in vendor-mali-ddk.prop, Vulkan XMLs + '
         f'libOpenCL.so + libged intact); opt-in MINDONE_OPEN_GPU=panfrost (GLES 3.1) + '
-        f'MINDONE_OPEN_GPU_VULKAN=panvk (PanVK v9 Vulkan 1.4 + Level 0 + 5 Mesa patches) + '
+        f'MINDONE_OPEN_GPU_VULKAN=panvk (PanVK v9 Vulkan 1.4 + Level 0 + {mesa_count} Mesa patches) + '
         f'MINDONE_OPEN_GRALLOC=minigbm + 7 sepolicy/open-gpu files + synced CI scripts + '
         f'100% donor-a075f-graphics retirement ({retired_entries}/63 entries + libOpenCL.so)'
     )

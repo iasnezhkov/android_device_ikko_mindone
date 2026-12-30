@@ -45,7 +45,7 @@ inline constexpr uint32_t kMaxRdmaYStride = 0x001fffff / kBlockHeight;
 inline constexpr uint32_t kMaxRdmaUVStride = 0x001fffff / (kBlockHeight / 2);
 inline constexpr uint32_t kFrameOpCount = 33;
 inline constexpr uint32_t kTileOpCount = 31;
-inline constexpr size_t kMaxIovaCacheEntries = 24;
+inline constexpr size_t kMaxIovaCacheEntries = 64;
 
 inline constexpr uint16_t kMmsysRdma0MoutEn = 0x0f20;
 inline constexpr uint16_t kMmsysWrot0SelIn = 0x0f70;
@@ -145,6 +145,7 @@ struct TileRect {
 struct BlitPlan {
     std::vector<mdpreplay::OpMeta> ops;
     std::vector<TileRect> tiles;
+    mdpreplay::MdpPmqos pmqos{};
     mdpreplay::MdpSubmit submit{};
 };
 
@@ -203,6 +204,8 @@ private:
     int mdpFd_ = -1;
     bool cacheEnabled_ = false;
     bool iovaUnmapSupported_ = false;
+    int32_t lastCodedWidth_ = 0;
+    int32_t lastCodedHeight_ = 0;
     IovaCacheTracker iovaCache_;
     BlitPlan plan_;
 };

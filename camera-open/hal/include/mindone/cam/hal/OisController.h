@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -91,7 +92,7 @@ class OisController : public IOisDriver {
     static const char* modeToSysfsString(OisRequestMode mode);
     static uint8_t toAndroidOisMode(OisRequestMode mode);
     static Status parseStatusText(const std::string& text, OisStatusSnapshot* out_status);
-    static Status parseTelemetryText(const std::string& text, uint64_t timestamp_ns,
+    static Status parseTelemetryText(std::string_view text, uint64_t timestamp_ns,
                                      OisRawTelemetry* out_telemetry);
     static OisTelemetrySample toEisSample(const OisRawTelemetry& raw,
                                           float rad_per_lsb = 1.5e-6f);

@@ -939,10 +939,10 @@ void AiPhotoEngine::buildC5LogUvHistogram(const RawImage& raw,
     auto sampleRgb = [&](uint32_t qx, uint32_t qy, float* r, float* g, float* b) -> bool {
         const uint32_t x = qx * pitch;
         const uint32_t y = qy * pitch;
-        const uint16_t pr = raw.pixels[static_cast<size_t>(y + r_dy) * raw.width + (x + r_dx)];
-        const uint16_t pg0 = raw.pixels[static_cast<size_t>(y + g0_dy) * raw.width + (x + g0_dx)];
-        const uint16_t pg1 = raw.pixels[static_cast<size_t>(y + g1_dy) * raw.width + (x + g1_dx)];
-        const uint16_t pb = raw.pixels[static_cast<size_t>(y + b_dy) * raw.width + (x + b_dx)];
+        const uint16_t pr = raw.samplePixel(x + r_dx, y + r_dy);
+        const uint16_t pg0 = raw.samplePixel(x + g0_dx, y + g0_dy);
+        const uint16_t pg1 = raw.samplePixel(x + g1_dx, y + g1_dy);
+        const uint16_t pb = raw.samplePixel(x + b_dx, y + b_dy);
         if (static_cast<float>(pr) >= sat_lim || static_cast<float>(pg0) >= sat_lim ||
             static_cast<float>(pg1) >= sat_lim || static_cast<float>(pb) >= sat_lim) {
             return false;
@@ -1190,21 +1190,23 @@ void AiPhotoEngine::buildFastThumbnail256FromRaw(const RawImage& raw, const Sens
         const float ny = static_cast<float>(dy) * (1.0f / 255.0f);
         const uint32_t qy = std::min((dy * qh) / 256U, qh - 1U);
         const uint32_t sy = qy * step;
-        const uint16_t* row0 = raw.pixels.data() + static_cast<size_t>(sy) * raw.width;
-        const uint16_t* row1 = raw.pixels.data() + static_cast<size_t>(sy + off) * raw.width;
         for (uint32_t dx = 0; dx < 256U; ++dx) {
             const float nx = static_cast<float>(dx) * (1.0f / 255.0f);
             const uint32_t qx = std::min((dx * qw) / 256U, qw - 1U);
             const uint32_t sx = qx * step;
             float vals[4] = {};
-            vals[ch00] = std::max(static_cast<float>(row0[sx]) - bl[ch00], 0.0f) * inv_span[ch00] *
-                         sampleLsc(nx, ny, ch00);
-            vals[ch10] = std::max(static_cast<float>(row0[sx + off]) - bl[ch10], 0.0f) *
-                         inv_span[ch10] * sampleLsc(nx, ny, ch10);
-            vals[ch01] = std::max(static_cast<float>(row1[sx]) - bl[ch01], 0.0f) * inv_span[ch01] *
-                         sampleLsc(nx, ny, ch01);
-            vals[ch11] = std::max(static_cast<float>(row1[sx + off]) - bl[ch11], 0.0f) *
-                         inv_span[ch11] * sampleLsc(nx, ny, ch11);
+            vals[ch00] =
+                std::max(static_cast<float>(raw.samplePixel(sx, sy)) - bl[ch00], 0.0f) *
+                inv_span[ch00] * sampleLsc(nx, ny, ch00);
+            vals[ch10] =
+                std::max(static_cast<float>(raw.samplePixel(sx + off, sy)) - bl[ch10], 0.0f) *
+                inv_span[ch10] * sampleLsc(nx, ny, ch10);
+            vals[ch01] =
+                std::max(static_cast<float>(raw.samplePixel(sx, sy + off)) - bl[ch01], 0.0f) *
+                inv_span[ch01] * sampleLsc(nx, ny, ch01);
+            vals[ch11] =
+                std::max(static_cast<float>(raw.samplePixel(sx + off, sy + off)) - bl[ch11], 0.0f) *
+                inv_span[ch11] * sampleLsc(nx, ny, ch11);
             const float rc = vals[0] * wb[0] * ev_scale;
             const float gc = 0.5f * (vals[1] + vals[2]) * wb[1] * ev_scale;
             const float bc = vals[3] * wb[2] * ev_scale;
@@ -1339,7 +1341,7 @@ void AiPhotoEngine::applyIlluminationMapSrgb(RgbImageU8* srgb, const float* illu
 Status AiPhotoEngine::denoiseBayerPmrid(RawImage* raw, const SensorProfile& profile,
                                         float effective_iso, float strength) {
     (void)profile;
-    if (!raw || !raw->valid() || raw->is_quad_bayer || (raw->width & 1U) != 0U ||
+    if (!raw || !raw->hasUnpackedRaw16() || raw->is_quad_bayer || (raw->width & 1U) != 0U ||
         (raw->height & 1U) != 0U) {
         return Status::Error(ErrorCode::InvalidArgument, "invalid Bayer RAW for PMRID");
     }

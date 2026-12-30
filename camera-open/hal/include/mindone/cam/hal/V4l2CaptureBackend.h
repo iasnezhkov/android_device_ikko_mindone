@@ -402,6 +402,7 @@ struct V4l2DevicePaths {
     uint32_t buffer_count = 6;
     int poll_timeout_ms = 2000;
     bool subscribe_frame_sync = true;
+    bool defer_raw10_unpack = false;
     uint8_t exposure_pipeline_lag_frames = 0;
     std::vector<V4l2DmaBufSlot> dmabuf_slots;
 };

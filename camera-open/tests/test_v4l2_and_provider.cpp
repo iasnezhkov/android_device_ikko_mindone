@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "mindone/cam/AiPhotoEngine.h"
 #include "mindone/cam/Imx766Profile.h"
+#include "mindone/cam/IspPipeline.h"
 #include "mindone/cam/JpegEncoder.h"
 #include "mindone/cam/RawUnpacker.h"
 #include "mindone/cam/gpu/VulkanIspPipeline.h"
@@ -2711,6 +2713,164 @@ void testPdafStreamonRollbackRetryAndTimestampMatch() {
     backend.close();
 }
 
+void testDeferredPackedRaw10AndSquareVideoMode() {
+    auto profile = createImx766MindOneProfile();
+    auto mock_drv = std::make_shared<MockMindOneKernelDriver>();
+
+    V4l2DevicePaths paths;
+    paths.buffer_count = 4;
+    paths.memory_mode = V4l2MemoryMode::Mmap;
+    paths.subscribe_frame_sync = false;
+    paths.defer_raw10_unpack = true;
+
+    SensorProfile small_prof = profile;
+    for (auto& m : small_prof.modes) {
+        m.width = 64;
+        m.height = 48;
+        m.is_quad_bayer = false;
+        m.has_pdaf = false;
+    }
+
+    V4l2CaptureBackend backend(paths, mock_drv);
+    CHECK(backend.open(small_prof).ok());
+    CHECK(backend.configureMode(small_prof.modes[0]).ok());
+    CHECK(backend.startStreaming().ok());
+    CapturedFrame packed_frame{};
+    CHECK(backend.dequeueFrame(&packed_frame).ok());
+    CHECK(packed_frame.raw.valid());
+    CHECK(packed_frame.raw.pixels.empty());
+    CHECK(packed_frame.raw.hasPackedMtkRaw10());
+
+    RawImage unpacked_ref = packed_frame.raw;
+    CHECK(ensureUnpackedRaw16(&unpacked_ref).ok());
+    CHECK(unpacked_ref.pixels.size() == 64U * 48U);
+    for (uint32_t y = 0; y < 48U; ++y) {
+        for (uint32_t x = 0; x < 64U; ++x) {
+            CHECK(packed_frame.raw.samplePixel(x, y) ==
+                  unpacked_ref.pixels[static_cast<size_t>(y) * 64U + x]);
+        }
+    }
+
+    StatsGrid stats_packed = extractStatsGridFromRaw(packed_frame.raw, 8, 6, &small_prof.default_lsc);
+    StatsGrid stats_unpacked = extractStatsGridFromRaw(unpacked_ref, 8, 6, &small_prof.default_lsc);
+    CHECK(stats_packed.cols == stats_unpacked.cols && stats_packed.rows == stats_unpacked.rows);
+    CHECK(stats_packed.linear_rgb.size() == stats_unpacked.linear_rgb.size());
+    for (size_t i = 0; i < stats_packed.linear_rgb.size(); ++i) {
+        CHECK(std::fabs(stats_packed.linear_rgb[i].x - stats_unpacked.linear_rgb[i].x) < 1e-5f);
+        CHECK(std::fabs(stats_packed.linear_rgb[i].y - stats_unpacked.linear_rgb[i].y) < 1e-5f);
+        CHECK(std::fabs(stats_packed.linear_rgb[i].z - stats_unpacked.linear_rgb[i].z) < 1e-5f);
+        CHECK(std::fabs(stats_packed.sharpness[i] - stats_unpacked.sharpness[i]) < 1e-5f);
+    }
+
+    std::vector<float> hist_packed;
+    std::vector<float> hist_unpacked;
+    AiPhotoEngine::buildC5LogUvHistogram(packed_frame.raw, &hist_packed);
+    AiPhotoEngine::buildC5LogUvHistogram(unpacked_ref, &hist_unpacked);
+    CHECK(hist_packed.size() == hist_unpacked.size() && !hist_packed.empty());
+    for (size_t i = 0; i < hist_packed.size(); ++i) {
+        CHECK(std::fabs(hist_packed[i] - hist_unpacked[i]) < 1e-5f);
+    }
+
+    LinearIspConfig thumb_cfg{};
+    RgbImageU8 thumb_packed;
+    RgbImageU8 thumb_unpacked;
+    AiPhotoEngine::buildFastThumbnail256FromRaw(packed_frame.raw, small_prof, thumb_cfg,
+                                                &thumb_packed);
+    AiPhotoEngine::buildFastThumbnail256FromRaw(unpacked_ref, small_prof, thumb_cfg,
+                                                &thumb_unpacked);
+    CHECK(thumb_packed.valid() && thumb_packed.rgb == thumb_unpacked.rgb);
+
+    CHECK(!packed_frame.raw.hasUnpackedRaw16());
+    CHECK(unpacked_ref.hasUnpackedRaw16());
+    {
+        LinearIspPipeline cpu_isp;
+        RgbImageU8 dummy_srgb;
+        CHECK(!cpu_isp.process(packed_frame.raw, small_prof, thumb_cfg, nullptr, &dummy_srgb).ok());
+        DngMetadata dng_meta{};
+        CHECK(!writeDngFile("/tmp/mindone_should_not_exist.dng", packed_frame.raw, dng_meta).ok());
+    }
+
+    std::vector<const RawImage*> burst_packed = {&packed_frame.raw, &packed_frame.raw};
+    CHECK(selectSharpestReferenceFrame(burst_packed) == 0U);
+    CHECK(backend.stopStreaming().ok());
+    backend.close();
+
+    SensorRegistry reg;
+    reg.registerProfile(small_prof);
+    auto mock_drv2 = std::make_shared<MockMindOneKernelDriver>();
+    auto backend2 = std::make_shared<V4l2CaptureBackend>(paths, mock_drv2);
+    auto core = std::make_shared<CameraProviderCore>(reg, backend2);
+    core->setWarmStandbyMs(0U);
+    std::shared_ptr<CameraSessionCore> sess;
+    CHECK(core->openSession("0", &sess).ok());
+
+    std::vector<StreamConfig> photo_streams = {
+        {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+        {2, 64, 48, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
+        {3, 64, 48, StreamFormat::Raw16, StreamUseCase::StillCapture, false, false},
+    };
+    CHECK(sess->configureStreams(photo_streams).ok());
+    for (uint32_t fn = 1; fn <= 6; ++fn) {
+        CaptureRequest req;
+        req.frame_number = fn;
+        req.output_stream_ids = {1};
+        CaptureResult res;
+        CHECK(sess->processCaptureRequest(req, &res).ok());
+        CHECK(res.outputs.size() == 1U && res.outputs[0].nv12.valid());
+    }
+    CHECK(sess->zslBufferedFrames() == 4U);
+
+    CaptureRequest still_req;
+    still_req.frame_number = 7;
+    still_req.is_still_capture = true;
+    still_req.enable_hdr_plus = true;
+    still_req.hdr_burst_frames = 4;
+    still_req.output_stream_ids = {1, 2, 3};
+    CaptureResult still_res;
+    CHECK(sess->processCaptureRequest(still_req, &still_res).ok());
+    CHECK(still_res.used_hdr_plus_burst && still_res.hdr_frames_merged == 4U);
+    bool got_jpeg = false;
+    bool got_raw16 = false;
+    for (const auto& out : still_res.outputs) {
+        if (out.format == StreamFormat::Blob && out.jpeg_bytes.size() > 100U) {
+            got_jpeg = true;
+        }
+        if (out.format == StreamFormat::Raw16 && out.raw_copy.pixels.size() == 64U * 48U) {
+            got_raw16 = true;
+        }
+    }
+    CHECK(got_jpeg && got_raw16);
+    core->closeSession("0");
+
+    SensorRegistry full_reg;
+    full_reg.registerProfile(profile);
+    auto mock_drv3 = std::make_shared<MockMindOneKernelDriver>();
+    auto backend3 = std::make_shared<V4l2CaptureBackend>(paths, mock_drv3);
+    auto core3 = std::make_shared<CameraProviderCore>(full_reg, backend3);
+    core3->setWarmStandbyMs(0U);
+    std::shared_ptr<CameraSessionCore> sess3;
+    CHECK(core3->openSession("0", &sess3).ok());
+
+    std::vector<StreamConfig> sq_video = {
+        {1, 1080, 1240, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},
+        {2, 1080, 1240, StreamFormat::ImplementationDefined, StreamUseCase::VideoRecord, false,
+         false},
+    };
+    CHECK(sess3->configureStreams(sq_video).ok());
+    CHECK(sess3->activeMode().id == 0U);
+    CHECK(sess3->activeMode().width == 4096U && sess3->activeMode().height == 3072U);
+
+    std::vector<StreamConfig> wide_video = {
+        {1, 1920, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false},
+        {2, 1920, 1080, StreamFormat::ImplementationDefined, StreamUseCase::VideoRecord, false,
+         false},
+    };
+    CHECK(sess3->configureStreams(wide_video).ok());
+    CHECK(sess3->activeMode().id == 1U);
+    CHECK(sess3->activeMode().width == 4096U && sess3->activeMode().height == 2304U);
+    core3->closeSession("0");
+}
+
 }
 
 int main() {
@@ -2729,6 +2889,7 @@ int main() {
     testFastFlipWarmStandbySkipsReopenAndReinit();
     testWarmStandbyHardPowerOffAfterIdleTimeout();
     testWarmStandbyDestructorAndTorchFlush();
+    testDeferredPackedRaw10AndSquareVideoMode();
     std::cout << "test_v4l2_and_provider: ALL PASSED (" << g_checks << " checks)\n";
     return 0;
 }

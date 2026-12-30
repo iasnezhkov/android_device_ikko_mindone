@@ -1,0 +1,571 @@
+From 8892108f267474324c6691efae27c90fbb5bd160 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Wed, 30 Dec 2026 14:56:55 +0700
+Subject: [PATCH] panfrost: cache Valhall resource tables, skip empty UBOs,
+ keep small BOs mapped, optimize fsincos and FAU pairing, keep -O3
+
+---
+ android/mesa3d_cross.mk                       |   2 +-
+ src/gallium/drivers/panfrost/pan_bo.c         |  63 +++++---
+ src/gallium/drivers/panfrost/pan_cmdstream.c  | 139 +++++++++---------
+ src/gallium/drivers/panfrost/pan_cmdstream.h  |   6 +-
+ src/gallium/drivers/panfrost/pan_device.h     |   1 +
+ src/gallium/drivers/panfrost/pan_job.h        |   1 +
+ .../compiler/bifrost/bifrost_compile.c        |  20 +--
+ .../bifrost/valhall/va_lower_constants.c      |  34 +++++
+ 8 files changed, 158 insertions(+), 108 deletions(-)
+
+diff --git a/android/mesa3d_cross.mk b/android/mesa3d_cross.mk
+index 4776f01..d9b3a23 100644
+--- a/android/mesa3d_cross.mk
++++ b/android/mesa3d_cross.mk
+@@ -219,7 +219,7 @@ define m-c-flags
+ endef
+ 
+ define filter-c-flags
+-  $(filter-out -std=gnu++17 -std=gnu++14 -std=gnu99 -fno-rtti \
++  $(filter-out -O2 -Os -std=gnu++17 -std=gnu++14 -std=gnu99 -fno-rtti \
+     -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang \
+     -ftrivial-auto-var-init=zero,
+     $(patsubst  -W%,, $1))
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index d0ce95c..3c64a0f 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -102,11 +102,18 @@ err_alloc:
+    return NULL;
+ }
+ 
++#define PAN_BO_CACHE_MAX_MAPPED_SIZE  (256 * 1024)
++#define PAN_BO_CACHE_MAX_MAPPED_BYTES (8 * 1024 * 1024)
++
++static void panfrost_bo_munmap(struct panfrost_bo *bo);
++
+ static void
+ panfrost_bo_free(struct panfrost_bo *bo)
+ {
+    PAN_TRACE_FUNC(PAN_TRACE_GL_BO);
+ 
++   panfrost_bo_munmap(bo);
++
+    struct pan_kmod_bo *kmod_bo = bo->kmod_bo;
+    struct pan_kmod_vm *vm = bo->dev->kmod.vm;
+    uint64_t gpu_va = bo->ptr.gpu;
+@@ -217,7 +224,10 @@ panfrost_bo_cache_fetch(struct panfrost_device *dev, size_t size,
+       list_del(&entry->bucket_link);
+       list_del(&entry->lru_link);
+ 
+-      if (!pan_kmod_bo_make_unevictable(entry->kmod_bo)) {
++      if (entry->ptr.cpu) {
++         assert(dev->bo_cache.mapped_bytes >= panfrost_bo_size(entry));
++         dev->bo_cache.mapped_bytes -= panfrost_bo_size(entry);
++      } else if (!pan_kmod_bo_make_unevictable(entry->kmod_bo)) {
+          panfrost_bo_free(entry);
+          continue;
+       }
+@@ -251,6 +261,10 @@ panfrost_bo_cache_evict_stale_bos(struct panfrost_device *dev)
+ 
+       list_del(&entry->bucket_link);
+       list_del(&entry->lru_link);
++      if (entry->ptr.cpu) {
++         assert(dev->bo_cache.mapped_bytes >= panfrost_bo_size(entry));
++         dev->bo_cache.mapped_bytes -= panfrost_bo_size(entry);
++      }
+       panfrost_bo_free(entry);
+    }
+ }
+@@ -269,10 +283,22 @@ panfrost_bo_cache_put(struct panfrost_bo *bo)
+    /* Must be first */
+    pthread_mutex_lock(&dev->bo_cache.lock);
+ 
+-   struct list_head *bucket = pan_bucket(dev, MAX2(panfrost_bo_size(bo), 4096));
++   panfrost_bo_cache_evict_stale_bos(dev);
++
++   size_t bo_size = panfrost_bo_size(bo);
++   struct list_head *bucket = pan_bucket(dev, MAX2(bo_size, 4096));
+    struct timespec time;
+ 
+-   pan_kmod_bo_make_evictable(bo->kmod_bo);
++   bool keep_mapped =
++      bo->ptr.cpu && bo_size <= PAN_BO_CACHE_MAX_MAPPED_SIZE &&
++      dev->bo_cache.mapped_bytes + bo_size <= PAN_BO_CACHE_MAX_MAPPED_BYTES;
++
++   if (keep_mapped) {
++      dev->bo_cache.mapped_bytes += bo_size;
++   } else {
++      panfrost_bo_munmap(bo);
++      pan_kmod_bo_make_evictable(bo->kmod_bo);
++   }
+ 
+    /* Add us to the bucket */
+    list_addtail(&bo->bucket_link, bucket);
+@@ -282,13 +308,7 @@ panfrost_bo_cache_put(struct panfrost_bo *bo)
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    bo->last_used = time.tv_sec;
+ 
+-   /* Let's do some cleanup in the BO cache while we hold the
+-    * lock.
+-    */
+-   panfrost_bo_cache_evict_stale_bos(dev);
+-
+-   /* Update the label to help debug BO cache memory usage issues */
+-   panfrost_bo_set_label(bo, "Unused (BO cache)");
++   panfrost_bo_replace_label(bo, "Unused (BO cache)", dev->debug != 0);
+ 
+    /* Must be last */
+    pthread_mutex_unlock(&dev->bo_cache.lock);
+@@ -311,9 +331,14 @@ panfrost_bo_cache_evict_all(struct panfrost_device *dev)
+       list_for_each_entry_safe(struct panfrost_bo, entry, bucket, bucket_link) {
+          list_del(&entry->bucket_link);
+          list_del(&entry->lru_link);
++         if (entry->ptr.cpu) {
++            assert(dev->bo_cache.mapped_bytes >= panfrost_bo_size(entry));
++            dev->bo_cache.mapped_bytes -= panfrost_bo_size(entry);
++         }
+          panfrost_bo_free(entry);
+       }
+    }
++   dev->bo_cache.mapped_bytes = 0;
+    pthread_mutex_unlock(&dev->bo_cache.lock);
+ }
+ 
+@@ -384,12 +409,18 @@ panfrost_bo_create(struct panfrost_device *dev, size_t size, uint32_t flags,
+     * cache. But if there's no nothing suitable, we should flush the cache
+     * to make space for the new allocation.
+     */
++   bool from_cache = true;
+    bo = panfrost_bo_cache_fetch(dev, size, flags, label, true);
+-   if (!bo)
++   if (!bo) {
++      from_cache = false;
+       bo = panfrost_bo_alloc(dev, size, flags, label);
+-   if (!bo)
++   }
++   if (!bo) {
++      from_cache = true;
+       bo = panfrost_bo_cache_fetch(dev, size, flags, label, false);
++   }
+    if (!bo) {
++      from_cache = false;
+       panfrost_bo_cache_evict_all(dev);
+       bo = panfrost_bo_alloc(dev, size, flags, label);
+    }
+@@ -419,7 +450,7 @@ panfrost_bo_create(struct panfrost_device *dev, size_t size, uint32_t flags,
+                                panfrost_bo_size(bo), NULL);
+    }
+ 
+-   panfrost_bo_set_label(bo, label);
++   panfrost_bo_replace_label(bo, label, !from_cache || (dev->debug != 0));
+ 
+    return bo;
+ }
+@@ -456,16 +487,10 @@ panfrost_bo_unreference(struct panfrost_bo *bo)
+     * the slot has been returned already.
+     */
+    if (bo->dev && p_atomic_read(&bo->refcnt) == 0) {
+-      /* When the reference count goes to zero, we need to cleanup */
+-      panfrost_bo_munmap(bo);
+-
+       if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC))
+          pandecode_inject_free(dev->decode_ctx, bo->ptr.gpu,
+                                panfrost_bo_size(bo));
+ 
+-      /* Rather than freeing the BO now, we'll cache the BO for later
+-       * allocations if we're allowed to.
+-       */
+       if (!panfrost_bo_cache_put(bo))
+          panfrost_bo_free(bo);
+    }
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index bcb3abe..544b1a7 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -1505,76 +1505,69 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+    if (!ss)
+       return 0;
+ 
+-   /* Allocate room for the sysval and the uniforms */
+    size_t sys_size = sizeof(float) * 4 * ss->sysvals.sysval_count;
+-   struct pan_ptr transfer =
+-      pan_pool_alloc_aligned(&batch->pool.base, sys_size, 16);
++   uint8_t *sysvals = NULL;
++   struct pan_ptr transfer = {0};
+ 
+-   if (!transfer.cpu)
+-      return 0;
++   if (sys_size) {
++      transfer = pan_pool_alloc_aligned(&batch->pool.base, sys_size, 16);
++      if (!transfer.cpu)
++         return 0;
+ 
+-   /* Upload sysvals requested by the shader */
+-   uint8_t *sysvals = alloca(sys_size);
+-   panfrost_upload_sysvals(batch, sysvals, transfer.gpu, ss, stage);
+-   memcpy(transfer.cpu, sysvals, sys_size);
++      sysvals = alloca(sys_size);
++      panfrost_upload_sysvals(batch, sysvals, transfer.gpu, ss, stage);
++      memcpy(transfer.cpu, sysvals, sys_size);
++   }
+ 
+-   /* Next up, attach UBOs. UBO count includes gaps but no sysval UBO */
+    struct panfrost_compiled_shader *shader = ctx->prog[stage];
+    unsigned ubo_count = shader->info.ubo_count - (sys_size ? 1 : 0);
+    unsigned sysval_ubo = sys_size ? PAN_UBO_SYSVALS : ~0;
+-   unsigned desc_size;
++   unsigned user_ubo_mask =
++      ss->info.ubo_mask & BITFIELD_MASK(shader->info.ubo_count);
+    struct pan_ptr ubos = {0};
+ 
++   assert(buffer_count);
++   if (PAN_ARCH < 9 || sys_size || user_ubo_mask) {
++      unsigned desc_size;
+ #if PAN_ARCH >= 9
+-   desc_size = sizeof(struct mali_buffer_packed);
+-   ubos = pan_pool_alloc_desc_array(&batch->pool.base, ubo_count + 1, BUFFER);
++      desc_size = sizeof(struct mali_buffer_packed);
++      ubos = pan_pool_alloc_desc_array(&batch->pool.base, ubo_count + 1, BUFFER);
+ #else
+-   desc_size = sizeof(struct mali_uniform_buffer_packed);
+-   ubos = pan_pool_alloc_desc_array(&batch->pool.base, ubo_count + 1,
+-                                    UNIFORM_BUFFER);
++      desc_size = sizeof(struct mali_uniform_buffer_packed);
++      ubos = pan_pool_alloc_desc_array(&batch->pool.base, ubo_count + 1,
++                                       UNIFORM_BUFFER);
+ #endif
+ 
+-   if (!ubos.cpu)
+-      return 0;
+-
+-   memset(ubos.cpu, 0, desc_size * (ubo_count + 1));
+-
+-   assert(buffer_count);
+-   *buffer_count = ubo_count + (sys_size ? 1 : 0);
++      if (!ubos.cpu)
++         return 0;
+ 
+-   /* If sysvals are present, panfrost_nir_lower_sysvals assigns UBO1 to
+-    * sysvals and remaps UBOs from the original shader up by one to make
+-    * space. Applications use the original UBO indices, which we call
+-    * "adjusted" UBOs here to distinguish them from the actual indices we are
+-    * using on the hardware. */
++      memset(ubos.cpu, 0, desc_size * (ubo_count + 1));
+ 
+-   /* Upload sysvals to UBO1 */
+-   if (sys_size)
+-      panfrost_emit_ubo(ubos.cpu, PAN_UBO_SYSVALS, transfer.gpu, sys_size);
++      *buffer_count = ubo_count + (sys_size ? 1 : 0);
+ 
+-   /* The rest are honest-to-goodness UBOs */
++      if (sys_size)
++         panfrost_emit_ubo(ubos.cpu, PAN_UBO_SYSVALS, transfer.gpu, sys_size);
+ 
+-   unsigned user_ubo_mask =
+-      ss->info.ubo_mask & BITFIELD_MASK(shader->info.ubo_count);
++      unsigned user_ubo_mask_adj = user_ubo_mask;
++      if (sys_size)
++         user_ubo_mask_adj = (user_ubo_mask & BITFIELD_MASK(PAN_UBO_SYSVALS)) |
++            ((user_ubo_mask & ~BITFIELD_MASK(PAN_UBO_SYSVALS + 1)) >> 1);
+ 
+-   unsigned user_ubo_mask_adj = user_ubo_mask;
+-   /* Shift remapped bits to convert to a mask of adjusted indices */
+-   if (sys_size)
+-      user_ubo_mask_adj = (user_ubo_mask & BITFIELD_MASK(PAN_UBO_SYSVALS)) |
+-         ((user_ubo_mask & ~BITFIELD_MASK(PAN_UBO_SYSVALS + 1)) >> 1);
++      u_foreach_bit(ubo_adj, user_ubo_mask_adj & buf->enabled_mask) {
++         unsigned ubo = ubo_adj + (ubo_adj >= sysval_ubo ? 1 : 0);
+ 
+-   u_foreach_bit(ubo_adj, user_ubo_mask_adj & buf->enabled_mask) {
+-      unsigned ubo = ubo_adj + (ubo_adj >= sysval_ubo ? 1 : 0);
++         size_t usz = buf->cb[ubo_adj].buffer_size;
++         uint64_t address = 0;
+ 
+-      size_t usz = buf->cb[ubo_adj].buffer_size;
+-      uint64_t address = 0;
++         if (usz > 0) {
++            address =
++               panfrost_map_constant_buffer_gpu(batch, stage, buf, ubo_adj);
++         }
+ 
+-      if (usz > 0) {
+-         address =
+-            panfrost_map_constant_buffer_gpu(batch, stage, buf, ubo_adj);
++         panfrost_emit_ubo(ubos.cpu, ubo, address, usz);
+       }
+-
+-      panfrost_emit_ubo(ubos.cpu, ubo, address, usz);
++   } else {
++      *buffer_count = 0;
+    }
+ 
+    const struct pan_fau_layout *fau = &ss->info.fau;
+@@ -1585,14 +1578,16 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+    if (fau->count == 0)
+       return ubos.gpu;
+ 
+-   /* Copy push constants required by the shader */
+    struct pan_ptr push_transfer =
+       pan_pool_alloc_aligned(&batch->pool.base, fau->count * 4, 16);
+ 
+    if (!push_transfer.cpu)
+       return 0;
+ 
+-   uint32_t *push_cpu = (uint32_t *)push_transfer.cpu;
++   uint32_t push_staging[PAN_MAX_PUSH];
++   assert(fau->count <= ARRAY_SIZE(push_staging));
++   if (fau->reserved)
++      memset(push_staging, 0, fau->reserved * sizeof(uint32_t));
+    *push_constants = push_transfer.gpu;
+ 
+    pan_fau_foreach_reloc(fau, i) {
+@@ -1610,22 +1605,6 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+             batch->num_wg_sysval[sysval_comp] = ptr;
+       }
+ 
+-      /* Grab the mapped memory. We only do this path for sysvals & user
+-       * buffers, which are already CPU mapped. We do not use this path for
+-       * "real" UBOs for a few reasons. First, real UBOs are generally mapped
+-       * write-combine, so reading them here is very expensive. Second, real
+-       * UBOs may be written from the GPU, which would require a full stall to
+-       * get the results fro m the GPU. Third, it may happen that *this* batch
+-       * is writing the UBO which would require us to split the batch *and*
+-       * stall, which we lack the batch tracking primitives to do correctly.
+-       *
+-       * The "proper" way to push true UBOs is on-device. Either we would
+-       * dispatch a small compute kernel to run this logic at the start of the
+-       * draw, or we would wire up nir_opt_preamble to compute kernels to the
+-       * same effect. We will likely do this for Vulkan.
+-       *
+-       * For now, use the straightforward correct implementation.
+-       */
+       const void *mapped_ubo;
+       if (src.ubo == sysval_ubo) {
+          mapped_ubo = sysvals;
+@@ -1642,13 +1621,13 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+       if (!mapped_ubo)
+          return 0;
+ 
+-      /* TODO: Is there any benefit to combining ranges */
+-      memcpy(push_cpu + i, (uint8_t *)mapped_ubo + src.offset, 4);
++      memcpy(&push_staging[i], (const uint8_t *)mapped_ubo + src.offset, 4);
+    }
+ 
+-   /* Promoted immediates are copied directly */
+    pan_fau_foreach_imm(fau, i)
+-      push_cpu[i] = fau->words[i].constant;
++      push_staging[i] = fau->words[i].constant;
++
++   memcpy(push_transfer.cpu, push_staging, fau->count * sizeof(uint32_t));
+ 
+    return ubos.gpu;
+ }
+@@ -3170,10 +3149,12 @@ panfrost_update_shader_state(struct panfrost_batch *batch,
+ 
+    if (dirty & (PAN_DIRTY_STAGE_TEXTURE | PAN_DIRTY_STAGE_SHADER)) {
+       batch->textures[st] = panfrost_emit_texture_descriptors(batch, st);
++      batch->resources[st] = 0;
+    }
+ 
+    if (dirty & PAN_DIRTY_STAGE_SAMPLER) {
+       batch->samplers[st] = panfrost_emit_sampler_descriptors(batch, st);
++      batch->resources[st] = 0;
+    }
+ 
+    /* On Bifrost and older, the fragment shader descriptor is fused
+@@ -3186,22 +3167,32 @@ panfrost_update_shader_state(struct panfrost_batch *batch,
+    }
+ 
+ #if PAN_ARCH >= 9
+-   if ((dirty & PAN_DIRTY_STAGE_SHADER) && frag)
++   if ((dirty & PAN_DIRTY_STAGE_SHADER) && frag) {
+       batch->attribs[st] = panfrost_val_emit_varying_descriptors(batch);
++      batch->resources[st] = 0;
++   }
+ 
+    if (dirty & PAN_DIRTY_STAGE_IMAGE) {
+       batch->images[st] =
+          ctx->image_mask[st] ? panfrost_emit_images(batch, st) : 0;
++      batch->resources[st] = 0;
+    }
+ 
+-   if (dirty & PAN_DIRTY_STAGE_SSBO)
++   if (dirty & PAN_DIRTY_STAGE_SSBO) {
+       batch->ssbos[st] = panfrost_emit_ssbos(batch, st);
++      batch->resources[st] = 0;
++   }
+ #endif
+ 
+    if ((dirty & ss->dirty_shader) || (dirty_3d & ss->dirty_3d)) {
++      uint64_t prev_ubo = batch->uniform_buffers[st];
++      unsigned prev_nr_ubo = batch->nr_uniform_buffers[st];
+       batch->uniform_buffers[st] = panfrost_emit_const_buf(
+          batch, st, &batch->nr_uniform_buffers[st], &batch->push_uniforms[st],
+          &batch->nr_push_uniforms[st]);
++      if (batch->uniform_buffers[st] != prev_ubo ||
++          batch->nr_uniform_buffers[st] != prev_nr_ubo)
++         batch->resources[st] = 0;
+    }
+ 
+ #if PAN_ARCH <= 7
+@@ -3261,6 +3252,7 @@ panfrost_update_state_3d(struct panfrost_batch *batch)
+ 
+       batch->attrib_bufs[MESA_SHADER_VERTEX] =
+          panfrost_emit_vertex_buffers(batch);
++      batch->resources[MESA_SHADER_VERTEX] = 0;
+    }
+ #else
+    /* Always re-emit vertex attributes, in midgard and bifrost they depend on
+@@ -3300,6 +3292,7 @@ panfrost_launch_xfb(struct panfrost_batch *batch,
+    uint64_t saved_rsd = batch->rsd[MESA_SHADER_VERTEX];
+    uint64_t saved_ubo = batch->uniform_buffers[MESA_SHADER_VERTEX];
+    uint64_t saved_push = batch->push_uniforms[MESA_SHADER_VERTEX];
++   uint64_t saved_resources = batch->resources[MESA_SHADER_VERTEX];
+    unsigned saved_nr_push_uniforms =
+       batch->nr_push_uniforms[MESA_SHADER_VERTEX];
+    unsigned saved_nr_ubos =
+@@ -3315,6 +3308,7 @@ panfrost_launch_xfb(struct panfrost_batch *batch,
+                               &batch->nr_uniform_buffers[MESA_SHADER_VERTEX],
+                               &batch->push_uniforms[MESA_SHADER_VERTEX],
+                               &batch->nr_push_uniforms[MESA_SHADER_VERTEX]);
++   batch->resources[MESA_SHADER_VERTEX] = 0;
+ 
+    JOBX(launch_xfb)(batch, info, count);
+    batch->compute_count++;
+@@ -3324,6 +3318,7 @@ panfrost_launch_xfb(struct panfrost_batch *batch,
+    batch->rsd[MESA_SHADER_VERTEX] = saved_rsd;
+    batch->uniform_buffers[MESA_SHADER_VERTEX] = saved_ubo;
+    batch->push_uniforms[MESA_SHADER_VERTEX] = saved_push;
++   batch->resources[MESA_SHADER_VERTEX] = saved_resources;
+    batch->nr_push_uniforms[MESA_SHADER_VERTEX] = saved_nr_push_uniforms;
+    batch->nr_uniform_buffers[MESA_SHADER_VERTEX] = saved_nr_ubos;
+ }
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.h b/src/gallium/drivers/panfrost/pan_cmdstream.h
+index 2c0f5aa..416fc10 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.h
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.h
+@@ -255,6 +255,9 @@ static inline uint64_t
+ panfrost_emit_resources(struct panfrost_batch *batch,
+                         mesa_shader_stage stage)
+ {
++   if (batch->resources[stage])
++      return batch->resources[stage];
++
+    struct panfrost_context *ctx = batch->ctx;
+    struct pan_ptr T;
+    unsigned nr_tables =
+@@ -298,7 +301,8 @@ panfrost_emit_resources(struct panfrost_batch *batch,
+    pan_make_resource_table(T, PAN_TABLE_SSBO, batch->ssbos[stage],
+                            util_last_bit(ctx->ssbo_mask[stage]));
+ 
+-   return T.gpu | nr_tables;
++   batch->resources[stage] = T.gpu | nr_tables;
++   return batch->resources[stage];
+ }
+ #endif /* PAN_ARCH >= 9 */
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_device.h b/src/gallium/drivers/panfrost/pan_device.h
+index 3512273..35d55ef 100644
+--- a/src/gallium/drivers/panfrost/pan_device.h
++++ b/src/gallium/drivers/panfrost/pan_device.h
+@@ -131,6 +131,7 @@ struct panfrost_device {
+        * Each bucket is a linked list of free panfrost_bo objects. */
+ 
+       struct list_head buckets[NR_BO_CACHE_BUCKETS];
++      size_t mapped_bytes;
+    } bo_cache;
+ 
+    struct pan_fb_preload_cache fb_preload_cache;
+diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
+index 60a081d..fa0b3ca 100644
+--- a/src/gallium/drivers/panfrost/pan_job.h
++++ b/src/gallium/drivers/panfrost/pan_job.h
+@@ -110,6 +110,7 @@ struct panfrost_batch {
+    uint64_t attrib_bufs[MESA_SHADER_STAGES];
+    uint64_t uniform_buffers[MESA_SHADER_STAGES];
+    uint64_t push_uniforms[MESA_SHADER_STAGES];
++   uint64_t resources[MESA_SHADER_STAGES];
+    uint64_t depth_stencil;
+    uint64_t blend;
+ 
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
+index a1129ca..55e6e2d 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -2561,25 +2561,15 @@ bi_lower_fsincos_32(bi_builder *b, bi_index dst, bi_index s0, bool cos)
+    bi_index e = bi_fma_f32(b, bi_fadd_f32(b, x_u6, bi_neg(SINCOS_BIAS)),
+                            MPI_OVER_TWO, s0);
+ 
+-   /* Lookup sin(x), cos(x) */
+    bi_index sinx = bi_fsin_table_u6(b, x_u6, false);
+    bi_index cosx = bi_fcos_table_u6(b, x_u6, false);
+ 
+-   /* e^2 / 2 */
+-   bi_index e2_over_2 =
+-      bi_fma_rscale_f32(b, e, e, bi_negzero(), bi_imm_u32(-1), BI_SPECIAL_NONE);
+-
+-   /* (-e^2)/2 f''(x) */
+-   bi_index quadratic =
+-      bi_fma_f32(b, bi_neg(e2_over_2), cos ? cosx : sinx, bi_negzero());
+-
+-   /* e f'(x) - (e^2/2) f''(x) */
+-   bi_instr *I = bi_fma_f32_to(b, bi_temp(b->shader), e,
+-                               cos ? bi_neg(sinx) : cosx, quadratic);
++   bi_index fx = cos ? cosx : sinx;
++   bi_index dfx = cos ? bi_neg(sinx) : cosx;
++   bi_index half_e = bi_fma_f32(b, e, bi_imm_f32(-0.5f), bi_negzero());
++   bi_index slope = bi_fma_f32(b, half_e, fx, dfx);
++   bi_instr *I = bi_fma_f32_to(b, dst, e, slope, fx);
+    I->clamp = BI_CLAMP_CLAMP_M1_1;
+-
+-   /* f(x) + e f'(x) - (e^2/2) f''(x) */
+-   bi_fadd_f32_to(b, dst, I->dest[0], cos ? cosx : sinx);
+ }
+ 
+ static enum bi_cmpf
+diff --git a/src/panfrost/compiler/bifrost/valhall/va_lower_constants.c b/src/panfrost/compiler/bifrost/valhall/va_lower_constants.c
+index 086ba04..31b8555 100644
+--- a/src/panfrost/compiler/bifrost/valhall/va_lower_constants.c
++++ b/src/panfrost/compiler/bifrost/valhall/va_lower_constants.c
+@@ -255,6 +255,40 @@ va_lower_constants(bi_context *ctx, bi_instr *I, struct hash_table_u64 *counts,
+ {
+    bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
+ 
++   struct pan_fau_layout *fau = ctx->info.fau;
++   if (fau && min_fau_count != UINT32_MAX && (fau->count & 1) && pan_fau_available(fau) >= 3) {
++      unsigned new_fau_consts = 0;
++      uint32_t first_val = 0;
++
++      bi_foreach_src(I, s) {
++         if (I->src[s].type != BI_INDEX_CONSTANT)
++            continue;
++         if (s < valhall_opcodes[I->op].nr_staging_srcs)
++            continue;
++         bool is_signed = valhall_opcodes[I->op].is_signed;
++         struct va_src_info info = va_src_info(I->op, s);
++         const uint32_t value = va_resolve_swizzles(ctx, I, s);
++         if (!bi_is_null(va_lookup_constant(value, info, is_signed)))
++            continue;
++         const uint32_t count =
++            (uintptr_t)_mesa_hash_table_u64_search(counts, value);
++         if (count < min_fau_count)
++            continue;
++         if (pan_lookup_pushed_imm(fau, value) >= 0)
++            continue;
++         if (new_fau_consts == 0) {
++            first_val = value;
++            new_fau_consts = 1;
++         } else if (value != first_val) {
++            new_fau_consts++;
++            break;
++         }
++      }
++
++      if (new_fau_consts >= 2)
++         pan_fau_emit_const(fau, 0);
++   }
++
+    bi_foreach_src(I, s) {
+       if (I->src[s].type == BI_INDEX_CONSTANT) {
+          /* abs(#c) is pointless, but -#c occurs in transcendental sequences */
+-- 
+2.54.0 (Apple Git-157)
+

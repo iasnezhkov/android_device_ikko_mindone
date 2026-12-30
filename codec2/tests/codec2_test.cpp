@@ -747,9 +747,18 @@ void testMdpDirectBlitFormatsAndExactOps() {
 
         assert(plan.submit.meta_count == plan.ops.size());
         assert(plan.submit.metas == reinterpret_cast<uintptr_t>(plan.ops.data()));
-        assert(plan.submit.priority == 0u);
+        assert(plan.submit.priority == 10u);
         assert(plan.submit.engine_flag == 0x4100ULL);
-        assert(plan.submit.prop_addr == 0u && plan.submit.prop_size == 0u);
+        assert(plan.submit.prop_addr == reinterpret_cast<uintptr_t>(&plan.pmqos));
+        assert(plan.submit.prop_size == sizeof(mdpreplay::MdpPmqos));
+        assert(plan.pmqos.qos2_mdp_count == 2u);
+        assert(plan.pmqos.qos2_mdp_port[0] == 8u);
+        assert(plan.pmqos.qos2_mdp_port[1] == 14u);
+        assert(plan.pmqos.mdp_total_pixel == 1280u * 736u);
+        assert(plan.pmqos.qos2_mdp_bandwidth[0] == 1280u * 736u * 3u / 2u);
+        assert(plan.pmqos.qos2_mdp_bandwidth[1] == 1280u * 720u * 3u / 2u);
+        assert(plan.pmqos.mdp_total_datasize ==
+               plan.pmqos.qos2_mdp_bandwidth[0] + plan.pmqos.qos2_mdp_bandwidth[1]);
         assert(plan.submit.read_count_v1 == 0u && plan.submit.hw_metas_read_v1 == 0u);
         assert(plan.submit.readback_ext == 0u);
         assert(!plan.submit.secData.is_secure && plan.submit.secData.addrMetadataCount == 0u);

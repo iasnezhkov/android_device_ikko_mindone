@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Wed, 30 Dec 2026 20:38:07 +0700
+Subject: [PATCH] mesa/panfrost: optimize AFBC uploads, realtime prio, Valhall
+ trig, draw staging, and BO cache
+
+Convert CPU-written non-shared 2D AFBC textures to U_INTERLEAVED on fresh,
+discardable, or repeated partial updates while invalidating batch state and
+avoiding redundant shadow copies; map PIPE_CONTEXT_REALTIME_PRIORITY to high
+JM priority; replace Valhall v9 SFU fsincos with pure-FMA minimax polynomial;
+stage MALLOC_VERTEX_JOB writes in L1; grow mapped BO cache caps; and tune
+aarch64 Meson flags with -mtune=cortex-a76 and -fno-semantic-interposition.
+---
+ android/mesa3d_cross.mk                       |  4 +-
+ src/gallium/drivers/panfrost/pan_bo.c         |  4 +-
+ src/gallium/drivers/panfrost/pan_jm.c         | 14 ++++--
+ src/gallium/drivers/panfrost/pan_resource.c   | 45 +++++++++++++++++--
+ src/gallium/drivers/panfrost/pan_resource.h   |  2 +
+ .../compiler/bifrost/bifrost_compile.c        | 19 ++++++++
+ 6 files changed, 77 insertions(+), 11 deletions(-)
+
+diff --git a/android/mesa3d_cross.mk b/android/mesa3d_cross.mk
+index d9b3a23..fd430f9 100644
+--- a/android/mesa3d_cross.mk
++++ b/android/mesa3d_cross.mk
+@@ -255,9 +255,9 @@ $(MESON_GEN_FILES_TARGET): $(sort $(shell find -L $(MESA3D_TOP) -not -path '*/\.
+ 	mkdir -p $(dir $@)
+ 	echo -e "[properties]\n"                                                                                                  \
+ 		"c_args = [$(foreach flag,$(call filter-c-flags,$(m-c-flags)),'$(flag)', ) \
+-                           $(foreach inc,$(nospace-includes),'$(call abs-include,$(inc))', )'']\n" \
++                           $(foreach inc,$(nospace-includes),'$(call abs-include,$(inc))', )$(foreach flag,$(if $(filter aarch64,$(MESON_CPU_FAMILY)),-mtune=cortex-a76),'$(flag)', )'-fno-semantic-interposition']\n" \
+ 		"cpp_args = [$(foreach flag,$(call filter-c-flags,$(m-cpp-flags)),'$(flag)', ) \
+-                             $(foreach inc,$(nospace-includes),'$(call abs-include,$(inc))', )'']\n" \
++                             $(foreach inc,$(nospace-includes),'$(call abs-include,$(inc))', )$(foreach flag,$(if $(filter aarch64,$(MESON_CPU_FAMILY)),-mtune=cortex-a76),'$(flag)', )'-fno-semantic-interposition']\n" \
+ 		"c_link_args = [$(foreach flag, $(m-lld-flags-cleaned),'$(flag)',)'']\n"                                          \
+ 		"cpp_link_args = [$(foreach flag, $(m-lld-flags-cleaned),'$(flag)',)'']\n"                                        \
+ 		"needs_exe_wrapper = true\n"                                                                                      \
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index 3c64a0f..fac8403 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -102,8 +102,8 @@ err_alloc:
+    return NULL;
+ }
+ 
+-#define PAN_BO_CACHE_MAX_MAPPED_SIZE  (256 * 1024)
+-#define PAN_BO_CACHE_MAX_MAPPED_BYTES (8 * 1024 * 1024)
++#define PAN_BO_CACHE_MAX_MAPPED_SIZE  (1024 * 1024)
++#define PAN_BO_CACHE_MAX_MAPPED_BYTES (12 * 1024 * 1024)
+ 
+ static void panfrost_bo_munmap(struct panfrost_bo *bo);
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_jm.c b/src/gallium/drivers/panfrost/pan_jm.c
+index 57ba7b3..4569411 100644
+--- a/src/gallium/drivers/panfrost/pan_jm.c
++++ b/src/gallium/drivers/panfrost/pan_jm.c
+@@ -1003,7 +1003,11 @@ GENX(jm_launch_draw)(struct panfrost_batch *batch,
+ #if PAN_ARCH == 9
+    assert(idvs && "Memory allocated IDVS required on Valhall");
+ 
+-   jm_emit_malloc_vertex_job(batch, info, draw, secondary_shader, tiler.cpu);
++   struct mali_malloc_vertex_job_packed job_staging = {0};
++   jm_emit_malloc_vertex_job(batch, info, draw, secondary_shader, &job_staging);
++   memcpy((uint8_t *)tiler.cpu + pan_size(JOB_HEADER),
++          (const uint8_t *)&job_staging + pan_size(JOB_HEADER),
++          sizeof(job_staging) - pan_size(JOB_HEADER));
+ 
+    pan_jc_add_job(&batch->jm.jobs.vtc_jc, MALI_JOB_TYPE_MALLOC_VERTEX, false,
+                   false, 0, 0, &tiler, false);
+@@ -1059,8 +1063,9 @@ GENX(jm_init_context)(struct panfrost_context *ctx)
+    PAN_TRACE_FUNC(PAN_TRACE_GL_JM);
+ 
+    /* The default context is medium prio, so we use that one. */
+-   if (!(ctx->flags &
+-         (PIPE_CONTEXT_HIGH_PRIORITY | PIPE_CONTEXT_LOW_PRIORITY))) {
++   if (!(ctx->flags & (PIPE_CONTEXT_REALTIME_PRIORITY |
++                       PIPE_CONTEXT_HIGH_PRIORITY |
++                       PIPE_CONTEXT_LOW_PRIORITY))) {
+       ctx->jm.handle = 0;
+       return 0;
+    }
+@@ -1068,7 +1073,8 @@ GENX(jm_init_context)(struct panfrost_context *ctx)
+    struct panfrost_device *dev = pan_device(ctx->base.screen);
+    enum drm_panfrost_jm_ctx_priority prio;
+ 
+-   if (ctx->flags & PIPE_CONTEXT_HIGH_PRIORITY)
++   if (ctx->flags & (PIPE_CONTEXT_REALTIME_PRIORITY |
++                     PIPE_CONTEXT_HIGH_PRIORITY))
+       prio = PANFROST_JM_CTX_PRIORITY_HIGH;
+    else if (ctx->flags & PIPE_CONTEXT_LOW_PRIORITY)
+       prio = PANFROST_JM_CTX_PRIORITY_LOW;
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index 30b59e2..a2dfcd8 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -1591,6 +1591,37 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+    if (usage & PIPE_MAP_WRITE)
+       rsrc->constant_stencil = false;
+ 
++   bool converted_from_afbc = false;
++
++   if ((usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ) &&
++       !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
++       !(resource->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
++       drm_is_afbc(rsrc->modifier) && !rsrc->modifier_constant &&
++       panfrost_is_2d(rsrc) && !(rsrc->base.bind & PAN_BIND_SHARED_MASK) &&
++       !(rsrc->bo->flags & PAN_BO_SHARED) && !rsrc->separate_stencil &&
++       !rsrc->shadow_image && rsrc->base.nr_samples <= 1 &&
++       !util_format_is_depth_or_stencil(format) && !rsrc->base.next) {
++      bool no_valid_data = BITSET_IS_EMPTY(rsrc->valid.data) &&
++                           !panfrost_any_batch_writes_rsrc(ctx, rsrc);
++      bool can_discard = (rsrc->base.last_level == 0) &&
++                         panfrost_can_discard(resource, box, usage);
++      bool repeated_partial = !no_valid_data && !can_discard &&
++                              ++rsrc->afbc_partial_updates >= AFBC_PARTIAL_CONVERT_THRESHOLD;
++      if (no_valid_data || can_discard || repeated_partial) {
++         bool copy_rsrc = repeated_partial;
++         pan_resource_modifier_convert(
++            ctx, rsrc, DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED,
++            copy_rsrc, "CPU texture upload");
++         if (!drm_is_afbc(rsrc->modifier)) {
++            bo = rsrc->bo;
++            panfrost_dirty_state_all(ctx);
++            if (copy_rsrc)
++               panfrost_bo_wait(bo, INT64_MAX, true);
++            converted_from_afbc = true;
++         }
++      }
++   }
++
+    /* We don't have s/w routines for AFBC/AFRC, so use a staging texture */
+    if (drm_is_afbc(rsrc->modifier) ||
+        drm_is_afrc(rsrc->modifier)) {
+@@ -1658,10 +1689,11 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+       usage |= PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+    }
+ 
+-   bool create_new_bo = usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE;
++   bool create_new_bo =
++      !converted_from_afbc && (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE);
+    bool copy_resource = false;
+ 
+-   if (!(usage & PIPE_MAP_UNSYNCHRONIZED) &&
++   if (!converted_from_afbc && !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
+        !(resource->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
+        (usage & PIPE_MAP_WRITE) && panfrost_any_batch_reads_rsrc(ctx, rsrc)) {
+       /* When a resource to be modified is already being used by a
+@@ -1739,7 +1771,7 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+             panfrost_bo_wait(bo, INT64_MAX, true);
+          }
+       }
+-   } else if (!(usage & PIPE_MAP_UNSYNCHRONIZED)) {
++   } else if (!converted_from_afbc && !(usage & PIPE_MAP_UNSYNCHRONIZED)) {
+       if (usage & PIPE_MAP_WRITE) {
+          panfrost_flush_batches_accessing_rsrc(ctx, rsrc, "Synchronized write");
+          panfrost_bo_wait(bo, INT64_MAX, true);
+@@ -1837,6 +1869,13 @@ pan_resource_modifier_convert(struct panfrost_context *ctx,
+       struct pipe_resource *new_prsrc =
+          panfrost_resource_create_with_modifier(ctx->base.screen, &templates[i],
+                                                 modifier, i);
++      if (!new_prsrc) {
++         if (tmp_rsrc) {
++            struct pipe_resource *cleanup = &tmp_rsrc->base;
++            pipe_resource_reference(&cleanup, NULL);
++         }
++         return;
++      }
+ 
+       tmp_rsrc = pan_resource(new_prsrc);
+    }
+diff --git a/src/gallium/drivers/panfrost/pan_resource.h b/src/gallium/drivers/panfrost/pan_resource.h
+index bfd3343..0cdf767 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.h
++++ b/src/gallium/drivers/panfrost/pan_resource.h
+@@ -12,6 +12,7 @@
+ #include "pan_screen.h"
+ 
+ #define LAYOUT_CONVERT_THRESHOLD 8
++#define AFBC_PARTIAL_CONVERT_THRESHOLD 2
+ #define PAN_MAX_BATCHES          32
+ 
+ #define PAN_BIND_SHARED_MASK                                                   \
+@@ -85,6 +86,7 @@ struct panfrost_resource {
+ 
+    /* Used to decide when to convert to another modifier */
+    uint16_t modifier_updates;
++   uint16_t afbc_partial_updates;
+ 
+    /* Do all pixels have the same stencil value? */
+    bool constant_stencil;
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
+index 55e6e2d..dac1ae4 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -2554,6 +2554,25 @@ bi_fpow_32(bi_builder *b, bi_index dst, bi_index base, bi_index exp)
+ static void
+ bi_lower_fsincos_32(bi_builder *b, bi_index dst, bi_index s0, bool cos)
+ {
++   if (b->shader->arch >= 9) {
++      bi_index t = bi_fma_f32(b, s0, bi_imm_f32(0.15915494309189535f),
++                              bi_imm_f32(cos ? 0.5f : 0.25f));
++      bi_index k = bi_temp(b->shader);
++      bi_fround_to(b, 32, k, t, BI_ROUND_RTN);
++      bi_index w = bi_fadd_f32(b, t, bi_neg(k));
++      bi_index z = bi_fadd_f32(b, bi_imm_f32(0.25f),
++                               bi_neg(bi_abs(bi_fadd_f32(b, w, bi_imm_f32(-0.5f)))));
++      bi_index z2 = bi_fma_f32(b, z, z, bi_negzero());
++      bi_index p = bi_fma_f32(b, z2, bi_imm_f32(41.91952979521807f),
++                              bi_imm_f32(-76.70417025796472f));
++      p = bi_fma_f32(b, p, z2, bi_imm_f32(81.6052236869436f));
++      p = bi_fma_f32(b, p, z2, bi_imm_f32(-41.34170210356343f));
++      p = bi_fma_f32(b, p, z2, bi_imm_f32(6.283185307179586f));
++      bi_instr *I = bi_fma_f32_to(b, dst, p, z, bi_negzero());
++      I->clamp = BI_CLAMP_CLAMP_M1_1;
++      return;
++   }
++
+    /* bottom 6-bits of result times pi/32 approximately s0 mod 2pi */
+    bi_index x_u6 = bi_fma_f32(b, s0, TWO_OVER_PI, SINCOS_BIAS);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

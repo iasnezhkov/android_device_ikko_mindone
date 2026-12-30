@@ -95,10 +95,45 @@ struct RawImage {
     std::array<float, 4> black_level = {64.0f, 64.0f, 64.0f, 64.0f};
     float white_level = 1023.0f;
     std::vector<uint16_t> pixels;
+    std::vector<uint8_t> packed_raw10;
+    uint32_t packed_stride_bytes = 0;
+    bool packed_is_mtk_raw10 = false;
 
-    bool valid() const {
-        return width >= 4 && height >= 4 && pixels.size() == static_cast<size_t>(width) * height;
+    bool hasPackedMtkRaw10() const {
+        if (!packed_is_mtk_raw10 || width < 4U || height < 4U || (width % 4U) != 0U) {
+            return false;
+        }
+        const size_t min_stride = static_cast<size_t>(width / 4U) * 5U;
+        const size_t stride =
+            packed_stride_bytes > 0U ? static_cast<size_t>(packed_stride_bytes) : min_stride;
+        return stride >= min_stride &&
+               packed_raw10.size() >= stride * static_cast<size_t>(height);
     }
+
+    uint16_t samplePixel(uint32_t x, uint32_t y) const {
+        if (!pixels.empty()) {
+            return pixels[static_cast<size_t>(y) * width + x];
+        }
+        const size_t min_stride = static_cast<size_t>(width / 4U) * 5U;
+        const size_t stride =
+            packed_stride_bytes > 0U ? static_cast<size_t>(packed_stride_bytes) : min_stride;
+        const uint8_t* row = packed_raw10.data() + static_cast<size_t>(y) * stride;
+        const size_t boff = static_cast<size_t>(x >> 2U) * 5U;
+        const uint32_t sub = x & 3U;
+        const uint64_t w = static_cast<uint64_t>(row[boff + 0U]) |
+                           (static_cast<uint64_t>(row[boff + 1U]) << 8U) |
+                           (static_cast<uint64_t>(row[boff + 2U]) << 16U) |
+                           (static_cast<uint64_t>(row[boff + 3U]) << 24U) |
+                           (static_cast<uint64_t>(row[boff + 4U]) << 32U);
+        return static_cast<uint16_t>((w >> (sub * 10U)) & 0x03FFU);
+    }
+
+    bool hasUnpackedRaw16() const {
+        return width >= 4U && height >= 4U &&
+               pixels.size() == static_cast<size_t>(width) * height;
+    }
+
+    bool valid() const { return hasUnpackedRaw16() || hasPackedMtkRaw10(); }
 };
 
 struct RgbImageF32 {

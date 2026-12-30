@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "mindone/cam/AiPhotoEngine.h"
 #include "mindone/cam/gpu/VulkanIspPipeline.h"
 #include "mindone/cam/hal/CameraProviderAidl.h"
 #include "mindone/cam/hal/CameraSessionCore.h"
@@ -43,6 +44,7 @@ int main() {
         backend = std::make_shared<mindone::cam::hal::MtkIsp6sLegacyBackend>();
     } else {
         mindone::cam::hal::V4l2DevicePaths v4l2_paths;
+        v4l2_paths.defer_raw10_unpack = true;
         v4l2_paths.exposure_pipeline_lag_frames = 2U;
         backend = std::make_shared<mindone::cam::hal::V4l2CaptureBackend>(v4l2_paths);
     }
@@ -52,6 +54,21 @@ int main() {
     auto vk_isp = std::make_shared<mindone::cam::gpu::VulkanIspPipeline>();
     (void)vk_isp->initialize();
     core->setIspPipeline(vk_isp);
+
+#if defined(MINDONE_ANDROID_SOONG_BUILD)
+    std::thread([core]() {
+        auto ai = std::make_shared<mindone::cam::AiPhotoEngine>();
+        mindone::cam::AiPhotoConfig aicfg;
+        const std::string btype = ::android::base::GetProperty("ro.build.type", "");
+        if (::android::base::GetBoolProperty("ro.debuggable", false) ||
+            btype == "userdebug" || btype == "eng") {
+            (void)mindone::cam::AiPhotoConfig::loadJsonOverride(
+                "/data/vendor/camera/mindone/ai_override.json", &aicfg);
+        }
+        (void)ai->initialize(aicfg);
+        core->setAiEngine(std::move(ai));
+    }).detach();
+#endif
 
 #if defined(MINDONE_ANDROID_SOONG_BUILD)
     std::thread([vk_isp, reload_set]() {

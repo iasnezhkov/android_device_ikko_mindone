@@ -1,0 +1,591 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Wed, 30 Dec 2026 20:38:07 +0700
+Subject: [PATCH] drm_hwcomposer: cache properties and validated plans, promote
+ binder RT, keep MDP pools warm
+
+Cache read-only and serial-validated vendor properties in utils/properties.cpp,
+memoize validated atomic composition signatures across steady-state frames,
+elevate HWC3 binder execution threads to SCHED_FIFO prio 2, avoid duplicate
+WaitLastFrame calls, and keep MDP scratch pools warm across teardown.
+---
+ drm/DrmAtomicStateManager.cpp |  11 ++-
+ hwc/HwcDisplay.cpp            | 124 ++++++++++++++++++++++++++++++++++
+ hwc/HwcDisplay.h              |  79 ++++++++++++++++++++++
+ hwc3/ComposerClient.cpp       |  16 +++++
+ utils/properties.cpp          | 102 ++++++++++++++++++++++++----
+ 5 files changed, 310 insertions(+), 22 deletions(-)
+
+diff --git a/drm/DrmAtomicStateManager.cpp b/drm/DrmAtomicStateManager.cpp
+index 7a024ff..a3180d4 100644
+--- a/drm/DrmAtomicStateManager.cpp
++++ b/drm/DrmAtomicStateManager.cpp
+@@ -214,8 +214,6 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+     return err == 0 ? std::make_optional<AtomicCommitResult>() : std::nullopt;
+   }
+ 
+-  WaitLastFrame();
+-
+   bool nonblock = !args.blocking && !args.power_mode;
+ 
+   flags |= nonblock ? DRM_MODE_ATOMIC_NONBLOCK : 0U;
+@@ -305,11 +303,10 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+     frames_tracked_ = frames_staged_;
+   }
+ 
+-  if (args.teardown && pipe_->layer_preprocessor) {
+-    pipe_->layer_preprocessor->ReleaseBuffers();
+-    non_mdp_frames_ = 0;
+-  } else if (pipe_->layer_preprocessor) {
+-    if (used_mdp_this_frame) {
++  if (pipe_->layer_preprocessor) {
++    if (args.teardown) {
++      non_mdp_frames_ = 0;
++    } else if (used_mdp_this_frame) {
+       non_mdp_frames_ = 0;
+     } else if (++non_mdp_frames_ == 120U) {
+       pipe_->layer_preprocessor->ReapIdlePools();
+diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+index c737f29..258c943 100644
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -18,8 +18,11 @@
+ 
+ #include "HwcDisplay.h"
+ 
++#include <algorithm>
+ #include <cinttypes>
++#include <cmath>
+ #include <cstdint>
++#include <cstring>
+ #include <sstream>
+ 
+ #include <ui/ColorSpace.h>
+@@ -117,6 +120,7 @@ HwcDisplay::HwcDisplay(DisplayHandle handle, bool is_virtual, DrmHwc *hwc)
+ 
+ void HwcDisplay::SetColorTransformMatrix(
+     const std::array<float, 16> &color_transform_matrix) {
++  last_validated_sig_.reset();
+   color_transform_is_identity_ = std::equal(color_transform_matrix.begin(),
+                                             color_transform_matrix.end(),
+                                             kIdentityMatrix.begin(),
+@@ -212,6 +216,7 @@ void HwcDisplay::SetOutputType(OutputType hdr_output_type) {
+ 
+ HwcDisplay::ConfigError HwcDisplay::SetConfig(ConfigId config) {
+   ATRACE_CALL();
++  last_validated_sig_.reset();
+ 
+   const HwcDisplayConfig *new_config = GetConfig(config);
+   if (new_config == nullptr) {
+@@ -295,6 +300,7 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
+   if (validated_composition_.has_value()) {
+     ALOGE("%s: Previously validated composition was not presented", __func__);
+     validated_composition_.reset();
++    last_validated_sig_.reset();
+   }
+ 
+   if (IsInHeadlessMode()) {
+@@ -629,6 +635,7 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
+   if (!enabled) {
+     a_args.teardown = true;
+   }
++  last_validated_sig_.reset();
+ 
+   const bool commit_success = ExecuteAtomicCommit(a_args).has_value();
+   ALOGE_IF(!commit_success, "Failed to set display active: %s.",
+@@ -688,6 +695,7 @@ void HwcDisplay::Deinit() {
+     ExecuteAtomicCommit(a_args);
+ 
+     validated_composition_.reset();
++    last_validated_sig_.reset();
+     flatcon_.reset();
+     hdcpcon_.reset();
+     backlight_controller_.reset();
+@@ -841,6 +849,7 @@ auto HwcDisplay::GetColorModes() -> std::vector<ColorMode> {
+ }
+ 
+ void HwcDisplay::SetColorMode(ColorMode mode) {
++  last_validated_sig_.reset();
+   colorspace_ = ColorUtil::ToColorspace(mode);
+ }
+ 
+@@ -954,6 +963,9 @@ std::optional<AtomicCommitResult> HwcDisplay::ExecuteAtomicCommit(
+     AtomicCommitArgs &a_args) const {
+   auto commit_result = GetPipe().atomic_commit_sink->ExecuteAtomicCommit(
+       a_args);
++  if (!commit_result.has_value()) {
++    last_validated_sig_.reset();
++  }
+ 
+   // Log successful modesets (seamless and full), including doze, and teardowns.
+   if (a_args.display_mode || a_args.power_mode || a_args.teardown) {
+@@ -1031,14 +1043,125 @@ bool HwcDisplay::TestComposition(
+   }
+   auto a_args = CreateFrameUpdateCommit(composition);
+   if (!a_args) {
++    last_validated_sig_.reset();
+     return false;
+   }
++
++  std::optional<ValidatedPlanSignature> sig;
++  if (GetPipe().atomic_commit_sink->IsActive() && !a_args->display_mode &&
++      !a_args->power_mode && !a_args->teardown && !a_args->writeback_fb &&
++      !a_args->content_protection && !a_args->hdcp_content_type &&
++      a_args->composition) {
++    ValidatedPlanSignature s;
++    s.active_config_id = configs_.active_config_id;
++    s.ctm_active = (a_args->color_matrix &&
++                    a_args->color_matrix != identity_color_matrix_);
++    s.ctm_has_offset = ctm_has_offset_;
++    s.content_type = a_args->content_type.value_or(ContentType::kNoData);
++    s.colorspace = a_args->colorspace.value_or(Colorspace{});
++    s.transfer_func = a_args->transfer_func.value_or(TransferFunction::kUnknown);
++    s.min_bpc = a_args->min_bpc.value_or(0);
++    s.has_hdr_metadata = static_cast<bool>(a_args->hdr_metadata);
++    s.layers.reserve(a_args->composition->plan.size());
++    bool sig_valid = true;
++    for (const auto &j : a_args->composition->plan) {
++      if (!j.plane || !j.plane->Get()) {
++        sig_valid = false;
++        break;
++      }
++      ValidatedLayerSig ls;
++      ls.plane_id = j.plane->Get()->GetId();
++      ls.z_pos = j.z_pos;
++      ls.has_preprocessed = j.preprocessed_source.has_value();
++      const LayerData &ld = ls.has_preprocessed ? *j.preprocessed_source : j.layer;
++      if (ld.bi) {
++        ls.has_bi = true;
++        ls.width = ld.bi->width;
++        ls.height = ld.bi->height;
++        ls.format = ld.bi->format;
++        ls.modifier0 = ld.bi->modifiers[0];
++        ls.pitch0 = ld.bi->pitches[0];
++        ls.pitch1 = ld.bi->pitches[1];
++        ls.pitch2 = ld.bi->pitches[2];
++        ls.offset0 = ld.bi->offsets[0];
++        ls.offset1 = ld.bi->offsets[1];
++        ls.offset2 = ld.bi->offsets[2];
++        ls.size0 = ld.bi->sizes[0];
++        ls.blend_mode = ld.bi->blend_mode;
++        ls.color_encoding = ld.bi->color_encoding;
++        ls.sample_range = ld.bi->sample_range;
++      }
++      if (!std::isfinite(ld.pi.alpha) || ld.pi.alpha < 0.0F ||
++          ld.pi.alpha > 1.0F) {
++        sig_valid = false;
++        break;
++      }
++      const long a16 = std::lround(ld.pi.alpha * static_cast<float>(UINT16_MAX));
++      ls.alpha_u16 = static_cast<uint16_t>(std::clamp<long>(a16, 0L, UINT16_MAX));
++      ls.hflip = ld.pi.transform.hflip;
++      ls.vflip = ld.pi.transform.vflip;
++      ls.rotate90 = ld.pi.transform.rotate90;
++      if (ld.pi.source_crop.f_rect) {
++        const auto &sr = *ld.pi.source_crop.f_rect;
++        if (!std::isfinite(sr.left) || !std::isfinite(sr.top) ||
++            !std::isfinite(sr.right) || !std::isfinite(sr.bottom) ||
++            sr.left < -32768.0F || sr.left > 32767.0F ||
++            sr.top < -32768.0F || sr.top > 32767.0F ||
++            sr.right < -32768.0F || sr.right > 32767.0F ||
++            sr.bottom < -32768.0F || sr.bottom > 32767.0F) {
++          sig_valid = false;
++          break;
++        }
++        auto fbits = [](float v) -> uint32_t {
++          if (v == 0.0F) {
++            v = 0.0F;
++          }
++          uint32_t bits = 0;
++          std::memcpy(&bits, &v, sizeof(bits));
++          return bits;
++        };
++        ls.has_src = true;
++        ls.src_l_bits = fbits(sr.left);
++        ls.src_t_bits = fbits(sr.top);
++        ls.src_r_bits = fbits(sr.right);
++        ls.src_b_bits = fbits(sr.bottom);
++      }
++      if (ld.pi.display_frame.i_rect) {
++        const auto &dr = *ld.pi.display_frame.i_rect;
++        ls.has_dst = true;
++        ls.dst_l = dr.left;
++        ls.dst_t = dr.top;
++        ls.dst_r = dr.right;
++        ls.dst_b = dr.bottom;
++      }
++      ls.colorspace = ld.colorspace;
++      ls.transfer_func = ld.transfer_func;
++      s.layers.push_back(ls);
++    }
++    if (sig_valid) {
++      sig = std::move(s);
++    }
++  }
++
++  if (sig && last_validated_sig_ && *sig == *last_validated_sig_) {
++    if (composition.preprocessed_layers.empty()) {
++      composition.composition_plan = a_args->composition;
++    }
++    return true;
++  }
++
+   if (GetPipe().atomic_commit_sink->TestAtomicCommit(*a_args)) {
++    if (sig) {
++      last_validated_sig_ = std::move(sig);
++    } else {
++      last_validated_sig_.reset();
++    }
+     if (composition.preprocessed_layers.empty()) {
+       composition.composition_plan = a_args->composition;
+     }
+     return true;
+   }
++  last_validated_sig_.reset();
+   return false;
+ }
+ 
+@@ -1274,6 +1397,7 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args,
+                                     const AtomicCommitResult &result) {
+   writeback_complete_fence_ = result.writeback_complete_fence;
+   if (a_args.display_mode) {
++    last_validated_sig_.reset();
+     // Get the vsync period before updating active_config_id.
+     uint32_t prev_vperiod_ns = GetCurrentVsyncPeriodNs();
+     vsync_worker_->SetVsyncTimestampTracking(false);
+diff --git a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+index 33ebaef..4681bab 100644
+--- a/hwc/HwcDisplay.h
++++ b/hwc/HwcDisplay.h
+@@ -402,6 +402,85 @@ class HwcDisplay : public ICompositorDisplay {
+   std::unique_ptr<DisplayConfigurationResultReporter> config_result_reporter_;
+ 
+   std::unique_ptr<BacklightController> backlight_controller_;
++
++  struct ValidatedLayerSig {
++    uint32_t plane_id = 0;
++    int z_pos = 0;
++    bool has_preprocessed = false;
++    bool has_bi = false;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    uint32_t format = 0;
++    uint64_t modifier0 = 0;
++    uint32_t pitch0 = 0;
++    uint32_t pitch1 = 0;
++    uint32_t pitch2 = 0;
++    uint32_t offset0 = 0;
++    uint32_t offset1 = 0;
++    uint32_t offset2 = 0;
++    uint32_t size0 = 0;
++    BufferBlendMode blend_mode{};
++    BufferColorEncoding color_encoding{};
++    BufferSampleRange sample_range{};
++    uint16_t alpha_u16 = 0;
++    bool hflip = false;
++    bool vflip = false;
++    bool rotate90 = false;
++    bool has_src = false;
++    uint32_t src_l_bits = 0;
++    uint32_t src_t_bits = 0;
++    uint32_t src_r_bits = 0;
++    uint32_t src_b_bits = 0;
++    bool has_dst = false;
++    int32_t dst_l = 0;
++    int32_t dst_t = 0;
++    int32_t dst_r = 0;
++    int32_t dst_b = 0;
++    Colorspace colorspace{};
++    TransferFunction transfer_func{};
++
++    bool operator==(const ValidatedLayerSig &o) const {
++      return plane_id == o.plane_id && z_pos == o.z_pos &&
++             has_preprocessed == o.has_preprocessed && has_bi == o.has_bi &&
++             width == o.width && height == o.height && format == o.format &&
++             modifier0 == o.modifier0 && pitch0 == o.pitch0 &&
++             pitch1 == o.pitch1 && pitch2 == o.pitch2 &&
++             offset0 == o.offset0 && offset1 == o.offset1 &&
++             offset2 == o.offset2 && size0 == o.size0 &&
++             blend_mode == o.blend_mode &&
++             color_encoding == o.color_encoding &&
++             sample_range == o.sample_range && alpha_u16 == o.alpha_u16 &&
++             hflip == o.hflip && vflip == o.vflip && rotate90 == o.rotate90 &&
++             has_src == o.has_src && src_l_bits == o.src_l_bits &&
++             src_t_bits == o.src_t_bits && src_r_bits == o.src_r_bits &&
++             src_b_bits == o.src_b_bits && has_dst == o.has_dst &&
++             dst_l == o.dst_l && dst_t == o.dst_t && dst_r == o.dst_r &&
++             dst_b == o.dst_b && colorspace == o.colorspace &&
++             transfer_func == o.transfer_func;
++    }
++  };
++
++  struct ValidatedPlanSignature {
++    ConfigId active_config_id = 0;
++    bool ctm_active = false;
++    bool ctm_has_offset = false;
++    ContentType content_type = ContentType::kNoData;
++    Colorspace colorspace{};
++    TransferFunction transfer_func{};
++    int32_t min_bpc = 0;
++    bool has_hdr_metadata = false;
++    std::vector<ValidatedLayerSig> layers;
++
++    bool operator==(const ValidatedPlanSignature &o) const {
++      return active_config_id == o.active_config_id &&
++             ctm_active == o.ctm_active && ctm_has_offset == o.ctm_has_offset &&
++             content_type == o.content_type && colorspace == o.colorspace &&
++             transfer_func == o.transfer_func && min_bpc == o.min_bpc &&
++             has_hdr_metadata == o.has_hdr_metadata && layers == o.layers;
++    }
++  };
++
++  mutable std::optional<ValidatedPlanSignature> last_validated_sig_;
+ };
+ 
+ }  // namespace android::drm_hwcomposer
+diff --git a/hwc3/ComposerClient.cpp b/hwc3/ComposerClient.cpp
+index e79b703..e4656a1 100644
+--- a/hwc3/ComposerClient.cpp
++++ b/hwc3/ComposerClient.cpp
+@@ -19,6 +19,8 @@
+ 
+ #include "ComposerClient.h"
+ 
++#include <sched.h>
++
+ #include <cinttypes>
+ #include <cmath>
+ #include <memory>
+@@ -103,6 +105,17 @@ constexpr int kCtmRows = 4;
+ constexpr int kCtmColumns = 4;
+ constexpr int kCtmSize = kCtmRows * kCtmColumns;
+ 
++void EnsureHwcBinderRt() {
++  thread_local bool initialized = false;
++  if (initialized) {
++    return;
++  }
++  initialized = true;
++  struct sched_param param {};
++  param.sched_priority = 2;
++  (void)sched_setscheduler(0, SCHED_FIFO | SCHED_RESET_ON_FORK, &param);
++}
++
+ std::optional<BufferBlendMode> AidlToBlendMode(
+     const std::optional<ParcelableBlendMode>& aidl_blend_mode) {
+   if (!aidl_blend_mode) {
+@@ -863,6 +876,7 @@ void ComposerClient::ExecuteDisplayCommand(const DisplayCommand& command) {
+ ndk::ScopedAStatus ComposerClient::executeCommands(
+     const std::vector<DisplayCommand>& commands,
+     std::vector<CommandResultPayload>* results) {
++  EnsureHwcBinderRt();
+   const std::unique_lock lock(hwc_->GetResMan().GetMainLock());
+   DEBUG_FUNC();
+   cmd_result_writer_ = std::make_unique<CommandResultWriter>(results);
+@@ -1291,6 +1305,7 @@ ndk::ScopedAStatus ComposerClient::setActiveConfigWithConstraints(
+     int64_t display_handle, int32_t config,
+     const VsyncPeriodChangeConstraints& constraints,
+     VsyncPeriodChangeTimeline* timeline) {
++  EnsureHwcBinderRt();
+   DEBUG_FUNC();
+   const std::unique_lock lock(hwc_->GetResMan().GetMainLock());
+   HwcDisplay* display = GetDisplay(display_handle);
+@@ -1440,6 +1455,7 @@ static constexpr hwc3::Error DisplayToAidlError(HwcDisplay::Error err) {
+ 
+ ndk::ScopedAStatus ComposerClient::setPowerMode(int64_t display_handle,
+                                                 PowerMode mode) {
++  EnsureHwcBinderRt();
+   DEBUG_FUNC();
+   const std::unique_lock lock(hwc_->GetResMan().GetMainLock());
+   HwcDisplay* display = GetDisplay(display_handle);
+diff --git a/utils/properties.cpp b/utils/properties.cpp
+index 6848abc..cb45a73 100644
+--- a/utils/properties.cpp
++++ b/utils/properties.cpp
+@@ -24,7 +24,9 @@
+ 
+ #ifdef ANDROID
+ 
++#include <atomic>
+ #include <cutils/properties.h>
++#include <sys/system_properties.h>
+ 
+ #else
+ 
+@@ -79,17 +81,41 @@ auto inline property_get_bool(const char *key, int8_t default_value) -> int8_t {
+   return result;
+ }
+ 
+-}  // namespace
++}
+ #endif
+ 
+ namespace android::drm_hwcomposer {
+ 
++namespace {
++
++#ifdef ANDROID
++auto CachedBoolProp(std::atomic<uint64_t> &slot, const char *key,
++                    int8_t default_value) -> bool {
++  const uint32_t serial = __system_property_area_serial();
++  const uint64_t cur = slot.load(std::memory_order_acquire);
++  if ((cur & 1ULL) != 0ULL && static_cast<uint32_t>(cur >> 2) == serial) {
++    return (cur & 2ULL) != 0ULL;
++  }
++  const bool val = (property_get_bool(key, default_value) != 0);
++  slot.store((static_cast<uint64_t>(serial) << 2) | (val ? 3ULL : 1ULL),
++             std::memory_order_release);
++  return val;
++}
++#endif
++
++}  // namespace
++
+ /**
+  * Workaround for b/448564475. Adds DCI-P3 and Display-P3 support to internal
+  * panels regardless of the information provided by the EDID.
+  */
+ auto Properties::ForceP3Support() -> bool {
++#ifdef ANDROID
++  static std::atomic<uint64_t> cache{0};
++  return CachedBoolProp(cache, "vendor.hwc.drm.force_p3_support", 0);
++#else
+   return (property_get_bool("vendor.hwc.drm.force_p3_support", 0) != 0);
++#endif
+ }
+ 
+ /**
+@@ -97,7 +123,12 @@ auto Properties::ForceP3Support() -> bool {
+  * plane property to configure color settings instead of color_encoding etc.
+  */
+ auto Properties::UseColorPipeline() -> bool {
++#ifdef ANDROID
++  static std::atomic<uint64_t> cache{0};
++  return CachedBoolProp(cache, "vendor.hwc.drm.enable_color_pipeline", 0);
++#else
+   return (property_get_bool("vendor.hwc.drm.enable_color_pipeline", 0) != 0);
++#endif
+ }
+ 
+ /**
+@@ -106,8 +137,10 @@ auto Properties::UseColorPipeline() -> bool {
+  * @return boolean
+  */
+ auto Properties::IsPresentFenceNotReliable() -> bool {
+-  return (property_get_bool("ro.vendor.hwc.drm.present_fence_not_reliable",
+-                            0) != 0);
++  static const bool val =
++      (property_get_bool("ro.vendor.hwc.drm.present_fence_not_reliable", 0) !=
++       0);
++  return val;
+ }
+ 
+ auto Properties::InternalDisplayNames() -> std::string {
+@@ -117,37 +150,64 @@ auto Properties::InternalDisplayNames() -> std::string {
+ }
+ 
+ auto Properties::UseOverlayPlanes() -> bool {
+-  return (property_get_bool("ro.vendor.hwc.use_overlay_planes", 1) != 0);
++  static const bool val =
++      (property_get_bool("ro.vendor.hwc.use_overlay_planes", 1) != 0);
++  return val;
+ }
+ 
+ auto Properties::ScaleWithGpu() -> bool {
++#ifdef ANDROID
++  static std::atomic<uint64_t> cache{0};
++  return CachedBoolProp(cache, "vendor.hwc.drm.scale_with_gpu", 0);
++#else
+   return (property_get_bool("vendor.hwc.drm.scale_with_gpu", 0) != 0);
++#endif
+ }
+ 
+ auto Properties::EnableVirtualDisplay() -> bool {
++#ifdef ANDROID
++  static std::atomic<uint64_t> cache{0};
++  return CachedBoolProp(cache, "vendor.hwc.drm.enable_virtual_display", 0);
++#else
+   return (property_get_bool("vendor.hwc.drm.enable_virtual_display", 0) != 0);
++#endif
+ }
+ 
+ auto Properties::ForcedHolePunchingEnabled() -> bool {
+-  return (property_get_bool("ro.surface_flinger.force_hole_punch", 0) != 0);
++  static const bool val =
++      (property_get_bool("ro.surface_flinger.force_hole_punch", 0) != 0);
++  return val;
+ }
+ 
+ auto Properties::GetCtmHandling() -> CtmHandling {
++#ifdef ANDROID
++  static std::atomic<uint64_t> cache{0};
++  const uint32_t serial = __system_property_area_serial();
++  const uint64_t cur = cache.load(std::memory_order_acquire);
++  if ((cur & 1ULL) != 0ULL && static_cast<uint32_t>(cur >> 2) == serial) {
++    return ((cur & 2ULL) != 0ULL) ? CtmHandling::kDrmOrIgnore
++                                  : CtmHandling::kDrmOrGpu;
++  }
++#endif
+   char proptext[PROPERTY_VALUE_MAX];
+   constexpr char kDrmOrGpu[] = "DRM_OR_GPU";
+   constexpr char kDrmOrIgnore[] = "DRM_OR_IGNORE";
+   property_get("vendor.hwc.drm.ctm", proptext, "");
++  CtmHandling result = CtmHandling::kDrmOrGpu;
+   if (strncmp(proptext, kDrmOrGpu, sizeof(kDrmOrGpu)) == 0) {
+-    return CtmHandling::kDrmOrGpu;
++    result = CtmHandling::kDrmOrGpu;
++  } else if (strncmp(proptext, kDrmOrIgnore, sizeof(kDrmOrIgnore)) == 0) {
++    result = CtmHandling::kDrmOrIgnore;
++  } else {
++    ALOGE_IF(proptext[0] != '\0', "Invalid value for vendor.hwc.drm.ctm: %s",
++             proptext);
+   }
+-  if (strncmp(proptext, kDrmOrIgnore, sizeof(kDrmOrIgnore)) == 0) {
+-    return CtmHandling::kDrmOrIgnore;
+-  }
+-
+-  ALOGE_IF(proptext[0] != '\0', "Invalid value for vendor.hwc.drm.ctm: %s",
+-           proptext);
+-  // Default value.
+-  return CtmHandling::kDrmOrGpu;
++#ifdef ANDROID
++  const uint64_t encoded = (static_cast<uint64_t>(serial) << 2) |
++                           (result == CtmHandling::kDrmOrIgnore ? 3ULL : 1ULL);
++  cache.store(encoded, std::memory_order_release);
++#endif
++  return result;
+ }
+ 
+ auto Properties::GetBackendOverride() -> std::string {
+@@ -165,15 +225,27 @@ auto Properties::GetDevicePath() -> std::string {
+ }
+ 
+ auto Properties::DropDrmMasterAfterInit() -> bool {
+-  return (property_get_bool("ro.vendor.hwc.drop_drm_master", 0) != 0);
++  static const bool val =
++      (property_get_bool("ro.vendor.hwc.drop_drm_master", 0) != 0);
++  return val;
+ }
+ 
+ auto Properties::UseMdpOffload() -> bool {
++#ifdef ANDROID
++  static std::atomic<uint64_t> cache{0};
++  return CachedBoolProp(cache, "vendor.hwc.drm.mdp_offload", 1);
++#else
+   return (property_get_bool("vendor.hwc.drm.mdp_offload", 1) != 0);
++#endif
+ }
+ 
+ auto Properties::FlatteningEnabled() -> bool {
++#ifdef ANDROID
++  static std::atomic<uint64_t> cache{0};
++  return CachedBoolProp(cache, "vendor.hwc.drm.flattening", 0);
++#else
+   return (property_get_bool("vendor.hwc.drm.flattening", 0) != 0);
++#endif
+ }
+ 
+ }  // namespace android::drm_hwcomposer
+-- 
+2.54.0 (Apple Git-157)
+

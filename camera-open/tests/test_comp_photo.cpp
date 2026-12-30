@@ -670,6 +670,55 @@ void testVulkanRuntimeAndSpirvAssets() {
     double vid_psnr = computeRgbPsnrDb(vid_rgb_vk, vid_rgb_cpu);
     CHECK(vid_psnr > 38.0);
 
+    RawImage lamp_raw = tex_raw;
+    lamp_raw.width = 64U;
+    lamp_raw.height = 48U;
+    lamp_raw.pixels.assign(64U * 48U, 200U);
+    for (uint32_t y = 14U; y < 34U; ++y) {
+        for (uint32_t x = 18U; x < 46U; ++x) {
+            lamp_raw.pixels[static_cast<size_t>(y) * 64U + x] = 1023U;
+        }
+    }
+    LinearIspConfig lamp_cfg = icfg;
+    lamp_cfg.wb_gains = {2.05f, 1.0f, 2.35f};
+    lamp_cfg.cct_kelvin = 3400.0f;
+    lamp_cfg.exposure_ev_offset = -0.35f;
+    lamp_cfg.enable_highlight_magenta_despill = true;
+    RollingShutterMesh id_mesh;
+    id_mesh.width = 64U;
+    id_mesh.height = 48U;
+    id_mesh.num_slices = 1U;
+    id_mesh.homographies = {Matrix3x3{}};
+    for (bool mhc_mode : {false, true}) {
+        const uint32_t ow = mhc_mode ? 64U : 32U;
+        const uint32_t oh = mhc_mode ? 48U : 24U;
+        id_mesh.width = ow;
+        id_mesh.height = oh;
+        Nv12Image l_vk;
+        Nv12Image l_cpu;
+        CHECK(vk_pipe.processVideoFrame(lamp_raw, profile, lamp_cfg, id_mesh, ow, oh, &l_vk,
+                                        nullptr, YuvColorStandard::Bt709, YuvRange::Full, 0ULL,
+                                        nullptr, mhc_mode)
+                  .ok());
+        CHECK(cpu_vk.processVideoFrame(lamp_raw, profile, lamp_cfg, id_mesh, ow, oh, &l_cpu,
+                                       nullptr, YuvColorStandard::Bt709, YuvRange::Full, 0ULL,
+                                       nullptr, mhc_mode)
+                  .ok());
+        RgbImageU8 l_rgb_vk;
+        RgbImageU8 l_rgb_cpu;
+        CHECK(decodeNv12ToRgb(l_vk, &l_rgb_vk).ok());
+        CHECK(decodeNv12ToRgb(l_cpu, &l_rgb_cpu).ok());
+        CHECK(computeRgbPsnrDb(l_rgb_vk, l_rgb_cpu) > 38.0);
+        const size_t c_idx = (static_cast<size_t>(oh / 2U) * ow + (ow / 2U)) * 3U;
+        for (const RgbImageU8* img : {&l_rgb_vk, &l_rgb_cpu}) {
+            const int r = img->rgb[c_idx + 0U];
+            const int g = img->rgb[c_idx + 1U];
+            const int b = img->rgb[c_idx + 2U];
+            CHECK(std::min({r, g, b}) >= 210);
+            CHECK(std::min(r, b) - g <= 4);
+        }
+    }
+
     std::vector<RawImage> hdr_burst;
     std::mt19937 rng(20261215U);
     std::normal_distribution<float> noise(0.0f, 8.0f);

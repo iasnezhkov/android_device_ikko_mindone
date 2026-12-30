@@ -105,7 +105,8 @@ class VulkanIspPipeline : public IIspPipeline {
                              VideoGpuTimings* out_timings = nullptr,
                              YuvColorStandard standard = YuvColorStandard::Bt709,
                              YuvRange range = YuvRange::Full, uint64_t raw_frame_token = 0ULL,
-                             const DirectYuvWriteFn& direct_sink = nullptr);
+                             const DirectYuvWriteFn& direct_sink = nullptr,
+                             bool allow_full_res_mhc = true);
 
     Status processVideoFrameAhb(AHardwareBuffer* raw_ahb, uint32_t raw_width, uint32_t raw_height,
                                 CfaPattern bayer, uint16_t white_level,
@@ -117,6 +118,7 @@ class VulkanIspPipeline : public IIspPipeline {
 
     void invalidateImportedBuffer(AHardwareBuffer* raw_ahb);
     void clearImportedBuffers();
+    void releaseVideoBuffers();
     size_t importedBufferCount() const;
 
     Status mergeHdrPlusBurstRaw(const std::vector<const RawImage*>& burst,
@@ -168,11 +170,13 @@ class VulkanIspPipeline : public IIspPipeline {
                               uint32_t out_w, uint32_t out_h, YuvColorStandard standard,
                               YuvRange range, Nv12Image* out_nv12, VideoGpuTimings* out_timings,
                               Status* out_error = nullptr, uint64_t raw_frame_token = 0ULL,
-                              const DirectYuvWriteFn& direct_sink = nullptr);
+                              const DirectYuvWriteFn& direct_sink = nullptr,
+                              bool allow_full_res_mhc = true);
     Status processVideoFrameCpu(const RawImage& raw, const SensorProfile& profile,
                                 const LinearIspConfig& cfg, const RollingShutterMesh& eis_mesh,
                                 uint32_t out_w, uint32_t out_h, YuvColorStandard standard,
-                                YuvRange range, Nv12Image* out_nv12);
+                                YuvRange range, Nv12Image* out_nv12,
+                                bool allow_full_res_mhc = true);
     bool mergeHdrPlusBurstGpu(const std::vector<const RawImage*>& burst,
                               const SensorProfile& profile, const BurstAlignConfig& cfg,
                               BurstMergeResult* out_result, double* out_merge_ms);

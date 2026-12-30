@@ -119,7 +119,7 @@ float distanceToPlanckian(const SensorProfile& profile, float rg, float bg) {
 }
 
 StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t rows,
-                                  const LscTable* lsc) {
+                                  const LscTable* lsc, bool compute_sharpness) {
     StatsGrid g;
     uint32_t cell = raw.is_quad_bayer ? 4U : 2U;
     if (!raw.valid() || cols == 0U || rows == 0U || raw.width < cell || raw.height < cell) {
@@ -141,15 +141,39 @@ StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t r
     uint32_t half = cell / 2U;
     uint32_t align_mask = ~(cell - 1U);
     const bool use_lsc = (lsc != nullptr && lsc->valid());
+    const bool use_packed_mtk = raw.pixels.empty() && raw.hasPackedMtkRaw10();
+    const uint8_t* packed_base = use_packed_mtk ? raw.packed_raw10.data() : nullptr;
+    const size_t min_packed_stride = static_cast<size_t>(raw.width / 4U) * 5U;
+    const size_t packed_stride = raw.packed_stride_bytes > 0U
+                                     ? static_cast<size_t>(raw.packed_stride_bytes)
+                                     : min_packed_stride;
+    const uint16_t* raw_pixels = raw.pixels.empty() ? nullptr : raw.pixels.data();
+    const uint32_t raw_w = raw.width;
+    auto sampleFast = [use_packed_mtk, packed_base, packed_stride, raw_pixels, raw_w](
+                          uint32_t px, uint32_t py) -> uint16_t {
+        if (raw_pixels) {
+            return raw_pixels[static_cast<size_t>(py) * raw_w + px];
+        }
+        if (use_packed_mtk) {
+            const uint8_t* row = packed_base + static_cast<size_t>(py) * packed_stride;
+            const size_t boff = static_cast<size_t>(px >> 2U) * 5U;
+            const uint32_t sub = px & 3U;
+            const uint64_t w = static_cast<uint64_t>(row[boff + 0U]) |
+                               (static_cast<uint64_t>(row[boff + 1U]) << 8U) |
+                               (static_cast<uint64_t>(row[boff + 2U]) << 16U) |
+                               (static_cast<uint64_t>(row[boff + 3U]) << 24U) |
+                               (static_cast<uint64_t>(row[boff + 4U]) << 32U);
+            return static_cast<uint16_t>((w >> (sub * 10U)) & 0x03FFU);
+        }
+        return 0U;
+    };
     const uint32_t full_w =
         raw.sensor_full_width >= raw.width ? raw.sensor_full_width : raw.width;
     const uint32_t full_h =
         raw.sensor_full_height >= raw.height ? raw.sensor_full_height : raw.height;
     const float full_w_inv = 1.0f / static_cast<float>(std::max<uint32_t>(full_w - 1U, 1U));
     const float full_h_inv = 1.0f / static_cast<float>(std::max<uint32_t>(full_h - 1U, 1U));
-    const uint32_t sub_n = (step_x >= cell * 4U && step_y >= cell * 4U)
-                               ? 4U
-                               : ((step_x >= cell * 2U && step_y >= cell * 2U) ? 2U : 1U);
+    const uint32_t sub_n = (step_x >= cell * 2U && step_y >= cell * 2U) ? 2U : 1U;
     const uint32_t sub_sx = std::max(cell, (step_x / sub_n) & align_mask);
     const uint32_t sub_sy = std::max(cell, (step_y / sub_n) & align_mask);
 
@@ -171,10 +195,7 @@ StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t r
                             float bl = raw.black_level[ch];
                             float denom = std::max(raw.white_level - bl, 1.0f);
                             ch_sum[ch] += static_cast<double>(
-                                              static_cast<float>(
-                                                  raw.pixels[static_cast<size_t>(py) * raw.width +
-                                                             px]) -
-                                              bl) /
+                                              static_cast<float>(sampleFast(px, py)) - bl) /
                                           static_cast<double>(denom);
                         }
                     }
@@ -206,7 +227,7 @@ StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t r
             float luma_acc = 0.0f;
             uint32_t gcnt = 0U;
             const uint32_t p_step = cell;
-            if (x >= p_step && x + cell + p_step <= raw.width && y >= p_step &&
+            if (compute_sharpness && x >= p_step && x + cell + p_step <= raw.width && y >= p_step &&
                 y + cell + p_step <= raw.height) {
                 const uint32_t g_off_x = (cfaChannelAt(raw.cfa, 0U, 0U) == 1U ||
                                           cfaChannelAt(raw.cfa, 0U, 0U) == 2U)
@@ -223,11 +244,9 @@ StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t r
                         sy + static_cast<int32_t>(p_step) >= static_cast<int32_t>(raw.height)) {
                         continue;
                     }
-                    const uint16_t* row_c = raw.pixels.data() + static_cast<size_t>(sy) * raw.width;
-                    const uint16_t* row_u =
-                        raw.pixels.data() + static_cast<size_t>(sy - static_cast<int32_t>(p_step)) * raw.width;
-                    const uint16_t* row_d =
-                        raw.pixels.data() + static_cast<size_t>(sy + static_cast<int32_t>(p_step)) * raw.width;
+                    const uint32_t sy_u = static_cast<uint32_t>(sy);
+                    const uint32_t sy_up = sy_u - p_step;
+                    const uint32_t sy_dn = sy_u + p_step;
                     for (int32_t ox = -static_cast<int32_t>(rad); ox <= static_cast<int32_t>(rad);
                          ++ox) {
                         const int32_t sx =
@@ -236,12 +255,26 @@ StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t r
                             sx + static_cast<int32_t>(p_step) >= static_cast<int32_t>(raw.width)) {
                             continue;
                         }
+                        const uint32_t sx_u = static_cast<uint32_t>(sx);
                         const float gc =
-                            std::max(static_cast<float>(row_c[sx]) - bl_g, 0.0f) * inv_g;
-                        const float gl = std::max(static_cast<float>(row_c[sx - p_step]) - bl_g, 0.0f) * inv_g;
-                        const float grn = std::max(static_cast<float>(row_c[sx + p_step]) - bl_g, 0.0f) * inv_g;
-                        const float gu = std::max(static_cast<float>(row_u[sx]) - bl_g, 0.0f) * inv_g;
-                        const float gd = std::max(static_cast<float>(row_d[sx]) - bl_g, 0.0f) * inv_g;
+                            std::max(static_cast<float>(sampleFast(sx_u, sy_u)) - bl_g, 0.0f) *
+                            inv_g;
+                        const float gl =
+                            std::max(static_cast<float>(sampleFast(sx_u - p_step, sy_u)) - bl_g,
+                                     0.0f) *
+                            inv_g;
+                        const float grn =
+                            std::max(static_cast<float>(sampleFast(sx_u + p_step, sy_u)) - bl_g,
+                                     0.0f) *
+                            inv_g;
+                        const float gu =
+                            std::max(static_cast<float>(sampleFast(sx_u, sy_up)) - bl_g,
+                                     0.0f) *
+                            inv_g;
+                        const float gd =
+                            std::max(static_cast<float>(sampleFast(sx_u, sy_dn)) - bl_g,
+                                     0.0f) *
+                            inv_g;
                         const float gx_d = grn - gl;
                         const float gy_d = gd - gu;
                         grad_acc += gx_d * gx_d + gy_d * gy_d;
@@ -413,7 +446,7 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
             (input.af_mode == AfMode::ContinuousPicture || input.af_mode == AfMode::ContinuousVideo);
         const float max_step = video_mode ? 12.0f : 180.0f;
 
-        PdafResult pdaf = solvePdafPhase(input.pdaf);
+        PdafResult pdaf = input.has_pdaf_result ? input.pdaf_result : solvePdafPhase(input.pdaf);
         out.pdaf_phase_px = pdaf.phase_shift_px;
         out.pdaf_confidence = pdaf.confidence;
 

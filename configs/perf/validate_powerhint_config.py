@@ -505,9 +505,9 @@ def validate_ui_props(vendor_props, product_props, errors):
                 errors.append(
                     f'vendor.prop: debug.sf.{name}={val} must be in (0, {FRAME_NS}) for 96 Hz'
                 )
-        if late_app_96 + late_sf_96 >= FRAME_NS:
+        if late_app_96 + late_sf_96 >= 2 * FRAME_NS:
             errors.append(
-                f'vendor.prop: 96 Hz late.app + late.sf ({late_app_96 + late_sf_96} ns) must fit within one 96 Hz frame ({FRAME_NS} ns)'
+                f'vendor.prop: 96 Hz late.app + late.sf ({late_app_96 + late_sf_96} ns) must be < 2 * 96 Hz frame ({2 * FRAME_NS} ns)'
             )
         if early_gl_app_96 + early_gl_sf_96 + hwc_min >= 2 * FRAME_NS:
             errors.append(

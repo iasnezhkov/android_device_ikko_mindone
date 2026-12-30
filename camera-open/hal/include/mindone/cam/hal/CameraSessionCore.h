@@ -44,7 +44,7 @@ enum class SessionState : uint8_t {
 
 class ZslRingBuffer {
   public:
-    explicit ZslRingBuffer(size_t capacity = 8);
+    explicit ZslRingBuffer(size_t capacity = 4);
 
     void push(CapturedFrame frame);
     void push(std::shared_ptr<const CapturedFrame> frame);
@@ -107,7 +107,7 @@ class CameraSessionCore {
                       std::shared_ptr<ICaptureBackend> backend,
                       std::shared_ptr<IIspPipeline> isp = nullptr,
                       std::shared_ptr<IVideoEncoderBridge> video_bridge = nullptr,
-                      size_t zsl_capacity = 8);
+                      size_t zsl_capacity = 4);
     ~CameraSessionCore();
 
     Status open();
@@ -127,6 +127,7 @@ class CameraSessionCore {
     void setImuGyroDriver(std::shared_ptr<IImuGyroDriver> imu);
     void pushGyroSample(const ImuGyroSample& sample);
     void setAiEngine(std::shared_ptr<AiPhotoEngine> ai);
+    void setAiEngineIfUnset(std::shared_ptr<AiPhotoEngine> ai);
     void setEepromLoaded(bool loaded) {
         std::lock_guard<std::mutex> lock(mu_);
         eeprom_loaded_ = loaded;
@@ -174,6 +175,18 @@ class CameraSessionCore {
     void stopOisPollingLocked();
     void resetEisStateLocked();
 
+    std::shared_ptr<CapturedFrame> acquireFrame();
+
+    struct FramePoolState {
+        std::mutex mu;
+        std::vector<std::unique_ptr<CapturedFrame>> free_list;
+        size_t max_pooled = 6;
+        void clear() {
+            std::lock_guard<std::mutex> lock(mu);
+            free_list.clear();
+        }
+    };
+
     SensorProfile profile_;
     LogicalCameraInfo logical_;
     StaticCameraCharacteristics characteristics_;
@@ -204,6 +217,7 @@ class CameraSessionCore {
     std::array<float, 3> c5_cached_wb_ = {1.96f, 1.0f, 1.56f};
     float c5_cached_cct_ = 5200.0f;
     std::shared_ptr<std::atomic<bool>> flush_flag_ = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<FramePoolState> frame_pool_ = std::make_shared<FramePoolState>();
     std::atomic<bool> has_external_imu_{false};
     mutable std::mutex eis_mu_;
     mutable std::mutex mu_;
@@ -236,6 +250,7 @@ class CameraProviderCore {
     void setImuGyroDriver(std::shared_ptr<IImuGyroDriver> imu);
     std::shared_ptr<IImuGyroDriver> imuGyroDriver() const;
     void setIspPipeline(std::shared_ptr<IIspPipeline> isp);
+    void setAiEngine(std::shared_ptr<AiPhotoEngine> ai);
     std::shared_ptr<IIspPipeline> ispPipeline() const;
     void setPresenceCallback(PresenceCallback cb);
     void setTorchCallback(TorchCallback cb);
@@ -285,7 +300,7 @@ class CameraProviderCore {
     std::shared_ptr<HallFlipMonitor> hall_monitor_;
     mutable std::mutex standby_mu_;
     std::condition_variable standby_cv_;
-    uint32_t warm_standby_ms_ = 1500U;
+    uint32_t warm_standby_ms_ = 5000U;
     bool standby_active_ = false;
     bool standby_stop_ = false;
     std::chrono::steady_clock::time_point standby_deadline_{};

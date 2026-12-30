@@ -8,7 +8,7 @@ service vendor.camera-provider-mindone-open /vendor/bin/hw/android.hardware.came
     ioprio rt 4
     capabilities SYS_NICE
     setenv MESA_SHADER_CACHE_DIR /data/vendor/camera/mindone
-    task_profiles CameraServiceCapacity MaxPerformance
+    task_profiles CameraServiceCapacity
 
 on post-fs-data
     mkdir /data/vendor/camera 0755 root root

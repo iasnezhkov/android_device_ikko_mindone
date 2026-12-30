@@ -29,6 +29,7 @@
 #include <fmq/AidlMessageQueue.h>
 #include <log/log.h>
 #include <sync/sync.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <system/camera_metadata.h>
 #include <unistd.h>
@@ -2289,11 +2290,36 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         return ScopedAStatus::ok();
     }
 
-    ScopedAStatus isReconfigurationRequired(const ad::CameraMetadata&, const ad::CameraMetadata&,
+    ScopedAStatus isReconfigurationRequired(const ad::CameraMetadata& old_params,
+                                            const ad::CameraMetadata& new_params,
                                             bool* required) override {
-        if (required) {
-            *required = false;
+        if (!required) {
+            return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
         }
+        auto extractFpsTier = [](const ad::CameraMetadata& md) -> int32_t {
+            if (md.metadata.size() < 16U) {
+                return 0;
+            }
+            const camera_metadata_t* raw =
+                reinterpret_cast<const camera_metadata_t*>(md.metadata.data());
+            size_t sz = md.metadata.size();
+            if (validate_camera_metadata_structure(raw, &sz) != 0) {
+                return 0;
+            }
+            camera_metadata_ro_entry_t e{};
+            if (find_camera_metadata_ro_entry(raw, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &e) == 0 &&
+                e.type == TYPE_INT32 && e.count >= 2 && e.data.i32[1] > 0) {
+                const int32_t max_fps = e.data.i32[1];
+                if (max_fps > 60) {
+                    return 2;
+                }
+                if (max_fps > 30) {
+                    return 1;
+                }
+            }
+            return 0;
+        };
+        *required = (extractFpsTier(old_params) != extractFpsTier(new_params));
         return ScopedAStatus::ok();
     }
 
@@ -2676,6 +2702,9 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
     }
 
     void stillWorkerLoop() {
+#if defined(MINDONE_ANDROID_SOONG_BUILD)
+        (void)::setpriority(PRIO_PROCESS, 0, 10);
+#endif
         for (;;) {
             QueuedStillJob job;
             {
@@ -2770,6 +2799,9 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
     }
 
     void workerLoop() {
+#if defined(MINDONE_ANDROID_SOONG_BUILD)
+        (void)::setpriority(PRIO_PROCESS, 0, -8);
+#endif
         for (;;) {
             QueuedJob job;
             {
@@ -3134,14 +3166,33 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         desc.layers = 1;
         desc.format = sm.ahwb_format;
         desc.usage = sm.usage;
-        desc.stride = 0;
         AHardwareBuffer* ahwb = nullptr;
-        int rc = AHardwareBuffer_createFromHandle(
-            &desc, nh, AHARDWAREBUFFER_CREATE_FROM_HANDLE_METHOD_CLONE, &ahwb);
-        if (rc != 0 || !ahwb) {
-            desc.stride = desc.width;
+        int rc = -1;
+        const uint32_t aligned64 = (desc.width + 63U) & ~63U;
+        const uint32_t aligned32 = (desc.width + 31U) & ~31U;
+        const uint32_t stride_candidates[] = {desc.width, aligned64, aligned32, 0U};
+        for (size_t ci = 0; ci < sizeof(stride_candidates) / sizeof(stride_candidates[0]); ++ci) {
+            const uint32_t cand = stride_candidates[ci];
+            bool dup = false;
+            for (size_t pi = 0; pi < ci; ++pi) {
+                if (stride_candidates[pi] == cand) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            desc.stride = cand;
             rc = AHardwareBuffer_createFromHandle(
                 &desc, nh, AHARDWAREBUFFER_CREATE_FROM_HANDLE_METHOD_CLONE, &ahwb);
+            if (rc == 0 && ahwb) {
+                break;
+            }
+            if (ahwb) {
+                AHardwareBuffer_release(ahwb);
+            }
+            ahwb = nullptr;
         }
         native_handle_delete(nh);
         if (rc != 0 || !ahwb) {

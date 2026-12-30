@@ -798,6 +798,20 @@ Status unpackMtkRaw10(const uint8_t* src, size_t src_bytes, uint32_t width, uint
     return Status::Ok();
 }
 
+Status ensureUnpackedRaw16(RawImage* raw) {
+    if (!raw || raw->width < 4U || raw->height < 4U) {
+        return Status::Error(ErrorCode::InvalidArgument, "invalid RawImage for lazy unpack");
+    }
+    if (raw->pixels.size() == static_cast<size_t>(raw->width) * raw->height) {
+        return Status::Ok();
+    }
+    if (!raw->hasPackedMtkRaw10()) {
+        return Status::Error(ErrorCode::InvalidArgument, "RawImage lacks pixels and packed RAW10");
+    }
+    return unpackMtkRaw10(raw->packed_raw10.data(), raw->packed_raw10.size(), raw->width,
+                          raw->height, raw->packed_stride_bytes, &raw->pixels);
+}
+
 Status packMtkRaw10(const uint16_t* src, uint32_t width, uint32_t height,
                     std::vector<uint8_t>* out_packed) {
     if (!src || !out_packed || width == 0 || height == 0 || (width % 4U) != 0) {
@@ -833,7 +847,7 @@ Status readDngCrop(const std::string& path, Rect crop, RawImage* out_raw, DngMet
 }
 
 Status writeDngFile(const std::string& path, const RawImage& raw, const DngMetadata& meta) {
-    if (!raw.valid()) {
+    if (!raw.hasUnpackedRaw16()) {
         return Status::Error(ErrorCode::InvalidArgument, "invalid raw image for DNG write");
     }
 

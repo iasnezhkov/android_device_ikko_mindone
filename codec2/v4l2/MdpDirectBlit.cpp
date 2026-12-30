@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <limits>
 #include <sys/stat.h>
@@ -443,12 +444,43 @@ bool BuildBlitPlan(const BlitParams& params, BlitPlan* outPlan) {
         EmitWrite(outPlan->ops, kEngineMmsysConfig, kMmsysWrot0SelIn, 0u, kMaskAll);
     }
 
+    const uint32_t chromaH = (visH + 1u) / 2u;
+    const uint64_t srcBytes64 =
+            static_cast<uint64_t>(params.srcStrideY) * rdmaInHeight +
+            static_cast<uint64_t>(params.srcStrideUV) * (rdmaInHeight / 2u);
+    const uint64_t dstBytes64 =
+            static_cast<uint64_t>(params.dstStrideY) * visH +
+            static_cast<uint64_t>(params.dstStrideUV) * chromaH * (threePlane ? 2u : 1u);
+    const uint64_t totalPixels64 = std::max(static_cast<uint64_t>(codedW) * rdmaInHeight,
+                                            static_cast<uint64_t>(visW) * visH);
+    const uint32_t srcBytes = static_cast<uint32_t>(
+            std::min<uint64_t>(srcBytes64, std::numeric_limits<uint32_t>::max()));
+    const uint32_t dstBytes = static_cast<uint32_t>(
+            std::min<uint64_t>(dstBytes64, std::numeric_limits<uint32_t>::max()));
+    const uint32_t totalPixels = static_cast<uint32_t>(
+            std::min<uint64_t>(totalPixels64, std::numeric_limits<uint32_t>::max()));
+
+    std::memset(&outPlan->pmqos, 0, sizeof(outPlan->pmqos));
+    outPlan->pmqos.mdp_total_pixel = totalPixels;
+    outPlan->pmqos.mdp_total_datasize = static_cast<uint32_t>(std::min<uint64_t>(
+            static_cast<uint64_t>(srcBytes) + dstBytes, std::numeric_limits<uint32_t>::max()));
+    outPlan->pmqos.qos2_mdp_port[0] = 8u;
+    outPlan->pmqos.qos2_mdp_bandwidth[0] = srcBytes;
+    outPlan->pmqos.qos2_mdp_total_pixel[0] = totalPixels;
+    outPlan->pmqos.qos2_mdp_port[1] = 14u;
+    outPlan->pmqos.qos2_mdp_bandwidth[1] = dstBytes;
+    outPlan->pmqos.qos2_mdp_total_pixel[1] = totalPixels;
+    outPlan->pmqos.qos2_mdp_count = 2u;
+
     std::memset(&outPlan->submit, 0, sizeof(outPlan->submit));
     outPlan->submit.metas = static_cast<mdpreplay::cmdqU32Ptr_t>(
             reinterpret_cast<uintptr_t>(outPlan->ops.data()));
     outPlan->submit.meta_count = static_cast<uint32_t>(outPlan->ops.size());
-    outPlan->submit.priority = 0;
+    outPlan->submit.priority = 10u;
     outPlan->submit.engine_flag = kDirectBlitEngineFlag;
+    outPlan->submit.prop_size = static_cast<uint32_t>(sizeof(outPlan->pmqos));
+    outPlan->submit.prop_addr =
+            static_cast<mdpreplay::cmdqU32Ptr_t>(reinterpret_cast<uintptr_t>(&outPlan->pmqos));
     return true;
 }
 
@@ -578,6 +610,8 @@ void MdpDirectBlit::Reset() {
     }
     cacheEnabled_ = false;
     iovaUnmapSupported_ = false;
+    lastCodedWidth_ = 0;
+    lastCodedHeight_ = 0;
 }
 
 bool MdpDirectBlit::Execute(const BlitParams& params) {
@@ -587,10 +621,27 @@ bool MdpDirectBlit::Execute(const BlitParams& params) {
     if (!BuildBlitPlan(params, &plan_)) {
         return false;
     }
+    if (cacheEnabled_ && (lastCodedWidth_ != 0 || lastCodedHeight_ != 0) &&
+        (params.codedWidth != lastCodedWidth_ || params.codedHeight != lastCodedHeight_)) {
+        iovaCache_.Clear([this](int fd) { unmapIovaFd(fd); });
+    }
+    lastCodedWidth_ = params.codedWidth;
+    lastCodedHeight_ = params.codedHeight;
+
+    timespec rt{};
+    if (clock_gettime(CLOCK_REALTIME, &rt) == 0 && rt.tv_sec >= 0 && rt.tv_nsec >= 0) {
+        const uint64_t targetUs = static_cast<uint64_t>(rt.tv_sec) * 1000000ULL +
+                                  static_cast<uint64_t>(rt.tv_nsec) / 1000ULL + 5500ULL;
+        plan_.pmqos.tv_sec = targetUs / 1000000ULL;
+        plan_.pmqos.tv_usec = targetUs % 1000000ULL;
+    }
 
     plan_.submit.metas =
             static_cast<mdpreplay::cmdqU32Ptr_t>(reinterpret_cast<uintptr_t>(plan_.ops.data()));
     plan_.submit.meta_count = static_cast<uint32_t>(plan_.ops.size());
+    plan_.submit.prop_size = static_cast<uint32_t>(sizeof(plan_.pmqos));
+    plan_.submit.prop_addr =
+            static_cast<mdpreplay::cmdqU32Ptr_t>(reinterpret_cast<uintptr_t>(&plan_.pmqos));
     plan_.submit.job_id = 0;
 
     if (IoctlRetry(mdpFd_, mdpreplay::kCmdqIoctlAsyncExec, &plan_.submit) < 0) {

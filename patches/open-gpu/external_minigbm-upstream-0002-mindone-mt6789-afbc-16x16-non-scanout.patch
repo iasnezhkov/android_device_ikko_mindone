@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Wed, 30 Dec 2026 20:38:07 +0700
+Subject: [PATCH] mindone: enable AFBC 16x16 for non-scanout MT6789 buffers
+
+Register AFBC 16x16 (YTR|SPARSE) with 128-byte header alignment at higher
+priority than 32x8 for BO_USE_RENDERING | BO_USE_TEXTURE allocations without
+BO_USE_SCANOUT, keeping AFBC 32x8 for display scanout planes.
+---
+ mediatek.c | 68 ++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 66 insertions(+), 2 deletions(-)
+
+diff --git a/mediatek.c b/mediatek.c
+index 28777d3..7e043ac 100644
+--- a/mediatek.c
++++ b/mediatek.c
+@@ -42,6 +42,9 @@
+ #define MTK_MT6789_AFBC_MOD                                                                       \
+ 	DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 | AFBC_FORMAT_MOD_YTR |           \
+ 				AFBC_FORMAT_MOD_SPLIT | AFBC_FORMAT_MOD_SPARSE)
++#define MTK_MT6789_AFBC_16X16_MOD                                                                 \
++	DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 | AFBC_FORMAT_MOD_YTR |          \
++				AFBC_FORMAT_MOD_SPARSE)
+ #endif
+ 
+ // clang-format off
+@@ -379,9 +382,17 @@ static int mediatek_init(struct driver *drv)
+ 			.priority = 2,
+ 			.modifier = MTK_MT6789_AFBC_MOD,
+ 		};
++		struct format_metadata afbc_16x16_metadata = {
++			.tiling = TILE_TYPE_AFBC,
++			.priority = 3,
++			.modifier = MTK_MT6789_AFBC_16X16_MOD,
++		};
+ 		drv_add_combinations(drv, mtk_mt6789_afbc_formats,
+ 				     ARRAY_SIZE(mtk_mt6789_afbc_formats), &afbc_metadata,
+ 				     BO_USE_RENDERING | BO_USE_TEXTURE | BO_USE_SCANOUT);
++		drv_add_combinations(drv, mtk_mt6789_afbc_formats,
++				     ARRAY_SIZE(mtk_mt6789_afbc_formats), &afbc_16x16_metadata,
++				     BO_USE_RENDERING | BO_USE_TEXTURE);
+ 	}
+ #endif
+ 
+@@ -469,6 +480,41 @@ static bool mtk_mt6789_compute_afbc_metadata(struct bo *bo, uint32_t width, uint
+ 	return true;
+ }
+ 
++static bool mtk_mt6789_compute_afbc_16x16_metadata(struct bo *bo, uint32_t width, uint32_t height,
++						   uint32_t format)
++{
++	uint32_t bpp = drv_bytes_per_pixel_from_format(format, 0);
++	uint64_t aligned_w = ALIGN((uint64_t)width, 16ULL);
++	uint64_t aligned_h = ALIGN((uint64_t)height, 16ULL);
++	uint64_t pitch = aligned_w * bpp;
++	uint64_t tiles_x = aligned_w / 16ULL;
++	uint64_t tiles_y = aligned_h / 16ULL;
++	uint64_t tiles = tiles_x * tiles_y;
++	uint64_t header_size;
++	uint64_t body_size;
++	uint64_t total_size;
++
++	if (!bpp || !width || !height || !tiles || pitch > 0xffffULL)
++		return false;
++
++	if (tiles > (UINT64_MAX - 128ULL) / (16ULL * 16ULL * bpp + 16ULL))
++		return false;
++
++	header_size = ALIGN(tiles * 16ULL, 128ULL);
++	body_size = tiles * 16ULL * 16ULL * bpp;
++	total_size = ALIGN(header_size + body_size, 4096ULL);
++	if (total_size == 0 || total_size > UINT32_MAX)
++		return false;
++
++	bo->meta.tiling = TILE_TYPE_AFBC;
++	bo->meta.format_modifier = MTK_MT6789_AFBC_16X16_MOD;
++	bo->meta.strides[0] = (uint32_t)pitch;
++	bo->meta.offsets[0] = 0;
++	bo->meta.sizes[0] = (uint32_t)total_size;
++	bo->meta.total_size = (size_t)total_size;
++	return true;
++}
++
+ static int mediatek_mt6789_bo_compute_metadata(struct bo *bo, uint32_t width, uint32_t height,
+ 					       uint32_t format, uint64_t use_flags,
+ 					       const uint64_t *modifiers, uint32_t count)
+@@ -501,13 +547,19 @@ static int mediatek_mt6789_bo_compute_metadata(struct bo *bo, uint32_t width, ui
+ 	if (modifiers && count > 0) {
+ 		const bool has_linear = drv_has_modifier(modifiers, count, DRM_FORMAT_MOD_LINEAR);
+ 		const bool has_afbc = drv_has_modifier(modifiers, count, MTK_MT6789_AFBC_MOD);
++		const bool has_afbc_16x16 =
++		    drv_has_modifier(modifiers, count, MTK_MT6789_AFBC_16X16_MOD);
+ 		const bool afbc_disallowed =
+ 		    (use_flags & ~(uint64_t)(BO_USE_RENDERING | BO_USE_TEXTURE |
+ 					     BO_USE_SCANOUT)) != 0;
++		const bool scanout = (use_flags & BO_USE_SCANOUT) != 0;
+ 
+ 		allow_linear_fallback = has_linear;
+-		if (has_afbc && !afbc_disallowed && bo->drv->compression &&
++		if (!scanout && has_afbc_16x16 && !afbc_disallowed && bo->drv->compression &&
+ 		    mtk_mt6789_is_afbc_format(format)) {
++			modifier = MTK_MT6789_AFBC_16X16_MOD;
++		} else if (has_afbc && !afbc_disallowed && bo->drv->compression &&
++			   mtk_mt6789_is_afbc_format(format)) {
+ 			modifier = MTK_MT6789_AFBC_MOD;
+ 		} else if (has_linear) {
+ 			modifier = DRM_FORMAT_MOD_LINEAR;
+@@ -521,7 +573,19 @@ static int mediatek_mt6789_bo_compute_metadata(struct bo *bo, uint32_t width, ui
+ 		modifier = combo->metadata.modifier;
+ 	}
+ 
+-	if (modifier == MTK_MT6789_AFBC_MOD) {
++	if (modifier == MTK_MT6789_AFBC_16X16_MOD) {
++		bool afbc_sized = width >= 16 && height >= 16;
++
++		if (afbc_sized &&
++		    mtk_mt6789_compute_afbc_16x16_metadata(bo, width, height, format))
++			return 0;
++		if (!allow_linear_fallback) {
++			if (!afbc_sized &&
++			    mtk_mt6789_compute_afbc_16x16_metadata(bo, width, height, format))
++				return 0;
++			return -EINVAL;
++		}
++	} else if (modifier == MTK_MT6789_AFBC_MOD) {
+ 		bool afbc_sized = width >= 32 && height >= 16;
+ 
+ 		if (afbc_sized && mtk_mt6789_compute_afbc_metadata(bo, width, height, format))
+-- 
+2.54.0 (Apple Git-157)
+
