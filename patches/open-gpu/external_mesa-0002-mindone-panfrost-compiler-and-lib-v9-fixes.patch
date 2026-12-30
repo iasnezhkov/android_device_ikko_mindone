@@ -246,10 +246,10 @@ index d3ec0cc..a1129ca 100644
           bi_rshift_or_to(b, sz, dst, s0, bi_zero(), bi_byte(s1, 0), true);
        else
 diff --git a/src/panfrost/libpan/draw_helper.cl b/src/panfrost/libpan/draw_helper.cl
-index a61aa32..7c79e48 100644
+index a61aa32..9236675 100644
 --- a/src/panfrost/libpan/draw_helper.cl
 +++ b/src/panfrost/libpan/draw_helper.cl
-@@ -642,3 +642,86 @@ panlib_draw_index_minmax_search_helper(global uint8_t *index_buffer_ptr,
+@@ -642,3 +642,96 @@ panlib_draw_index_minmax_search_helper(global uint8_t *index_buffer_ptr,
  }
  
  #endif
@@ -261,6 +261,7 @@ index a61aa32..7c79e48 100644
 +                              global uint32_t *first_vertex_sysval,
 +                              global uint32_t *base_instance_sysval,
 +                              uint32_t index_size,
++                              uint32_t index_max_count,
 +                              global uint32_t *draw_count_buf,
 +                              uint32_t draw_index, global uint8_t *vs_attribs,
 +                              uint32_t inst_attr_mask,
@@ -281,6 +282,15 @@ index a61aa32..7c79e48 100644
 +      vertex_base = indexed ? (int32_t)cmd[3] : (int32_t)cmd[2];
 +      first_instance = indexed ? cmd[4] : cmd[3];
 +      null_job = count == 0 || instance_count == 0;
++      if (!null_job && indexed) {
++         if (!index_base || first_index >= index_max_count) {
++            null_job = true;
++         } else if (count > index_max_count - first_index) {
++            count = index_max_count - first_index;
++            if (!count)
++               null_job = true;
++         }
++      }
 +   }
 +
 +   global struct mali_job_header_packed *hdr =

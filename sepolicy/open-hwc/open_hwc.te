@@ -7,6 +7,7 @@ allow hal_graphics_composer_default gpu_device:chr_file rw_file_perms;
 allow hal_graphics_composer_default mtk_mdp_device:chr_file rw_file_perms;
 allow hal_graphics_composer_default dmabuf_system_heap_device:chr_file r_file_perms;
 allow hal_graphics_composer_default sysfs_dt_firmware_android:dir search;
+dontaudit hal_graphics_composer_default sysfs:dir r_dir_perms;
 
 get_prop(hal_graphics_composer_default, vendor_mindone_open_hwc_prop)
 set_prop(vendor_init, vendor_mindone_open_hwc_prop)

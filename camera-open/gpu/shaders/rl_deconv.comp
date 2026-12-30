@@ -174,11 +174,8 @@ void main() {
         float detail_amt = max(pc.w2, 0.0);
         float cas_peak = -1.0 / (9.5 - 3.5 * cas_s);
         vec4 t0 = s_h[ly * 9u + lx];
-        vec4 t1 = s_h[ly * 9u + lx + 1u];
         vec4 m0 = s_h[(ly + 1u) * 9u + lx];
-        vec4 m1 = s_h[(ly + 1u) * 9u + lx + 1u];
         vec4 b0 = s_h[(ly + 2u) * 9u + lx];
-        vec4 b1 = s_h[(ly + 2u) * 9u + lx + 1u];
         uint row_base = y * pc.width;
         if (x0 < pc.width) {
             applyCasPixel(row_base + x0, t0.x, t0.y, t0.z, m0.x, m0.y, m0.z, b0.x, b0.y, b0.z, lim,
@@ -188,6 +185,9 @@ void main() {
             applyCasPixel(row_base + x0 + 1u, t0.y, t0.z, t0.w, m0.y, m0.z, m0.w, b0.y, b0.z, b0.w,
                           lim, cas_s, coring, detail_amt, cas_peak);
         }
+        vec2 t1 = s_h[ly * 9u + lx + 1u].xy;
+        vec2 m1 = s_h[(ly + 1u) * 9u + lx + 1u].xy;
+        vec2 b1 = s_h[(ly + 2u) * 9u + lx + 1u].xy;
         if (x0 + 2u < pc.width) {
             applyCasPixel(row_base + x0 + 2u, t0.z, t0.w, t1.x, m0.z, m0.w, m1.x, b0.z, b0.w, b1.x,
                           lim, cas_s, coring, detail_amt, cas_peak);

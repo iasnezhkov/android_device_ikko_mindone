@@ -59,6 +59,7 @@
 
 /dev/dma_heap/mtk_mm                        0444   system     system
 /dev/dma_heap/mtk_mm-uncached               0444   system     system
+/dev/dma_heap/system-uncached               0444   system     system
 /dev/dma_heap/mtk_svp_page-uncached         0444   system     system
 /dev/dma_heap/mtk_prot_page-uncached        0444   system     system
 /dev/dma_heap/mtk_svp_region                0444   system     system

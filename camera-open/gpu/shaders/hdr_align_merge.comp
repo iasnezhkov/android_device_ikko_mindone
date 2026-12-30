@@ -96,7 +96,7 @@ const float kC15 = 0.098017140;
 const float kS = 0.353553391;
 const float kSc8 = 0.250000000;
 
-shared uint s_mem[512];
+shared uint s_mem[976];
 
 float hannWin(uint i) {
     return b.hann_win[i >> 2u][i & 3u];
@@ -174,26 +174,39 @@ float sampleAltBilinear(uint ai, float fx, float fy) {
 
 #define DCT16_EVEN(s0, s1, s2, s3, s4, s5, s6, s7, y0, y2, y4, y6, y8, y10, y12, y14) \
     {                                                                                 \
-        float ee0 = (s0) + (s7);                                                      \
-        float ee1 = (s1) + (s6);                                                      \
-        float ee2 = (s2) + (s5);                                                      \
-        float ee3 = (s3) + (s4);                                                      \
-        float da0 = ee0 + ee3;                                                        \
-        float db0 = ee0 - ee3;                                                        \
-        float da1 = ee1 + ee2;                                                        \
-        float db1 = ee1 - ee2;                                                        \
+        float da0, db0, da1, db1, ep0, eq0, ep1, eq1;                                 \
+        {                                                                             \
+            float a = (s0);                                                           \
+            float b = (s7);                                                           \
+            float ee0 = a + b;                                                        \
+            float eo0 = a - b;                                                        \
+            a = (s3);                                                                 \
+            b = (s4);                                                                 \
+            float ee3 = a + b;                                                        \
+            float eo3 = a - b;                                                        \
+            da0 = ee0 + ee3;                                                          \
+            db0 = ee0 - ee3;                                                          \
+            ep0 = eo0 * kC2 + eo3 * kC14;                                             \
+            eq0 = -eo0 * kC14 + eo3 * kC2;                                            \
+        }                                                                             \
+        {                                                                             \
+            float a = (s1);                                                           \
+            float b = (s6);                                                           \
+            float ee1 = a + b;                                                        \
+            float eo1 = a - b;                                                        \
+            a = (s2);                                                                 \
+            b = (s5);                                                                 \
+            float ee2 = a + b;                                                        \
+            float eo2 = a - b;                                                        \
+            da1 = ee1 + ee2;                                                          \
+            db1 = ee1 - ee2;                                                          \
+            ep1 = eo1 * kC6 + eo2 * kC10;                                             \
+            eq1 = -eo1 * kC10 + eo2 * kC6;                                            \
+        }                                                                             \
         (y0) = (da0 + da1) * kSc8;                                                    \
         (y8) = (da0 - da1) * kSc8;                                                    \
         (y4) = (db0 * kC4 + db1 * kC12) * kS;                                         \
         (y12) = (db0 * kC12 - db1 * kC4) * kS;                                        \
-        float eo0 = (s0) - (s7);                                                      \
-        float eo1 = (s1) - (s6);                                                      \
-        float eo2 = (s2) - (s5);                                                      \
-        float eo3 = (s3) - (s4);                                                      \
-        float ep0 = eo0 * kC2 + eo3 * kC14;                                           \
-        float eq0 = -eo0 * kC14 + eo3 * kC2;                                          \
-        float ep1 = eo1 * kC6 + eo2 * kC10;                                           \
-        float eq1 = -eo1 * kC10 + eo2 * kC6;                                          \
         float euc1 = (ep0 - ep1) * kC8;                                               \
         float eus1 = (eq0 + eq1) * kC8;                                               \
         (y2) = (ep0 + ep1) * kS;                                                      \
@@ -204,28 +217,41 @@ float sampleAltBilinear(uint ai, float fx, float fy) {
 
 #define DCT16_ODD(o0, o1, o2, o3, o4, o5, o6, o7, y1, y3, y5, y7, y9, y11, y13, y15) \
     {                                                                                \
-        float op0 = (o0) * kC1 + (o7) * kC15;                                        \
-        float oq0 = -(o0) * kC15 + (o7) * kC1;                                       \
-        float op3 = (o3) * kC7 + (o4) * kC9;                                         \
-        float oq3 = -(o3) * kC9 + (o4) * kC7;                                        \
-        float op1 = (o1) * kC3 + (o6) * kC13;                                        \
-        float oq1 = -(o1) * kC13 + (o6) * kC3;                                       \
-        float op2 = (o2) * kC5 + (o5) * kC11;                                        \
-        float oq2 = -(o2) * kC11 + (o5) * kC5;                                       \
-        float pa0 = op0 + op3;                                                       \
-        float qa0 = oq0 - oq3;                                                       \
-        float pa1 = op1 + op2;                                                       \
-        float qa1 = -oq1 + oq2;                                                      \
+        float pa0, pb0, qa0, qb0, pa1, pb1, qa1, qb1;                                \
+        {                                                                            \
+            float a = (o0);                                                          \
+            float b = (o7);                                                          \
+            float op0 = a * kC1 + b * kC15;                                          \
+            float oq0 = -a * kC15 + b * kC1;                                         \
+            a = (o3);                                                                \
+            b = (o4);                                                                \
+            float op3 = a * kC7 + b * kC9;                                           \
+            float oq3 = -a * kC9 + b * kC7;                                          \
+            pa0 = op0 + op3;                                                         \
+            pb0 = op0 - op3;                                                         \
+            qa0 = oq0 - oq3;                                                         \
+            qb0 = oq0 + oq3;                                                         \
+        }                                                                            \
+        {                                                                            \
+            float a = (o1);                                                          \
+            float b = (o6);                                                          \
+            float op1 = a * kC3 + b * kC13;                                          \
+            float oq1 = -a * kC13 + b * kC3;                                         \
+            a = (o2);                                                                \
+            b = (o5);                                                                \
+            float op2 = a * kC5 + b * kC11;                                          \
+            float oq2 = -a * kC11 + b * kC5;                                         \
+            pa1 = op1 + op2;                                                         \
+            pb1 = op1 - op2;                                                         \
+            qa1 = -oq1 + oq2;                                                        \
+            qb1 = -oq1 - oq2;                                                        \
+        }                                                                            \
         float uc2 = (pa0 - pa1) * kC8;                                               \
         float us2 = (qa0 - qa1) * kC8;                                               \
         (y1) = (pa0 + pa1) * kS;                                                     \
         (y7) = (uc2 - us2) * kS;                                                     \
         (y9) = (uc2 + us2) * kS;                                                     \
         (y15) = -(qa0 + qa1) * kS;                                                   \
-        float pb0 = op0 - op3;                                                       \
-        float qb0 = oq0 + oq3;                                                       \
-        float pb1 = op1 - op2;                                                       \
-        float qb1 = -oq1 - oq2;                                                      \
         float uc1 = pb0 * kC4 + pb1 * kC12;                                          \
         float uc3 = pb0 * kC12 - pb1 * kC4;                                          \
         float us1 = qb0 * kC12 - qb1 * kC4;                                          \
@@ -238,24 +264,37 @@ float sampleAltBilinear(uint ai, float fx, float fy) {
 
 #define IDCT16_EVEN(y0, y2, y4, y6, y8, y10, y12, y14, el0, el1, el2, el3, eh0, eh1, eh2, eh3) \
     {                                                                                          \
-        float da0 = ((y0) + (y8)) * kSc8;                                                      \
-        float da1 = ((y0) - (y8)) * kSc8;                                                      \
-        float db0 = ((y4) * kC4 + (y12) * kC12) * kS;                                          \
-        float db1 = ((y4) * kC12 - (y12) * kC4) * kS;                                          \
-        float ee0 = da0 + db0;                                                                 \
-        float ee1 = da1 + db1;                                                                 \
-        float ee2 = da1 - db1;                                                                 \
-        float ee3 = da0 - db0;                                                                 \
-        float ep0 = (y2) * kC2 + (y14) * kC14;                                                 \
-        float eq0 = -(y2) * kC14 + (y14) * kC2;                                                \
-        float ep1 = (y6) * kC6 + (y10) * kC10;                                                 \
-        float eq1 = -(y6) * kC10 + (y10) * kC6;                                                \
-        float euc1 = (ep0 - ep1) * kC8;                                                        \
-        float eus1 = (eq0 + eq1) * kC8;                                                        \
-        float eo0 = (ep0 + ep1) * kS;                                                          \
-        float eo1 = (euc1 - eus1) * kS;                                                        \
-        float eo2 = (euc1 + eus1) * kS;                                                        \
-        float eo3 = -(eq0 - eq1) * kS;                                                         \
+        float ee0, ee1, ee2, ee3, eo0, eo1, eo2, eo3;                                          \
+        {                                                                                      \
+            float a = (y0);                                                                    \
+            float b = (y8);                                                                    \
+            float da0 = (a + b) * kSc8;                                                        \
+            float da1 = (a - b) * kSc8;                                                        \
+            a = (y4);                                                                          \
+            b = (y12);                                                                         \
+            float db0 = (a * kC4 + b * kC12) * kS;                                             \
+            float db1 = (a * kC12 - b * kC4) * kS;                                             \
+            ee0 = da0 + db0;                                                                   \
+            ee1 = da1 + db1;                                                                   \
+            ee2 = da1 - db1;                                                                   \
+            ee3 = da0 - db0;                                                                   \
+        }                                                                                      \
+        {                                                                                      \
+            float a = (y2);                                                                    \
+            float b = (y14);                                                                   \
+            float ep0 = a * kC2 + b * kC14;                                                    \
+            float eq0 = -a * kC14 + b * kC2;                                                   \
+            a = (y6);                                                                          \
+            b = (y10);                                                                         \
+            float ep1 = a * kC6 + b * kC10;                                                    \
+            float eq1 = -a * kC10 + b * kC6;                                                   \
+            float euc1 = (ep0 - ep1) * kC8;                                                    \
+            float eus1 = (eq0 + eq1) * kC8;                                                    \
+            eo0 = (ep0 + ep1) * kS;                                                            \
+            eo1 = (euc1 - eus1) * kS;                                                          \
+            eo2 = (euc1 + eus1) * kS;                                                          \
+            eo3 = -(eq0 - eq1) * kS;                                                           \
+        }                                                                                      \
         (el0) = ee0 + eo0;                                                                     \
         (eh0) = ee0 - eo0;                                                                     \
         (el1) = ee1 + eo1;                                                                     \
@@ -268,28 +307,41 @@ float sampleAltBilinear(uint ai, float fx, float fy) {
 
 #define IDCT16_ODD(y1, y3, y5, y7, y9, y11, y13, y15, o0, o1, o2, o3, o4, o5, o6, o7) \
     {                                                                                 \
-        float op0 = (y1) * kC1 + (y15) * kC15;                                        \
-        float oq0 = -(y1) * kC15 + (y15) * kC1;                                       \
-        float op3 = (y7) * kC7 + (y9) * kC9;                                          \
-        float oq3 = -(y7) * kC9 + (y9) * kC7;                                         \
-        float op1 = (y3) * kC3 + (y13) * kC13;                                        \
-        float oq1 = -(y3) * kC13 + (y13) * kC3;                                       \
-        float op2 = (y5) * kC5 + (y11) * kC11;                                        \
-        float oq2 = -(y5) * kC11 + (y11) * kC5;                                       \
-        float pa0 = op0 + op3;                                                        \
-        float qa0 = oq0 - oq3;                                                        \
-        float pa1 = op1 + op2;                                                        \
-        float qa1 = -oq1 + oq2;                                                       \
+        float pa0, pb0, qa0, qb0, pa1, pb1, qa1, qb1;                                 \
+        {                                                                             \
+            float a = (y1);                                                           \
+            float b = (y15);                                                          \
+            float op0 = a * kC1 + b * kC15;                                           \
+            float oq0 = -a * kC15 + b * kC1;                                          \
+            a = (y7);                                                                 \
+            b = (y9);                                                                 \
+            float op3 = a * kC7 + b * kC9;                                            \
+            float oq3 = -a * kC9 + b * kC7;                                           \
+            pa0 = op0 + op3;                                                          \
+            pb0 = op0 - op3;                                                          \
+            qa0 = oq0 - oq3;                                                          \
+            qb0 = oq0 + oq3;                                                          \
+        }                                                                             \
+        {                                                                             \
+            float a = (y3);                                                           \
+            float b = (y13);                                                          \
+            float op1 = a * kC3 + b * kC13;                                           \
+            float oq1 = -a * kC13 + b * kC3;                                          \
+            a = (y5);                                                                 \
+            b = (y11);                                                                \
+            float op2 = a * kC5 + b * kC11;                                           \
+            float oq2 = -a * kC11 + b * kC5;                                          \
+            pa1 = op1 + op2;                                                          \
+            pb1 = op1 - op2;                                                          \
+            qa1 = -oq1 + oq2;                                                         \
+            qb1 = -oq1 - oq2;                                                         \
+        }                                                                             \
         float uc2 = (pa0 - pa1) * kC8;                                                \
         float us2 = (qa0 - qa1) * kC8;                                                \
         (o0) = (pa0 + pa1) * kS;                                                      \
         (o3) = (uc2 - us2) * kS;                                                      \
         (o4) = (uc2 + us2) * kS;                                                      \
         (o7) = -(qa0 + qa1) * kS;                                                     \
-        float pb0 = op0 - op3;                                                        \
-        float qb0 = oq0 + oq3;                                                        \
-        float pb1 = op1 - op2;                                                        \
-        float qb1 = -oq1 - oq2;                                                       \
         float uc1 = pb0 * kC4 + pb1 * kC12;                                           \
         float uc3 = pb0 * kC12 - pb1 * kC4;                                           \
         float us1 = qb0 * kC12 - qb1 * kC4;                                           \
@@ -798,7 +850,8 @@ void main() {
     uint tile_idx = gy * pc.grid_w + gx;
     uint sx = min(tx + t, pc.width - 1u);
     float local_max = 0.0;
-    for (uint k = 0u; k < 8u; ++k) {
+    uint k_end = (pc.width > 0u) ? 8u : 0u;
+    for (uint k = 0u; k < k_end; ++k) {
         uint r = ly * 8u + k;
         uint sy = min(ty + r, pc.height - 1u);
         float rv = ref_plane[sy * pc.width + sx];
@@ -809,7 +862,8 @@ void main() {
     barrier();
     if (ly == 0u && t == 0u) {
         float tile_max = 0.0;
-        for (uint m = 0u; m < 32u; ++m) {
+        uint m_end = (pc.width > 0u) ? 32u : 0u;
+        for (uint m = 0u; m < m_end; ++m) {
             tile_max = max(tile_max, uintBitsToFloat(s_mem[418u + m]));
         }
         s_mem[450u] = floatBitsToUint(tile_max);
@@ -819,27 +873,26 @@ void main() {
     float d0, d1, d2, d3, d4, d5, d6, d7;
     {
         uint rb = t * 17u;
-        float i0, i1, i2, i3, i4, i5, i6, i7;
         if (ly == 0u) {
-            i0 = uintBitsToFloat(s_mem[rb + 0u]) + uintBitsToFloat(s_mem[rb + 15u]);
-            i1 = uintBitsToFloat(s_mem[rb + 1u]) + uintBitsToFloat(s_mem[rb + 14u]);
-            i2 = uintBitsToFloat(s_mem[rb + 2u]) + uintBitsToFloat(s_mem[rb + 13u]);
-            i3 = uintBitsToFloat(s_mem[rb + 3u]) + uintBitsToFloat(s_mem[rb + 12u]);
-            i4 = uintBitsToFloat(s_mem[rb + 4u]) + uintBitsToFloat(s_mem[rb + 11u]);
-            i5 = uintBitsToFloat(s_mem[rb + 5u]) + uintBitsToFloat(s_mem[rb + 10u]);
-            i6 = uintBitsToFloat(s_mem[rb + 6u]) + uintBitsToFloat(s_mem[rb + 9u]);
-            i7 = uintBitsToFloat(s_mem[rb + 7u]) + uintBitsToFloat(s_mem[rb + 8u]);
-            DCT16_EVEN(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
+            DCT16_EVEN(uintBitsToFloat(s_mem[rb + 0u]) + uintBitsToFloat(s_mem[rb + 15u]),
+                       uintBitsToFloat(s_mem[rb + 1u]) + uintBitsToFloat(s_mem[rb + 14u]),
+                       uintBitsToFloat(s_mem[rb + 2u]) + uintBitsToFloat(s_mem[rb + 13u]),
+                       uintBitsToFloat(s_mem[rb + 3u]) + uintBitsToFloat(s_mem[rb + 12u]),
+                       uintBitsToFloat(s_mem[rb + 4u]) + uintBitsToFloat(s_mem[rb + 11u]),
+                       uintBitsToFloat(s_mem[rb + 5u]) + uintBitsToFloat(s_mem[rb + 10u]),
+                       uintBitsToFloat(s_mem[rb + 6u]) + uintBitsToFloat(s_mem[rb + 9u]),
+                       uintBitsToFloat(s_mem[rb + 7u]) + uintBitsToFloat(s_mem[rb + 8u]),
+                       d0, d1, d2, d3, d4, d5, d6, d7)
         } else {
-            i0 = uintBitsToFloat(s_mem[rb + 0u]) - uintBitsToFloat(s_mem[rb + 15u]);
-            i1 = uintBitsToFloat(s_mem[rb + 1u]) - uintBitsToFloat(s_mem[rb + 14u]);
-            i2 = uintBitsToFloat(s_mem[rb + 2u]) - uintBitsToFloat(s_mem[rb + 13u]);
-            i3 = uintBitsToFloat(s_mem[rb + 3u]) - uintBitsToFloat(s_mem[rb + 12u]);
-            i4 = uintBitsToFloat(s_mem[rb + 4u]) - uintBitsToFloat(s_mem[rb + 11u]);
-            i5 = uintBitsToFloat(s_mem[rb + 5u]) - uintBitsToFloat(s_mem[rb + 10u]);
-            i6 = uintBitsToFloat(s_mem[rb + 6u]) - uintBitsToFloat(s_mem[rb + 9u]);
-            i7 = uintBitsToFloat(s_mem[rb + 7u]) - uintBitsToFloat(s_mem[rb + 8u]);
-            DCT16_ODD(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
+            DCT16_ODD(uintBitsToFloat(s_mem[rb + 0u]) - uintBitsToFloat(s_mem[rb + 15u]),
+                      uintBitsToFloat(s_mem[rb + 1u]) - uintBitsToFloat(s_mem[rb + 14u]),
+                      uintBitsToFloat(s_mem[rb + 2u]) - uintBitsToFloat(s_mem[rb + 13u]),
+                      uintBitsToFloat(s_mem[rb + 3u]) - uintBitsToFloat(s_mem[rb + 12u]),
+                      uintBitsToFloat(s_mem[rb + 4u]) - uintBitsToFloat(s_mem[rb + 11u]),
+                      uintBitsToFloat(s_mem[rb + 5u]) - uintBitsToFloat(s_mem[rb + 10u]),
+                      uintBitsToFloat(s_mem[rb + 6u]) - uintBitsToFloat(s_mem[rb + 9u]),
+                      uintBitsToFloat(s_mem[rb + 7u]) - uintBitsToFloat(s_mem[rb + 8u]),
+                      d0, d1, d2, d3, d4, d5, d6, d7)
         }
         barrier();
         uint off = rb + ly;
@@ -855,43 +908,43 @@ void main() {
     barrier();
 
     {
-        float i0, i1, i2, i3, i4, i5, i6, i7;
         if (ly == 0u) {
-            i0 = uintBitsToFloat(s_mem[0u * 17u + t]) + uintBitsToFloat(s_mem[15u * 17u + t]);
-            i1 = uintBitsToFloat(s_mem[1u * 17u + t]) + uintBitsToFloat(s_mem[14u * 17u + t]);
-            i2 = uintBitsToFloat(s_mem[2u * 17u + t]) + uintBitsToFloat(s_mem[13u * 17u + t]);
-            i3 = uintBitsToFloat(s_mem[3u * 17u + t]) + uintBitsToFloat(s_mem[12u * 17u + t]);
-            i4 = uintBitsToFloat(s_mem[4u * 17u + t]) + uintBitsToFloat(s_mem[11u * 17u + t]);
-            i5 = uintBitsToFloat(s_mem[5u * 17u + t]) + uintBitsToFloat(s_mem[10u * 17u + t]);
-            i6 = uintBitsToFloat(s_mem[6u * 17u + t]) + uintBitsToFloat(s_mem[9u * 17u + t]);
-            i7 = uintBitsToFloat(s_mem[7u * 17u + t]) + uintBitsToFloat(s_mem[8u * 17u + t]);
-            DCT16_EVEN(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
+            DCT16_EVEN(uintBitsToFloat(s_mem[0u * 17u + t]) + uintBitsToFloat(s_mem[15u * 17u + t]),
+                       uintBitsToFloat(s_mem[1u * 17u + t]) + uintBitsToFloat(s_mem[14u * 17u + t]),
+                       uintBitsToFloat(s_mem[2u * 17u + t]) + uintBitsToFloat(s_mem[13u * 17u + t]),
+                       uintBitsToFloat(s_mem[3u * 17u + t]) + uintBitsToFloat(s_mem[12u * 17u + t]),
+                       uintBitsToFloat(s_mem[4u * 17u + t]) + uintBitsToFloat(s_mem[11u * 17u + t]),
+                       uintBitsToFloat(s_mem[5u * 17u + t]) + uintBitsToFloat(s_mem[10u * 17u + t]),
+                       uintBitsToFloat(s_mem[6u * 17u + t]) + uintBitsToFloat(s_mem[9u * 17u + t]),
+                       uintBitsToFloat(s_mem[7u * 17u + t]) + uintBitsToFloat(s_mem[8u * 17u + t]),
+                       d0, d1, d2, d3, d4, d5, d6, d7)
             if (t == 0u) {
                 s_mem[417u] = floatBitsToUint(d0);
             }
         } else {
-            i0 = uintBitsToFloat(s_mem[0u * 17u + t]) - uintBitsToFloat(s_mem[15u * 17u + t]);
-            i1 = uintBitsToFloat(s_mem[1u * 17u + t]) - uintBitsToFloat(s_mem[14u * 17u + t]);
-            i2 = uintBitsToFloat(s_mem[2u * 17u + t]) - uintBitsToFloat(s_mem[13u * 17u + t]);
-            i3 = uintBitsToFloat(s_mem[3u * 17u + t]) - uintBitsToFloat(s_mem[12u * 17u + t]);
-            i4 = uintBitsToFloat(s_mem[4u * 17u + t]) - uintBitsToFloat(s_mem[11u * 17u + t]);
-            i5 = uintBitsToFloat(s_mem[5u * 17u + t]) - uintBitsToFloat(s_mem[10u * 17u + t]);
-            i6 = uintBitsToFloat(s_mem[6u * 17u + t]) - uintBitsToFloat(s_mem[9u * 17u + t]);
-            i7 = uintBitsToFloat(s_mem[7u * 17u + t]) - uintBitsToFloat(s_mem[8u * 17u + t]);
-            DCT16_ODD(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
+            DCT16_ODD(uintBitsToFloat(s_mem[0u * 17u + t]) - uintBitsToFloat(s_mem[15u * 17u + t]),
+                      uintBitsToFloat(s_mem[1u * 17u + t]) - uintBitsToFloat(s_mem[14u * 17u + t]),
+                      uintBitsToFloat(s_mem[2u * 17u + t]) - uintBitsToFloat(s_mem[13u * 17u + t]),
+                      uintBitsToFloat(s_mem[3u * 17u + t]) - uintBitsToFloat(s_mem[12u * 17u + t]),
+                      uintBitsToFloat(s_mem[4u * 17u + t]) - uintBitsToFloat(s_mem[11u * 17u + t]),
+                      uintBitsToFloat(s_mem[5u * 17u + t]) - uintBitsToFloat(s_mem[10u * 17u + t]),
+                      uintBitsToFloat(s_mem[6u * 17u + t]) - uintBitsToFloat(s_mem[9u * 17u + t]),
+                      uintBitsToFloat(s_mem[7u * 17u + t]) - uintBitsToFloat(s_mem[8u * 17u + t]),
+                      d0, d1, d2, d3, d4, d5, d6, d7)
         }
     }
 
     bool spatial_pass = (pc.is_ref_frame & 4u) != 0u;
     float init_mult = spatial_pass ? float(pc.num_alts + 1u) : float(pc.num_alts);
-    float a0 = init_mult * d0;
-    float a1 = init_mult * d1;
-    float a2 = init_mult * d2;
-    float a3 = init_mult * d3;
-    float a4 = init_mult * d4;
-    float a5 = init_mult * d5;
-    float a6 = init_mult * d6;
-    float a7 = init_mult * d7;
+    uint acc_slot = 456u + ly * 128u + t;
+    s_mem[acc_slot + 0u] = floatBitsToUint(init_mult * d0);
+    s_mem[acc_slot + 16u] = floatBitsToUint(init_mult * d1);
+    s_mem[acc_slot + 32u] = floatBitsToUint(init_mult * d2);
+    s_mem[acc_slot + 48u] = floatBitsToUint(init_mult * d3);
+    s_mem[acc_slot + 64u] = floatBitsToUint(init_mult * d4);
+    s_mem[acc_slot + 80u] = floatBitsToUint(init_mult * d5);
+    s_mem[acc_slot + 96u] = floatBitsToUint(init_mult * d6);
+    s_mem[acc_slot + 112u] = floatBitsToUint(init_mult * d7);
 
     uint ref_slot = 289u + ly * 64u + t;
     s_mem[ref_slot + 0u] = packHalf2x16(vec2(d0, d1));
@@ -901,10 +954,8 @@ void main() {
     barrier();
 
     float dc_ref = uintBitsToFloat(s_mem[417u]);
-    float mean_sig = max(dc_ref * 0.0625, 0.0);
-    float max_sig = uintBitsToFloat(s_mem[450u]);
-    float cs2 = max(pc.read_noise_c + pc.shot_noise_c * mean_sig, 1e-7);
-    float hi_guard = (max_sig > 0.94) ? 0.35 : 1.0;
+    float cs2 = max(pc.read_noise_c + pc.shot_noise_c * max(dc_ref * 0.0625, 0.0), 1e-7);
+    float hi_guard = (uintBitsToFloat(s_mem[450u]) > 0.94) ? 0.35 : 1.0;
 
     for (uint a = 0u; a < pc.num_alts; ++a) {
         uint ai = pc.alt_base + a;
@@ -913,7 +964,6 @@ void main() {
         float by = float(ty) + sh.y;
         bool interior = (pc.width >= 17u) && (pc.height >= 17u) && (bx >= 0.0) && (by >= 0.0) &&
                         (bx + 16.0 < float(pc.width)) && (by + 16.0 < float(pc.height));
-        float i0, i1, i2, i3, i4, i5, i6, i7;
         if (interior) {
             int ix0 = int(floor(bx));
             int iy0 = int(floor(by));
@@ -932,58 +982,49 @@ void main() {
                 }
             }
             barrier();
-            uint m0 = t * 17u;
-            uint m1 = m0 + 17u;
-#define BILIN_AT(C)                                                                           \
-    (w00 * uintBitsToFloat(s_mem[m0 + (C)]) + w10 * uintBitsToFloat(s_mem[m0 + (C) + 1u]) +   \
-     w01 * uintBitsToFloat(s_mem[m1 + (C)]) + w11 * uintBitsToFloat(s_mem[m1 + (C) + 1u]))
-            if (ly == 0u) {
-                i0 = BILIN_AT(0u) + BILIN_AT(15u);
-                i1 = BILIN_AT(1u) + BILIN_AT(14u);
-                i2 = BILIN_AT(2u) + BILIN_AT(13u);
-                i3 = BILIN_AT(3u) + BILIN_AT(12u);
-                i4 = BILIN_AT(4u) + BILIN_AT(11u);
-                i5 = BILIN_AT(5u) + BILIN_AT(10u);
-                i6 = BILIN_AT(6u) + BILIN_AT(9u);
-                i7 = BILIN_AT(7u) + BILIN_AT(8u);
-            } else {
-                i0 = BILIN_AT(0u) - BILIN_AT(15u);
-                i1 = BILIN_AT(1u) - BILIN_AT(14u);
-                i2 = BILIN_AT(2u) - BILIN_AT(13u);
-                i3 = BILIN_AT(3u) - BILIN_AT(12u);
-                i4 = BILIN_AT(4u) - BILIN_AT(11u);
-                i5 = BILIN_AT(5u) - BILIN_AT(10u);
-                i6 = BILIN_AT(6u) - BILIN_AT(9u);
-                i7 = BILIN_AT(7u) - BILIN_AT(8u);
+            for (uint k = 0u; k < k_end; ++k) {
+                uint r = ly * 8u + k;
+                uint m0 = r * 17u + t;
+                uint m1 = m0 + 17u;
+                float bv = w00 * uintBitsToFloat(s_mem[m0]) +
+                           w10 * uintBitsToFloat(s_mem[m0 + 1u]) +
+                           w01 * uintBitsToFloat(s_mem[m1]) +
+                           w11 * uintBitsToFloat(s_mem[m1 + 1u]);
+                s_mem[712u + r * 16u + t] = floatBitsToUint(bv);
             }
-#undef BILIN_AT
         } else {
-            float fy_s = by + float(t);
-            if (ly == 0u) {
-                i0 = sampleAltBilinear(ai, bx + 0.0, fy_s) + sampleAltBilinear(ai, bx + 15.0, fy_s);
-                i1 = sampleAltBilinear(ai, bx + 1.0, fy_s) + sampleAltBilinear(ai, bx + 14.0, fy_s);
-                i2 = sampleAltBilinear(ai, bx + 2.0, fy_s) + sampleAltBilinear(ai, bx + 13.0, fy_s);
-                i3 = sampleAltBilinear(ai, bx + 3.0, fy_s) + sampleAltBilinear(ai, bx + 12.0, fy_s);
-                i4 = sampleAltBilinear(ai, bx + 4.0, fy_s) + sampleAltBilinear(ai, bx + 11.0, fy_s);
-                i5 = sampleAltBilinear(ai, bx + 5.0, fy_s) + sampleAltBilinear(ai, bx + 10.0, fy_s);
-                i6 = sampleAltBilinear(ai, bx + 6.0, fy_s) + sampleAltBilinear(ai, bx + 9.0, fy_s);
-                i7 = sampleAltBilinear(ai, bx + 7.0, fy_s) + sampleAltBilinear(ai, bx + 8.0, fy_s);
-            } else {
-                i0 = sampleAltBilinear(ai, bx + 0.0, fy_s) - sampleAltBilinear(ai, bx + 15.0, fy_s);
-                i1 = sampleAltBilinear(ai, bx + 1.0, fy_s) - sampleAltBilinear(ai, bx + 14.0, fy_s);
-                i2 = sampleAltBilinear(ai, bx + 2.0, fy_s) - sampleAltBilinear(ai, bx + 13.0, fy_s);
-                i3 = sampleAltBilinear(ai, bx + 3.0, fy_s) - sampleAltBilinear(ai, bx + 12.0, fy_s);
-                i4 = sampleAltBilinear(ai, bx + 4.0, fy_s) - sampleAltBilinear(ai, bx + 11.0, fy_s);
-                i5 = sampleAltBilinear(ai, bx + 5.0, fy_s) - sampleAltBilinear(ai, bx + 10.0, fy_s);
-                i6 = sampleAltBilinear(ai, bx + 6.0, fy_s) - sampleAltBilinear(ai, bx + 9.0, fy_s);
-                i7 = sampleAltBilinear(ai, bx + 7.0, fy_s) - sampleAltBilinear(ai, bx + 8.0, fy_s);
+            float fx_s = bx + float(t);
+            for (uint k = 0u; k < k_end; ++k) {
+                uint r = ly * 8u + k;
+                s_mem[712u + r * 16u + t] =
+                    floatBitsToUint(sampleAltBilinear(ai, fx_s, by + float(r)));
             }
         }
+        barrier();
 
-        if (ly == 0u) {
-            DCT16_EVEN(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
-        } else {
-            DCT16_ODD(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
+        {
+            uint rb = 712u + t * 16u;
+            if (ly == 0u) {
+                DCT16_EVEN(uintBitsToFloat(s_mem[rb + 0u]) + uintBitsToFloat(s_mem[rb + 15u]),
+                           uintBitsToFloat(s_mem[rb + 1u]) + uintBitsToFloat(s_mem[rb + 14u]),
+                           uintBitsToFloat(s_mem[rb + 2u]) + uintBitsToFloat(s_mem[rb + 13u]),
+                           uintBitsToFloat(s_mem[rb + 3u]) + uintBitsToFloat(s_mem[rb + 12u]),
+                           uintBitsToFloat(s_mem[rb + 4u]) + uintBitsToFloat(s_mem[rb + 11u]),
+                           uintBitsToFloat(s_mem[rb + 5u]) + uintBitsToFloat(s_mem[rb + 10u]),
+                           uintBitsToFloat(s_mem[rb + 6u]) + uintBitsToFloat(s_mem[rb + 9u]),
+                           uintBitsToFloat(s_mem[rb + 7u]) + uintBitsToFloat(s_mem[rb + 8u]),
+                           d0, d1, d2, d3, d4, d5, d6, d7)
+            } else {
+                DCT16_ODD(uintBitsToFloat(s_mem[rb + 0u]) - uintBitsToFloat(s_mem[rb + 15u]),
+                          uintBitsToFloat(s_mem[rb + 1u]) - uintBitsToFloat(s_mem[rb + 14u]),
+                          uintBitsToFloat(s_mem[rb + 2u]) - uintBitsToFloat(s_mem[rb + 13u]),
+                          uintBitsToFloat(s_mem[rb + 3u]) - uintBitsToFloat(s_mem[rb + 12u]),
+                          uintBitsToFloat(s_mem[rb + 4u]) - uintBitsToFloat(s_mem[rb + 11u]),
+                          uintBitsToFloat(s_mem[rb + 5u]) - uintBitsToFloat(s_mem[rb + 10u]),
+                          uintBitsToFloat(s_mem[rb + 6u]) - uintBitsToFloat(s_mem[rb + 9u]),
+                          uintBitsToFloat(s_mem[rb + 7u]) - uintBitsToFloat(s_mem[rb + 8u]),
+                          d0, d1, d2, d3, d4, d5, d6, d7)
+            }
         }
 
         barrier();
@@ -999,28 +1040,28 @@ void main() {
         barrier();
 
         if (ly == 0u) {
-            i0 = uintBitsToFloat(s_mem[0u * 17u + t]) + uintBitsToFloat(s_mem[15u * 17u + t]);
-            i1 = uintBitsToFloat(s_mem[1u * 17u + t]) + uintBitsToFloat(s_mem[14u * 17u + t]);
-            i2 = uintBitsToFloat(s_mem[2u * 17u + t]) + uintBitsToFloat(s_mem[13u * 17u + t]);
-            i3 = uintBitsToFloat(s_mem[3u * 17u + t]) + uintBitsToFloat(s_mem[12u * 17u + t]);
-            i4 = uintBitsToFloat(s_mem[4u * 17u + t]) + uintBitsToFloat(s_mem[11u * 17u + t]);
-            i5 = uintBitsToFloat(s_mem[5u * 17u + t]) + uintBitsToFloat(s_mem[10u * 17u + t]);
-            i6 = uintBitsToFloat(s_mem[6u * 17u + t]) + uintBitsToFloat(s_mem[9u * 17u + t]);
-            i7 = uintBitsToFloat(s_mem[7u * 17u + t]) + uintBitsToFloat(s_mem[8u * 17u + t]);
-            DCT16_EVEN(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
+            DCT16_EVEN(uintBitsToFloat(s_mem[0u * 17u + t]) + uintBitsToFloat(s_mem[15u * 17u + t]),
+                       uintBitsToFloat(s_mem[1u * 17u + t]) + uintBitsToFloat(s_mem[14u * 17u + t]),
+                       uintBitsToFloat(s_mem[2u * 17u + t]) + uintBitsToFloat(s_mem[13u * 17u + t]),
+                       uintBitsToFloat(s_mem[3u * 17u + t]) + uintBitsToFloat(s_mem[12u * 17u + t]),
+                       uintBitsToFloat(s_mem[4u * 17u + t]) + uintBitsToFloat(s_mem[11u * 17u + t]),
+                       uintBitsToFloat(s_mem[5u * 17u + t]) + uintBitsToFloat(s_mem[10u * 17u + t]),
+                       uintBitsToFloat(s_mem[6u * 17u + t]) + uintBitsToFloat(s_mem[9u * 17u + t]),
+                       uintBitsToFloat(s_mem[7u * 17u + t]) + uintBitsToFloat(s_mem[8u * 17u + t]),
+                       d0, d1, d2, d3, d4, d5, d6, d7)
             if (t == 0u) {
                 s_mem[417u] = floatBitsToUint(d0);
             }
         } else {
-            i0 = uintBitsToFloat(s_mem[0u * 17u + t]) - uintBitsToFloat(s_mem[15u * 17u + t]);
-            i1 = uintBitsToFloat(s_mem[1u * 17u + t]) - uintBitsToFloat(s_mem[14u * 17u + t]);
-            i2 = uintBitsToFloat(s_mem[2u * 17u + t]) - uintBitsToFloat(s_mem[13u * 17u + t]);
-            i3 = uintBitsToFloat(s_mem[3u * 17u + t]) - uintBitsToFloat(s_mem[12u * 17u + t]);
-            i4 = uintBitsToFloat(s_mem[4u * 17u + t]) - uintBitsToFloat(s_mem[11u * 17u + t]);
-            i5 = uintBitsToFloat(s_mem[5u * 17u + t]) - uintBitsToFloat(s_mem[10u * 17u + t]);
-            i6 = uintBitsToFloat(s_mem[6u * 17u + t]) - uintBitsToFloat(s_mem[9u * 17u + t]);
-            i7 = uintBitsToFloat(s_mem[7u * 17u + t]) - uintBitsToFloat(s_mem[8u * 17u + t]);
-            DCT16_ODD(i0, i1, i2, i3, i4, i5, i6, i7, d0, d1, d2, d3, d4, d5, d6, d7)
+            DCT16_ODD(uintBitsToFloat(s_mem[0u * 17u + t]) - uintBitsToFloat(s_mem[15u * 17u + t]),
+                      uintBitsToFloat(s_mem[1u * 17u + t]) - uintBitsToFloat(s_mem[14u * 17u + t]),
+                      uintBitsToFloat(s_mem[2u * 17u + t]) - uintBitsToFloat(s_mem[13u * 17u + t]),
+                      uintBitsToFloat(s_mem[3u * 17u + t]) - uintBitsToFloat(s_mem[12u * 17u + t]),
+                      uintBitsToFloat(s_mem[4u * 17u + t]) - uintBitsToFloat(s_mem[11u * 17u + t]),
+                      uintBitsToFloat(s_mem[5u * 17u + t]) - uintBitsToFloat(s_mem[10u * 17u + t]),
+                      uintBitsToFloat(s_mem[6u * 17u + t]) - uintBitsToFloat(s_mem[9u * 17u + t]),
+                      uintBitsToFloat(s_mem[7u * 17u + t]) - uintBitsToFloat(s_mem[8u * 17u + t]),
+                      d0, d1, d2, d3, d4, d5, d6, d7)
         }
         barrier();
 
@@ -1028,54 +1069,65 @@ void main() {
         float dc_gate = (cs2 * 4.0) / (dc_d * dc_d + cs2 * 4.0);
         float w_scale = dc_gate * hi_guard;
 
-#define WIENER_PAIR(OFF, ACC_A, ACC_B, ALT_A, ALT_B, IS_DC)      \
-    {                                                            \
-        vec2 rp = unpackHalf2x16(s_mem[ref_slot + (OFF)]);       \
-        float ra = ((IS_DC) && ly == 0u && t == 0u) ? dc_ref : rp.x; \
-        float da = (ALT_A) - ra;                                 \
-        (ACC_A) += (cs2 / (da * da + cs2)) * w_scale * da;       \
-        float db = (ALT_B) - rp.y;                               \
-        (ACC_B) += (cs2 / (db * db + cs2)) * w_scale * db;       \
+#define WIENER_PAIR(OFF, ACC_OFF_A, ACC_OFF_B, ALT_A, ALT_B, IS_DC)                \
+    {                                                                              \
+        vec2 rp = unpackHalf2x16(s_mem[ref_slot + (OFF)]);                         \
+        float ra = ((IS_DC) && ly == 0u && t == 0u) ? dc_ref : rp.x;               \
+        float da = (ALT_A) - ra;                                                   \
+        s_mem[acc_slot + (ACC_OFF_A)] = floatBitsToUint(                           \
+            uintBitsToFloat(s_mem[acc_slot + (ACC_OFF_A)]) +                       \
+            (cs2 / (da * da + cs2)) * w_scale * da);                               \
+        float db = (ALT_B) - rp.y;                                                 \
+        s_mem[acc_slot + (ACC_OFF_B)] = floatBitsToUint(                           \
+            uintBitsToFloat(s_mem[acc_slot + (ACC_OFF_B)]) +                       \
+            (cs2 / (db * db + cs2)) * w_scale * db);                               \
     }
-        WIENER_PAIR(0u, a0, a1, d0, d1, true)
-        WIENER_PAIR(16u, a2, a3, d2, d3, false)
-        WIENER_PAIR(32u, a4, a5, d4, d5, false)
-        WIENER_PAIR(48u, a6, a7, d6, d7, false)
+        WIENER_PAIR(0u, 0u, 16u, d0, d1, true)
+        WIENER_PAIR(16u, 32u, 48u, d2, d3, false)
+        WIENER_PAIR(32u, 64u, 80u, d4, d5, false)
+        WIENER_PAIR(48u, 96u, 112u, d6, d7, false)
 #undef WIENER_PAIR
     }
 
     if (spatial_pass) {
         float scale = (pc.num_alts == 0u) ? 1.0 : pc.inv_nframes;
         float cs_sp = cs2 * pc.inv_nframes;
-#define SPATIAL_SHRINK(ACC, R_BASE)                                   \
-    {                                                                 \
-        uint r_idx = (R_BASE) + ly;                                   \
-        float da = (ACC) * scale;                                     \
-        if (t > 0u || r_idx > 0u) {                                   \
-            float freq = float(t + r_idx) * (1.0 / 30.0);             \
-            float sp_t = cs_sp * (0.16 + 0.92 * freq * freq);         \
-            float p2 = da * da;                                       \
-            da *= p2 / (p2 + sp_t);                                   \
-        }                                                             \
-        (ACC) = da;                                                   \
-    }
-        SPATIAL_SHRINK(a0, 0u)
-        SPATIAL_SHRINK(a1, 2u)
-        SPATIAL_SHRINK(a2, 4u)
-        SPATIAL_SHRINK(a3, 6u)
-        SPATIAL_SHRINK(a4, 8u)
-        SPATIAL_SHRINK(a5, 10u)
-        SPATIAL_SHRINK(a6, 12u)
-        SPATIAL_SHRINK(a7, 14u)
-#undef SPATIAL_SHRINK
+        for (uint k = 0u; k < k_end; ++k) {
+            uint slot = acc_slot + k * 16u;
+            uint r_idx = k * 2u + ly;
+            float da = uintBitsToFloat(s_mem[slot]) * scale;
+            if (t > 0u || r_idx > 0u) {
+                float freq = float(t + r_idx) * (1.0 / 30.0);
+                float sp_t = cs_sp * (0.16 + 0.92 * freq * freq);
+                float p2 = da * da;
+                da *= p2 / (p2 + sp_t);
+            }
+            s_mem[slot] = floatBitsToUint(da);
+        }
     }
 
     {
         float p0, p1, p2, p3, p4, p5, p6, p7;
         if (ly == 0u) {
-            IDCT16_EVEN(a0, a1, a2, a3, a4, a5, a6, a7, p0, p1, p2, p3, p4, p5, p6, p7)
+            IDCT16_EVEN(uintBitsToFloat(s_mem[acc_slot + 0u]),
+                        uintBitsToFloat(s_mem[acc_slot + 16u]),
+                        uintBitsToFloat(s_mem[acc_slot + 32u]),
+                        uintBitsToFloat(s_mem[acc_slot + 48u]),
+                        uintBitsToFloat(s_mem[acc_slot + 64u]),
+                        uintBitsToFloat(s_mem[acc_slot + 80u]),
+                        uintBitsToFloat(s_mem[acc_slot + 96u]),
+                        uintBitsToFloat(s_mem[acc_slot + 112u]),
+                        p0, p1, p2, p3, p4, p5, p6, p7)
         } else {
-            IDCT16_ODD(a0, a1, a2, a3, a4, a5, a6, a7, p0, p1, p2, p3, p4, p5, p6, p7)
+            IDCT16_ODD(uintBitsToFloat(s_mem[acc_slot + 0u]),
+                       uintBitsToFloat(s_mem[acc_slot + 16u]),
+                       uintBitsToFloat(s_mem[acc_slot + 32u]),
+                       uintBitsToFloat(s_mem[acc_slot + 48u]),
+                       uintBitsToFloat(s_mem[acc_slot + 64u]),
+                       uintBitsToFloat(s_mem[acc_slot + 80u]),
+                       uintBitsToFloat(s_mem[acc_slot + 96u]),
+                       uintBitsToFloat(s_mem[acc_slot + 112u]),
+                       p0, p1, p2, p3, p4, p5, p6, p7)
         }
         uint bo = ly * 8u;
         s_mem[(bo + 0u) * 17u + t] = floatBitsToUint(p0);
@@ -1088,40 +1140,24 @@ void main() {
         s_mem[(bo + 7u) * 17u + t] = floatBitsToUint(p7);
         barrier();
 
-        float el0 = uintBitsToFloat(s_mem[0u * 17u + t]);
-        float el1 = uintBitsToFloat(s_mem[1u * 17u + t]);
-        float el2 = uintBitsToFloat(s_mem[2u * 17u + t]);
-        float el3 = uintBitsToFloat(s_mem[3u * 17u + t]);
-        float eh0 = uintBitsToFloat(s_mem[4u * 17u + t]);
-        float eh1 = uintBitsToFloat(s_mem[5u * 17u + t]);
-        float eh2 = uintBitsToFloat(s_mem[6u * 17u + t]);
-        float eh3 = uintBitsToFloat(s_mem[7u * 17u + t]);
-        float oo0 = uintBitsToFloat(s_mem[8u * 17u + t]);
-        float oo1 = uintBitsToFloat(s_mem[9u * 17u + t]);
-        float oo2 = uintBitsToFloat(s_mem[10u * 17u + t]);
-        float oo3 = uintBitsToFloat(s_mem[11u * 17u + t]);
-        float oo4 = uintBitsToFloat(s_mem[12u * 17u + t]);
-        float oo5 = uintBitsToFloat(s_mem[13u * 17u + t]);
-        float oo6 = uintBitsToFloat(s_mem[14u * 17u + t]);
-        float oo7 = uintBitsToFloat(s_mem[15u * 17u + t]);
         if (ly == 0u) {
-            p0 = el0 + oo0;
-            p1 = el1 + oo1;
-            p2 = el2 + oo2;
-            p3 = el3 + oo3;
-            p4 = eh3 + oo4;
-            p5 = eh2 + oo5;
-            p6 = eh1 + oo6;
-            p7 = eh0 + oo7;
+            p0 = uintBitsToFloat(s_mem[0u * 17u + t]) + uintBitsToFloat(s_mem[8u * 17u + t]);
+            p1 = uintBitsToFloat(s_mem[1u * 17u + t]) + uintBitsToFloat(s_mem[9u * 17u + t]);
+            p2 = uintBitsToFloat(s_mem[2u * 17u + t]) + uintBitsToFloat(s_mem[10u * 17u + t]);
+            p3 = uintBitsToFloat(s_mem[3u * 17u + t]) + uintBitsToFloat(s_mem[11u * 17u + t]);
+            p4 = uintBitsToFloat(s_mem[7u * 17u + t]) + uintBitsToFloat(s_mem[12u * 17u + t]);
+            p5 = uintBitsToFloat(s_mem[6u * 17u + t]) + uintBitsToFloat(s_mem[13u * 17u + t]);
+            p6 = uintBitsToFloat(s_mem[5u * 17u + t]) + uintBitsToFloat(s_mem[14u * 17u + t]);
+            p7 = uintBitsToFloat(s_mem[4u * 17u + t]) + uintBitsToFloat(s_mem[15u * 17u + t]);
         } else {
-            p0 = eh0 - oo7;
-            p1 = eh1 - oo6;
-            p2 = eh2 - oo5;
-            p3 = eh3 - oo4;
-            p4 = el3 - oo3;
-            p5 = el2 - oo2;
-            p6 = el1 - oo1;
-            p7 = el0 - oo0;
+            p0 = uintBitsToFloat(s_mem[4u * 17u + t]) - uintBitsToFloat(s_mem[15u * 17u + t]);
+            p1 = uintBitsToFloat(s_mem[5u * 17u + t]) - uintBitsToFloat(s_mem[14u * 17u + t]);
+            p2 = uintBitsToFloat(s_mem[6u * 17u + t]) - uintBitsToFloat(s_mem[13u * 17u + t]);
+            p3 = uintBitsToFloat(s_mem[7u * 17u + t]) - uintBitsToFloat(s_mem[12u * 17u + t]);
+            p4 = uintBitsToFloat(s_mem[3u * 17u + t]) - uintBitsToFloat(s_mem[11u * 17u + t]);
+            p5 = uintBitsToFloat(s_mem[2u * 17u + t]) - uintBitsToFloat(s_mem[10u * 17u + t]);
+            p6 = uintBitsToFloat(s_mem[1u * 17u + t]) - uintBitsToFloat(s_mem[9u * 17u + t]);
+            p7 = uintBitsToFloat(s_mem[0u * 17u + t]) - uintBitsToFloat(s_mem[8u * 17u + t]);
         }
         barrier();
         s_mem[(bo + 0u) * 17u + t] = floatBitsToUint(p0);
@@ -1138,19 +1174,19 @@ void main() {
     {
         uint rb = t * 17u;
         uint off = rb + ly;
-        float i0 = uintBitsToFloat(s_mem[off + 0u]);
-        float i1 = uintBitsToFloat(s_mem[off + 2u]);
-        float i2 = uintBitsToFloat(s_mem[off + 4u]);
-        float i3 = uintBitsToFloat(s_mem[off + 6u]);
-        float i4 = uintBitsToFloat(s_mem[off + 8u]);
-        float i5 = uintBitsToFloat(s_mem[off + 10u]);
-        float i6 = uintBitsToFloat(s_mem[off + 12u]);
-        float i7 = uintBitsToFloat(s_mem[off + 14u]);
         float p0, p1, p2, p3, p4, p5, p6, p7;
         if (ly == 0u) {
-            IDCT16_EVEN(i0, i1, i2, i3, i4, i5, i6, i7, p0, p1, p2, p3, p4, p5, p6, p7)
+            IDCT16_EVEN(uintBitsToFloat(s_mem[off + 0u]), uintBitsToFloat(s_mem[off + 2u]),
+                        uintBitsToFloat(s_mem[off + 4u]), uintBitsToFloat(s_mem[off + 6u]),
+                        uintBitsToFloat(s_mem[off + 8u]), uintBitsToFloat(s_mem[off + 10u]),
+                        uintBitsToFloat(s_mem[off + 12u]), uintBitsToFloat(s_mem[off + 14u]),
+                        p0, p1, p2, p3, p4, p5, p6, p7)
         } else {
-            IDCT16_ODD(i0, i1, i2, i3, i4, i5, i6, i7, p0, p1, p2, p3, p4, p5, p6, p7)
+            IDCT16_ODD(uintBitsToFloat(s_mem[off + 0u]), uintBitsToFloat(s_mem[off + 2u]),
+                       uintBitsToFloat(s_mem[off + 4u]), uintBitsToFloat(s_mem[off + 6u]),
+                       uintBitsToFloat(s_mem[off + 8u]), uintBitsToFloat(s_mem[off + 10u]),
+                       uintBitsToFloat(s_mem[off + 12u]), uintBitsToFloat(s_mem[off + 14u]),
+                       p0, p1, p2, p3, p4, p5, p6, p7)
         }
         barrier();
         uint bo = rb + ly * 8u;
@@ -1164,40 +1200,24 @@ void main() {
         s_mem[bo + 7u] = floatBitsToUint(p7);
         barrier();
 
-        float el0 = uintBitsToFloat(s_mem[rb + 0u]);
-        float el1 = uintBitsToFloat(s_mem[rb + 1u]);
-        float el2 = uintBitsToFloat(s_mem[rb + 2u]);
-        float el3 = uintBitsToFloat(s_mem[rb + 3u]);
-        float eh0 = uintBitsToFloat(s_mem[rb + 4u]);
-        float eh1 = uintBitsToFloat(s_mem[rb + 5u]);
-        float eh2 = uintBitsToFloat(s_mem[rb + 6u]);
-        float eh3 = uintBitsToFloat(s_mem[rb + 7u]);
-        float oo0 = uintBitsToFloat(s_mem[rb + 8u]);
-        float oo1 = uintBitsToFloat(s_mem[rb + 9u]);
-        float oo2 = uintBitsToFloat(s_mem[rb + 10u]);
-        float oo3 = uintBitsToFloat(s_mem[rb + 11u]);
-        float oo4 = uintBitsToFloat(s_mem[rb + 12u]);
-        float oo5 = uintBitsToFloat(s_mem[rb + 13u]);
-        float oo6 = uintBitsToFloat(s_mem[rb + 14u]);
-        float oo7 = uintBitsToFloat(s_mem[rb + 15u]);
         if (ly == 0u) {
-            p0 = el0 + oo0;
-            p1 = el1 + oo1;
-            p2 = el2 + oo2;
-            p3 = el3 + oo3;
-            p4 = eh3 + oo4;
-            p5 = eh2 + oo5;
-            p6 = eh1 + oo6;
-            p7 = eh0 + oo7;
+            p0 = uintBitsToFloat(s_mem[rb + 0u]) + uintBitsToFloat(s_mem[rb + 8u]);
+            p1 = uintBitsToFloat(s_mem[rb + 1u]) + uintBitsToFloat(s_mem[rb + 9u]);
+            p2 = uintBitsToFloat(s_mem[rb + 2u]) + uintBitsToFloat(s_mem[rb + 10u]);
+            p3 = uintBitsToFloat(s_mem[rb + 3u]) + uintBitsToFloat(s_mem[rb + 11u]);
+            p4 = uintBitsToFloat(s_mem[rb + 7u]) + uintBitsToFloat(s_mem[rb + 12u]);
+            p5 = uintBitsToFloat(s_mem[rb + 6u]) + uintBitsToFloat(s_mem[rb + 13u]);
+            p6 = uintBitsToFloat(s_mem[rb + 5u]) + uintBitsToFloat(s_mem[rb + 14u]);
+            p7 = uintBitsToFloat(s_mem[rb + 4u]) + uintBitsToFloat(s_mem[rb + 15u]);
         } else {
-            p0 = eh0 - oo7;
-            p1 = eh1 - oo6;
-            p2 = eh2 - oo5;
-            p3 = eh3 - oo4;
-            p4 = el3 - oo3;
-            p5 = el2 - oo2;
-            p6 = el1 - oo1;
-            p7 = el0 - oo0;
+            p0 = uintBitsToFloat(s_mem[rb + 4u]) - uintBitsToFloat(s_mem[rb + 15u]);
+            p1 = uintBitsToFloat(s_mem[rb + 5u]) - uintBitsToFloat(s_mem[rb + 14u]);
+            p2 = uintBitsToFloat(s_mem[rb + 6u]) - uintBitsToFloat(s_mem[rb + 13u]);
+            p3 = uintBitsToFloat(s_mem[rb + 7u]) - uintBitsToFloat(s_mem[rb + 12u]);
+            p4 = uintBitsToFloat(s_mem[rb + 3u]) - uintBitsToFloat(s_mem[rb + 11u]);
+            p5 = uintBitsToFloat(s_mem[rb + 2u]) - uintBitsToFloat(s_mem[rb + 10u]);
+            p6 = uintBitsToFloat(s_mem[rb + 1u]) - uintBitsToFloat(s_mem[rb + 9u]);
+            p7 = uintBitsToFloat(s_mem[rb + 0u]) - uintBitsToFloat(s_mem[rb + 8u]);
         }
         barrier();
         s_mem[bo + 0u] = floatBitsToUint(p0);
@@ -1214,7 +1234,7 @@ void main() {
     if (tx + t < pc.width) {
         float wx_norm = hannWin(t) / max(hannWeight1D(tx + t, pc.width, pc.grid_w, max_tx), 1e-6);
         bool add_ref = (pc.is_ref_frame & 1u) != 0u;
-        for (uint k = 0u; k < 8u; ++k) {
+        for (uint k = 0u; k < k_end; ++k) {
             uint r = ly * 8u + k;
             if (ty + r >= pc.height) {
                 break;

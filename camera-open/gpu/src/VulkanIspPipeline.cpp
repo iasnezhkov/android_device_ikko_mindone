@@ -1625,7 +1625,7 @@ struct VulkanIspPipeline::RuntimeHandles {
     std::array<VkPipelineHandle, 4> pipe_ccm_tonemap{};
     std::array<VkPipelineHandle, 6> pipe_rl_deconv{};
     std::array<VkPipelineHandle, 8> pipe_hdr_merge{};
-    std::array<VkPipelineHandle, 3> pipe_video_eis{};
+    std::array<VkPipelineHandle, 4> pipe_video_eis{};
 
     VkDescriptorSetHandle ds_black_lsc = 0;
     VkDescriptorSetHandle ds_demosaic = 0;
@@ -2646,7 +2646,8 @@ struct VulkanIspPipeline::RuntimeHandles {
                            &dsl_video_eis, &pl_video_eis) &&
                 makeVidSpec(0U, 16U, 16U, &pipe_video_eis[0]) &&
                 makeVidSpec(1U, 16U, 16U, &pipe_video_eis[1]) &&
-                makeVidSpec(2U, 1U, 1U, &pipe_video_eis[2]);
+                makeVidSpec(2U, 1U, 1U, &pipe_video_eis[2]) &&
+                makeVidSpec(3U, 16U, 16U, &pipe_video_eis[3]);
             if (vid_ok) {
                 VkDescriptorSetAllocateInfoRaw dsai{};
                 dsai.sType = kVkStructureTypeDescriptorSetAllocateInfo;
@@ -4820,8 +4821,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     rt_->flushBuffer(rt_->buf_vid_ubo, sizeof(VideoParamsUbo));
     auto tu1 = std::chrono::steady_clock::now();
 
-    const uint32_t gx = (stride_u32 + 15U) / 16U;
-    const uint32_t gy = ((out_h / 2U) + 15U) / 16U;
+    const uint32_t gx = (stride_u32 + 3U) / 4U;
+    const uint32_t gy = (out_h + 15U) / 16U;
     const uint32_t ae_gx = (ae_ncols + 15U) / 16U;
     const uint32_t ae_gy = (ae_nrows + 15U) / 16U;
     if (do_gpu_ae) {
@@ -4849,7 +4850,9 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
                 rt_->cmd_dispatch(cb, 1U, 1U, 1U);
                 rt_->recordComputeBarrier(cb);
             }
-            rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_video_eis[0]);
+            rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute,
+                                   do_full_res_mhc ? rt_->pipe_video_eis[3]
+                                                   : rt_->pipe_video_eis[0]);
             rt_->cmd_dispatch(cb, gx, gy, 1U);
             rt_->recordHostReadBarrier(cb);
             rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 1U);
@@ -5678,7 +5681,8 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
         return (grid > cls) ? ((grid - cls + 1U) / 2U) : 0U;
     };
 
-    auto recordUnpack = [&](VkCommandBufferHandle cb, uint32_t alts, uint32_t ch_or_luma) {
+    auto recordUnpack = [&](VkCommandBufferHandle cb, uint32_t alts, uint32_t ch_or_luma,
+                            bool emit_barrier = true) {
         HdrMergePush p = pc;
         p.mode = 3U;
         p.level = ch_or_luma;
@@ -5687,7 +5691,9 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
         rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
                                 sizeof(HdrMergePush), &p);
         rt_->cmd_dispatch(cb, pix_gx, pix_gy, 1U + alts);
-        rt_->recordComputeBarrier(cb);
+        if (emit_barrier) {
+            rt_->recordComputeBarrier(cb);
+        }
     };
 
     auto recordRepack = [&](VkCommandBufferHandle cb, uint32_t ch) {
@@ -5824,7 +5830,7 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
                 recordUnpack(cb, num_alts_total, 4U);
                 recordAlign(cb, num_alts_total);
                 for (uint32_t ch = 0; ch < 4U; ++ch) {
-                    recordUnpack(cb, num_alts_total, ch);
+                    recordUnpack(cb, num_alts_total, ch, false);
                     HdrMergePush p = pc;
                     p.mode = 2U;
                     p.num_alts = num_alts_total;
@@ -5892,7 +5898,7 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
                 if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
                         rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_hdr_merge, 0U, 1U,
                                          &rt_->ds_hdr_merge, 0U, nullptr);
-                        recordUnpack(cb, alts, ch);
+                        recordUnpack(cb, alts, ch, !clear_first);
                         if (clear_first) {
                             HdrMergePush p = pc;
                             p.mode = 2U;

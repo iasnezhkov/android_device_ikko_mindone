@@ -1607,8 +1607,8 @@ PY
       exit 1
     fi
     if [ "$OPEN_CAMERA_MODE" = "open" ]; then
-      if ! command -v dtc >/dev/null 2>&1; then
-        echo "FATAL: dtc not available to build no-op dtbo.img for merged open-camera DTB" >&2
+      if ! command -v fdtput >/dev/null 2>&1; then
+        echo "FATAL: fdtput not available to build LK-compatible dtbo.img for open-camera DTB" >&2
         exit 1
       fi
       DTBO_WORK="$(mktemp -d)"
@@ -1645,7 +1645,68 @@ PY
         echo "FATAL: merged mindone.dtb lost /__symbols__ required for runtime dtbo.img overlay" >&2
         exit 1
       fi
-      python3 -B - device/ikko/mindone/kernel/dtb/mindone.dtb.merged "$OPEN_GPU_MODE" <<'PY'
+      cp -f "$DTBO_WORK/mindone-overlay.dtbo" "$DTBO_WORK/lk-open-camera.dtbo"
+      python3 -B - "$DTBO_WORK/lk-open-camera.dtbo" <<'PY'
+import pathlib
+import subprocess
+import sys
+
+fdt_path = pathlib.Path(sys.argv[1])
+disable_targets = ("kd_camera_hw1", "gpio_flashled")
+disable_compats = {
+    "mediatek,camera_eeprom",
+    "mediatek,camera_main",
+    "mediatek,camera_main_af",
+    "mediatek,lm3643",
+}
+patched = []
+
+for sym in disable_targets:
+    try:
+        refs = subprocess.check_output(
+            ["fdtget", "-t", "s", str(fdt_path), "/__fixups__", sym],
+            text=True,
+        ).split()
+    except subprocess.CalledProcessError:
+        continue
+    for ref in refs:
+        parts = ref.split(":", 2)
+        if len(parts) >= 2 and parts[1] == "target":
+            ov = parts[0] + "/__overlay__"
+            subprocess.run(["fdtput", "-t", "s", str(fdt_path), ov, "status", "disabled"], check=True)
+            patched.append((sym, ov))
+
+def walk(path):
+    try:
+        props = subprocess.check_output(["fdtget", "-p", str(fdt_path), path], text=True).split()
+    except subprocess.CalledProcessError:
+        return
+    if "compatible" in props:
+        comp = subprocess.check_output(
+            ["fdtget", "-t", "s", str(fdt_path), path, "compatible"],
+            text=True,
+        ).strip()
+        if any(c in disable_compats for c in comp.split()):
+            subprocess.run(["fdtput", "-t", "s", str(fdt_path), path, "status", "disabled"], check=True)
+            patched.append((comp, path))
+    try:
+        subs = subprocess.check_output(["fdtget", "-l", str(fdt_path), path], text=True).split()
+    except subprocess.CalledProcessError:
+        subs = []
+    for s in subs:
+        walk((path.rstrip("/") + "/" + s) if path != "/" else "/" + s)
+
+walk("/")
+if len(patched) < 6:
+    raise SystemExit(f"FATAL: expected >=6 legacy camera DTBO nodes neutralized, got {patched!r}")
+blob = fdt_path.read_bytes()
+for marker in (b"sd5302h,dsi,vdo,amoled", b"panel3@0", b"pio\x00"):
+    if marker not in blob:
+        raise SystemExit(f"FATAL: LK-compatible open-camera DTBO missing required marker {marker!r}")
+PY
+      fdtoverlay -i device/ikko/mindone/kernel/dtb/mindone.dtb.merged \
+        -o "$DTBO_WORK/post-lk.dtb" "$DTBO_WORK/lk-open-camera.dtbo"
+      python3 -B - "$DTBO_WORK/post-lk.dtb" "$OPEN_GPU_MODE" <<'PY'
 import subprocess
 import sys
 
@@ -1665,7 +1726,7 @@ for sym in (
     p = fdt_str("/__symbols__", sym)
     st = fdt_str(p, "status")
     if st != "okay":
-        raise SystemExit(f"FATAL: merged DTB {sym} ({p}) status={st!r}, expected 'okay'")
+        raise SystemExit(f"FATAL: post-LK DTB {sym} ({p}) status={st!r}, expected 'okay'")
 
 for sym in (
     "kd_camera_hw1",
@@ -1683,20 +1744,16 @@ for sym in (
     p = fdt_str("/__symbols__", sym)
     st = fdt_str(p, "status")
     if st != "disabled":
-        raise SystemExit(f"FATAL: merged DTB legacy {sym} ({p}) status={st!r}, expected 'disabled'")
+        raise SystemExit(f"FATAL: post-LK DTB legacy {sym} ({p}) status={st!r}, expected 'disabled'")
 
 if gpu_mode == "panfrost":
     if fdt_str(fdt_str("/__symbols__", "mali"), "status") != "okay":
-        raise SystemExit("FATAL: merged DTB mali status is not 'okay'")
+        raise SystemExit("FATAL: post-LK DTB mali status is not 'okay'")
     for sym in ("gpufreq", "ged"):
         if fdt_str(fdt_str("/__symbols__", sym), "status") != "disabled":
-            raise SystemExit(f"FATAL: merged DTB {sym} status is not 'disabled'")
+            raise SystemExit(f"FATAL: post-LK DTB {sym} status is not 'disabled'")
 PY
-      printf '/dts-v1/;\n/plugin/;\n&chosen {\n};\n' > "$DTBO_WORK/noop.dtso"
-      dtc -@ -a 8 -I dts -O dtb -o "$DTBO_WORK/noop.dtbo" "$DTBO_WORK/noop.dtso"
-      fdtoverlay -i device/ikko/mindone/kernel/dtb/mindone.dtb.merged \
-        -o "$DTBO_WORK/post-lk.dtb" "$DTBO_WORK/noop.dtbo"
-      python3 -B - "$DTBO_WORK/noop.dtbo" "$DTBO_WORK/dtbo-meta.json" device/ikko/mindone/kernel/dtbo.img <<'PY'
+      python3 -B - "$DTBO_WORK/lk-open-camera.dtbo" "$DTBO_WORK/dtbo-meta.json" device/ikko/mindone/kernel/dtbo.img <<'PY'
 import json
 import pathlib
 import struct
@@ -1734,7 +1791,7 @@ pathlib.Path(sys.argv[3]).write_bytes(hdr + ent + dtbo)
 PY
       mv -f device/ikko/mindone/kernel/dtb/mindone.dtb.merged device/ikko/mindone/kernel/dtb/mindone.dtb
       rm -rf "$DTBO_WORK"
-      echo "Merged mindone-overlay.dtbo + opt-in DTBOs into mindone.dtb and packed no-op dtbo.img"
+      echo "Merged mindone-overlay.dtbo + opt-in DTBOs into mindone.dtb and packed LK-compatible open-camera dtbo.img"
     else
       fdtoverlay -i device/ikko/mindone/kernel/dtb/mindone.dtb \
         -o device/ikko/mindone/kernel/dtb/mindone.dtb.merged \

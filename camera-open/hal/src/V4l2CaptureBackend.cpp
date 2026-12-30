@@ -1858,7 +1858,7 @@ Status V4l2CaptureBackend::readTemperatureC(float* out_temp_c) {
     if (!out_temp_c) {
         return Status::Error(ErrorCode::InvalidArgument, "out_temp_c is null");
     }
-    const std::string path = "/sys/bus/i2c/devices/4-0010/temp_c";
+    const std::string path = "/sys/devices/platform/soc/11eb1000.i2c/i2c-4/4-0010/temp_c";
     std::error_code ec;
     if (!fs::exists(path, ec) || ec) {
         *out_temp_c = 35.0f;

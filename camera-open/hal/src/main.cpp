@@ -20,6 +20,7 @@
 
 #if defined(MINDONE_ANDROID_SOONG_BUILD)
 #define LOG_TAG "mindone.camera.open"
+#include <android-base/properties.h>
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
 #include <log/log.h>
@@ -75,11 +76,14 @@ int main() {
     core->setImuGyroDriver(imu);
 
 #if defined(MINDONE_ANDROID_SOONG_BUILD)
-    bool hall_attached = core->attachHallFlipMonitor(
-        mindone::cam::hal::HallFlipMonitor::kDefaultHallSysfsPath);
-    ALOGI("MindOne Open Camera Provider: hall_flip=%s ois=%s imu=%s vulkan=%s",
-          hall_attached ? "active" : "absent", ois->isAvailable() ? "ready" : "absent",
-          imu->isAvailable() ? "hf_manager" : "absent",
+    const bool flip_exclusive =
+        ::android::base::GetBoolProperty("persist.vendor.camera.flip_exclusive", false);
+    const bool hall_attached =
+        flip_exclusive &&
+        core->attachHallFlipMonitor(mindone::cam::hal::HallFlipMonitor::kDefaultHallSysfsPath);
+    const char* hall_state = flip_exclusive ? (hall_attached ? "active" : "absent") : "disabled";
+    ALOGI("MindOne Open Camera Provider: hall_flip=%s ois=%s imu=%s vulkan=%s", hall_state,
+          ois->isAvailable() ? "ready" : "absent", imu->isAvailable() ? "hf_manager" : "absent",
           vk_isp->deviceInfo().using_cpu_fallback ? "cpu_fallback" : "gpu");
 
     ABinderProcess_setThreadPoolMaxThreadCount(16);

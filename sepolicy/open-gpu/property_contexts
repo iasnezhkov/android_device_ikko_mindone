@@ -2,3 +2,4 @@
 # SPDX-License-Identifier: Apache-2.0
 
 vendor.minigbm. u:object_r:vendor_mindone_minigbm_prop:s0 prefix
+vendor.mesa. u:object_r:vendor_mindone_mesa_prop:s0 prefix

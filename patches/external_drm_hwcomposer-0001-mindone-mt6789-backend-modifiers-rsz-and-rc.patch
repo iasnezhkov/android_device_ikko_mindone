@@ -97,10 +97,10 @@ index 4183e34..d09bcb6 100644
          "hwc/HwcDisplay.cpp",
 diff --git a/backend/MediatekBackend.cpp b/backend/MediatekBackend.cpp
 new file mode 100644
-index 0000000..ade7e4a
+index 0000000..9767992
 --- /dev/null
 +++ b/backend/MediatekBackend.cpp
-@@ -0,0 +1,786 @@
+@@ -0,0 +1,800 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
@@ -767,6 +767,20 @@ index 0000000..ade7e4a
 +    return GetFlattenedComposition(layers, FlattenReason::kCtmWithOffset);
 +  }
 +
++  Colorspace first_cs = Colorspace::kDefault;
++  for (const auto* layer : layers) {
++    const Colorspace cs = layer->GetLayerData().colorspace;
++    if (cs == Colorspace::kDefault || cs == Colorspace::kBt709Ycc ||
++        cs == Colorspace::kBt601Ycc || cs == Colorspace::kSmpte170MYcc) {
++      continue;
++    }
++    if (first_cs == Colorspace::kDefault) {
++      first_cs = cs;
++    } else if (first_cs != cs) {
++      return GetFlattenedComposition(layers, FlattenReason::kValidateFailed);
++    }
++  }
++
 +  bool use_cursor_plane = false;
 +  const auto* cursor_layer = GetCursorLayer(layers);
 +  const auto cursor_plane = display->GetCursorPlane();
@@ -932,10 +946,10 @@ index 0000000..b7fd791
 +}
 diff --git a/backend/MediatekMdpBlitter.cpp b/backend/MediatekMdpBlitter.cpp
 new file mode 100644
-index 0000000..9c45939
+index 0000000..575d4a4
 --- /dev/null
 +++ b/backend/MediatekMdpBlitter.cpp
-@@ -0,0 +1,1848 @@
+@@ -0,0 +1,1855 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
@@ -970,7 +984,7 @@ index 0000000..9c45939
 +namespace {
 +
 +constexpr size_t kMaxPoolGeometries = 4;
-+constexpr size_t kMaxSlotsPerGeometry = 6;
++constexpr size_t kMaxSlotsPerGeometry = 4;
 +constexpr size_t kMaxSrcIovaCache = 24;
 +constexpr uint32_t kMinMdpDim = 16;
 +constexpr uint32_t kMaxMdpDim = 4096;
@@ -1431,7 +1445,7 @@ index 0000000..9c45939
 +  }
 +}
 +
-+UniqueFd OpenDmaHeap() {
++UniqueFd OpenDmaHeap(const char** out_path) {
 +  static constexpr const char* kHeapPaths[] = {
 +      "/dev/dma_heap/mtk_mm-uncached",
 +      "/dev/dma_heap/system-uncached",
@@ -1441,6 +1455,9 @@ index 0000000..9c45939
 +  for (const char* path : kHeapPaths) {
 +    int fd = open(path, O_RDONLY | O_CLOEXEC);
 +    if (fd >= 0) {
++      if (out_path != nullptr) {
++        *out_path = path;
++      }
 +      return MakeUniqueFd(fd);
 +    }
 +  }
@@ -2155,12 +2172,14 @@ index 0000000..9c45939
 +    return nullptr;
 +  }
 +  UniqueFd mdp_fd = MakeUniqueFd(raw_mdp);
-+  UniqueFd heap_fd = OpenDmaHeap();
++  const char* heap_path = "unknown";
++  UniqueFd heap_fd = OpenDmaHeap(&heap_path);
 +  if (!heap_fd) {
 +    ALOGW("MediatekMdpBlitter: dma_heap unavailable (errno=%d)", errno);
 +    return nullptr;
 +  }
-+  ALOGI("MediatekMdpBlitter: enabled direct /dev/mtk_mdp offload");
++  ALOGI("MediatekMdpBlitter: enabled direct /dev/mtk_mdp offload (heap=%s)",
++        heap_path);
 +  return std::unique_ptr<MediatekMdpBlitter>(
 +      new MediatekMdpBlitter(importer, std::move(mdp_fd), std::move(heap_fd)));
 +}
@@ -2354,10 +2373,8 @@ index 0000000..9c45939
 +  key.crop_y = geom.crop_y;
 +  key.crop_w = geom.crop_w;
 +  key.crop_h = geom.crop_h;
-+  key.dst_left = geom.dst_rect.left;
-+  key.dst_top = geom.dst_rect.top;
-+  key.dst_right = geom.dst_rect.right;
-+  key.dst_bottom = geom.dst_rect.bottom;
++  key.dst_width = static_cast<uint32_t>(geom.dst_rect.Width());
++  key.dst_height = static_cast<uint32_t>(geom.dst_rect.Height());
 +  key.rot_deg = geom.rot_deg;
 +  key.flip_h = geom.flip_h;
 +  key.color_encoding = sbi.color_encoding;
@@ -2749,6 +2766,10 @@ index 0000000..9c45939
 +  return std::move(pending->output);
 +}
 +
++void MediatekMdpBlitter::ReapIdlePools() {
++  ReleaseBuffers();
++}
++
 +void MediatekMdpBlitter::ReleaseBuffers() {
 +  std::lock_guard<std::mutex> lock(mutex_);
 +  bool any_in_flight = false;
@@ -2786,10 +2807,10 @@ index 0000000..9c45939
 +}
 diff --git a/backend/MediatekMdpBlitter.h b/backend/MediatekMdpBlitter.h
 new file mode 100644
-index 0000000..d322a20
+index 0000000..a50d4ab
 --- /dev/null
 +++ b/backend/MediatekMdpBlitter.h
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,225 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
@@ -2870,10 +2891,8 @@ index 0000000..d322a20
 +  uint32_t crop_y = 0;
 +  uint32_t crop_w = 0;
 +  uint32_t crop_h = 0;
-+  int32_t dst_left = 0;
-+  int32_t dst_top = 0;
-+  int32_t dst_right = 0;
-+  int32_t dst_bottom = 0;
++  uint32_t dst_width = 0;
++  uint32_t dst_height = 0;
 +  uint32_t rot_deg = 0;
 +  bool flip_h = false;
 +  BufferColorEncoding color_encoding = BufferColorEncoding::kUndefined;
@@ -2890,8 +2909,7 @@ index 0000000..d322a20
 +           src_format == o.src_format && src_width == o.src_width &&
 +           src_height == o.src_height && crop_x == o.crop_x &&
 +           crop_y == o.crop_y && crop_w == o.crop_w && crop_h == o.crop_h &&
-+           dst_left == o.dst_left && dst_top == o.dst_top &&
-+           dst_right == o.dst_right && dst_bottom == o.dst_bottom &&
++           dst_width == o.dst_width && dst_height == o.dst_height &&
 +           rot_deg == o.rot_deg && flip_h == o.flip_h &&
 +           color_encoding == o.color_encoding &&
 +           sample_range == o.sample_range && colorspace == o.colorspace &&
@@ -2942,6 +2960,8 @@ index 0000000..d322a20
 +  bool WaitAsync(const PendingBlit& pending) override;
 +
 +  void ReleaseBuffers() override;
++
++  void ReapIdlePools() override;
 +
 + private:
 +  struct PoolKey {
@@ -3078,7 +3098,7 @@ new file mode 100644
 index 0000000..34a9c09
 --- /dev/null
 +++ b/compositor/LayerPreprocessor.h
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,71 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
@@ -3145,6 +3165,8 @@ index 0000000..34a9c09
 +  }
 +
 +  virtual void ReleaseBuffers() = 0;
++
++  virtual void ReapIdlePools() {}
 +};
 +
 +}
@@ -3174,13 +3196,25 @@ index 1bd58f1..ff4694d 100644
  
    std::vector<LayerToPlaneJoining> plan;
 diff --git a/drm/DrmAtomicStateManager.cpp b/drm/DrmAtomicStateManager.cpp
-index 99d646f..19db6b5 100644
+index 99d646f..dd527f4 100644
 --- a/drm/DrmAtomicStateManager.cpp
 +++ b/drm/DrmAtomicStateManager.cpp
-@@ -26,8 +26,11 @@
+@@ -14,8 +14,6 @@
+  * limitations under the License.
+  */
+ 
+-#undef NDEBUG /* Required for assert to work */
+-
+ #define ATRACE_TAG ATRACE_TAG_GRAPHICS
+ 
+ #include "DrmAtomicStateManager.h"
+@@ -25,9 +23,13 @@
+ #include <utils/Trace.h>
  
  #include <algorithm>
- #include <cassert>
+-#include <cassert>
++#include <cerrno>
++#include <chrono>
 +#include <utility>
 +#include <vector>
  
@@ -3189,7 +3223,21 @@ index 99d646f..19db6b5 100644
  #include "compositor/LayerToPlaneJoiningPlan.h"
  #include "drm/DrmConnector.h"
  #include "drm/DrmCrtc.h"
-@@ -98,7 +101,7 @@ void DrmAtomicStateManager::CleanFailedCommit() {
+@@ -86,11 +88,10 @@ void DrmAtomicStateManager::WaitLastFrame() {
+ }
+ 
+ void DrmAtomicStateManager::CleanFailedCommit() {
+-  // Disable the hw used by the last active composition. This allows us to
+-  // signal the release fences from that composition to avoid hanging.
+   AtomicCommitArgs cl_args{};
++  cl_args.blocking = true;
+   cl_args.composition = std::make_shared<LayerToPlaneJoiningPlan>();
+-  if (CommitFrame(cl_args, /* test_only */ false)) {
++  if (!CommitFrame(cl_args, false)) {
+     ALOGE("Failed to clean-up active composition for pipeline %s",
+           pipe_->connector->Get()->GetName().c_str());
+   }
+@@ -98,7 +99,7 @@ void DrmAtomicStateManager::CleanFailedCommit() {
  
  // NOLINTNEXTLINE (readability-function-cognitive-complexity): Fixme
  std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
@@ -3198,7 +3246,7 @@ index 99d646f..19db6b5 100644
    // NOLINTNEXTLINE(misc-const-correctness)
    ATRACE_CALL();
  
-@@ -111,11 +114,80 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+@@ -111,12 +112,83 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
    }
  
    if (!committed_frame_state_.crtc_active_state) {
@@ -3207,6 +3255,8 @@ index 99d646f..19db6b5 100644
      args.power_mode = HwcDisplay::PowerMode::kOn;
    }
  
+-  auto atomic_request = GetAtomicModeReqForArgs(args);
++  bool used_mdp_this_frame = false;
 +  if (!test_only) {
 +    std::vector<std::pair<size_t, LayerPreprocessor::PendingBlit>> pending_blits;
 +    bool submit_failed = false;
@@ -3250,6 +3300,7 @@ index 99d646f..19db6b5 100644
 +        pending_blits.emplace_back(i, std::move(*pending));
 +      }
 +    }
++    used_mdp_this_frame = !pending_blits.empty();
 +
 +    if (!waited_last_frame) {
 +      WaitLastFrame();
@@ -3278,23 +3329,203 @@ index 99d646f..19db6b5 100644
 +    }
 +  }
 +
-   auto atomic_request = GetAtomicModeReqForArgs(args);
++  auto atomic_request = GetAtomicModeReqForArgs(args, test_only);
    if (!atomic_request) {
      ALOGE("Failed to get property set");
-@@ -200,6 +272,12 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
-     frame_objects_.emplace(std::move(atomic_request->used_kms_objects));
+     return std::nullopt;
+@@ -151,6 +223,26 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+                               flags, drm);
    }
  
++  if ((err == -EBUSY || (err < 0 && errno == EBUSY)) && nonblock) {
++    static constexpr int kRetryUs[] = {200, 400, 800};
++    for (int delay_us : kRetryUs) {
++      ATRACE_NAME("Commit_ebusy_retry");
++      std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
++      err = drmModeAtomicCommit(*drm->GetFd(),
++                                atomic_request->property_set.get(), flags, drm);
++      if (err != -EBUSY && !(err < 0 && errno == EBUSY)) {
++        break;
++      }
++    }
++    if (err == -EBUSY || (err < 0 && errno == EBUSY)) {
++      ATRACE_NAME("Commit_ebusy_block_fallback");
++      flags &= ~static_cast<uint32_t>(DRM_MODE_ATOMIC_NONBLOCK);
++      nonblock = false;
++      err = drmModeAtomicCommit(*drm->GetFd(),
++                                atomic_request->property_set.get(), flags, drm);
++    }
++  }
++
+   if (err != 0 && args.seamless) {
+     ALOGE(
+         "Seamless commit failed, retrying a full modeset (visual artifacts may "
+@@ -180,6 +272,15 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+ 
+   committed_frame_state_ = std::move(atomic_request->new_frame_state);
+ 
++  if (atomic_request->pending_ctm_blob) {
++    if (cached_ctm_blob_) {
++      atomic_request->used_kms_objects.blobs.emplace_back(
++          std::move(cached_ctm_blob_));
++    }
++    cached_ctm_blob_ = std::move(atomic_request->pending_ctm_blob);
++    cached_ctm_matrix_ = atomic_request->pending_ctm_matrix;
++  }
++
+   if (args.display_mode) {
+     auto raw_mode = args.display_mode.value().GetRawMode();
+     whole_display_rect_.i_rect = {0, 0, raw_mode.hdisplay, raw_mode.vdisplay};
+@@ -198,6 +299,20 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+     last_present_fence_ = {};
+     frame_objects_ = {};
+     frame_objects_.emplace(std::move(atomic_request->used_kms_objects));
++    frames_tracked_ = frames_staged_;
++  }
++
 +  if ((args.teardown ||
 +       (args.power_mode && *args.power_mode == HwcDisplay::PowerMode::kOff)) &&
 +      pipe_->layer_preprocessor) {
 +    pipe_->layer_preprocessor->ReleaseBuffers();
-+  }
-+
++    non_mdp_frames_ = 0;
++  } else if (pipe_->layer_preprocessor) {
++    if (used_mdp_this_frame) {
++      non_mdp_frames_ = 0;
++    } else if (++non_mdp_frames_ == 120U) {
++      pipe_->layer_preprocessor->ReapIdlePools();
++    }
+   }
+ 
    return result;
+@@ -309,7 +424,8 @@ bool DrmAtomicStateManager::SetDisplayModeIfNeeded(const AtomicCommitArgs &args,
  }
  
-@@ -667,14 +745,17 @@ bool DrmAtomicStateManager::TestAtomicCommit(AtomicCommitArgs &args) {
+ bool DrmAtomicStateManager::SetCtmIfNeeded(const AtomicCommitArgs &args,
+-                                           AtomicRequest &request) {
++                                           AtomicRequest &request,
++                                           bool test_only) {
+   auto *crtc = pipe_->crtc->Get();
+   if (!args.color_matrix || !crtc->GetCtmProperty()) {
+     return true;
+@@ -319,6 +435,13 @@ bool DrmAtomicStateManager::SetCtmIfNeeded(const AtomicCommitArgs &args,
+   if (drm->GetResMan().UseColorPipeline()) {
+     return crtc->GetCtmProperty().AtomicSet(*request.property_set, 0);
+   }
++
++  if (cached_ctm_blob_ && cached_ctm_matrix_.has_value() &&
++      *cached_ctm_matrix_ == *args.color_matrix) {
++    return crtc->GetCtmProperty().AtomicSet(*request.property_set,
++                                            *cached_ctm_blob_);
++  }
++
+   auto drm_color_matrix = ColorUtil::ToColorTransform3x3(args.color_matrix);
+   auto ctm_blob = drm->RegisterUserPropertyBlob(drm_color_matrix.get(),
+                                                 sizeof(drm_color_ctm));
+@@ -331,7 +454,12 @@ bool DrmAtomicStateManager::SetCtmIfNeeded(const AtomicCommitArgs &args,
+     return false;
+   }
+ 
+-  request.used_kms_objects.blobs.emplace_back(std::move(ctm_blob));
++  if (test_only) {
++    request.used_kms_objects.blobs.emplace_back(std::move(ctm_blob));
++  } else {
++    request.pending_ctm_matrix = *args.color_matrix;
++    request.pending_ctm_blob = std::move(ctm_blob);
++  }
+   return true;
+ }
+ 
+@@ -432,7 +560,7 @@ bool DrmAtomicStateManager::SetMinBpcIfNeeded(const AtomicCommitArgs &args,
+ 
+ bool DrmAtomicStateManager::SetCompositionIfNeeded(const AtomicCommitArgs &args,
+                                                    AtomicRequest &request) {
+-  if (!args.composition) {
++  if (!args.composition && !args.teardown) {
+     return true;
+   }
+ 
+@@ -442,6 +570,7 @@ bool DrmAtomicStateManager::SetCompositionIfNeeded(const AtomicCommitArgs &args,
+   // Clear the list of planes for the next frame. It will be repopulated below.
+   request.new_frame_state.used_planes.clear();
+ 
++  if (args.composition) {
+   for (auto &joining : args.composition->plan) {
+     DrmPlane *plane = joining.plane->Get();
+     LayerData &layer = joining.layer;
+@@ -510,6 +639,7 @@ bool DrmAtomicStateManager::SetCompositionIfNeeded(const AtomicCommitArgs &args,
+       request.used_kms_objects.blobs.emplace_back(std::move(degamma_lut_blob));
+     }
+   }
++  }
+ 
+   // Disable all planes that were used in the previous commit which are no
+   // longer being used.
+@@ -521,7 +651,8 @@ bool DrmAtomicStateManager::SetCompositionIfNeeded(const AtomicCommitArgs &args,
+ }
+ 
+ std::unique_ptr<DrmAtomicStateManager::AtomicRequest>
+-DrmAtomicStateManager::GetAtomicModeReqForArgs(AtomicCommitArgs &args) {
++DrmAtomicStateManager::GetAtomicModeReqForArgs(AtomicCommitArgs &args,
++                                               bool test_only) {
+   ATRACE_CALL();
+   auto atomic_request = std::make_unique<AtomicRequest>();
+   atomic_request->property_set = MakeDrmModeAtomicReqUnique();
+@@ -554,7 +685,7 @@ DrmAtomicStateManager::GetAtomicModeReqForArgs(AtomicCommitArgs &args) {
+     return nullptr;
+   }
+ 
+-  if (!SetCtmIfNeeded(args, *atomic_request)) {
++  if (!SetCtmIfNeeded(args, *atomic_request, test_only)) {
+     ALOGE("Failed to set CTM blob");
+     return nullptr;
+   }
+@@ -608,14 +739,14 @@ void DrmAtomicStateManager::ThreadFn() {
+     {
+       std::unique_lock lk(mutex_);
+       base::ScopedLockAssertion lock_assertion(mutex_);
+-      cv_.wait(lk);
++      cv_.wait(lk, [this, tracking_at_the_moment]() {
++        base::ScopedLockAssertion lock_assertion(mutex_);
++        return exit_thread_ || frames_staged_ > tracking_at_the_moment;
++      });
+ 
+       if (exit_thread_)
+         break;
+ 
+-      if (frames_staged_ <= tracking_at_the_moment)
+-        continue;
+-
+       tracking_at_the_moment = frames_staged_;
+ 
+       present_fence = last_present_fence_;
+@@ -649,14 +780,20 @@ void DrmAtomicStateManager::ThreadFn() {
+ }
+ 
+ void DrmAtomicStateManager::CleanupPriorFrameResources() {
+-  assert(frames_staged_ - frames_tracked_ == 1);
+-  assert(last_present_fence_);
+-  assert(frame_objects_.size() > 1);
++  ALOGE_IF(frames_staged_ - frames_tracked_ != 1,
++           "CleanupPriorFrameResources: staged=%d tracked=%d", frames_staged_,
++           frames_tracked_);
++  ALOGE_IF(!last_present_fence_,
++           "CleanupPriorFrameResources: missing last_present_fence_");
++  ALOGE_IF(frame_objects_.size() <= 1,
++           "CleanupPriorFrameResources: frame_objects_ size=%zu",
++           frame_objects_.size());
+ 
+-  // NOLINTNEXTLINE(misc-const-correctness)
+   ATRACE_NAME("CleanupPriorFrameResources");
+-  frames_tracked_++;
+-  frame_objects_.pop();
++  frames_tracked_ = frames_staged_;
++  while (frame_objects_.size() > 1) {
++    frame_objects_.pop();
++  }
+   last_present_fence_ = {};
+ }
+ 
+@@ -667,14 +804,18 @@ bool DrmAtomicStateManager::TestAtomicCommit(AtomicCommitArgs &args) {
  
  std::optional<AtomicCommitResult> DrmAtomicStateManager::ExecuteAtomicCommit(
      AtomicCommitArgs &args) {
@@ -3308,17 +3539,27 @@ index 99d646f..19db6b5 100644
    ALOGE("Composite failed for pipeline %s",
          pipe_->connector->Get()->GetName().c_str());
 -  CleanFailedCommit();
-+  if (!preprocess_failed) {
++  if (!preprocess_failed && committed_frame_state_.crtc_active_state &&
++      !args.display_mode && !args.power_mode && !args.teardown) {
 +    CleanFailedCommit();
 +  }
    return std::nullopt;
  }
  
 diff --git a/drm/DrmAtomicStateManager.h b/drm/DrmAtomicStateManager.h
-index 4e1eb9e..d7661cf 100644
+index 4e1eb9e..b963233 100644
 --- a/drm/DrmAtomicStateManager.h
 +++ b/drm/DrmAtomicStateManager.h
-@@ -107,8 +107,9 @@ class DrmAtomicStateManager : public DrmAtomicCommitSink {
+@@ -93,6 +93,8 @@ class DrmAtomicStateManager : public DrmAtomicCommitSink {
+ 
+     KmsObjects used_kms_objects;
+     KmsState new_frame_state;
++    std::optional<HalColorTransforMatrix> pending_ctm_matrix;
++    DrmModeUserPropertyBlobUnique pending_ctm_blob;
+ 
+     // Make this struct non-copyable and non-movable to avoid dangling
+     // references to struct member addresses.
+@@ -107,8 +109,9 @@ class DrmAtomicStateManager : public DrmAtomicCommitSink {
    void ThreadFn();
  
    DrmAtomicStateManager() = default;
@@ -3330,6 +3571,36 @@ index 4e1eb9e..d7661cf 100644
  
    // Only accessed from main thread.
    DrmDisplayPipeline *pipe_{};
+@@ -125,7 +128,8 @@ class DrmAtomicStateManager : public DrmAtomicCommitSink {
+   bool SetActiveIfNeeded(const AtomicCommitArgs &args, AtomicRequest &request);
+   bool SetDisplayModeIfNeeded(const AtomicCommitArgs &args,
+                               AtomicRequest &request);
+-  bool SetCtmIfNeeded(const AtomicCommitArgs &args, AtomicRequest &request);
++  bool SetCtmIfNeeded(const AtomicCommitArgs &args, AtomicRequest &request,
++                      bool test_only);
+   bool SetColorSpaceIfNeeded(const AtomicCommitArgs &args,
+                              AtomicRequest &request);
+   bool SetContentTypeIfNeeded(const AtomicCommitArgs &args,
+@@ -139,7 +143,7 @@ class DrmAtomicStateManager : public DrmAtomicCommitSink {
+                               AtomicRequest &request);
+ 
+   std::unique_ptr<AtomicRequest> GetAtomicModeReqForArgs(
+-      AtomicCommitArgs &args);
++      AtomicCommitArgs &args, bool test_only);
+   void CheckDoubleSettingState(AtomicCommitArgs &args) const;
+ 
+   std::thread thread_;
+@@ -157,6 +161,10 @@ class DrmAtomicStateManager : public DrmAtomicCommitSink {
+   int frames_staged_ GUARDED_BY(mutex_){};
+   int frames_tracked_ GUARDED_BY(mutex_){};
+ 
++  std::optional<HalColorTransforMatrix> cached_ctm_matrix_;
++  DrmModeUserPropertyBlobUnique cached_ctm_blob_;
++  uint32_t non_mdp_frames_ = 0;
++
+   // Cached gamut mappings
+   std::map<std::tuple<Colorspace, Colorspace>, const mat3> color_transform_map_;
+   // Cached 1D LUTs
 diff --git a/drm/DrmDisplayPipeline.cpp b/drm/DrmDisplayPipeline.cpp
 index 1c5b7e1..3506464 100644
 --- a/drm/DrmDisplayPipeline.cpp
@@ -3580,7 +3851,7 @@ index 9ab3480..f25ae74 100644
    void AddLastPresentFence(SharedFd &fence);
  
 diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
-index 7f3b7ee..8c22cc0 100644
+index 7f3b7ee..c737f29 100644
 --- a/hwc/HwcDisplay.cpp
 +++ b/hwc/HwcDisplay.cpp
 @@ -31,6 +31,7 @@
@@ -3621,7 +3892,7 @@ index 7f3b7ee..8c22cc0 100644
    vsync_worker_->SetVsyncPeriodNs(new_config->mode.GetVSyncPeriodNs());
    // set new vsync period
    return ConfigError::kNone;
-@@ -298,15 +306,6 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
+@@ -298,20 +306,12 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
      return {};
    }
  
@@ -3634,10 +3905,21 @@ index 7f3b7ee..8c22cc0 100644
 -                                       CompositionType::kClient);
 -  }
 -
-   // Notify the flattening controller of a new frame.
-   if (layers_.size() <= 1) {
-     flatcon_->DisableFlattening();
-@@ -326,6 +325,8 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
+-  // Notify the flattening controller of a new frame.
+-  if (layers_.size() <= 1) {
+-    flatcon_->DisableFlattening();
+-  } else {
+-    flatcon_->NewFrame();
++  if (flatcon_) {
++    if (layers_.size() <= 1) {
++      flatcon_->DisableFlattening();
++    } else {
++      flatcon_->NewFrame();
++    }
+   }
+ 
+   validated_composition_.emplace(pipeline_->planner->ValidateDisplay(this));
+@@ -326,6 +326,8 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
      if (it != validated_composition_->composition_types.end()) {
        layer.SetValidatedType(it->second);
      }
@@ -3646,7 +3928,28 @@ index 7f3b7ee..8c22cc0 100644
      if (layer.IsTypeChanged()) {
        changed_layers.emplace_back(id, layer.GetValidatedType());
      }
-@@ -420,6 +421,10 @@ auto HwcDisplay::PresentStagedComposition(
+@@ -376,19 +378,9 @@ auto HwcDisplay::PresentStagedComposition(
+   ++stats.total_frames;
+   stats.layer_count += layers_.size();
+ 
+-  // With multiple displays configured at different refresh rates,
+-  // desired_present_time can be up to almost 2 vsync periods away for the
+-  // slower display. WaitLastFrame() should be called before
+-  // WaitForPresenttime(), otherwise  can lead to a situation where hwc sleeps
+-  // for up to 1.25 vsync period and blocks viable presents in SurfaceFlinger.
+-  GetPipe().atomic_commit_sink->WaitLastFrame();
+-
+   uint32_t vperiod_ns = GetCurrentVsyncPeriodNs();
+   if (desired_present_time && vperiod_ns != 0) {
+-    // DRM atomic uAPI does not support specifying that a commit should be
+-    // applied to some future vsync. Until such uAPI is available, sleep in
+-    // userspace until the next expected vsync time is consistent with the
+-    // desired present time.
++    GetPipe().atomic_commit_sink->WaitLastFrame();
+     WaitForPresentTime(desired_present_time.value(), vperiod_ns);
+   }
+ 
+@@ -420,6 +412,10 @@ auto HwcDisplay::PresentStagedComposition(
      for (const auto &[id, layer] : layers_) {
        validated_composition_->composition_types
            .emplace(&layer, layer.GetValidatedType());
@@ -3657,7 +3960,7 @@ index 7f3b7ee..8c22cc0 100644
      }
    }
  
-@@ -466,16 +471,20 @@ auto HwcDisplay::PresentStagedComposition(
+@@ -466,16 +462,20 @@ auto HwcDisplay::PresentStagedComposition(
  
    ++frame_no_;
  
@@ -3685,12 +3988,15 @@ index 7f3b7ee..8c22cc0 100644
    }
  
    return true;
-@@ -638,6 +647,14 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
+@@ -638,6 +638,17 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
    if (!commit_success && !enabled) {
      return HwcDisplay::Error::kBadParameter;
    }
 +  if (!enabled && vsync_worker_) {
 +    vsync_worker_->SetVsyncTimestampTracking(false);
++    vsync_worker_->SetTimestampCallback(std::nullopt);
++  } else if (enabled && commit_success && vsync_event_en_) {
++    SetVsyncCallbacksEnabled(true);
 +  }
 +  if (!enabled) {
 +    for (auto &l : layers_) {
@@ -3700,7 +4006,24 @@ index 7f3b7ee..8c22cc0 100644
    return HwcDisplay::Error::kNone;
  }
  
-@@ -1021,9 +1038,9 @@ bool HwcDisplay::TestComposition(
+@@ -698,10 +709,12 @@ bool HwcDisplay::Init() {
+   }
+ 
+   if (!IsInHeadlessMode()) {
+-    auto flatcbk = (struct FlatConCallbacks){
+-        .trigger = [this]() { hwc_->SendRefreshEventToClient(handle_); }};
+-    flatcon_ = std::make_unique<FlatteningController>(handle_, flatcbk,
+-                                                      kFlatteningTimeout);
++    if (Properties::FlatteningEnabled()) {
++      auto flatcbk = (struct FlatConCallbacks){
++          .trigger = [this]() { hwc_->SendRefreshEventToClient(handle_); }};
++      flatcon_ = std::make_unique<FlatteningController>(handle_, flatcbk,
++                                                        kFlatteningTimeout);
++    }
+ 
+     if (IsHdcpPropertyPresent()) {
+       ALOGI("HDCP properties found on display %d", int(handle_));
+@@ -1021,9 +1034,9 @@ bool HwcDisplay::TestComposition(
      return false;
    }
    if (GetPipe().atomic_commit_sink->TestAtomicCommit(*a_args)) {
@@ -3713,7 +4036,7 @@ index 7f3b7ee..8c22cc0 100644
      return true;
    }
    return false;
-@@ -1073,15 +1090,15 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
+@@ -1073,25 +1086,31 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
      const auto &client_z_order = composition.composition_plan->client_z_order;
      // Client target buffer may be updated since the composition was validated,
      // so get the latest LayerData.
@@ -3734,7 +4057,27 @@ index 7f3b7ee..8c22cc0 100644
    }
  
    if (!a_args.composition) {
-@@ -1116,7 +1133,9 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
+     return std::nullopt;
+   }
+ 
+-  // CTM will be applied by the client, don't apply DRM CTM
+-  const bool all_client_layers = a_args.composition->client_z_order
+-                                     .has_value() &&
+-                                 a_args.composition->plan.size() == 1;
++  bool all_client_layers = a_args.composition->client_z_order.has_value();
++  if (all_client_layers) {
++    for (const auto &[_, type] : composition.composition_types) {
++      if (type != CompositionType::kClient &&
++          type != CompositionType::kDeviceOccluded) {
++        all_client_layers = false;
++        break;
++      }
++    }
++  }
+   if (all_client_layers &&
+       hwc_->GetResMan().GetCtmHandling() == CtmHandling::kDrmOrGpu) {
+     a_args.color_matrix = identity_color_matrix_;
+@@ -1116,7 +1135,9 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
  
  std::unique_ptr<LayerToPlaneJoiningPlan>
  HwcDisplay::CreateLayerToPlaneJoiningPlan(
@@ -3745,7 +4088,7 @@ index 7f3b7ee..8c22cc0 100644
    std::optional<uint32_t> client_z_order;
    std::map<uint32_t, const HwcLayer *> z_map;
    std::optional<LayerData> cursor_layer = std::nullopt;
-@@ -1138,17 +1157,12 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+@@ -1138,17 +1159,12 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
          }
          break;
        case CompositionType::kClient:
@@ -3763,7 +4106,7 @@ index 7f3b7ee..8c22cc0 100644
          continue;
        case CompositionType::kInvalid:
          ALOGE("Invalid layer type: %d", static_cast<int>(type));
-@@ -1159,13 +1173,6 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+@@ -1159,13 +1175,6 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
    if (client_z_order.has_value()) {
      z_map.emplace(client_z_order.value(), &client_layer_);
      if (!client_layer_.IsLayerUsableAsDevice()) {
@@ -3777,7 +4120,7 @@ index 7f3b7ee..8c22cc0 100644
        return nullptr;
      }
    }
-@@ -1173,21 +1180,51 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+@@ -1173,21 +1182,51 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
    ALOGW_IF(z_map.empty() && !cursor_layer.has_value(), "Empty composition");
  
    std::vector<LayerData> composition_layers;
@@ -3837,16 +4180,42 @@ index 7f3b7ee..8c22cc0 100644
  }
  
  bool HwcDisplay::CommitStagedComposition(SharedFd &out_present_fence) {
-@@ -1231,7 +1268,7 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args,
+@@ -1217,6 +1256,13 @@ bool HwcDisplay::CommitStagedComposition(SharedFd &out_present_fence) {
+   auto result = ExecuteAtomicCommit(*a_args);
+   if (!result) {
+     ALOGE("Failed to commit the frame composition.");
++    if (a_args->display_mode && staged_mode_config_id_) {
++      staged_mode_config_id_.reset();
++      if (vsync_worker_) {
++        vsync_worker_->SetVsyncTimestampTracking(false);
++      }
++      hwc_->SendRefreshEventToClient(handle_);
++    }
+     return false;
+   }
+   out_present_fence = result->present_fence;
+@@ -1231,11 +1277,15 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args,
      // Get the vsync period before updating active_config_id.
      uint32_t prev_vperiod_ns = GetCurrentVsyncPeriodNs();
      vsync_worker_->SetVsyncTimestampTracking(false);
 -    uint32_t last_vsync_ts = vsync_worker_->GetLastVsyncTimestamp();
-+    int64_t last_vsync_ts = vsync_worker_->GetLastVsyncTimestamp();
-     if (last_vsync_ts != 0) {
-       hwc_->SendVsyncPeriodTimingChangedEventToClient(handle_,
-                                                       last_vsync_ts +
-@@ -1482,6 +1519,68 @@ std::pair<uint32_t, uint32_t> HwcDisplay::GetSize() const {
+-    if (last_vsync_ts != 0) {
+-      hwc_->SendVsyncPeriodTimingChangedEventToClient(handle_,
+-                                                      last_vsync_ts +
+-                                                          prev_vperiod_ns);
++    const uint32_t next_vperiod_ns = a_args.display_mode->GetVSyncPeriodNs();
++    if (a_args.seamless && prev_vperiod_ns != next_vperiod_ns) {
++      const int64_t now_ns = ResourceManager::GetTimeMonotonicNs();
++      const int64_t last_vsync_ts = vsync_worker_->GetLastVsyncTimestamp();
++      int64_t applied_ts = last_vsync_ts + prev_vperiod_ns;
++      if (last_vsync_ts == 0 || applied_ts <= now_ns) {
++        applied_ts = vsync_worker_->GetNextVsyncTimestamp(now_ns);
++      }
++      hwc_->SendVsyncPeriodTimingChangedEventToClient(handle_, applied_ts);
+     }
+ 
+     // If staged_mode_config_id_ is nullopt that indicates a logic error.
+@@ -1482,6 +1532,68 @@ std::pair<uint32_t, uint32_t> HwcDisplay::GetSize() const {
                          config->mode.GetRawMode().vdisplay);
  }
  
@@ -4017,10 +4386,40 @@ index 4f17b1c..342144a 100644
  
  }  // namespace android::drm_hwcomposer
 diff --git a/hwc3/ComposerClient.cpp b/hwc3/ComposerClient.cpp
-index 0e5d7d9..210a3a5 100644
+index 0e5d7d9..e79b703 100644
 --- a/hwc3/ComposerClient.cpp
 +++ b/hwc3/ComposerClient.cpp
-@@ -716,13 +716,8 @@ void ComposerClient::ExecuteDisplayCommand(const DisplayCommand& command) {
+@@ -89,6 +89,16 @@ using AidlOutputType = aidl::android::hardware::graphics::composer3::OutputType;
+ namespace aidl::android::hardware::graphics::composer3::impl {
+ namespace {
+ 
++struct NativeHandleDeleter {
++  void operator()(native_handle_t* handle) const {
++    if (handle != nullptr) {
++      native_handle_delete(handle);
++    }
++  }
++};
++
++using ScopedNativeHandle = std::unique_ptr<native_handle_t, NativeHandleDeleter>;
++
+ constexpr int kCtmRows = 4;
+ constexpr int kCtmColumns = 4;
+ constexpr int kCtmSize = kCtmRows * kCtmColumns;
+@@ -642,9 +652,11 @@ void ComposerClient::DispatchLayerCommand(int64_t display_handle,
+   HwcLayer::LayerProperties properties;
+   if (command.buffer) {
+     auto buffer_cache = GetBufferCache(display, *layer);
++    ScopedNativeHandle owned_handle;
+     std::optional<buffer_handle_t> buffer_handle = std::nullopt;
+     if (command.buffer->handle) {
+-      buffer_handle = ::android::makeFromAidl(*command.buffer->handle);
++      owned_handle.reset(::android::makeFromAidl(*command.buffer->handle));
++      buffer_handle = owned_handle.get();
+     }
+ 
+     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+@@ -716,13 +728,8 @@ void ComposerClient::ExecuteDisplayCommand(const DisplayCommand& command) {
                                       ::android::drm_hwcomposer::
                                           ResourceManager::GetTimeMonotonicNs(),
                                       &unusedTiming);
@@ -4036,7 +4435,7 @@ index 0e5d7d9..210a3a5 100644
        error = display->SetConfig(command.activeConfig->configId);
      }
      if (error != HwcDisplay::ConfigError::kNone) {
-@@ -821,7 +816,8 @@ void ComposerClient::ExecuteDisplayCommand(const DisplayCommand& command) {
+@@ -821,7 +828,8 @@ void ComposerClient::ExecuteDisplayCommand(const DisplayCommand& command) {
  
    if (command.presentDisplay || shall_present_now) {
      auto hwc3_display = DrmHwcThree::GetHwc3Display(*display);
@@ -4046,7 +4445,7 @@ index 0e5d7d9..210a3a5 100644
        cmd_result_writer_->AddError(hwc3::Error::kNotValidated);
        return;
      }
-@@ -1290,27 +1286,12 @@ ndk::ScopedAStatus ComposerClient::setActiveConfigWithConstraints(
+@@ -1290,27 +1298,12 @@ ndk::ScopedAStatus ComposerClient::setActiveConfigWithConstraints(
      return ToBinderStatus(hwc3::Error::kBadDisplay);
    }
  
@@ -4074,7 +4473,7 @@ index 0e5d7d9..210a3a5 100644
    ::android::drm_hwcomposer::QueuedConfigTiming timing{};
    auto error = display->QueueConfig(config, constraints.desiredTimeNanos,
                                      &timing);
-@@ -1318,12 +1299,8 @@ ndk::ScopedAStatus ComposerClient::setActiveConfigWithConstraints(
+@@ -1318,12 +1311,8 @@ ndk::ScopedAStatus ComposerClient::setActiveConfigWithConstraints(
      timeline->newVsyncAppliedTimeNanos = timing.new_vsync_time_ns;
      timeline->refreshTimeNanos = timing.refresh_time_ns;
      timeline->refreshRequired = true;
@@ -4089,7 +4488,7 @@ index 0e5d7d9..210a3a5 100644
      error = display->SetConfig(config);
      timeline->newVsyncAppliedTimeNanos = ::android::drm_hwcomposer::
          ResourceManager::GetTimeMonotonicNs();
-@@ -1345,6 +1322,11 @@ ndk::ScopedAStatus ComposerClient::setActiveConfigWithConstraints(
+@@ -1345,6 +1334,11 @@ ndk::ScopedAStatus ComposerClient::setActiveConfigWithConstraints(
        return ToBinderStatus(hwc3::Error::kBadConfig);
  #endif
      case HwcDisplay::ConfigError::kNone:
@@ -4101,6 +4500,42 @@ index 0e5d7d9..210a3a5 100644
        hwc_->LogRefreshRateChanges();
        return ndk::ScopedAStatus::ok();
    }
+@@ -1500,7 +1494,8 @@ ndk::ScopedAStatus ComposerClient::setReadbackBuffer(
+     return ToBinderStatus(hwc3::Error::kUnsupported);
+   }
+ 
+-  buffer_handle_t raw_buffer = ::android::makeFromAidl(aidl_buffer);
++  ScopedNativeHandle owned_raw_buffer(::android::makeFromAidl(aidl_buffer));
++  buffer_handle_t raw_buffer = owned_raw_buffer.get();
+   if (raw_buffer == nullptr) {
+     ALOGE("ComposerClient: Failed to convert AIDL handle to buffer_handle_t");
+     return ToBinderStatus(hwc3::Error::kBadParameter);
+@@ -1695,9 +1690,11 @@ void ComposerClient::ExecuteSetDisplayClientTarget(
+   auto& client_layer = display->GetClientLayer();
+   auto buffer_cache = GetBufferCache(display, client_layer);
+ 
++  ScopedNativeHandle owned_handle;
+   std::optional<buffer_handle_t> raw_buffer = std::nullopt;
+   if (command.buffer.handle) {
+-    raw_buffer = ::android::makeFromAidl(*command.buffer.handle);
++    owned_handle.reset(::android::makeFromAidl(*command.buffer.handle));
++    raw_buffer = owned_handle.get();
+   }
+ 
+   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+@@ -1744,9 +1741,11 @@ void ComposerClient::ExecuteSetDisplayOutputBuffer(int64_t display_handle,
+ 
+   auto buffer_cache = GetBufferCache(display, *writeback_layer);
+ 
++  ScopedNativeHandle owned_handle;
+   std::optional<buffer_handle_t> raw_buffer = std::nullopt;
+   if (buffer.handle) {
+-    raw_buffer = ::android::makeFromAidl(*buffer.handle);
++    owned_handle.reset(::android::makeFromAidl(*buffer.handle));
++    raw_buffer = owned_handle.get();
+   }
+ 
+   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
 diff --git a/hwc3/hwc3-drm.rc b/hwc3/hwc3-drm.rc
 index 425dd24..b9df9bb 100644
 --- a/hwc3/hwc3-drm.rc
@@ -4112,10 +4547,10 @@ index 425dd24..b9df9bb 100644
 -    task_profiles ServiceCapacityLow
 +    task_profiles ProcessCapacityHigh HighPerformance
 diff --git a/utils/properties.cpp b/utils/properties.cpp
-index f8063a9..2cdc443 100644
+index f8063a9..6848abc 100644
 --- a/utils/properties.cpp
 +++ b/utils/properties.cpp
-@@ -168,4 +168,8 @@ auto Properties::DropDrmMasterAfterInit() -> bool {
+@@ -168,4 +168,12 @@ auto Properties::DropDrmMasterAfterInit() -> bool {
    return (property_get_bool("ro.vendor.hwc.drop_drm_master", 0) != 0);
  }
  
@@ -4123,19 +4558,21 @@ index f8063a9..2cdc443 100644
 +  return (property_get_bool("vendor.hwc.drm.mdp_offload", 1) != 0);
 +}
 +
++auto Properties::FlatteningEnabled() -> bool {
++  return (property_get_bool("vendor.hwc.drm.flattening", 0) != 0);
++}
++
  }  // namespace android::drm_hwcomposer
 diff --git a/utils/properties.h b/utils/properties.h
-index 1c9b182..e105cc2 100644
+index 1c9b182..bae0e35 100644
 --- a/utils/properties.h
 +++ b/utils/properties.h
-@@ -40,6 +40,7 @@ class Properties {
+@@ -40,6 +40,8 @@ class Properties {
    static auto DropDrmMasterAfterInit() -> bool;
    static auto ForcedHolePunchingEnabled() -> bool;
    static auto ForceP3Support() -> bool;
 +  static auto UseMdpOffload() -> bool;
++  static auto FlatteningEnabled() -> bool;
  };
  
  }  // namespace android::drm_hwcomposer
--- 
-2.54.0 (Apple Git-157)
-

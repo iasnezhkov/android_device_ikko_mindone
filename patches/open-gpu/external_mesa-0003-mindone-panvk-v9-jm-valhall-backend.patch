@@ -787,7 +787,7 @@ index 04f6ccd..aafea26 100644
     result = panvk_draw_prepare_varyings(cmdbuf, draw);
     if (result != VK_SUCCESS)
        return result;
-@@ -1895,6 +1904,1351 @@ panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
+@@ -1895,6 +1904,1369 @@ panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
  
     panvk_cmd_draw_indirect(cmdbuf, &draw);
  }
@@ -1747,6 +1747,19 @@ index 04f6ccd..aafea26 100644
 +   const struct vk_rasterization_state *rs =
 +      &cmdbuf->vk.dynamic_graphics_state.rs;
 +   bool is_indirect = info->indirect.buffer_dev_addr != 0;
++   struct panvk_draw_info draw_info = *info;
++   if (!is_indirect && draw_info.index.index_size) {
++      uint64_t max_indices =
++         draw_info.index.buffer_size / draw_info.index.index_size;
++      if (!draw_info.index.buffer_dev_addr ||
++          draw_info.index.offset >= max_indices)
++         return VK_SUCCESS;
++      uint64_t avail = max_indices - draw_info.index.offset;
++      if (draw_info.vertex.count > avail)
++         draw_info.vertex.count = (uint32_t)avail;
++      if (!draw_info.vertex.count)
++         return VK_SUCCESS;
++   }
 +   VkResult result;
 +
 +   if (cmdbuf->state.gfx.vk_meta) {
@@ -1761,7 +1774,7 @@ index 04f6ccd..aafea26 100644
 +   if (result != VK_SUCCESS)
 +      return result;
 +
-+   result = v9_limit_tiler_batch(cmdbuf, info, vs, fs);
++   result = v9_limit_tiler_batch(cmdbuf, &draw_info, vs, fs);
 +   if (result != VK_SUCCESS)
 +      return result;
 +
@@ -1805,7 +1818,6 @@ index 04f6ccd..aafea26 100644
 +   if (result != VK_SUCCESS)
 +      return result;
 +
-+   struct panvk_draw_info draw_info = *info;
 +   uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
 +   uint32_t enabled_layer_count;
 +
@@ -1929,6 +1941,12 @@ index 04f6ccd..aafea26 100644
 +            .first_vertex_sysval = first_vertex_sysval,
 +            .base_instance_sysval = base_instance_sysval,
 +            .index_size = draw_info.index.index_size,
++            .index_max_count =
++               draw_info.index.index_size
++                  ? (uint32_t)MIN2(draw_info.index.buffer_size /
++                                      draw_info.index.index_size,
++                                   (uint64_t)UINT32_MAX)
++                  : 0,
 +            .draw_count_buf = draw_info.indirect.count_buffer_dev_addr,
 +            .draw_index = draw_info.indirect.draw_index,
 +            .vs_attribs = inst_attr_mask
@@ -2348,7 +2366,7 @@ index e2d79e3..6b4f740 100644
  
     uint64_t dst_addr = panvk_buffer_gpu_ptr(dst_buffer, dstOffset);
 diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
-index bc1bc0f..2898cc5 100644
+index bc1bc0f..813416c 100644
 --- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
 +++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
 @@ -27,9 +27,12 @@
@@ -2666,11 +2684,11 @@ index bc1bc0f..2898cc5 100644
 +            queue, cmdbuf, batch, bos, nr_bos, in_fences, nr_in_fences);
 +         if (result != VK_SUCCESS)
 +            return result;
- 
--         panvk_signal_event_syncobjs(queue, batch);
++
 +         if (batch->vtc_jc.first_job || batch->frag_jc.first_job)
 +            submitted = true;
-+
+ 
+-         panvk_signal_event_syncobjs(queue, batch);
 +         result = panvk_signal_event_syncobjs(queue, batch);
 +         if (result != VK_SUCCESS)
 +            return result;
@@ -2716,11 +2734,11 @@ index bc1bc0f..2898cc5 100644
     struct panvk_gpu_queue *queue = vk_zalloc(&device->vk.alloc, sizeof(*queue), 8,
                                           VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
     if (!queue)
-@@ -349,17 +444,65 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
+@@ -349,17 +444,69 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
     if (result != VK_SUCCESS)
        goto err_free_queue;
  
-+   if (priority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR &&
++   if ((priority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR || queue_idx > 0) &&
 +       pan_kmod_driver_version_at_least(&device->kmod.dev->driver, 1, 5)) {
 +      enum pan_kmod_group_allow_priority_flags allowed_prio_mask =
 +         device->kmod.dev->props.allowed_group_priorities_mask;
@@ -2731,6 +2749,10 @@ index bc1bc0f..2898cc5 100644
 +      case VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR:
 +         req_flag = PAN_KMOD_GROUP_ALLOW_PRIORITY_LOW;
 +         jm_prio = PANFROST_JM_CTX_PRIORITY_LOW;
++         break;
++      case VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR:
++         req_flag = PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM;
++         jm_prio = PANFROST_JM_CTX_PRIORITY_MEDIUM;
 +         break;
 +      case VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR:
 +         req_flag = PAN_KMOD_GROUP_ALLOW_PRIORITY_HIGH;
@@ -2783,7 +2805,7 @@ index bc1bc0f..2898cc5 100644
  err_finish_queue:
     vk_queue_finish(&queue->vk);
  
-@@ -375,6 +518,12 @@ void panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
+@@ -375,6 +522,12 @@ void panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
  
     vk_queue_finish(&queue->vk);
     drmSyncobjDestroy(dev->drm_fd, queue->sync);
@@ -2796,7 +2818,7 @@ index bc1bc0f..2898cc5 100644
     vk_free(&dev->vk.alloc, queue);
  }
  
-@@ -383,26 +532,3 @@ panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
+@@ -383,26 +536,3 @@ panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
  {
     return VK_SUCCESS;
  }
@@ -3024,7 +3046,7 @@ index 09253ff..1267d06 100644
           ret = panvk_arch_name(name, v10)(__VA_ARGS__);                        \
           break;                                                                \
 diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
-index 3f25829..60efb0c 100644
+index 3f25829..c235c14 100644
 --- a/src/panfrost/vulkan/panvk_physical_device.c
 +++ b/src/panfrost/vulkan/panvk_physical_device.c
 @@ -65,6 +65,7 @@
@@ -3058,9 +3080,12 @@ index 3f25829..60efb0c 100644
           prio_mask &= PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM;
  
        if (prio_mask & PAN_KMOD_GROUP_ALLOW_PRIORITY_LOW)
-@@ -565,7 +565,7 @@ panvk_GetPhysicalDeviceQueueFamilyProperties2(
+@@ -563,9 +563,9 @@ panvk_GetPhysicalDeviceQueueFamilyProperties2(
+             VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+          /* On v10+ we can support up to 127 queues but this causes timeout on
              some CTS tests */
-          .queueCount = arch >= 10 ? 2 : 1,
+-         .queueCount = arch >= 10 ? 2 : 1,
++         .queueCount = arch >= 9 ? 2 : 1,
           .timestampValidBits =
 -            arch >= 10 &&
 +            arch >= 9 &&
@@ -3490,15 +3515,6 @@ index 9281c39..e4a08f7 100644
        .KHR_driver_properties = true,
        .KHR_dynamic_rendering = true,
        .KHR_dynamic_rendering_local_read = true,
-@@ -82,7 +82,7 @@ panvk_per_arch(get_physical_device_extensions)(
-       .KHR_maintenance2 = true,
-       .KHR_maintenance3 = true,
-       .KHR_maintenance4 = has_vk1_1,
--      .KHR_maintenance5 = has_vk1_1,
-+      .KHR_maintenance5 = PAN_ARCH >= 10,
-       .KHR_maintenance6 = has_vk1_1,
-       .KHR_maintenance7 = has_vk1_1,
-       .KHR_maintenance8 = has_vk1_1,
 @@ -115,7 +115,7 @@ panvk_per_arch(get_physical_device_extensions)(
        .KHR_shader_subgroup_uniform_control_flow = has_vk1_1,
        .KHR_shader_terminate_invocation = true,
@@ -3552,15 +3568,6 @@ index 9281c39..e4a08f7 100644
        .shaderInt8 = true,
        /* In theory, update-after-bind is supported on bifrost, but the
         * descriptor limits would be too low for the descriptorIndexing feature.
-@@ -463,7 +465,7 @@ panvk_per_arch(get_physical_device_features)(
-       .vertexAttributeInstanceRateZeroDivisor = true,
-       .indexTypeUint8 = true,
-       .dynamicRenderingLocalRead = true,
--      .maintenance5 = true,
-+      .maintenance5 = PAN_ARCH >= 10,
-       .maintenance6 = true,
-       .pipelineProtectedAccess = false,
-       .pipelineRobustness = true,
 @@ -711,7 +713,7 @@ panvk_per_arch(get_physical_device_features)(
        .mutableDescriptorType = PAN_ARCH >= 9,
  
@@ -3570,17 +3577,16 @@ index 9281c39..e4a08f7 100644
        .shaderFmaFloat32 = true,
        .shaderFmaFloat64 = false,
  
-@@ -773,6 +775,9 @@ get_api_version()
-    if (PAN_ARCH >= 10)
+@@ -770,7 +772,7 @@ get_api_version()
+    if (version_override)
+       return version_override;
+ 
+-   if (PAN_ARCH >= 10)
++   if (PAN_ARCH >= 9)
        return VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION);
  
-+   if (PAN_ARCH == 9)
-+      return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
-+
     return VK_MAKE_API_VERSION(0, 1, 0, VK_HEADER_VERSION);
- }
- 
-@@ -944,7 +949,9 @@ panvk_per_arch(get_physical_device_properties)(
+@@ -944,7 +946,9 @@ panvk_per_arch(get_physical_device_properties)(
        .mipmapPrecisionBits = 8,
        /* Software limit. */
        .maxDrawIndexedIndexValue = UINT32_MAX,
@@ -3591,7 +3597,7 @@ index 9281c39..e4a08f7 100644
        .maxSamplerLodBias = (float)INT16_MAX / 256.0f,
        .maxSamplerAnisotropy = 16,
        .maxViewports = 1,
-@@ -982,9 +989,9 @@ panvk_per_arch(get_physical_device_properties)(
+@@ -982,9 +986,9 @@ panvk_per_arch(get_physical_device_properties)(
        .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
        .maxSampleMaskWords = 1,
        .timestampComputeAndGraphics =
