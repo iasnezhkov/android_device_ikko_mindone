@@ -1,0 +1,30 @@
+From 5499bb83f5fcf60c3df3a9103b17a68bff40e9aa Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Wed, 30 Dec 2026 12:59:58 +0700
+Subject: [PATCH] android: expose static libzstd pkg-config entry for Mesa
+ shader cache
+
+Android.mk already links LOCAL_STATIC_LIBRARIES += libzstd on SDK >= 35
+but omitted libzstd from MESON_GEN_PKGCONFIGS, forcing the disk shader
+cache worker onto zlib deflate_slow. Generate libzstd.pc (matching
+external/zstd 1.5.7) so -Dzstd=enabled activates fast zstd compression.
+---
+ android/Android.mk | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/android/Android.mk b/android/Android.mk
+index bc82d1a..0943a46 100644
+--- a/android/Android.mk
++++ b/android/Android.mk
+@@ -125,7 +125,7 @@ LOCAL_SHARED_LIBRARIES += \
+ ifeq ($(shell test $(PLATFORM_SDK_VERSION) -ge 35; echo $$?), 0)
+ LOCAL_SHARED_LIBRARIES += libui
+ LOCAL_STATIC_LIBRARIES += libzstd
+-MESON_GEN_PKGCONFIGS += ui
++MESON_GEN_PKGCONFIGS += ui libzstd:1.5.7
+ endif
+ MESON_GEN_PKGCONFIGS += android.hardware.graphics.mapper:4.0
+ endif
+-- 
+2.54.0 (Apple Git-157)
+

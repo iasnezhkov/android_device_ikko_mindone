@@ -3,6 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
+PRODUCT_VENDOR_PROPERTIES += \
+    dalvik.vm.heapstartsize=16m \
+    dalvik.vm.heapgrowthlimit=384m \
+    dalvik.vm.heapsize=512m \
+    dalvik.vm.heaptargetutilization=0.65 \
+    dalvik.vm.heapminfree=16m \
+    dalvik.vm.heapmaxfree=64m
+
 $(call inherit-product, frameworks/native/build/phone-xhdpi-6144-dalvik-heap.mk)
 
 $(call inherit-product, $(SRC_TARGET_DIR)/product/emulated_storage.mk)
@@ -443,6 +451,13 @@ PRODUCT_SYSTEM_PROPERTIES += ro.telephony.sim.count=1
 
 PRODUCT_SYSTEM_PROPERTIES += dalvik.vm.background-dex2oat-cpu-set=0,1,2,3,4,5
 PRODUCT_SYSTEM_PROPERTIES += dalvik.vm.background-dex2oat-threads=3
+PRODUCT_SYSTEM_PROPERTIES += \
+    dalvik.vm.usap_pool_enabled=true \
+    dalvik.vm.usap_pool_size_max=4 \
+    dalvik.vm.usap_pool_size_min=1 \
+    dalvik.vm.usap_refill_threshold=1
+
+PRODUCT_DEXPREOPT_SPEED_APPS += Settings
 
 PRODUCT_HIDL_ENABLED := true
 PRODUCT_PACKAGES += \

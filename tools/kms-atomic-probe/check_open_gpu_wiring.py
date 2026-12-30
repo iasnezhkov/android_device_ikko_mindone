@@ -32,6 +32,7 @@ POWERHINT_OPEN_GPU = DEVICE_DIR / 'configs/perf/powerhint-open-gpu.json'
 INIT_OPEN_GPU_RC = DEVICE_DIR / 'rootdir/etc/init.mindone-open-gpu.rc'
 ROOTDIR_BP = DEVICE_DIR / 'rootdir/Android.bp'
 OPEN_GPU_SEPOLICY = DEVICE_DIR / 'sepolicy/open-gpu'
+OPEN_GPU_SYSTEM_EXT_SEPOLICY = DEVICE_DIR / 'sepolicy/open-gpu-system-ext/private'
 OPEN_GPU_PATCHES = DEVICE_DIR / 'patches/open-gpu'
 CI_RUNNER_TOOLS = REPO_ROOT / 'tools/gcp-los-ci/build-vm-runner.sh'
 CI_RUNNER_DEVICE = DEVICE_DIR / 'ci/gcp/build-vm-runner.sh'
@@ -302,6 +303,8 @@ def check_files(errors):
     for name in OPEN_GPU_SEPOLICY_FILES:
         if not (OPEN_GPU_SEPOLICY / name).is_file():
             errors.append(f'missing sepolicy/open-gpu/{name}')
+    if not (OPEN_GPU_SYSTEM_EXT_SEPOLICY / 'gpuservice.te').is_file():
+        errors.append('missing sepolicy/open-gpu-system-ext/private/gpuservice.te')
 
 
 def check_props(errors):
@@ -392,6 +395,7 @@ def check_makefiles(errors):
         '-Dprecomp-compiler=system',
         '-Dglx=disabled',
         '-Dshader-cache=enabled',
+        '-Dzstd=enabled',
         'sepolicy/open-gpu',
         'vendor-open-gpu.prop',
     ):
@@ -613,10 +617,14 @@ def check_sepolicy(errors):
         'allow vendor_init sysfs_mindone_gpu_devfreq:file setattr;',
         'vendor_mindone_mesa_prop',
         'dri_device:chr_file getattr;',
-        'allow gpuservice hal_graphics_mapper_service:service_manager find;',
     ):
         if needle not in te:
             errors.append(f'sepolicy/open-gpu/open_gpu.te missing {needle}')
+    if 'dontaudit gpuservice hal_graphics_allocator_service' in te:
+        errors.append('sepolicy/open-gpu/open_gpu.te must not mask gpuservice allocator denial; use hal_client_domain in system_ext/private')
+    gpu_se = (OPEN_GPU_SYSTEM_EXT_SEPOLICY / 'gpuservice.te').read_text(encoding='utf-8')
+    if 'hal_client_domain(gpuservice, hal_graphics_allocator)' not in gpu_se:
+        errors.append('sepolicy/open-gpu-system-ext/private/gpuservice.te missing hal_client_domain(gpuservice, hal_graphics_allocator)')
     if 'vendor_restricted_prop(vendor_mindone_minigbm_prop)' not in pt:
         errors.append('sepolicy/open-gpu/property.te missing vendor_restricted_prop(vendor_mindone_minigbm_prop)')
     if 'vendor_restricted_prop(vendor_mindone_mesa_prop)' not in pt:
@@ -649,6 +657,7 @@ def check_patches_and_ci(errors):
         'external_mesa-0002-': ('VA_MEMORY_ACCESS_FORCE', 'panlib_v9_draw_indirect_patch', 'index_max_count', 'bi_emit_shift64'),
         'external_mesa-0003-': ('jm_archs = [6, 7, 9]', 'MALI_JOB_TYPE_MALLOC_VERTEX', 'PANFROST_JD_REQ_CYCLE_COUNT', 'v9_emit_malloc_vertex_job', 'need_cycle_count', 'render_target_mask = rt_written | rt_read', 'index_max_count', 'if (PAN_ARCH >= 9)'),
         'external_mesa-0004-': ('PANVK_POOL_CACHE_MAX_MB', 'DEBUG_GET_ONCE_NUM_OPTION(pool_cache_max_mb', 'pool_cached_bytes', 'panvk_pool_return_bos'),
+        'external_mesa-0005-': ('MESON_GEN_PKGCONFIGS += ui libzstd:1.5.7',),
     }
     if len(mesa_patches) != len(expected_mesa):
         errors.append(f'expected {len(expected_mesa)} mesa patches in patches/open-gpu/, got {len(mesa_patches)}')
@@ -693,6 +702,8 @@ def check_patches_and_ci(errors):
         'gpu-sched.ko',
         'panfrost_mt6789.ko',
         'mindone-panfrost.dtbo',
+        'mindone-lk-open-camera.dtbo',
+        'experimental rom_only requires kernel_release_tag',
         'fdtoverlay',
         '/__symbols__',
         'ninja-build pkg-config python3-mako python3-packaging python3-yaml',
@@ -777,7 +788,7 @@ def main():
         f'PASS open_gpu_wiring_check: default Mali DDK/vendor-gralloc invariance verified '
         f'({len(SHIPPING_GPU_PROPS)} shipping GPU props in vendor-mali-ddk.prop, Vulkan XMLs + '
         f'libOpenCL.so + libged intact); opt-in MINDONE_OPEN_GPU=panfrost (GLES 3.1) + '
-        f'MINDONE_OPEN_GPU_VULKAN=panvk (PanVK v9 Vulkan 1.4 + Level 0 + 4 Mesa patches) + '
+        f'MINDONE_OPEN_GPU_VULKAN=panvk (PanVK v9 Vulkan 1.4 + Level 0 + 5 Mesa patches) + '
         f'MINDONE_OPEN_GRALLOC=minigbm + 7 sepolicy/open-gpu files + synced CI scripts + '
         f'100% donor-a075f-graphics retirement ({retired_entries}/63 entries + libOpenCL.so)'
     )

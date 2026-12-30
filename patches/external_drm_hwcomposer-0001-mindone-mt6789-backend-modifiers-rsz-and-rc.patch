@@ -949,7 +949,7 @@ new file mode 100644
 index 0000000..575d4a4
 --- /dev/null
 +++ b/backend/MediatekMdpBlitter.cpp
-@@ -0,0 +1,1855 @@
+@@ -0,0 +1,1879 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Copyright (C) 2026 The Android Open Source Project
 +
@@ -1187,15 +1187,6 @@ index 0000000..575d4a4
 +         fmt == DRM_FORMAT_YUYV;
 +}
 +
-+uint32_t ChooseMdpDstFormat(const LayerData& src_layer) {
-+  const long alpha_u16 =
-+      std::lround(src_layer.pi.alpha * static_cast<float>(UINT16_MAX));
-+  if (alpha_u16 < UINT16_MAX) {
-+    return DRM_FORMAT_ABGR8888;
-+  }
-+  return DRM_FORMAT_XBGR8888;
-+}
-+
 +bool IsYuvFormat(uint32_t fmt) {
 +  switch (fmt) {
 +    case DRM_FORMAT_NV12:
@@ -1207,6 +1198,25 @@ index 0000000..575d4a4
 +    default:
 +      return false;
 +  }
++}
++
++uint32_t ChooseMdpDstFormat(const LayerData& src_layer,
++                            const MdpGeometry& geom) {
++  const long alpha_u16 =
++      std::lround(src_layer.pi.alpha * static_cast<float>(UINT16_MAX));
++  if (alpha_u16 < UINT16_MAX) {
++    return DRM_FORMAT_ABGR8888;
++  }
++  if (src_layer.bi && IsYuvFormat(src_layer.bi->format) &&
++      geom.rot_deg == 0U && !geom.flip_h) {
++    const uint32_t dst_w = static_cast<uint32_t>(geom.dst_rect.Width());
++    const uint32_t dst_h = static_cast<uint32_t>(geom.dst_rect.Height());
++    if ((geom.dst_rect.left & 1) == 0 && (dst_w & 1U) == 0U &&
++        (dst_h & 1U) == 0U) {
++      return DRM_FORMAT_YUYV;
++    }
++  }
++  return DRM_FORMAT_XBGR8888;
 +}
 +
 +bool IsSemiPlanarYuv420(uint32_t fmt) {
@@ -2488,6 +2498,20 @@ index 0000000..575d4a4
 +  out.pi.source_crop.f_rect = {0.0F, 0.0F, static_cast<float>(slot.bi.width),
 +                               static_cast<float>(slot.bi.height)};
 +  out.pi.display_frame.i_rect = geom.dst_rect;
++  if (slot.bi.format == DRM_FORMAT_YUYV && src_layer.bi) {
++    BufferColorEncoding enc = src_layer.bi->color_encoding;
++    if (enc == BufferColorEncoding::kUndefined) {
++      enc = (src_layer.bi->width >= 1280U || src_layer.bi->height >= 720U)
++                ? BufferColorEncoding::kItuRec709
++                : BufferColorEncoding::kItuRec601;
++    }
++    BufferSampleRange rng = src_layer.bi->sample_range;
++    if (rng == BufferSampleRange::kUndefined) {
++      rng = BufferSampleRange::kLimitedRange;
++    }
++    out.bi->color_encoding = enc;
++    out.bi->sample_range = rng;
++  }
 +  if ((slot.bi.format == DRM_FORMAT_XBGR8888 ||
 +       slot.bi.format == DRM_FORMAT_ABGR8888) &&
 +      (src_layer.colorspace == Colorspace::kBt709Ycc ||
@@ -2515,7 +2539,7 @@ index 0000000..575d4a4
 +
 +  const PoolKey key{static_cast<uint32_t>(geom.dst_rect.Width()),
 +                    static_cast<uint32_t>(geom.dst_rect.Height()),
-+                    ChooseMdpDstFormat(src_layer)};
++                    ChooseMdpDstFormat(src_layer, geom)};
 +
 +  std::lock_guard<std::mutex> lock(mutex_);
 +  if (!IsAvailable()) {
@@ -2541,7 +2565,7 @@ index 0000000..575d4a4
 +  clock_gettime(CLOCK_REALTIME, &rt);
 +  const uint64_t target_us = static_cast<uint64_t>(rt.tv_sec) * 1000000ULL +
 +                             static_cast<uint64_t>(rt.tv_nsec) / 1000ULL +
-+                             2000ULL;
++                             5500ULL;
 +
 +  MdpPmqos pmqos{};
 +  pmqos.mdp_total_pixel = total_pixels;
@@ -2591,7 +2615,7 @@ index 0000000..575d4a4
 +
 +  const PoolKey key{static_cast<uint32_t>(geom.dst_rect.Width()),
 +                    static_cast<uint32_t>(geom.dst_rect.Height()),
-+                    ChooseMdpDstFormat(src_layer)};
++                    ChooseMdpDstFormat(src_layer, geom)};
 +  const BlitCacheKey cache_key = MakeBlitCacheKey(src_layer, geom, cache_tag);
 +
 +  if (cache_key.IsValid()) {

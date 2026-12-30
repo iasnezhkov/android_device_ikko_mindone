@@ -35,6 +35,7 @@
 /dev/video*      0660 system camera
 /dev/media*      0660 system camera
 /dev/v4l-subdev* 0660 system camera
+/sys/devices/platform/soc/11eb1000.i2c/i2c-4/4-0069 mode 0640 cameraserver camera
 
 /dev/vcu    0660 media system
 

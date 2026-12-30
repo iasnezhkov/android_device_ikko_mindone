@@ -68,9 +68,7 @@ int main() {
 #endif
 
     auto ois = std::make_shared<mindone::cam::hal::OisController>();
-    if (ois->isAvailable()) {
-        core->setOisDriver(ois);
-    }
+    core->setOisDriver(ois);
 
     auto imu = std::make_shared<mindone::cam::hal::HfImuPoller>();
     core->setImuGyroDriver(imu);

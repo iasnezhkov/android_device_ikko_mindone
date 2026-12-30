@@ -72,7 +72,7 @@ REQUIRED_OPEN_PROPS = {
     'vendor.hwc.drm.scale_with_gpu': '0',
     'ro.vendor.hwc.drm.present_fence_not_reliable': '0',
     'debug.mediatek.disp_decompress': '1',
-    'ro.surface_flinger.enable_layer_caching': 'true',
+    'ro.surface_flinger.enable_layer_caching': 'false',
 }
 
 RETIRED_FAKE_PROPS = [

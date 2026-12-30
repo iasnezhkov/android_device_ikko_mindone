@@ -6,10 +6,10 @@
 DEVICE_PATH := device/ikko/mindone
 
 TARGET_ARCH := arm64
-TARGET_ARCH_VARIANT := armv8-2a
+TARGET_ARCH_VARIANT := armv8-2a-dotprod
 TARGET_CPU_ABI := arm64-v8a
 TARGET_CPU_ABI2 :=
-TARGET_CPU_VARIANT := generic
+TARGET_CPU_VARIANT := cortex-a55
 TARGET_CPU_VARIANT_RUNTIME := cortex-a76
 
 
@@ -132,8 +132,9 @@ BOARD_MESA3D_VULKAN_DRIVERS :=
 endif
 BOARD_MESA3D_USES_MESON_BUILD := true
 BOARD_MESA3D_GALLIUM_DRIVERS := panfrost
-BOARD_MESA3D_MESON_ARGS := -Dmesa-clc=system -Dprecomp-compiler=system -Dglx=disabled -Dshader-cache=enabled -Db_ndebug=true
+BOARD_MESA3D_MESON_ARGS := -Dmesa-clc=system -Dprecomp-compiler=system -Dglx=disabled -Dshader-cache=enabled -Dzstd=enabled -Db_ndebug=true
 BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/open-gpu
+SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/open-gpu-system-ext/private
 else
 TARGET_USES_VULKAN := true
 endif

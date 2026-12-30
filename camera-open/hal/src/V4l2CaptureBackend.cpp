@@ -571,6 +571,10 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 }
                 buffers_queued_ = true;
             }
+            int type = static_cast<int>(V4L2_BUF_TYPE_VIDEO_CAPTURE);
+            if (fd_ops_->ioctl(active_fd_, VIDIOC_STREAMON, &type) < 0) {
+                return Status::Error(ErrorCode::HardwareError, "VIDIOC_STREAMON failed");
+            }
             if (negotiated_.pdaf_enabled && pdaf_fd_ >= 0 && !pdaf_bufs_.empty()) {
                 bool pdaf_ready = pdaf_buffers_queued_;
                 if (!pdaf_ready) {
@@ -597,16 +601,6 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                     }
                 }
             }
-            int type = static_cast<int>(V4L2_BUF_TYPE_VIDEO_CAPTURE);
-            if (fd_ops_->ioctl(active_fd_, VIDIOC_STREAMON, &type) < 0) {
-                if (pdaf_streaming_ && pdaf_fd_ >= 0) {
-                    int mtype = static_cast<int>(V4L2_BUF_TYPE_META_CAPTURE);
-                    (void)fd_ops_->ioctl(pdaf_fd_, VIDIOC_STREAMOFF, &mtype);
-                    pdaf_streaming_ = false;
-                    pdaf_buffers_queued_ = false;
-                }
-                return Status::Error(ErrorCode::HardwareError, "VIDIOC_STREAMON failed");
-            }
             streaming_ = true;
             return Status::Ok();
         }
@@ -622,114 +616,6 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             return Status::Error(ErrorCode::InvalidState, "V4L2 capture stream not active");
         }
 
-        struct pollfd pfds[3]{};
-        unsigned long nfds = 0;
-        const unsigned long video_idx = nfds++;
-        pfds[video_idx].fd = active_fd_;
-        pfds[video_idx].events = POLLIN;
-
-        int event_idx = -1;
-        if (frame_sync_subscribed_ && event_fd_ >= 0) {
-            if (event_fd_ == active_fd_) {
-                pfds[video_idx].events |= POLLPRI;
-                event_idx = static_cast<int>(video_idx);
-            } else {
-                event_idx = static_cast<int>(nfds++);
-                pfds[event_idx].fd = event_fd_;
-                pfds[event_idx].events = POLLPRI;
-            }
-        }
-
-        int pdaf_idx = -1;
-        if (pdaf_streaming_ && pdaf_fd_ >= 0) {
-            pdaf_idx = static_cast<int>(nfds++);
-            pfds[pdaf_idx].fd = pdaf_fd_;
-            pfds[pdaf_idx].events = POLLIN;
-        }
-
-        int prc = 0;
-        do {
-            prc = fd_ops_->poll(pfds, nfds, paths_.poll_timeout_ms);
-        } while (prc < 0 && fd_ops_->lastErrno() == EINTR);
-
-        if (prc == 0) {
-            return Status::Error(ErrorCode::IoError, "V4L2 poll timed out waiting for frame");
-        }
-        if (prc < 0) {
-            int err = fd_ops_->lastErrno();
-            if (err == ENODEV || err == EPIPE) {
-                return Status::Error(ErrorCode::Disconnected, "V4L2 device disconnected in poll");
-            }
-            return Status::Error(ErrorCode::IoError, "V4L2 poll error");
-        }
-
-        uint64_t event_sof_ns = 0;
-        if (event_idx >= 0 && (pfds[event_idx].revents & POLLPRI) != 0) {
-            for (int drain = 0; drain < 8; ++drain) {
-                struct v4l2_event ev{};
-                if (fd_ops_->ioctl(event_fd_, VIDIOC_DQEVENT, &ev) != 0) {
-                    break;
-                }
-                if (ev.type == V4L2_EVENT_FRAME_SYNC) {
-                    const uint64_t ts_ns =
-                        static_cast<uint64_t>(ev.timestamp.tv_sec) * 1000000000ULL +
-                        static_cast<uint64_t>(ev.timestamp.tv_nsec);
-                    last_frame_sync_seq_ = ev.u.frame_sync.frame_sequence;
-                    if (ts_ns > 0ULL) {
-                        sof_ring_[sof_ring_next_ % sof_ring_.size()] = {
-                            ev.u.frame_sync.frame_sequence, ts_ns, true};
-                        sof_ring_next_++;
-                        event_sof_ns = ts_ns;
-                    }
-                }
-            }
-        }
-
-        if (pdaf_idx >= 0 && (pfds[pdaf_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-            pdaf_streaming_ = false;
-        }
-
-        if ((pfds[video_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-            return Status::Error(ErrorCode::HardwareError,
-                                 "V4L2 video node reported POLLERR/POLLHUP");
-        }
-        if ((pfds[video_idx].revents & POLLIN) == 0) {
-            struct pollfd vfd{};
-            vfd.fd = active_fd_;
-            vfd.events = POLLIN;
-            do {
-                prc = fd_ops_->poll(&vfd, 1, paths_.poll_timeout_ms);
-            } while (prc < 0 && fd_ops_->lastErrno() == EINTR);
-            if (prc <= 0 || (vfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 ||
-                (vfd.revents & POLLIN) == 0) {
-                return Status::Error(ErrorCode::IoError,
-                                     "V4L2 video frame not ready after event wakeup");
-            }
-        }
-
-        struct v4l2_buffer buf{};
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buf.memory = active_memory_type_;
-        if (ioctlRetry(active_fd_, VIDIOC_DQBUF, &buf) < 0) {
-            int err = fd_ops_->lastErrno();
-            if (err == EPIPE) {
-                return Status::Error(ErrorCode::HardwareError, "VIDIOC_DQBUF broken pipe (EPIPE)");
-            }
-            if (err == ENODEV) {
-                return Status::Error(ErrorCode::Disconnected,
-                                     "VIDIOC_DQBUF device removed (ENODEV)");
-            }
-            return Status::Error(ErrorCode::IoError, "VIDIOC_DQBUF failed");
-        }
-        const int64_t boot_delta_ns = std::max<int64_t>(0LL, fd_ops_->boottimeMinusMonotonicNs());
-        const uint32_t buf_flags = buf.flags;
-        const uint32_t buf_sequence = buf.sequence;
-        const uint64_t raw_buf_ts_ns =
-            (buf.timestamp.tv_sec >= 0 && buf.timestamp.tv_usec >= 0)
-                ? (static_cast<uint64_t>(buf.timestamp.tv_sec) * 1000000000ULL +
-                   static_cast<uint64_t>(buf.timestamp.tv_usec) * 1000ULL)
-                : 0ULL;
-
         auto requeueBuf = [&](struct v4l2_buffer& b) {
             if (active_memory_type_ == V4L2_MEMORY_DMABUF && b.index < dmabuf_slots_.size()) {
                 b.m.fd = dmabuf_slots_[b.index].dmabuf_fd;
@@ -739,10 +625,162 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             (void)ioctlRetry(active_fd_, VIDIOC_QBUF, &b);
         };
 
-        if ((buf.flags & V4L2_BUF_FLAG_ERROR) != 0U) {
-            requeueBuf(buf);
-            return Status::Error(ErrorCode::IoError, "V4L2 buffer flagged with hardware error");
+        constexpr uint32_t kMaxErrorFrameRetries = 3U;
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(std::max(1, paths_.poll_timeout_ms));
+        auto remainingTimeoutMs = [&]() -> int {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return 0;
+            }
+            const auto rem =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            return static_cast<int>(std::max<int64_t>(1, rem));
+        };
+        struct v4l2_buffer buf{};
+        uint64_t event_sof_ns = 0;
+        for (uint32_t err_attempt = 0; err_attempt <= kMaxErrorFrameRetries; ++err_attempt) {
+            bool video_ready = false;
+            bool include_pdaf = pdaf_streaming_ && pdaf_fd_ >= 0;
+            for (int wake_iter = 0; wake_iter < 8 && !video_ready; ++wake_iter) {
+                struct pollfd pfds[3]{};
+                unsigned long nfds = 0;
+                const unsigned long video_idx = nfds++;
+                pfds[video_idx].fd = active_fd_;
+                pfds[video_idx].events = POLLIN;
+
+                int event_idx = -1;
+                if (frame_sync_subscribed_ && event_fd_ >= 0) {
+                    if (event_fd_ == active_fd_) {
+                        pfds[video_idx].events |= POLLPRI;
+                        event_idx = static_cast<int>(video_idx);
+                    } else {
+                        event_idx = static_cast<int>(nfds++);
+                        pfds[event_idx].fd = event_fd_;
+                        pfds[event_idx].events = POLLPRI;
+                    }
+                }
+
+                int pdaf_idx = -1;
+                if (include_pdaf) {
+                    pdaf_idx = static_cast<int>(nfds++);
+                    pfds[pdaf_idx].fd = pdaf_fd_;
+                    pfds[pdaf_idx].events = POLLIN;
+                }
+
+                const int wait_ms = wake_iter == 0 && err_attempt == 0
+                                        ? paths_.poll_timeout_ms
+                                        : remainingTimeoutMs();
+                if (wait_ms <= 0 && (wake_iter > 0 || err_attempt > 0)) {
+                    return Status::Error(ErrorCode::IoError,
+                                         "V4L2 poll timed out waiting for frame");
+                }
+
+                int prc = 0;
+                do {
+                    prc = fd_ops_->poll(pfds, nfds, wait_ms);
+                } while (prc < 0 && fd_ops_->lastErrno() == EINTR);
+
+                if (prc == 0) {
+                    return Status::Error(ErrorCode::IoError,
+                                         "V4L2 poll timed out waiting for frame");
+                }
+                if (prc < 0) {
+                    int err = fd_ops_->lastErrno();
+                    if (err == ENODEV || err == EPIPE) {
+                        return Status::Error(ErrorCode::Disconnected,
+                                             "V4L2 device disconnected in poll");
+                    }
+                    return Status::Error(ErrorCode::IoError, "V4L2 poll error");
+                }
+
+                if (event_idx >= 0 && (pfds[event_idx].revents & POLLPRI) != 0) {
+                    for (int drain = 0; drain < 8; ++drain) {
+                        struct v4l2_event ev{};
+                        if (fd_ops_->ioctl(event_fd_, VIDIOC_DQEVENT, &ev) != 0) {
+                            break;
+                        }
+                        if (ev.type == V4L2_EVENT_FRAME_SYNC) {
+                            const uint64_t ts_ns =
+                                static_cast<uint64_t>(ev.timestamp.tv_sec) * 1000000000ULL +
+                                static_cast<uint64_t>(ev.timestamp.tv_nsec);
+                            last_frame_sync_seq_ = ev.u.frame_sync.frame_sequence;
+                            if (ts_ns > 0ULL) {
+                                sof_ring_[sof_ring_next_ % sof_ring_.size()] = {
+                                    ev.u.frame_sync.frame_sequence, ts_ns, true};
+                                sof_ring_next_++;
+                                event_sof_ns = ts_ns;
+                            }
+                        }
+                    }
+                }
+
+                if (pdaf_idx >= 0) {
+                    if ((pfds[pdaf_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                        pdaf_streaming_ = false;
+                        include_pdaf = false;
+                    } else if ((pfds[pdaf_idx].revents & POLLIN) != 0 &&
+                               (pfds[video_idx].revents & POLLIN) == 0) {
+                        include_pdaf = false;
+                    }
+                }
+
+                if ((pfds[video_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                    return Status::Error(ErrorCode::HardwareError,
+                                         "V4L2 video node reported POLLERR/POLLHUP");
+                }
+                if ((pfds[video_idx].revents & POLLIN) != 0) {
+                    video_ready = true;
+                }
+            }
+
+            if (!video_ready) {
+                return Status::Error(ErrorCode::IoError,
+                                     "V4L2 video frame not ready after event wakeup");
+            }
+
+            buf = {};
+            buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            buf.memory = active_memory_type_;
+            if (ioctlRetry(active_fd_, VIDIOC_DQBUF, &buf) < 0) {
+                int err = fd_ops_->lastErrno();
+                if (err == EPIPE) {
+                    return Status::Error(ErrorCode::HardwareError,
+                                         "VIDIOC_DQBUF broken pipe (EPIPE)");
+                }
+                if (err == ENODEV) {
+                    return Status::Error(ErrorCode::Disconnected,
+                                         "VIDIOC_DQBUF device removed (ENODEV)");
+                }
+                return Status::Error(ErrorCode::IoError, "VIDIOC_DQBUF failed");
+            }
+
+            if ((buf.flags & V4L2_BUF_FLAG_ERROR) != 0U) {
+                requeueBuf(buf);
+                if (pdaf_streaming_ && pdaf_fd_ >= 0) {
+                    struct v4l2_buffer pbuf{};
+                    pbuf.type = V4L2_BUF_TYPE_META_CAPTURE;
+                    pbuf.memory = V4L2_MEMORY_MMAP;
+                    if (ioctlRetry(pdaf_fd_, VIDIOC_DQBUF, &pbuf) == 0) {
+                        pbuf.flags = 0;
+                        (void)ioctlRetry(pdaf_fd_, VIDIOC_QBUF, &pbuf);
+                    }
+                }
+                if (err_attempt < kMaxErrorFrameRetries) {
+                    continue;
+                }
+                return Status::Error(ErrorCode::IoError, "V4L2 buffer flagged with hardware error");
+            }
+            break;
         }
+        const int64_t boot_delta_ns = std::max<int64_t>(0LL, fd_ops_->boottimeMinusMonotonicNs());
+        const uint32_t buf_flags = buf.flags;
+        const uint32_t buf_sequence = buf.sequence;
+        const uint64_t raw_buf_ts_ns =
+            (buf.timestamp.tv_sec >= 0 && buf.timestamp.tv_usec >= 0)
+                ? (static_cast<uint64_t>(buf.timestamp.tv_sec) * 1000000000ULL +
+                   static_cast<uint64_t>(buf.timestamp.tv_usec) * 1000ULL)
+                : 0ULL;
 
         const uint8_t* src_ptr = nullptr;
         size_t src_cap = 0;

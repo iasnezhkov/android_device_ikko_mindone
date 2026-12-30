@@ -77,7 +77,8 @@ KERNEL_REPO_URL="$(meta kernel_repo_url "https://github.com/iasnezhkov/android_k
 KERNEL_REF="$(meta kernel_ref "android17-6.18")"
 KERNEL_RELEASE_TAG="$(meta kernel_release_tag "")"
 PROMOTE_KERNEL_LATEST="$(meta promote_kernel_latest "true")"
-KERNEL_PREBUILT_TARBALL="$(meta kernel_prebuilt_tarball "kernel/mindone-kernel-6.18.tar.zst")"
+KERNEL_PREBUILT_TARBALL_EXPLICIT="$(meta kernel_prebuilt_tarball "")"
+KERNEL_PREBUILT_TARBALL="${KERNEL_PREBUILT_TARBALL_EXPLICIT:-kernel/mindone-kernel-6.18.tar.zst}"
 KERNEL_CHECKSUM_OBJ=""
 if [ -n "$KERNEL_RELEASE_TAG" ]; then
   KERNEL_PREBUILT_TARBALL="kernel/releases/${KERNEL_RELEASE_TAG}/mindone-kernel-${KERNEL_RELEASE_TAG}.tar.zst"
@@ -235,6 +236,10 @@ if [ "$HAL_PROFILE" = "experimental" ] || [ -n "$OPEN_HAL_FLAGS" ] || [ -n "$KER
   PROMOTE_KERNEL_LATEST="false"
   CREATE_DRAFT_RELEASE="false"
   MIRROR_TO_R2="false"
+  if [ "$BUILD_MODE" = "rom_only" ] && [ -z "$KERNEL_RELEASE_TAG" ] && [ -z "$KERNEL_PREBUILT_TARBALL_EXPLICIT" ]; then
+    echo "FATAL: experimental rom_only requires kernel_release_tag (or build_mode=kernel_and_rom) so it cannot pull the stable latest kernel" >&2
+    exit 1
+  fi
 fi
 
 BUILD_ROOT="/mnt/build"
@@ -797,6 +802,32 @@ PY
         fdtoverlay -i "$kit/dtb/mindone.dtb" -o "$optin_work/merged-${grp}.dtb" \
           bazel-bin/common/mindone/mindone/mindone-overlay.dtbo "$grp_dir/$dtbo_name"
       fi
+      if [ "$grp" = "mindone_cam_v4l2" ]; then
+        if [ ! -f "common/mindone/dts/mindone-overlay.dtso" ]; then
+          echo "FATAL: missing common/mindone/dts/mindone-overlay.dtso for LK open-camera DTBO" >&2
+          exit 1
+        fi
+        python3 -B - common/mindone/dts/mindone-overlay.dtso "$dtso_src" "$optin_work/mindone-lk-open-camera.dtso" <<'PY'
+import pathlib, sys
+ov = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+cam = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+cam_body = "\n".join(
+    line for line in cam.splitlines()
+    if line.strip() not in ("/dts-v1/;", "/plugin/;")
+)
+pathlib.Path(sys.argv[3]).write_text(ov + "\n" + cam_body + "\n", encoding="utf-8")
+PY
+        "$dt_cc" -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
+          -I common/mindone/dts \
+          -I common/mindone/dts/include \
+          -I common/include \
+          "$optin_work/mindone-lk-open-camera.dtso" -o "$optin_work/mindone-lk-open-camera.pp"
+        dtc -@ -I dts -O dtb -o "$grp_dir/mindone-lk-open-camera.dtbo" "$optin_work/mindone-lk-open-camera.pp"
+        if command -v fdtoverlay >/dev/null 2>&1; then
+          fdtoverlay -i "$kit/dtb/mindone.dtb" -o "$optin_work/merged-lk-open-camera.dtb" \
+            "$grp_dir/mindone-lk-open-camera.dtbo"
+        fi
+      fi
     done
     rm -rf "$optin_work"
   fi
@@ -1248,7 +1279,7 @@ if [ "$OPEN_GPU_MODE" = "panfrost" ]; then
   done
 fi
 if [ "$OPEN_CAMERA_MODE" = "open" ]; then
-  for req_opt in mindone_imx766.ko dw9800w_vcm.ko mtk_seninf_isp6s.ko mtk_isp6s_v4l2.ko mindone_flash_gpio.ko mindone-camera-open.dtbo; do
+  for req_opt in mindone_imx766.ko dw9800w_vcm.ko mtk_seninf_isp6s.ko mtk_isp6s_v4l2.ko mindone_flash_gpio.ko mindone-camera-open.dtbo mindone-lk-open-camera.dtbo; do
     if [ ! -f "${KERNEL_CACHED_STAGE}/optin/mindone_cam_v4l2/${req_opt}" ]; then
       echo "FATAL: MINDONE_OPEN_CAMERA=open requires optin/mindone_cam_v4l2/${req_opt} in kernel archive (use kernel_and_rom or an opt-in kernel_release_tag)" >&2
       exit 1
@@ -1522,7 +1553,7 @@ PY
   fi
   if [ "$OPEN_CAMERA_MODE" = "open" ]; then
     OPTIN_CAM_DIR="device/ikko/mindone/kernel/optin/mindone_cam_v4l2"
-    for req_opt in mindone_imx766.ko dw9800w_vcm.ko mtk_seninf_isp6s.ko mtk_isp6s_v4l2.ko mindone_flash_gpio.ko mindone-camera-open.dtbo; do
+    for req_opt in mindone_imx766.ko dw9800w_vcm.ko mtk_seninf_isp6s.ko mtk_isp6s_v4l2.ko mindone_flash_gpio.ko mindone-camera-open.dtbo mindone-lk-open-camera.dtbo; do
       if [ ! -f "${OPTIN_CAM_DIR}/${req_opt}" ]; then
         echo "FATAL: MINDONE_OPEN_CAMERA=open requires ${OPTIN_CAM_DIR}/${req_opt} in kernel archive" >&2
         exit 1
@@ -1598,21 +1629,16 @@ for fname in ("modules.load", "vendor_dlkm.modules.load"):
         kept.extend(add_open_cam)
     p.write_text("\n".join(kept) + "\n", encoding="utf-8")
 PY
-    OPTIN_DTBO_LIST+=("${OPTIN_CAM_DIR}/mindone-camera-open.dtbo")
     echo "Staged opt-in mindone_cam_v4l2 kernel modules and load lists"
   fi
-  if [ "${#OPTIN_DTBO_LIST[@]}" -gt 0 ]; then
+  if [ "$OPEN_CAMERA_MODE" = "open" ] || [ "${#OPTIN_DTBO_LIST[@]}" -gt 0 ]; then
     if ! command -v fdtoverlay >/dev/null 2>&1 || ! command -v fdtget >/dev/null 2>&1; then
       echo "FATAL: fdtoverlay/fdtget not available to merge opt-in DTBOs" >&2
       exit 1
     fi
     if [ "$OPEN_CAMERA_MODE" = "open" ]; then
-      if ! command -v fdtput >/dev/null 2>&1; then
-        echo "FATAL: fdtput not available to build LK-compatible dtbo.img for open-camera DTB" >&2
-        exit 1
-      fi
       DTBO_WORK="$(mktemp -d)"
-      python3 -B - device/ikko/mindone/kernel/dtbo.img "$DTBO_WORK/mindone-overlay.dtbo" "$DTBO_WORK/dtbo-meta.json" <<'PY'
+      python3 -B - device/ikko/mindone/kernel/dtbo.img "$DTBO_WORK/dtbo-meta.json" <<'PY'
 import json
 import pathlib
 import struct
@@ -1628,8 +1654,7 @@ dt_size, dt_off, dt_id, dt_rev, c0, c1, c2, c3 = struct.unpack(">8I", raw[ent_of
 entry = raw[dt_off:dt_off + dt_size]
 if len(entry) != dt_size or entry[:4] != b"\xd0\x0d\xfe\xed":
     raise SystemExit("FATAL: dtbo.img entry 0 is not a valid FDT")
-pathlib.Path(sys.argv[2]).write_bytes(entry)
-pathlib.Path(sys.argv[3]).write_text(json.dumps({
+pathlib.Path(sys.argv[2]).write_text(json.dumps({
     "page_size": page_size,
     "version": version,
     "id": dt_id,
@@ -1637,69 +1662,27 @@ pathlib.Path(sys.argv[3]).write_text(json.dumps({
     "custom": [c0, c1, c2, c3],
 }), encoding="utf-8")
 PY
-      fdtoverlay -i device/ikko/mindone/kernel/dtb/mindone.dtb \
-        -o device/ikko/mindone/kernel/dtb/mindone.dtb.merged \
-        "$DTBO_WORK/mindone-overlay.dtbo" "${OPTIN_DTBO_LIST[@]}"
+      if [ "${#OPTIN_DTBO_LIST[@]}" -gt 0 ]; then
+        fdtoverlay -i device/ikko/mindone/kernel/dtb/mindone.dtb \
+          -o device/ikko/mindone/kernel/dtb/mindone.dtb.merged \
+          "${OPTIN_DTBO_LIST[@]}"
+      else
+        cp -f device/ikko/mindone/kernel/dtb/mindone.dtb \
+          device/ikko/mindone/kernel/dtb/mindone.dtb.merged
+      fi
       if ! fdtget -l device/ikko/mindone/kernel/dtb/mindone.dtb.merged /__symbols__ >/dev/null 2>&1; then
         rm -rf "$DTBO_WORK"
         echo "FATAL: merged mindone.dtb lost /__symbols__ required for runtime dtbo.img overlay" >&2
         exit 1
       fi
-      cp -f "$DTBO_WORK/mindone-overlay.dtbo" "$DTBO_WORK/lk-open-camera.dtbo"
+      cp -f "${OPTIN_CAM_DIR}/mindone-lk-open-camera.dtbo" "$DTBO_WORK/lk-open-camera.dtbo"
       python3 -B - "$DTBO_WORK/lk-open-camera.dtbo" <<'PY'
 import pathlib
-import subprocess
 import sys
 
-fdt_path = pathlib.Path(sys.argv[1])
-disable_targets = ("kd_camera_hw1", "gpio_flashled")
-disable_compats = {
-    "mediatek,camera_eeprom",
-    "mediatek,camera_main",
-    "mediatek,camera_main_af",
-    "mediatek,lm3643",
-}
-patched = []
-
-for sym in disable_targets:
-    try:
-        refs = subprocess.check_output(
-            ["fdtget", "-t", "s", str(fdt_path), "/__fixups__", sym],
-            text=True,
-        ).split()
-    except subprocess.CalledProcessError:
-        continue
-    for ref in refs:
-        parts = ref.split(":", 2)
-        if len(parts) >= 2 and parts[1] == "target":
-            ov = parts[0] + "/__overlay__"
-            subprocess.run(["fdtput", "-t", "s", str(fdt_path), ov, "status", "disabled"], check=True)
-            patched.append((sym, ov))
-
-def walk(path):
-    try:
-        props = subprocess.check_output(["fdtget", "-p", str(fdt_path), path], text=True).split()
-    except subprocess.CalledProcessError:
-        return
-    if "compatible" in props:
-        comp = subprocess.check_output(
-            ["fdtget", "-t", "s", str(fdt_path), path, "compatible"],
-            text=True,
-        ).strip()
-        if any(c in disable_compats for c in comp.split()):
-            subprocess.run(["fdtput", "-t", "s", str(fdt_path), path, "status", "disabled"], check=True)
-            patched.append((comp, path))
-    try:
-        subs = subprocess.check_output(["fdtget", "-l", str(fdt_path), path], text=True).split()
-    except subprocess.CalledProcessError:
-        subs = []
-    for s in subs:
-        walk((path.rstrip("/") + "/" + s) if path != "/" else "/" + s)
-
-walk("/")
-if len(patched) < 6:
-    raise SystemExit(f"FATAL: expected >=6 legacy camera DTBO nodes neutralized, got {patched!r}")
-blob = fdt_path.read_bytes()
+blob = pathlib.Path(sys.argv[1]).read_bytes()
+if blob[:4] != b"\xd0\x0d\xfe\xed":
+    raise SystemExit("FATAL: mindone-lk-open-camera.dtbo is not a valid FDT")
 for marker in (b"sd5302h,dsi,vdo,amoled", b"panel3@0", b"pio\x00"):
     if marker not in blob:
         raise SystemExit(f"FATAL: LK-compatible open-camera DTBO missing required marker {marker!r}")
@@ -1715,6 +1698,9 @@ dtb, gpu_mode = sys.argv[1], sys.argv[2]
 def fdt_str(path, prop):
     return subprocess.check_output(["fdtget", "-t", "s", dtb, path, prop], text=True).strip()
 
+def fdt_u32(path, prop):
+    return [int(x, 16) for x in subprocess.check_output(["fdtget", "-t", "x", dtb, path, prop], text=True).split()]
+
 for sym in (
     "mindone_imx766",
     "mindone_dw9800w",
@@ -1727,6 +1713,22 @@ for sym in (
     st = fdt_str(p, "status")
     if st != "okay":
         raise SystemExit(f"FATAL: post-LK DTB {sym} ({p}) status={st!r}, expected 'okay'")
+
+imx_p = fdt_str("/__symbols__", "mindone_imx766")
+for prop, target in (
+    ("pinctrl-0", "camera_pins_cam0_mclk_6ma"),
+    ("pinctrl-1", "camera_pins_cam0_mclk_off"),
+    ("mindone,ois", "camera_main_ois"),
+    ("lens-focus", "mindone_dw9800w"),
+    ("flash-leds", "mindone_flash"),
+    ("vcamio-supply", "mindone_vcamio_reg"),
+    ("vcamaf-supply", "mindone_vcamaf_reg"),
+):
+    tp = fdt_str("/__symbols__", target)
+    want_ph = fdt_u32(tp, "phandle")
+    got_ph = fdt_u32(imx_p, prop)
+    if not want_ph or got_ph != want_ph:
+        raise SystemExit(f"FATAL: post-LK DTB mindone_imx766 {prop}={got_ph} != {target} phandle {want_ph}")
 
 for sym in (
     "kd_camera_hw1",
@@ -1747,8 +1749,14 @@ for sym in (
         raise SystemExit(f"FATAL: post-LK DTB legacy {sym} ({p}) status={st!r}, expected 'disabled'")
 
 if gpu_mode == "panfrost":
-    if fdt_str(fdt_str("/__symbols__", "mali"), "status") != "okay":
+    mali_p = fdt_str("/__symbols__", "mali")
+    if fdt_str(mali_p, "status") != "okay":
         raise SystemExit("FATAL: post-LK DTB mali status is not 'okay'")
+    mali_ph = fdt_u32(mali_p, "phandle")[0]
+    for tz in ("gpu1", "gpu2"):
+        cd = fdt_u32(f"/thermal-zones/{tz}/cooling-maps/map0", "cooling-device")
+        if not cd or cd[0] != mali_ph:
+            raise SystemExit(f"FATAL: post-LK DTB thermal {tz} cooling-device={cd} != mali phandle {mali_ph:#x}")
     for sym in ("gpufreq", "ged"):
         if fdt_str(fdt_str("/__symbols__", sym), "status") != "disabled":
             raise SystemExit(f"FATAL: post-LK DTB {sym} status is not 'disabled'")
@@ -1791,7 +1799,7 @@ pathlib.Path(sys.argv[3]).write_bytes(hdr + ent + dtbo)
 PY
       mv -f device/ikko/mindone/kernel/dtb/mindone.dtb.merged device/ikko/mindone/kernel/dtb/mindone.dtb
       rm -rf "$DTBO_WORK"
-      echo "Merged mindone-overlay.dtbo + opt-in DTBOs into mindone.dtb and packed LK-compatible open-camera dtbo.img"
+      echo "Packed single-pass LK-compatible mindone-lk-open-camera.dtbo into dtbo.img (zero double-overlay)"
     else
       fdtoverlay -i device/ikko/mindone/kernel/dtb/mindone.dtb \
         -o device/ikko/mindone/kernel/dtb/mindone.dtb.merged \

@@ -457,6 +457,12 @@ def validate_ui_props(vendor_props, product_props, errors):
     early_sf = req_int(vendor_props, 'debug.sf.early.sf.duration', 'vendor.prop')
     early_gl_app = req_int(vendor_props, 'debug.sf.earlyGl.app.duration', 'vendor.prop')
     early_gl_sf = req_int(vendor_props, 'debug.sf.earlyGl.sf.duration', 'vendor.prop')
+    late_app_96 = req_int(vendor_props, 'debug.sf.late.app.duration.96', 'vendor.prop')
+    late_sf_96 = req_int(vendor_props, 'debug.sf.late.sf.duration.96', 'vendor.prop')
+    early_app_96 = req_int(vendor_props, 'debug.sf.early.app.duration.96', 'vendor.prop')
+    early_sf_96 = req_int(vendor_props, 'debug.sf.early.sf.duration.96', 'vendor.prop')
+    early_gl_app_96 = req_int(vendor_props, 'debug.sf.earlyGl.app.duration.96', 'vendor.prop')
+    early_gl_sf_96 = req_int(vendor_props, 'debug.sf.earlyGl.sf.duration.96', 'vendor.prop')
     hwc_min = req_int(vendor_props, 'debug.sf.hwc.min.duration', 'vendor.prop')
     sf_uclamp = req_int(vendor_props, 'ro.surface_flinger.uclamp.min', 'vendor.prop')
 
@@ -466,9 +472,9 @@ def validate_ui_props(vendor_props, product_props, errors):
             ('early.app', early_app),
             ('earlyGl.app', early_gl_app),
         ):
-            if not 0 < val < FRAME_NS:
+            if not 0 < val < FRAME_60_NS:
                 errors.append(
-                    f'vendor.prop: debug.sf.{name}.duration={val} must be in (0, {FRAME_NS}) for 96 Hz'
+                    f'vendor.prop: debug.sf.{name}.duration={val} must be in (0, {FRAME_60_NS}) for 60 Hz'
                 )
         if late_app + late_sf > FRAME_60_NS:
             errors.append(
@@ -478,16 +484,41 @@ def validate_ui_props(vendor_props, product_props, errors):
             errors.append(f'vendor.prop: debug.sf.late.sf.duration={late_sf} must be > 0')
         if hwc_min < 0:
             errors.append(f'vendor.prop: debug.sf.hwc.min.duration={hwc_min} must be >= 0')
-        if early_gl_app + early_gl_sf + hwc_min >= 2 * FRAME_NS:
+        if early_gl_app + early_gl_sf + hwc_min >= 2 * FRAME_60_NS:
             errors.append(
                 f'vendor.prop: earlyGl.app + earlyGl.sf + hwc.min ({early_gl_app + early_gl_sf + hwc_min} ns) '
-                f'must be < 2 * 96 Hz frame ({2 * FRAME_NS} ns)'
+                f'must be < 2 * 60 Hz frame ({2 * FRAME_60_NS} ns)'
             )
         if early_sf < late_sf or early_gl_sf < early_sf:
             errors.append('vendor.prop: expected late.sf <= early.sf <= earlyGl.sf')
 
-    if sf_uclamp is not None and not 128 <= sf_uclamp <= 512:
-        errors.append(f'vendor.prop: ro.surface_flinger.uclamp.min={sf_uclamp} outside [128, 512]')
+    if None not in (late_app_96, late_sf_96, early_app_96, early_sf_96, early_gl_app_96, early_gl_sf_96, hwc_min):
+        for name, val in (
+            ('late.app.duration.96', late_app_96),
+            ('late.sf.duration.96', late_sf_96),
+            ('early.app.duration.96', early_app_96),
+            ('early.sf.duration.96', early_sf_96),
+            ('earlyGl.app.duration.96', early_gl_app_96),
+            ('earlyGl.sf.duration.96', early_gl_sf_96),
+        ):
+            if not 0 < val < FRAME_NS:
+                errors.append(
+                    f'vendor.prop: debug.sf.{name}={val} must be in (0, {FRAME_NS}) for 96 Hz'
+                )
+        if late_app_96 + late_sf_96 >= FRAME_NS:
+            errors.append(
+                f'vendor.prop: 96 Hz late.app + late.sf ({late_app_96 + late_sf_96} ns) must fit within one 96 Hz frame ({FRAME_NS} ns)'
+            )
+        if early_gl_app_96 + early_gl_sf_96 + hwc_min >= 2 * FRAME_NS:
+            errors.append(
+                f'vendor.prop: 96 Hz earlyGl.app + earlyGl.sf + hwc.min ({early_gl_app_96 + early_gl_sf_96 + hwc_min} ns) '
+                f'must be < 2 * 96 Hz frame ({2 * FRAME_NS} ns)'
+            )
+        if early_sf_96 < late_sf_96 or early_gl_sf_96 < early_sf_96:
+            errors.append('vendor.prop: expected 96 Hz late.sf <= early.sf <= earlyGl.sf')
+
+    if sf_uclamp is not None and not 350 <= sf_uclamp <= 512:
+        errors.append(f'vendor.prop: ro.surface_flinger.uclamp.min={sf_uclamp} outside [350, 512] (must clear A55 capacity 348)')
 
     if product_props is not None:
         if product_props.get('persist.device_config.runtime_native.usap_pool_enabled') != 'true':

@@ -1,0 +1,37 @@
+From ea32b9ec267946f6731b6dd29571a3dc91f75abd Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Wed, 30 Dec 2026 12:59:59 +0700
+Subject: [PATCH] CachedAppOptimizer: throttle proactive ZRAM compaction on 8
+ GB devices
+
+Default 5s/500ms/10s compaction throttles triggered continuous LZ4
+compaction bursts and tens of thousands of major page faults during
+active scrolling with >5 GB RAM free. Raise DEFAULT_COMPACT_THROTTLE_1..4
+to 60s/5m/60s/5m while keeping CachedAppOptimizerThread in
+THREAD_GROUP_SYSTEM to avoid AMS/FreezeHandler priority inversion.
+---
+ .../java/com/android/server/am/CachedAppOptimizer.java    | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/services/core/java/com/android/server/am/CachedAppOptimizer.java b/services/core/java/com/android/server/am/CachedAppOptimizer.java
+index 8f0a95e..f6cb807 100644
+--- a/services/core/java/com/android/server/am/CachedAppOptimizer.java
++++ b/services/core/java/com/android/server/am/CachedAppOptimizer.java
+@@ -312,10 +312,10 @@ public class CachedAppOptimizer {
+     // Defaults for phenotype flags.
+     @VisibleForTesting static final boolean DEFAULT_USE_COMPACTION = true;
+     @VisibleForTesting static final boolean DEFAULT_USE_FREEZER = true;
+-    @VisibleForTesting static final long DEFAULT_COMPACT_THROTTLE_1 = 5_000;
+-    @VisibleForTesting static final long DEFAULT_COMPACT_THROTTLE_2 = 10_000;
+-    @VisibleForTesting static final long DEFAULT_COMPACT_THROTTLE_3 = 500;
+-    @VisibleForTesting static final long DEFAULT_COMPACT_THROTTLE_4 = 10_000;
++    @VisibleForTesting static final long DEFAULT_COMPACT_THROTTLE_1 = 60_000;
++    @VisibleForTesting static final long DEFAULT_COMPACT_THROTTLE_2 = 5 * 60 * 1000;
++    @VisibleForTesting static final long DEFAULT_COMPACT_THROTTLE_3 = 60_000;
++    @VisibleForTesting static final long DEFAULT_COMPACT_THROTTLE_4 = 5 * 60 * 1000;
+     @VisibleForTesting static final long DEFAULT_COMPACT_THROTTLE_5 = 10 * 60 * 1000;
+     @VisibleForTesting static final long DEFAULT_COMPACT_THROTTLE_6 = 10 * 60 * 1000;
+     @VisibleForTesting static final boolean DEFAULT_ZRAM_WRITEBACK_ENABLED = false;
+-- 
+2.54.0 (Apple Git-157)
+

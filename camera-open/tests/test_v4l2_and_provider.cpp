@@ -449,6 +449,8 @@ class MockMindOneKernelDriver : public V4l2FdOps {
     bool inject_pdaf_poll_err_ = false;
     bool inject_dqbuf_epipe_ = false;
     bool inject_buf_flag_error_ = false;
+    uint32_t inject_buf_flag_error_count_ = 0;
+    std::vector<NodeKind> streamon_order_;
     bool fail_s_fmt_video_ = false;
     int fail_querybuf_on_index_ = -1;
     int fail_qbuf_on_index_ = -1;
@@ -887,6 +889,8 @@ class MockMindOneKernelDriver : public V4l2FdOps {
                 return -1;
             }
             st->streaming = true;
+            streamon_order_.push_back(is_meta ? NodeKind::CamsvPdaf
+                                              : (is_cama ? NodeKind::CamARaw : NodeKind::CamsvRaw));
             return 0;
         }
         if (request == VIDIOC_STREAMOFF) {
@@ -920,8 +924,12 @@ class MockMindOneKernelDriver : public V4l2FdOps {
             } else {
                 b->timestamp.tv_usec = static_cast<suseconds_t>(st->sequence * 33333U);
             }
-            if (!is_meta && inject_buf_flag_error_) {
-                inject_buf_flag_error_ = false;
+            if (!is_meta && (inject_buf_flag_error_ || inject_buf_flag_error_count_ > 0U)) {
+                if (inject_buf_flag_error_) {
+                    inject_buf_flag_error_ = false;
+                } else {
+                    inject_buf_flag_error_count_--;
+                }
                 b->flags |= V4L2_BUF_FLAG_ERROR;
                 dqbuf_calls_++;
                 return 0;
@@ -1144,9 +1152,16 @@ void testV4l2PollErrorsAndRecovery() {
 
         uint32_t qbuf_before = mock->qbuf_calls_;
         mock->inject_buf_flag_error_ = true;
+        Status st_bflag_recover = backend.dequeueFrame(&f);
+        CHECK(st_bflag_recover.ok());
+        CHECK(f.raw.valid());
+        CHECK(mock->qbuf_calls_ == qbuf_before + 2U);
+
+        qbuf_before = mock->qbuf_calls_;
+        mock->inject_buf_flag_error_count_ = 4U;
         Status st_bflag = backend.dequeueFrame(&f);
         CHECK(!st_bflag.ok() && st_bflag.code == ErrorCode::IoError);
-        CHECK(mock->qbuf_calls_ == qbuf_before + 1U);
+        CHECK(mock->qbuf_calls_ == qbuf_before + 4U);
 
         mock->inject_dqbuf_epipe_ = true;
         Status st_epipe = backend.dequeueFrame(&f);
@@ -2675,9 +2690,14 @@ void testPdafStreamonRollbackRetryAndTimestampMatch() {
     mode12.pdaf_height_lines = 16;
     CHECK(backend.configureMode(mode12).ok());
 
+    mock->streamon_order_.clear();
     mock->fail_next_video_streamon_ = true;
     CHECK(!backend.startStreaming().ok());
+    CHECK(mock->streamon_order_.empty());
     CHECK(backend.startStreaming().ok());
+    CHECK(mock->streamon_order_.size() == 2U);
+    CHECK(mock->streamon_order_[0] == MockMindOneKernelDriver::NodeKind::CamsvRaw);
+    CHECK(mock->streamon_order_[1] == MockMindOneKernelDriver::NodeKind::CamsvPdaf);
 
     mock->raw_seq_offset_ = 5U;
     mock->pdaf_ts_queue_us_.push_back(1000);
