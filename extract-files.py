@@ -162,17 +162,34 @@ def fixup_hwc_disable_mdp_compress(ctx, file, file_path, *args, **kwargs):
 
 def fixup_hwc_reject_untagged_ycbcr_420_888(ctx, file, file_path, *args, **kwargs):
     data = bytearray(Path(file_path).read_bytes())
-    offset = 0x118254
-    expected = bytes.fromhex('48134bb9081942d31f450071c2040054e91d9c522900a0722925c81a49040036')
-    replacement = bytes.fromhex('48134bb9081942d31f450071c2040054c91d9c522900a0722925c81a49040036')
-    actual = bytes(data[offset:offset + len(expected)])
+    offset = 0x118244
+    expected_v0 = bytes.fromhex(
+        '28d18a522846a672df00086be1070054'
+        '48134bb9081942d31f450071c2040054'
+        'e91d9c522900a0722925c81a49040036'
+    )
+    expected_v1 = bytes.fromhex(
+        '28d18a522846a672df00086be1070054'
+        '48134bb9081942d31f450071c2040054'
+        'c91d9c522900a0722925c81a49040036'
+    )
+    replacement = bytes.fromhex(
+        '28cb8a522846a672df00086be1070054'
+        '48134bb9081942d31f450071c2040054'
+        'c91d9c522900a0722925c81a490b0036'
+    )
+    actual = bytes(data[offset:offset + len(replacement)])
     if actual == replacement:
         return
-    count = data.count(expected)
+    if actual == expected_v0:
+        matched = expected_v0
+    elif actual == expected_v1:
+        matched = expected_v1
+    else:
+        raise ValueError(f'hwcomposer.mtk_common.so CM bitmask mismatch at {hex(offset)}: {actual.hex()}')
+    count = data.count(matched)
     if count != 1:
         raise ValueError(f'hwcomposer.mtk_common.so unexpected CM bitmask count: {count}')
-    if actual != expected:
-        raise ValueError(f'hwcomposer.mtk_common.so CM bitmask mismatch at {hex(offset)}: {actual.hex()}')
     data[offset:offset + len(replacement)] = replacement
     Path(file_path).write_bytes(data)
 
