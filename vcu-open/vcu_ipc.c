@@ -1367,12 +1367,21 @@ static int handle_venc_encode(struct vcu_service *svc, const struct share_obj *o
                            slot->vsi->venc.fb_dma[i] : slot->vsi->venc.input_addr[i];
             io.src_dma[i] = dma;
             io.src_size[i] = req.input_size[i];
-            io.src_offset[i] = req.data_offset[i];
+            io.src_offset[i] = 0U;
         }
         io.bs_dma = slot->vsi->venc.bs_dma ? slot->vsi->venc.bs_dma : slot->vsi->venc.bs_addr;
         io.bs_capacity = req.bs_size;
 
         rc = venc_mt6789_encode_frame(&slot->enc, &io, &res);
+        if (rc != 0) {
+            vcu_log_msg(0, svc->log_level,
+                        "venc encode failed ctx=%u rc=%d planes=%u dma0=0x%llx sz0=%u dma1=0x%llx sz1=%u off1=%u bs=0x%llx/%u",
+                        req.ctx_id, rc, io.num_planes,
+                        (unsigned long long)io.src_dma[0], io.src_size[0],
+                        (unsigned long long)io.src_dma[1], io.src_size[1],
+                        req.data_offset[1],
+                        (unsigned long long)io.bs_dma, io.bs_capacity);
+        }
         if (res.timed_out) {
             flags |= VENC_FLAG_ENCODE_TIMEOUT;
         }

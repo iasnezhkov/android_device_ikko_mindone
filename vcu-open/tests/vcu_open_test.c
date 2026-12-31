@@ -2154,6 +2154,86 @@ static void test_regression_final_review_s1s(void) {
     cfg.buf_w = 1240U;
     TEST_ASSERT(venc_mt6789_configure(&enc_h264, &cfg, NULL) == -EINVAL);
 
+    {
+        struct vcu_service ipc_svc;
+        struct share_obj req_obj;
+        struct venc_ap_ipi_msg_init init_req;
+        struct venc_ap_ipi_msg_set_param sp_req;
+        struct venc_ap_ipi_msg_enc enc_req;
+        struct venc_vcu_ipi_msg_init init_ack;
+        struct venc_vcu_ipi_msg_enc enc_ack;
+        struct venc_vsi *vsi;
+        const uint64_t y_base = 0x40000000ULL;
+        const uint32_t y_bytes = 1088U * 1240U;
+        const uint32_t uv_bytes = 1088U * 620U;
+        uint32_t reg_y = 0U;
+        uint32_t reg_u = 0U;
+        struct mock_env ipc_env;
+        struct vcu_transport_ops ipc_tops;
+        struct venc_hw_ops ipc_hw;
+
+        mock_env_init(&ipc_env, VENC_CODEC_H264);
+        ipc_tops.ctx = &ipc_env;
+        ipc_tops.send_obj = mock_transport_send;
+        ipc_tops.get_obj = mock_transport_get;
+        ipc_hw = make_mock_hw_ops(&ipc_env, VENC_HW_BACKEND_MMIO);
+        TEST_ASSERT(vcu_service_init_custom(&ipc_svc, VCU_MODE_OPEN_ONLY, &ipc_tops, &ipc_hw,
+                                            shmem, sizeof(shmem), 0) == 0);
+
+        memset(&init_req, 0, sizeof(init_req));
+        init_req.msg_id = AP_IPIMSG_ENC_INIT;
+        init_req.ctx_id = 77U;
+        init_req.ap_inst_addr = 0xCAFE0077ULL;
+        req_obj = make_venc_share_obj(&init_req, (uint32_t)sizeof(init_req));
+        TEST_ASSERT(vcu_service_handle_ipi(&ipc_svc, &req_obj) == 0);
+        memcpy(&init_ack, ipc_env.tx_last.share_buf, sizeof(init_ack));
+        TEST_ASSERT(init_ack.status == VENC_IPI_MSG_STATUS_OK);
+        vsi = (struct venc_vsi *)(uintptr_t)init_ack.vcu_inst_addr;
+
+        vsi->config.input_fourcc = VENC_YUV_FORMAT_NV12;
+        vsi->config.pic_w = 1080U;
+        vsi->config.pic_h = 1240U;
+        vsi->config.buf_w = 1088U;
+        vsi->config.buf_h = 1240U;
+        vsi->config.framerate = 96U;
+        vsi->config.gop_size = 192U;
+        vsi->config.bitrate = 6000000U;
+        memset(&sp_req, 0, sizeof(sp_req));
+        sp_req.msg_id = AP_IPIMSG_ENC_SET_PARAM;
+        sp_req.ctx_id = 77U;
+        sp_req.vcu_inst_addr = init_ack.vcu_inst_addr;
+        sp_req.param_id = VENC_SET_PARAM_ENC;
+        req_obj = make_venc_share_obj(&sp_req, (uint32_t)sizeof(sp_req));
+        TEST_ASSERT(vcu_service_handle_ipi(&ipc_svc, &req_obj) == 0);
+
+        vsi->venc.fb_dma[0] = y_base;
+        vsi->venc.fb_dma[1] = y_base + y_bytes;
+        vsi->venc.bs_dma = ipc_env.bs_iova;
+        memset(&enc_req, 0, sizeof(enc_req));
+        enc_req.msg_id = AP_IPIMSG_ENC_ENCODE;
+        enc_req.ctx_id = 77U;
+        enc_req.vcu_inst_addr = init_ack.vcu_inst_addr;
+        enc_req.bs_mode = VENC_BS_MODE_FRAME;
+        enc_req.fb_num_planes = 2U;
+        enc_req.input_size[0] = y_bytes;
+        enc_req.input_size[1] = uv_bytes;
+        enc_req.data_offset[0] = 0U;
+        enc_req.data_offset[1] = y_bytes;
+        enc_req.bs_size = MOCK_BS_BUF_SIZE;
+        req_obj = make_venc_share_obj(&enc_req, (uint32_t)sizeof(enc_req));
+        mock_reset_capture(&ipc_env);
+        TEST_ASSERT(vcu_service_handle_ipi(&ipc_svc, &req_obj) == 0);
+        memcpy(&enc_ack, ipc_env.tx_last.share_buf, sizeof(enc_ack));
+        TEST_ASSERT(enc_ack.status == VENC_IPI_MSG_STATUS_OK);
+        TEST_ASSERT(mock_find_reg_write(&ipc_env, VENC_REG_SRC_Y_ADDR, true, &reg_y));
+        TEST_ASSERT(mock_find_reg_write(&ipc_env, VENC_REG_SRC_U_ADDR, true, &reg_u));
+        TEST_ASSERT(reg_y == (uint32_t)(y_base >> 4));
+        TEST_ASSERT(reg_u == (uint32_t)((y_base + y_bytes) >> 4));
+
+        vcu_service_deinit(&ipc_svc);
+        mock_env_destroy(&ipc_env);
+    }
+
     venc_mt6789_deinit(&enc_hevc);
     venc_mt6789_deinit(&enc_h264);
     TEST_ASSERT(env.active_mva_allocs == 0U);
