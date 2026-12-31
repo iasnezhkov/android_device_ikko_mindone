@@ -442,6 +442,36 @@ std::array<float, 3> SensorProfile::interpolateWbGains(float cct) const {
             std::clamp(1.0f / std::max(bg, 0.1f), 0.85f, 4.8f)};
 }
 
+float SensorProfile::samplePdafDcc(float norm_x, float norm_y) const {
+    if (pdaf_dcc_grid_w >= 2U && pdaf_dcc_grid_h >= 2U &&
+        pdaf_dcc_grid.size() == static_cast<size_t>(pdaf_dcc_grid_w) * pdaf_dcc_grid_h) {
+        const float u = std::isfinite(norm_x) ? std::clamp(norm_x, 0.0f, 1.0f) : 0.5f;
+        const float v = std::isfinite(norm_y) ? std::clamp(norm_y, 0.0f, 1.0f) : 0.5f;
+        const float fx = u * static_cast<float>(pdaf_dcc_grid_w - 1U);
+        const float fy = v * static_cast<float>(pdaf_dcc_grid_h - 1U);
+        const uint32_t x0 = std::min<uint32_t>(static_cast<uint32_t>(fx), pdaf_dcc_grid_w - 1U);
+        const uint32_t y0 = std::min<uint32_t>(static_cast<uint32_t>(fy), pdaf_dcc_grid_h - 1U);
+        const uint32_t x1 = std::min<uint32_t>(x0 + 1U, pdaf_dcc_grid_w - 1U);
+        const uint32_t y1 = std::min<uint32_t>(y0 + 1U, pdaf_dcc_grid_h - 1U);
+        const float tx = fx - static_cast<float>(x0);
+        const float ty = fy - static_cast<float>(y0);
+        const float v00 = pdaf_dcc_grid[static_cast<size_t>(y0) * pdaf_dcc_grid_w + x0];
+        const float v10 = pdaf_dcc_grid[static_cast<size_t>(y0) * pdaf_dcc_grid_w + x1];
+        const float v01 = pdaf_dcc_grid[static_cast<size_t>(y1) * pdaf_dcc_grid_w + x0];
+        const float v11 = pdaf_dcc_grid[static_cast<size_t>(y1) * pdaf_dcc_grid_w + x1];
+        const float top = v00 * (1.0f - tx) + v10 * tx;
+        const float bot = v01 * (1.0f - tx) + v11 * tx;
+        const float val = top * (1.0f - ty) + bot * ty;
+        if (std::isfinite(val) && val >= 4.0f && val <= 64.0f) {
+            return std::min(val, 60.0f);
+        }
+    }
+    if (std::isfinite(pdaf_dcc_coeff) && pdaf_dcc_coeff >= 4.0f && pdaf_dcc_coeff <= 64.0f) {
+        return std::min(pdaf_dcc_coeff, 60.0f);
+    }
+    return 18.0f;
+}
+
 void SensorRegistry::registerProfile(SensorProfile profile) {
     for (auto& existing : profiles_) {
         if (existing.sensor_id == profile.sensor_id) {

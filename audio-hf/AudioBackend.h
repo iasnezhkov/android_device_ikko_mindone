@@ -93,6 +93,7 @@ int mindone_audio_input_buffer_size(struct mindone_stream_in *stream, size_t *by
 int mindone_audio_input_position(struct mindone_stream_in *stream, int64_t *frames, int64_t *time_ns);
 int mindone_audio_input_route(struct mindone_stream_in *stream, struct mindone_audio_route route);
 int mindone_audio_input_gain(struct mindone_stream_in *stream, float gain);
+int mindone_audio_input_set_source(struct mindone_stream_in *stream, int audio_source);
 
 #ifdef __cplusplus
 }

@@ -897,8 +897,8 @@ uint32_t selectSharpestReferenceFrame(const std::vector<const RawImage*>& burst,
         double energy = 0.0;
         uint64_t cnt = 0;
         RawImage::ScopedCpuReadSync cpu_sync(r.pixels.empty() ? &r : nullptr);
-        for (uint32_t y = y0; y + 2U < y1; y += 2U) {
-            for (uint32_t x = x0; x + 2U < x1; x += 2U) {
+        for (uint32_t y = y0; y + 2U < y1; y += 4U) {
+            for (uint32_t x = x0; x + 2U < x1; x += 4U) {
                 const float c = static_cast<float>(r.samplePixel(x, y));
                 const float rx = static_cast<float>(r.samplePixel(x + 2U, y));
                 const float ry = static_cast<float>(r.samplePixel(x, y + 2U));

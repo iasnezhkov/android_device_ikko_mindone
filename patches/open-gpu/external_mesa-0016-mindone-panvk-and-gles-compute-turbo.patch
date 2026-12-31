@@ -1,4 +1,4 @@
-From fdd8fa094170445bdd90c9674dadc50d054873c8 Mon Sep 17 00:00:00 2001
+From cb1569036591ac641fb48fb49c254a1335e10eff Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Thu, 31 Dec 2026 12:05:01 +0700
 Subject: [PATCH] mesa/panfrost: enable Android PanVK shader disk cache,
@@ -7,7 +7,7 @@ Subject: [PATCH] mesa/panfrost: enable Android PanVK shader disk cache,
 
 ---
  src/gallium/drivers/panfrost/pan_cmdstream.c  | 79 +++++++++++++---
- src/gallium/drivers/panfrost/pan_context.c    | 33 ++++++-
+ src/gallium/drivers/panfrost/pan_context.c    | 35 ++++++-
  src/gallium/drivers/panfrost/pan_context.h    |  1 +
  src/gallium/drivers/panfrost/pan_jm.c         | 49 ++++++++--
  src/gallium/drivers/panfrost/pan_jm.h         |  1 +
@@ -22,10 +22,10 @@ Subject: [PATCH] mesa/panfrost: enable Android PanVK shader disk cache,
  src/util/disk_cache_os.c                      | 91 +++++++++++++++++--
  src/util/disk_cache_os.h                      |  3 +
  src/vulkan/runtime/vk_meta_copy_fill_update.c | 79 +++++++++++-----
- 16 files changed, 402 insertions(+), 73 deletions(-)
+ 16 files changed, 404 insertions(+), 73 deletions(-)
 
 diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
-index 6ec3ba6..a923b17 100644
+index 2b898af..b1d1720 100644
 --- a/src/gallium/drivers/panfrost/pan_cmdstream.c
 +++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
 @@ -1191,10 +1191,13 @@ panfrost_upload_ssbo_sysval(struct panfrost_batch *batch,
@@ -85,7 +85,7 @@ index 6ec3ba6..a923b17 100644
     struct pan_ptr t = pan_pool_alloc_desc(&batch->pool.base, LOCAL_STORAGE);
  
     struct pan_compute_dim local_size = {grid->block[0], grid->block[1],
-@@ -3623,6 +3643,12 @@ prepare_draw(struct pipe_context *pipe, const struct pipe_draw_info *info)
+@@ -3621,6 +3641,12 @@ prepare_draw(struct pipe_context *pipe, const struct pipe_draw_info *info)
     if (!batch)
        return NULL;
  
@@ -98,7 +98,7 @@ index 6ec3ba6..a923b17 100644
     /* Don't add too many jobs to a single batch. Job manager hardware has a
      * hard limit of 65536 jobs per job chain. Given a draw issues a maximum
      * of 3 jobs (a vertex, a tiler and a compute job is XFB is enabled), we
-@@ -4056,15 +4082,44 @@ panfrost_launch_grid(struct pipe_context *pipe,
+@@ -4054,15 +4080,44 @@ panfrost_launch_grid(struct pipe_context *pipe,
                       const struct pipe_grid_info *info)
  {
     struct panfrost_context *ctx = pan_context(pipe);
@@ -148,7 +148,7 @@ index 6ec3ba6..a923b17 100644
  
  #define AFBC_BLOCK_ALIGN 16
 diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
-index bdcdedc..6771017 100644
+index bdcdedc..5460303 100644
 --- a/src/gallium/drivers/panfrost/pan_context.c
 +++ b/src/gallium/drivers/panfrost/pan_context.c
 @@ -61,6 +61,11 @@ panfrost_clear(struct pipe_context *pipe, unsigned buffers,
@@ -178,7 +178,7 @@ index bdcdedc..6771017 100644
     ctx->dirty_shader[shader] |= PAN_DIRTY_STAGE_SSBO;
  }
  
-@@ -1074,9 +1087,23 @@ panfrost_set_global_binding(struct pipe_context *pctx, unsigned first,
+@@ -1074,9 +1087,25 @@ panfrost_set_global_binding(struct pipe_context *pctx, unsigned first,
  static void
  panfrost_memory_barrier(struct pipe_context *pctx, unsigned flags)
  {
@@ -192,6 +192,8 @@ index bdcdedc..6771017 100644
 +       (flags & ~PIPE_BARRIER_SHADER_BUFFER) == 0 &&
 +       ctx->batch && ctx->batch->compute_count > 0 &&
 +       ctx->batch->compute_count < 64 &&
++       ctx->batch->jm.jobs.vtc_jc.job_index <=
++          ctx->batch->jm.compute_barrier_dep + 1 &&
 +       !ctx->batch->draw_count && !ctx->batch->clear &&
 +       !ctx->batch->read && !ctx->batch->has_time_query &&
 +       !ctx->batch->has_compute_tls_wls &&
@@ -355,10 +357,10 @@ index fb5d4aa..df9dc10 100644
     struct util_dynarray event_ops;
     struct pan_jc vtc_jc;
 diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
-index 6d463c2..e92334a 100644
+index ec0174d..52c44b0 100644
 --- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
 +++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
-@@ -426,6 +426,55 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
+@@ -411,6 +411,55 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
     return vk_command_buffer_end(&cmdbuf->vk);
  }
  
@@ -414,7 +416,7 @@ index 6d463c2..e92334a 100644
  VKAPI_ATTR void VKAPI_CALL
  panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                      const VkDependencyInfo *pDependencyInfo)
-@@ -442,6 +491,13 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+@@ -427,6 +476,13 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                    struct panvk_cmd_event_op) == 0)
        return;
  

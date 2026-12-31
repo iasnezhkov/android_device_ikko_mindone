@@ -114,6 +114,13 @@ PRODUCT_COPY_FILES += \
 PRODUCT_PACKAGES += \
     android.hardware.bluetooth-service.mediatek
 
+MINDONE_OPEN_BT_VENDOR ?= false
+ifeq ($(MINDONE_OPEN_BT_VENDOR),true)
+PRODUCT_SOONG_NAMESPACES += $(LOCAL_PATH)/bluetooth-open
+PRODUCT_PACKAGES += \
+    libbt_vendor_open
+endif
+
 PRODUCT_USE_DYNAMIC_PARTITIONS := true
 PRODUCT_BUILD_SUPER_PARTITION := true
 
@@ -167,7 +174,9 @@ PRODUCT_PACKAGES += \
     mindone_camera_look_vivid_json \
     mindone_camera_look_vivid_cube \
     mindone_camera_look_mono_json \
-    mindone_camera_look_mono_cube
+    mindone_camera_look_mono_cube \
+    mindone_camera_extensions_impl \
+    mindone_camera_extensions_impl_xml
 
 $(call inherit-product-if-exists, vendor/ikko/mindone/camera-ai/camera-ai.mk)
 else
@@ -259,6 +268,7 @@ endif
 
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/configs/media/media_codecs_mindone_c2.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs.xml \
+    $(LOCAL_PATH)/configs/media/media_codecs_performance.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs_performance.xml \
     $(LOCAL_PATH)/configs/media/media_codecs_performance_mindone_c2.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs_performance_c2.xml
 
 PRODUCT_VENDOR_PROPERTIES += \
@@ -494,7 +504,9 @@ PRODUCT_PACKAGES += \
 $(call soong_config_set_bool,mediatek_gadget,use_custom_usb_gadget_rc,true)
 
 PRODUCT_PACKAGES += \
-    android.hardware.vibrator-service.mindone
+    android.hardware.vibrator-service.mindone \
+    mindone_aw862xx_haptic_bin \
+    mindone_aw87xxx_acf_bin
 
 PRODUCT_SOONG_NAMESPACES += \
     hardware/mediatek/wlan/wifi_hal
@@ -507,6 +519,7 @@ PRODUCT_PACKAGES += \
     wpa_supplicant.conf
 
 PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)/configs/connsys/WMT_SOC.cfg:$(TARGET_COPY_OUT_VENDOR)/firmware/WMT_SOC.cfg \
     $(LOCAL_PATH)/configs/wifi/p2p_supplicant_overlay.conf:$(TARGET_COPY_OUT_VENDOR)/etc/wifi/p2p_supplicant_overlay.conf \
     $(LOCAL_PATH)/configs/wifi/wpa_supplicant_overlay.conf:$(TARGET_COPY_OUT_VENDOR)/etc/wifi/wpa_supplicant_overlay.conf \
     $(LOCAL_PATH)/configs/wifi/regulatory.db:$(TARGET_COPY_OUT_VENDOR)/firmware/regulatory.db \
@@ -575,6 +588,27 @@ PRODUCT_PACKAGES += UpdaterOverlayMindone
 endif
 
 PRODUCT_PACKAGES += mindone_gauged
+
+MINDONE_OPEN_FUELGAUGE ?= false
+ifneq ($(MINDONE_OPEN_FUELGAUGE),true)
+PRODUCT_PACKAGES += init.fuelgauged_charger.rc
+else
+PRODUCT_PACKAGES += init.mindone-open-fuelgauge.rc
+endif
+
+MINDONE_OPEN_VIDEO_SHIMS ?= false
+ifeq ($(MINDONE_OPEN_VIDEO_SHIMS),true)
+PRODUCT_SOONG_NAMESPACES += $(LOCAL_PATH)/ion-open
+PRODUCT_PACKAGES += libion_mtk_open
+endif
+
+MINDONE_OPEN_VCU ?= false
+ifeq ($(MINDONE_OPEN_VCU),true)
+PRODUCT_SOONG_NAMESPACES += $(LOCAL_PATH)/vcu-open
+PRODUCT_PACKAGES += v3avpud_open
+endif
+
+MINDONE_OPEN_SPEECH_PARSER ?= false
 
 ifeq ($(MINDONE_OPEN_GPU),panfrost)
 PRODUCT_PACKAGES += \

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <variant>
 #include <vector>
 
 #include "core-impl/Module.h"
@@ -49,11 +50,17 @@ class DriverInterface {
     virtual void shutdown() = 0;
 };
 
+using Metadata = std::variant<::aidl::android::hardware::audio::common::SinkMetadata,
+                              ::aidl::android::hardware::audio::common::SourceMetadata>;
+
 class StreamCommonImpl {
   public:
     virtual ~StreamCommonImpl() = default;
     virtual ndk::ScopedAStatus setConnectedDevices(
             const std::vector<::aidl::android::media::audio::common::AudioDevice>&) {
+        return ndk::ScopedAStatus::ok();
+    }
+    virtual ndk::ScopedAStatus updateMetadataCommon(const Metadata&) {
         return ndk::ScopedAStatus::ok();
     }
     virtual void onClose(StreamDescriptor::State) {}

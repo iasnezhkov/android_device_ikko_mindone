@@ -212,6 +212,7 @@ class OpenCameraProviderService {
     std::shared_ptr<CameraProviderCore> core_;
     std::shared_ptr<AsyncCallbackState> cb_state_;
     mutable std::mutex chars_cache_mu_;
+    mutable uint64_t chars_cache_version_ = 0ULL;
     mutable std::unordered_map<std::string, StaticCameraCharacteristics> chars_cache_;
 };
 

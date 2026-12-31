@@ -210,3 +210,9 @@ int mindone_audio_release_patch(struct mindone_audio_device *device, audio_patch
     g_last_released_handle = handle;
     return 0;
 }
+
+int mindone_audio_input_set_source(struct mindone_stream_in *stream, int audio_source) {
+    (void)stream;
+    (void)audio_source;
+    return 0;
+}

@@ -53,20 +53,20 @@ persist.vendor.connsys.dynamic.dump=0
 persist.vendor.connsys.patch.version=-1
 vendor.connsys.driver.ready=no
 
-debug.sf.early.app.duration=9500000
+debug.sf.early.app.duration=11000000
 debug.sf.early.sf.duration=6500000
-debug.sf.earlyGl.app.duration=9500000
+debug.sf.earlyGl.app.duration=11000000
 debug.sf.earlyGl.sf.duration=8500000
-debug.sf.early.app.duration.96=8500000
-debug.sf.early.sf.duration.96=6000000
-debug.sf.earlyGl.app.duration.96=8500000
+debug.sf.early.app.duration.96=9000000
+debug.sf.early.sf.duration.96=6500000
+debug.sf.earlyGl.app.duration.96=9000000
 debug.sf.earlyGl.sf.duration.96=8500000
 debug.sf.enable_adpf_cpu_hint=true
 debug.sf.enable_hwc_vds=0
 debug.sf.hwc.min.duration=1000000
-debug.sf.late.app.duration=9000000
-debug.sf.late.sf.duration=6000000
-debug.sf.late.app.duration.96=8500000
+debug.sf.late.app.duration=11000000
+debug.sf.late.sf.duration=5500000
+debug.sf.late.app.duration.96=9000000
 debug.sf.late.sf.duration.96=6000000
 debug.sf.use_phase_offsets_as_durations=1
 
@@ -193,3 +193,5 @@ log.tag.android.hardware.camera.provider-service.mindone=I
 
 debug.stagefright.c2inputsurface=-1
 
+bluetooth.hfp.swb.supported=false
+bluetooth.hfp.codec_aptx_voice.enabled=false

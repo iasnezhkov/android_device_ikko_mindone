@@ -39,12 +39,5 @@ SPDX-License-Identifier: Apache-2.0
             <apply effect="noise_suppression"/>
             <apply effect="automatic_gain_control_v2"/>
         </stream>
-        <stream type="voice_recognition">
-            <apply effect="noise_suppression"/>
-            <apply effect="automatic_gain_control_v2"/>
-        </stream>
-        <stream type="camcorder">
-            <apply effect="automatic_gain_control_v2"/>
-        </stream>
     </preprocess>
 </audio_effects_conf>

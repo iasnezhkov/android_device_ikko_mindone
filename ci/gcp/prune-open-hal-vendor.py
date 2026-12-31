@@ -4,8 +4,13 @@
 
 import argparse
 import ast
+import hashlib
+import os
 import re
+import shutil
+import struct
 import sys
+import tempfile
 from pathlib import Path
 
 ALLOWED_FLAG_VALUES = {
@@ -19,11 +24,16 @@ ALLOWED_FLAG_VALUES = {
     'MINDONE_OPEN_TEE_REE': ('true', 'false'),
     'MINDONE_OPEN_GNSS_DIRECT': ('true', 'false'),
     'MINDONE_OPEN_CONNSYS_WMT': ('true', 'false'),
+    'MINDONE_OPEN_BT_VENDOR': ('true', 'false'),
     'MINDONE_OPEN_MODEM_PLUMBING': ('true', 'false'),
     'MINDONE_OPEN_MODEM_BOOT': ('true', 'false'),
     'MINDONE_OPEN_RADIO': ('true', 'false'),
     'MINDONE_OPEN_VOWIFI': ('true', 'false'),
     'MINDONE_OPEN_SENSORS_RUST': ('true', 'false'),
+    'MINDONE_OPEN_FUELGAUGE': ('true', 'false'),
+    'MINDONE_OPEN_VIDEO_SHIMS': ('true', 'false'),
+    'MINDONE_OPEN_VCU': ('true', 'false'),
+    'MINDONE_OPEN_SPEECH_PARSER': ('true', 'false'),
 }
 
 ACTIVE_FLAG_VALUES = {
@@ -36,10 +46,33 @@ ACTIVE_FLAG_VALUES = {
     'MINDONE_OPEN_TEE_REE': 'true',
     'MINDONE_OPEN_GNSS_DIRECT': 'true',
     'MINDONE_OPEN_CONNSYS_WMT': 'true',
+    'MINDONE_OPEN_BT_VENDOR': 'true',
     'MINDONE_OPEN_MODEM_PLUMBING': 'true',
     'MINDONE_OPEN_MODEM_BOOT': 'true',
     'MINDONE_OPEN_RADIO': 'true',
     'MINDONE_OPEN_VOWIFI': 'true',
+    'MINDONE_OPEN_FUELGAUGE': 'true',
+    'MINDONE_OPEN_VIDEO_SHIMS': 'true',
+    'MINDONE_OPEN_VCU': 'true',
+    'MINDONE_OPEN_SPEECH_PARSER': 'true',
+}
+
+ALWAYS_DROPPED_STOCK_PATHS = frozenset({
+    'vendor/etc/media_codecs_performance.xml',
+    'vendor/firmware/WMT_SOC.cfg',
+    'vendor/firmware/aw862xx_haptic.bin',
+    'vendor/firmware/aw87xxx_acf.bin',
+})
+
+ELF_FIXUP_PIN_NAMES = {
+    'donor-lenovo-tb351fu/video/vendor/lib64/mt6789/libvcodec_utility_v3a.so': (
+        'VCODEC_UTILITY_DONOR_SHA256',
+        'VCODEC_UTILITY_FIXED_SHA256',
+    ),
+    'donor-lenovo-tb351fu/video/vendor/lib64/mt6789/libvpudv3a_vcodec.so': (
+        'VPUD_VCODEC_DONOR_SHA256',
+        'VPUD_VCODEC_FIXED_SHA256',
+    ),
 }
 
 COPY_OUT_PREFIXES = (
@@ -213,7 +246,152 @@ def compute_drops(extract_files_path: Path, flags: dict[str, str]) -> tuple[set[
     if flags.get('MINDONE_OPEN_TEE_REE') == 'true':
         lib_rewrites['libteec'] = 'libteec_open'
         extra_namespace_imports.append('device/ikko/mindone/trustkernel-ree')
+    if flags.get('MINDONE_OPEN_VIDEO_SHIMS') == 'true':
+        lib_rewrites['libion_mtk'] = 'libion_mtk_open'
+        extra_namespace_imports.append('device/ikko/mindone/ion-open')
     return stock_drops, donor_drops, lib_rewrites, tuple(extra_namespace_imports)
+
+
+def _compute_extra_patches(flags: dict[str, str]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    bp_lib_removals: dict[str, set[str]] = {}
+    elf_needed_removals: dict[str, set[str]] = {}
+    if flags.get('MINDONE_OPEN_VIDEO_SHIMS') == 'true':
+        bp_lib_removals['libvcodec_utility_v3a'] = {'libbwc'}
+        bp_lib_removals['libvpudv3a_vcodec'] = {'libion_mtk'}
+        elf_needed_removals['donor-lenovo-tb351fu/video/vendor/lib64/mt6789/libvcodec_utility_v3a.so'] = {
+            'libbwc.so',
+        }
+        elf_needed_removals['donor-lenovo-tb351fu/video/vendor/lib64/mt6789/libvpudv3a_vcodec.so'] = {
+            'libion_mtk.so',
+        }
+    return bp_lib_removals, elf_needed_removals
+
+
+def _load_elf_fixup_pins(extract_files_path: Path) -> dict[str, tuple[str, str]]:
+    fixup_path = extract_files_path.parent / 'vcodec_needed_fixup.py'
+    if not fixup_path.is_file():
+        raise ValueError(f'missing vcodec_needed_fixup.py next to {extract_files_path}')
+    tree = ast.parse(fixup_path.read_text(encoding='utf-8'), filename=str(fixup_path))
+    consts: dict[str, str] = {}
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            consts[node.targets[0].id] = node.value.value
+    pins: dict[str, tuple[str, str]] = {}
+    for rel_path, (donor_const, fixed_const) in ELF_FIXUP_PIN_NAMES.items():
+        donor_sha = consts.get(donor_const, '')
+        fixed_sha = consts.get(fixed_const, '')
+        if not re.fullmatch(r'[0-9a-f]{64}', donor_sha) or not re.fullmatch(r'[0-9a-f]{64}', fixed_sha):
+            raise ValueError(
+                f'invalid or missing SHA-256 constants ({donor_const}, {fixed_const}) in {fixup_path}'
+            )
+        pins[rel_path] = (donor_sha, fixed_sha)
+    return pins
+
+
+def _strip_elf64_needed(elf_path: Path, lib_names: set[str]) -> int:
+    raw = elf_path.read_bytes()
+    if len(raw) < 64 or raw[:4] != b'\x7fELF':
+        raise ValueError(f'expected ELF64 file for {elf_path}')
+    if raw[4] != 2 or raw[5] != 1:
+        raise ValueError(f'unsupported ELF class/endianness for {elf_path}')
+    data = bytearray(raw)
+    shoff, = struct.unpack_from('<Q', data, 0x28)
+    shentsize, shnum = struct.unpack_from('<HH', data, 0x3A)
+    sections = []
+    for index in range(shnum):
+        offset = shoff + index * shentsize
+        if offset + 64 > len(data):
+            raise ValueError(f'truncated section table in {elf_path}')
+        _, sh_type, _, _, sh_offset, sh_size, sh_link = struct.unpack_from('<IIQQQQI', data, offset)
+        sections.append((sh_type, sh_offset, sh_size, sh_link))
+    dyn_sections = [s for s in sections if s[0] == 6]
+    if len(dyn_sections) != 1:
+        raise ValueError(f'expected one SHT_DYNAMIC section in {elf_path}, found {len(dyn_sections)}')
+    _, dyn_off, dyn_size, str_idx = dyn_sections[0]
+    if str_idx >= len(sections):
+        raise ValueError(f'invalid SHT_DYNAMIC sh_link in {elf_path}')
+    str_off = sections[str_idx][1]
+    entries = []
+    for pos in range(dyn_off, dyn_off + dyn_size, 16):
+        tag, val = struct.unpack_from('<qQ', data, pos)
+        if tag == 0:
+            break
+        entries.append((tag, val))
+    kept = []
+    removed = 0
+    for tag, val in entries:
+        if tag == 1:
+            name_start = str_off + val
+            if name_start >= len(data):
+                raise ValueError(f'invalid DT_NEEDED string offset in {elf_path}')
+            end = data.index(b'\0', name_start)
+            name = data[name_start:end].decode('utf-8')
+            if name in lib_names:
+                removed += 1
+                continue
+        kept.append((tag, val))
+    if removed == 0:
+        return 0
+    total_slots = dyn_size // 16
+    for idx in range(total_slots):
+        pos = dyn_off + idx * 16
+        if idx < len(kept):
+            struct.pack_into('<qQ', data, pos, kept[idx][0], kept[idx][1])
+        else:
+            struct.pack_into('<qQ', data, pos, 0, 0)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=elf_path.parent, prefix=f'.{elf_path.name}.', delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        shutil.copymode(elf_path, tmp_path)
+        os.replace(tmp_path, elf_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink()
+    return removed
+
+
+def _apply_elf_needed_fixups(
+    vendor_dir: Path,
+    extract_files_path: Path,
+    elf_needed_removals: dict[str, set[str]],
+) -> int:
+    if not elf_needed_removals:
+        return 0
+    elf_pins = _load_elf_fixup_pins(extract_files_path)
+    patched = 0
+    for rel_path, lib_names in sorted(elf_needed_removals.items()):
+        target = vendor_dir / rel_path
+        if not target.is_file():
+            raise ValueError(f'expected ELF fixup target missing: {rel_path}')
+        if rel_path not in elf_pins:
+            raise ValueError(f'missing SHA-256 pin for ELF fixup target: {rel_path}')
+        donor_sha256, fixed_sha256 = elf_pins[rel_path]
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        if digest == fixed_sha256:
+            continue
+        if digest != donor_sha256:
+            raise ValueError(
+                f'{rel_path}: unexpected sha256 {digest}, expected {donor_sha256} or {fixed_sha256}'
+            )
+        removed = _strip_elf64_needed(target, lib_names)
+        if removed == 0:
+            raise ValueError(f'no DT_NEEDED {sorted(lib_names)} found in {rel_path}')
+        out_digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        if out_digest != fixed_sha256:
+            raise ValueError(f'{rel_path}: patched sha256 {out_digest} != {fixed_sha256}')
+        patched += removed
+    return patched
 
 
 def remove_vendor_files(vendor_dir: Path, stock_drops: set[str], donor_drops: set[str]) -> list[str]:
@@ -509,6 +687,33 @@ def _bp_block_matches_drop(kind: str, body: str, stock_drops: set[str], donor_dr
     return False
 
 
+def _remove_shared_lib_in_block(body: str, old_lib: str) -> tuple[str, int]:
+    count = 0
+
+    def repl(match: re.Match[str]) -> str:
+        nonlocal count
+        prefix, inner, suffix = match.group(1), match.group(2), match.group(3)
+        if '\n' in inner:
+            lines = inner.splitlines(keepends=True)
+            kept_lines: list[str] = []
+            for line in lines:
+                if re.fullmatch(rf'\s*"{re.escape(old_lib)}",?\s*', line):
+                    count += 1
+                    continue
+                kept_lines.append(line)
+            return prefix + ''.join(kept_lines) + suffix
+        items = re.findall(r'"([^"]+)"', inner)
+        kept_items = [item for item in items if item != old_lib]
+        removed = len(items) - len(kept_items)
+        if removed == 0:
+            return match.group(0)
+        count += removed
+        return prefix + ', '.join(f'"{item}"' for item in kept_items) + suffix
+
+    updated_body = re.sub(r'(\bshared_libs\s*:\s*\[)([^\]]*)(\])', repl, body, flags=re.S)
+    return updated_body, count
+
+
 def _rewrite_shared_lib_in_block(body: str, old_lib: str, new_lib: str) -> tuple[str, int]:
     count = 0
 
@@ -561,17 +766,34 @@ def _add_namespace_imports_in_block(body: str, extra_imports: tuple[str, ...]) -
     return updated, len(missing)
 
 
+def _parse_bp_for_prune(text: str, always_drop_trigger: tuple[str, ...] = ()) -> list[tuple[str, str, int, int]]:
+    try:
+        return _parse_bp_top_level(text)
+    except ValueError as exc:
+        if always_drop_trigger:
+            matched = [p for p in always_drop_trigger if p in text]
+            reported = matched if matched else list(always_drop_trigger)
+            paths = ', '.join(reported)
+            raise ValueError(f'{exc} (triggered by ALWAYS_DROPPED_STOCK_PATHS: {paths})') from exc
+        raise
+
+
 def prune_android_bp(
     bp_path: Path,
     stock_drops: set[str],
     donor_drops: set[str],
     lib_rewrites: dict[str, str],
     extra_namespace_imports: tuple[str, ...] = (),
+    bp_lib_removals: dict[str, set[str]] | None = None,
+    always_drop_trigger: tuple[str, ...] = (),
 ) -> tuple[set[str], int, int]:
     if not bp_path.is_file():
         return set(), 0, 0
+    removals = bp_lib_removals or {}
+    if '*' in removals:
+        raise ValueError('wildcard bp_lib_removals are forbidden')
     text = bp_path.read_text(encoding='utf-8')
-    blocks = _parse_bp_top_level(text)
+    blocks = _parse_bp_for_prune(text, always_drop_trigger)
 
     removed_names: set[str] = set()
     removed_blocks = 0
@@ -597,6 +819,11 @@ def prune_android_bp(
         if kind == 'soong_namespace' and extra_namespace_imports:
             new_body, added = _add_namespace_imports_in_block(new_body, extra_namespace_imports)
             ns_added += added
+        name_m = re.search(r'\bname\s*:\s*"([^"]+)"', new_body)
+        mod_name = name_m.group(1) if name_m else ''
+        for dead_lib in sorted(removals.get(mod_name, set())):
+            new_body, n = _remove_shared_lib_in_block(new_body, dead_lib)
+            rewrite_count += n
         for old_lib, new_lib in lib_rewrites.items():
             new_body, n = _rewrite_shared_lib_in_block(new_body, old_lib, new_lib)
             rewrite_count += n
@@ -611,7 +838,7 @@ def prune_android_bp(
     new_text = re.sub(r'\n{3,}', '\n\n', new_text)
     if new_text and not new_text.endswith('\n'):
         new_text += '\n'
-    _parse_bp_top_level(new_text)
+    _parse_bp_for_prune(new_text, always_drop_trigger)
     if new_text != text:
         bp_path.write_text(new_text, encoding='utf-8')
     return removed_names, removed_blocks, rewrite_count
@@ -790,8 +1017,14 @@ def prune_vendor_tree(
     lib_rewrites: dict[str, str] = {}
     extra_namespace_imports: tuple[str, ...] = ()
 
+    bp_lib_removals: dict[str, set[str]] = {}
+    elf_needed_removals: dict[str, set[str]] = {}
+
     if flags:
         stock_drops, donor_drops, lib_rewrites, extra_namespace_imports = compute_drops(extract_files_path, flags)
+        bp_lib_removals, elf_needed_removals = _compute_extra_patches(flags)
+
+    stock_drops.update(ALWAYS_DROPPED_STOCK_PATHS)
 
     stale_stock: set[str] = set()
     stale_donor: set[str] = set()
@@ -800,7 +1033,14 @@ def prune_vendor_tree(
         stock_drops.update(stale_stock)
         donor_drops.update(stale_donor)
 
-    if not stock_drops and not donor_drops and not lib_rewrites and not extra_namespace_imports:
+    if (
+        not stock_drops
+        and not donor_drops
+        and not lib_rewrites
+        and not extra_namespace_imports
+        and not bp_lib_removals
+        and not elf_needed_removals
+    ):
         return {
             'files': 0,
             'bp_blocks': 0,
@@ -810,13 +1050,22 @@ def prune_vendor_tree(
             'stale_donor': 0,
         }
 
+    always_drop_trigger = (
+        tuple(sorted(ALWAYS_DROPPED_STOCK_PATHS))
+        if (not flags and not stale_stock and not stale_donor)
+        else ()
+    )
+
     removed_files = remove_vendor_files(vendor_dir, stock_drops, donor_drops)
+    _apply_elf_needed_fixups(vendor_dir, extract_files_path, elf_needed_removals)
     removed_bp_modules, removed_bp_blocks, rewrite_count = prune_android_bp(
         vendor_dir / 'Android.bp',
         stock_drops,
         donor_drops,
         lib_rewrites,
         extra_namespace_imports,
+        bp_lib_removals,
+        always_drop_trigger=always_drop_trigger,
     )
 
     mk_targets: list[Path] = []

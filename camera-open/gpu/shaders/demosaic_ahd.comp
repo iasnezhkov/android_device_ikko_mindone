@@ -119,8 +119,8 @@ float interpGreenShared(int lx, int ly, uint x, uint y) {
     float cd2 = s_tile[(ly + 2) * 22 + lx];
     float dh = abs(gl - gr) + abs(2.0 * c - cl2 - cr2);
     float dv = abs(gu - gd) + abs(2.0 * c - cu2 - cd2);
-    float gh = 0.5 * (gl + gr) + 0.125 * (2.0 * c - cl2 - cr2);
-    float gv = 0.5 * (gu + gd) + 0.125 * (2.0 * c - cu2 - cd2);
+    float gh = max(0.0, 0.5 * (gl + gr) + 0.125 * (2.0 * c - cl2 - cr2));
+    float gv = max(0.0, 0.5 * (gu + gd) + 0.125 * (2.0 * c - cu2 - cd2));
     return ((dv + 1e-4) * gh + (dh + 1e-4) * gv) / (dh + dv + 2e-4);
 }
 

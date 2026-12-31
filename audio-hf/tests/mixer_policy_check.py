@@ -153,6 +153,7 @@ RETIRED_AUDIO_BLOBS = {
     "vendor/lib64/libmtkspparser.so",
     "vendor/lib64/librt_extamp_intf.so",
     "vendor/lib64/libspeech_enh_lib.so",
+    "vendor/firmware/aw87xxx_acf.bin",
 }
 
 RETIRED_EXTRACT_FIXUPS = {
@@ -165,7 +166,6 @@ PRESERVED_AUDIO_BLOBS = {
     "vendor/lib64/libaudio_param_parser-vnd.so",
     "vendor/lib64/libaudiocustparam_vendor.so",
     "vendor/lib64/libaudioprimarydevicehalifclient.so",
-    "vendor/firmware/aw87xxx_acf.bin",
     "vendor/etc/audio_param/AudioParamOptions_mgvi.xml",
     "vendor/etc/audio_param/AudioParamOptions_vext.xml",
     "vendor/etc/audio_param/Speech_AudioParam.xml",

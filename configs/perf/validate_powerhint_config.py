@@ -19,6 +19,19 @@ GPU_WORKING_MIN_INDEX = GPU_SIGNED_OPP_NUM - 1 - GPU_SEGMENT_UPBOUND
 GPU_WORKING_MIN_FREQ_KHZ = 390000
 GPU_WORKING_MAX_FREQ_KHZ = 1003000
 
+DDR_NODE = 'DVFSRCDdrMinFreq'
+DDR_NODE_PATH = '/sys/class/devfreq/mtk-dvfsrc-devfreq/userspace/set_freq'
+DDR_VALID_FREQS_HZ = {
+    0,
+    800_000_000,
+    1_200_000_000,
+    1_600_000_000,
+    1_866_000_000,
+    2_400_000_000,
+    3_200_000_000,
+    4_266_000_000,
+}
+
 CPU_NODES = {
     'CPULittleClusterMinFreq': '/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq',
     'CPULittleClusterMaxFreq': '/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq',
@@ -115,6 +128,34 @@ def validate_common_cpu_actions_adpf(config, label, errors):
             errors.append(f'{label}: node {name!r} is missing')
         elif node['Paths'] != [path]:
             errors.append(f'{label}: node {name!r} path is {node["Paths"]}, expected [{path!r}]')
+
+    ddr = nodes.get(DDR_NODE)
+    if ddr is None:
+        errors.append(f'{label}: node {DDR_NODE!r} is missing')
+    else:
+        if ddr['Paths'] != [DDR_NODE_PATH]:
+            errors.append(f'{label}: node {DDR_NODE!r} path is {ddr["Paths"]}, expected [{DDR_NODE_PATH!r}]')
+        ddr_vals = []
+        for raw in ddr['Values']:
+            if not re.fullmatch(r'\d+', raw):
+                errors.append(f'{label}: {DDR_NODE} value {raw!r} is not Hz integer')
+                continue
+            hz = int(raw)
+            ddr_vals.append(hz)
+            if hz not in DDR_VALID_FREQS_HZ:
+                errors.append(f'{label}: {DDR_NODE} freq {hz} Hz not in MT6789 DVFSRC table')
+        if ddr_vals != sorted(ddr_vals, reverse=True) or len(ddr_vals) != len(set(ddr_vals)):
+            errors.append(f'{label}: {DDR_NODE} values {ddr["Values"]} must be strictly descending Hz')
+        ddr_def = ddr.get('DefaultIndex')
+        if (
+            isinstance(ddr_def, bool)
+            or not isinstance(ddr_def, int)
+            or not 0 <= ddr_def < len(ddr_vals)
+            or ddr_vals[ddr_def] != 0
+        ):
+            errors.append(f'{label}: {DDR_NODE} DefaultIndex {ddr_def!r} must select "0"')
+        if ddr.get('ResetOnInit') is not True:
+            errors.append(f'{label}: {DDR_NODE} ResetOnInit must be true')
 
     for action in config['Actions']:
         if action['Node'] not in nodes:

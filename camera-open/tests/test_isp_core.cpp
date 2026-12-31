@@ -1579,6 +1579,77 @@ void testHighIsoWideCnrAndNoiseGatedYnr() {
     CHECK(img_lsc.valid());
 }
 
+void testSingleChannelHighlightHueAndSatLoGuard() {
+    auto profile = mindone::cam::createImx766MindOneProfile();
+    mindone::cam::LinearIspPipeline pipe;
+
+    auto runPatch = [&](float r, float g, float b, bool force_scalar) -> std::array<uint8_t, 3> {
+        constexpr uint32_t kW = 32U;
+        constexpr uint32_t kH = 32U;
+        mindone::cam::RgbImageF32 lin;
+        lin.width = kW;
+        lin.height = kH;
+        lin.rgb.resize(static_cast<size_t>(kW) * kH * 3U);
+        for (size_t i = 0; i < static_cast<size_t>(kW) * kH; ++i) {
+            lin.rgb[i * 3U + 0U] = r;
+            lin.rgb[i * 3U + 1U] = g;
+            lin.rgb[i * 3U + 2U] = b;
+        }
+        std::vector<float> sat_mask(static_cast<size_t>(kW) * kH, 0.0f);
+        mindone::cam::LinearIspConfig cfg;
+        cfg.use_custom_ccm = true;
+        cfg.custom_ccm = mindone::cam::Matrix3x3{};
+        cfg.enable_auto_exposure = false;
+        cfg.enable_local_contrast = false;
+        cfg.enable_chroma_nr = false;
+        cfg.enable_luma_nr = false;
+        cfg.enable_rl_deconv = false;
+        cfg.enable_sharpen = false;
+        cfg.enable_ltm = true;
+        cfg.saturation = 1.0f;
+        cfg.shadow_lift = 0.0f;
+        cfg.force_scalar = force_scalar;
+        mindone::cam::RgbImageU8 out;
+        CHECK(pipe.finishLinearRgb(lin, sat_mask, profile, cfg, nullptr, &out).ok());
+        const size_t mid = (static_cast<size_t>(kH / 2U) * kW + (kW / 2U)) * 3U;
+        return {out.rgb[mid + 0U], out.rgb[mid + 1U], out.rgb[mid + 2U]};
+    };
+
+    for (bool force_scalar : {true, false}) {
+        const auto orange = runPatch(1.8f, 0.9f, 0.3f, force_scalar);
+        CHECK(orange[0] > orange[1] + 15U);
+        CHECK(orange[1] > orange[2] + 40U);
+        CHECK(orange[0] - orange[2] > 80U);
+
+        const auto green = runPatch(0.0f, 1.4f, 0.0f, force_scalar);
+        CHECK(green[1] > green[0] + 150U);
+        CHECK(green[1] > green[2] + 150U);
+
+        const auto white = runPatch(1.5f, 1.5f, 1.5f, force_scalar);
+        CHECK(white[0] >= 240U && white[1] >= 240U && white[2] >= 240U);
+        CHECK(std::abs(static_cast<int>(white[0]) - static_cast<int>(white[1])) <= 2);
+        CHECK(std::abs(static_cast<int>(white[1]) - static_cast<int>(white[2])) <= 2);
+    }
+
+    mindone::cam::RawImage raw;
+    raw.width = 32U;
+    raw.height = 32U;
+    raw.sensor_full_width = 32U;
+    raw.sensor_full_height = 32U;
+    raw.bit_depth = 10U;
+    raw.cfa = mindone::cam::CfaPattern::Rggb;
+    raw.black_level = {64.0f, 64.0f, 64.0f, 64.0f};
+    raw.white_level = 1023.0f;
+    raw.pixels.assign(32U * 32U, 60U);
+    mindone::cam::LinearIspConfig cfg_edge;
+    cfg_edge.highlight_sat_threshold = 0.94f;
+    cfg_edge.enable_lsc = false;
+    cfg_edge.enable_dpc = false;
+    mindone::cam::RgbImageU8 out_edge;
+    CHECK(pipe.process(raw, profile, cfg_edge, nullptr, &out_edge).ok());
+    CHECK(out_edge.valid());
+}
+
 }
 
 int main() {
@@ -1599,6 +1670,7 @@ int main() {
     testDngMrawLookPresetLut3dSecurityRejects();
     testNanResilienceCore();
     testHighIsoWideCnrAndNoiseGatedYnr();
+    testSingleChannelHighlightHueAndSatLoGuard();
     testRealMindOneGoldenDngs();
     std::cout << "test_isp_core: ALL PASSED\n";
     return 0;

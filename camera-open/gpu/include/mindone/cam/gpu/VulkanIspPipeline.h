@@ -134,6 +134,10 @@ class VulkanIspPipeline : public IIspPipeline {
     Status process(const RawImage& raw, const SensorProfile& profile, const LinearIspConfig& cfg,
                    RgbImageF32* out_linear, RgbImageU8* out_srgb) override;
 
+    Status processWithAbort(const RawImage& raw, const SensorProfile& profile,
+                            const LinearIspConfig& cfg, RgbImageF32* out_linear,
+                            RgbImageU8* out_srgb, const std::atomic<bool>* abort_flag);
+
     Status processVideoFrame(const RawImage& raw, const SensorProfile& profile,
                              const LinearIspConfig& cfg, const RollingShutterMesh& eis_mesh,
                              uint32_t out_w, uint32_t out_h, Nv12Image* out_nv12,
@@ -160,25 +164,30 @@ class VulkanIspPipeline : public IIspPipeline {
     void clearImportedBuffers();
     void clearImportedDmabufs();
     void releaseVideoBuffers();
+    void releaseStillBuffers();
     size_t importedBufferCount() const;
 
     Status mergeHdrPlusBurstRaw(const std::vector<const RawImage*>& burst,
                                 const SensorProfile& profile, const BurstAlignConfig& burst_cfg,
-                                BurstMergeResult* out_merge, bool* out_used_gpu = nullptr);
+                                BurstMergeResult* out_merge, bool* out_used_gpu = nullptr,
+                                const std::atomic<bool>* abort_flag = nullptr);
 
     Status mergeHdrPlusBurstRaw(const std::vector<RawImage>& burst, const SensorProfile& profile,
                                 const BurstAlignConfig& burst_cfg, BurstMergeResult* out_merge,
-                                bool* out_used_gpu = nullptr);
+                                bool* out_used_gpu = nullptr,
+                                const std::atomic<bool>* abort_flag = nullptr);
 
     Status processHdrPlusBurst(const std::vector<const RawImage*>& burst,
                                const SensorProfile& profile, const BurstAlignConfig& burst_cfg,
                                const LinearIspConfig& isp_cfg, RgbImageF32* out_linear,
-                               RgbImageU8* out_srgb, BurstMergeResult* out_merge = nullptr);
+                               RgbImageU8* out_srgb, BurstMergeResult* out_merge = nullptr,
+                               const std::atomic<bool>* abort_flag = nullptr);
 
     Status processHdrPlusBurst(const std::vector<RawImage>& burst, const SensorProfile& profile,
                                const BurstAlignConfig& burst_cfg, const LinearIspConfig& isp_cfg,
                                RgbImageF32* out_linear, RgbImageU8* out_srgb,
-                               BurstMergeResult* out_merge = nullptr);
+                               BurstMergeResult* out_merge = nullptr,
+                               const std::atomic<bool>* abort_flag = nullptr);
 
     Status processMfsrBurst(const std::vector<RawImage>& burst, const SensorProfile& profile,
                             const WronskiMfsrConfig& mfsr_cfg, const LinearIspConfig& isp_cfg,
@@ -201,11 +210,14 @@ class VulkanIspPipeline : public IIspPipeline {
     Status loadAllShaderAssetsLocked();
     Status initializeLocked();
     bool processGpu(const RawImage& raw, const SensorProfile& profile, const LinearIspConfig& cfg,
-                    RgbImageF32* out_linear, RgbImageU8* out_srgb, VulkanPassTimings* out_timings);
+                    RgbImageF32* out_linear, RgbImageU8* out_srgb, VulkanPassTimings* out_timings,
+                    const std::atomic<bool>* abort_flag = nullptr, bool* out_aborted = nullptr);
     bool processGpuLocked(const RawImage& raw, const SensorProfile& profile,
                           const LinearIspConfig& cfg, RgbImageF32* out_linear,
                           RgbImageU8* out_srgb, VulkanPassTimings* out_timings,
-                          bool use_gpu_hdr_out = false);
+                          bool use_gpu_hdr_out = false,
+                          const std::atomic<bool>* abort_flag = nullptr,
+                          bool* out_aborted = nullptr);
     bool processVideoFrameGpu(const RawImage& raw, const uint16_t* host_pixels,
                               AHardwareBuffer* raw_ahb, const SensorProfile& profile,
                               const LinearIspConfig& cfg, const RollingShutterMesh& eis_mesh,
@@ -225,11 +237,15 @@ class VulkanIspPipeline : public IIspPipeline {
                                 bool allow_full_res_mhc = true);
     bool mergeHdrPlusBurstGpu(const std::vector<const RawImage*>& burst,
                               const SensorProfile& profile, const BurstAlignConfig& cfg,
-                              BurstMergeResult* out_result, double* out_merge_ms);
+                              BurstMergeResult* out_result, double* out_merge_ms,
+                              const std::atomic<bool>* abort_flag = nullptr,
+                              bool* out_aborted = nullptr);
     bool mergeHdrPlusBurstGpuLocked(const std::vector<const RawImage*>& burst,
                                     const SensorProfile& profile, const BurstAlignConfig& cfg,
                                     BurstMergeResult* out_result, double* out_merge_ms,
-                                    bool readback_raw = true);
+                                    bool readback_raw = true,
+                                    const std::atomic<bool>* abort_flag = nullptr,
+                                    bool* out_aborted = nullptr);
 
     VulkanIspConfig cfg_;
     VulkanDeviceInfo info_;

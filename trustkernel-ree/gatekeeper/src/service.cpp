@@ -7,6 +7,7 @@
 #include <android-base/logging.h>
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
+#include <unistd.h>
 
 #include <string>
 
@@ -14,8 +15,18 @@
 
 int main() {
     ABinderProcess_setThreadPoolMaxThreadCount(0);
-    auto gatekeeper = mindone::MindOneGatekeeper::open();
+    std::shared_ptr<mindone::MindOneGatekeeper> gatekeeper;
+    for (unsigned int attempt = 0; attempt < 10u; ++attempt) {
+        gatekeeper = mindone::MindOneGatekeeper::open();
+        if (gatekeeper != nullptr) {
+            break;
+        }
+        if (attempt + 1u < 10u) {
+            ::usleep(300u * 1000u);
+        }
+    }
     if (gatekeeper == nullptr) {
+        LOG(ERROR) << "Gatekeeper TA not ready after startup retries; exiting";
         return 1;
     }
     const std::string instance = std::string(mindone::MindOneGatekeeper::descriptor) + "/default";

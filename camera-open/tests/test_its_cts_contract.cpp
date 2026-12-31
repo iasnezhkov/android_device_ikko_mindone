@@ -421,6 +421,32 @@ void runGroupAStaticMetadata() {
                 "0",
                 {{1, 8192, 6144, StreamFormat::Blob, StreamUseCase::StillCapture, false, false}}));
     CTS_PASS("CTS_A13_JPEGR_DATASPACE_AND_MAX_RES_CLASSIFICATION");
+
+    std::set<uint8_t> sm0(c0.available_scene_modes.begin(), c0.available_scene_modes.end());
+    std::set<uint8_t> sm1(c1.available_scene_modes.begin(), c1.available_scene_modes.end());
+    CTS_REQUIRE("CTS_A14_AVAILABLE_SCENE_MODES_PORTRAIT",
+                sm0.size() == c0.available_scene_modes.size() &&
+                    sm1.size() == c1.available_scene_modes.size() && sm0.count(0U) == 1U &&
+                    sm0.count(3U) == 1U && sm0.count(5U) == 1U && sm0.count(18U) == 1U &&
+                    sm1.count(0U) == 1U && sm1.count(3U) == 1U && sm1.count(5U) == 1U &&
+                    sm1.count(18U) == 1U);
+    StaticCameraCharacteristics bad_sm_empty = c0;
+    bad_sm_empty.available_scene_modes.clear();
+    CTS_REQUIRE("CTS_A14_AVAILABLE_SCENE_MODES_PORTRAIT",
+                !StaticMetadataBuilder::validate(bad_sm_empty, &reason));
+    StaticCameraCharacteristics bad_sm_nodis = c0;
+    bad_sm_nodis.available_scene_modes = {3U, 5U, 18U};
+    CTS_REQUIRE("CTS_A14_AVAILABLE_SCENE_MODES_PORTRAIT",
+                !StaticMetadataBuilder::validate(bad_sm_nodis, &reason));
+    StaticCameraCharacteristics bad_sm_dup = c0;
+    bad_sm_dup.available_scene_modes = {0U, 3U, 3U};
+    CTS_REQUIRE("CTS_A14_AVAILABLE_SCENE_MODES_PORTRAIT",
+                !StaticMetadataBuilder::validate(bad_sm_dup, &reason));
+    StaticCameraCharacteristics bad_sm_oor = c0;
+    bad_sm_oor.available_scene_modes = {0U, 99U};
+    CTS_REQUIRE("CTS_A14_AVAILABLE_SCENE_MODES_PORTRAIT",
+                !StaticMetadataBuilder::validate(bad_sm_oor, &reason));
+    CTS_PASS("CTS_A14_AVAILABLE_SCENE_MODES_PORTRAIT");
 }
 
 void runGroupBSensorLinearityAndNoise() {

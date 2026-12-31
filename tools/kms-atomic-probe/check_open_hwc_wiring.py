@@ -240,6 +240,24 @@ def check_files(errors):
         ):
             if marker not in patch_text:
                 errors.append(f'{patches[0].name} missing required fix: {marker}')
+    patch4 = sorted((DEVICE_DIR / 'patches').glob('external_drm_hwcomposer-0004-*.patch'))
+    if not patch4:
+        errors.append('missing patches/external_drm_hwcomposer-0004-*.patch for wake vsync and dim layer offload')
+    else:
+        patch4_text = patch4[0].read_text(encoding='utf-8')
+        for marker in (
+            'ResetTimestampTracking',
+            'SetPendingWakeFence',
+            'CreateDimInstance',
+            'DRM_FORMAT_C8',
+            'DIM_COLOR',
+            'IsMediatekDimLayer',
+            'IsTransparentSolidColor',
+            'IsMediatekTransparentSolidLayer',
+            'kMtkMdpSingleLayerPixelBudget',
+        ):
+            if marker not in patch4_text:
+                errors.append(f'{patch4[0].name} missing required fix: {marker}')
 
 
 def check_guards(errors, board_text, device_text):

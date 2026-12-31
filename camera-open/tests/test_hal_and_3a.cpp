@@ -18,11 +18,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #define CHECK(expr)                                                                         \
@@ -135,7 +137,29 @@ void testSensorRegistryAndMetadata() {
     CHECK(StaticMetadataBuilder::validate(c1, &reason));
     CHECK(!c0.facing_front && c0.sensor_orientation == 90);
     CHECK(c1.facing_front && c1.sensor_orientation == 270);
-    CHECK(c0.hardware_level == 3);
+    CHECK(c0.hardware_level == 0);
+    bool has_120_fps = false;
+    bool has_60_fps = false;
+    for (const auto& r : c0.available_ae_fps_ranges) {
+        if (r[1] >= 120) {
+            has_120_fps = true;
+        }
+        if (r[0] == 30 && r[1] == 60) {
+            has_60_fps = true;
+        }
+    }
+    CHECK(!has_120_fps && has_60_fps);
+    for (const auto& s : c0.default_streams) {
+        if ((s.width == 640 && s.height == 480) || (s.width == 1080 && s.height == 1080) ||
+            (s.width == 1440 && s.height == 1080)) {
+            CHECK(s.min_frame_duration_ns == 35971223ULL);
+        }
+        if ((s.format == StreamFormat::ImplementationDefined ||
+             s.format == StreamFormat::Ycbcr420888) &&
+            (s.width == 1280 && s.height == 720)) {
+            CHECK(s.min_frame_duration_ns == 16666667ULL);
+        }
+    }
     CHECK(c0.supports_ultra_high_res && c0.supports_ultra_hdr && !c0.supports_hlg10);
     CHECK(c0.active_array_width == 4096 && c0.active_array_height == 3072);
     CHECK(c0.default_pixel_array_width == 4096 && c0.default_pixel_array_height == 3072);
@@ -1327,6 +1351,1150 @@ void testNightModeEndToEndBurstAndExposureRestore() {
     std::cout << "Night Mode end-to-end long shutter burst & exposure restore: PASS\n";
 }
 
+void testDelayedAeStabilityAndPdafDivergenceFallback() {
+    auto profile = createImx766MindOneProfile();
+
+    for (uint32_t hw_lag : {2U, 3U}) {
+        OpenThreeAEngine ta(profile);
+        std::deque<double> sensor_pipe(hw_lag, 10000000.0);
+        const double scene_lux_scale = 0.18 / 80000000.0;
+        double prev_y = 0.0;
+        uint32_t big_reversals = 0U;
+        double prev_dy = 0.0;
+        bool converged = false;
+        for (int f = 0; f < 45; ++f) {
+            const double active_total = sensor_pipe.front();
+            sensor_pipe.pop_front();
+            const float y = static_cast<float>(std::clamp(active_total * scene_lux_scale, 0.002, 1.0));
+            if (f > 0) {
+                const double dy = static_cast<double>(y) - prev_y;
+                if (f > 1 && dy * prev_dy < -0.002) {
+                    ++big_reversals;
+                }
+                prev_dy = dy;
+            }
+            prev_y = static_cast<double>(y);
+
+            ThreeAInput in;
+            in.frame_number = static_cast<uint64_t>(f + 1);
+            in.sof_boottime_ns = 1000000000ULL + static_cast<uint64_t>(f) * 33333333ULL;
+            in.af_mode = AfMode::Off;
+            in.video_mode = true;
+            in.antiflicker_hz = 50;
+            in.max_shutter_ns = 33333333ULL;
+            in.ae_pipeline_lag_frames = 3U;
+            in.current_exposure_ns = 10000000ULL;
+            in.current_analog_gain = 1.0f;
+            in.stats.cols = 16;
+            in.stats.rows = 12;
+            in.stats.linear_rgb.assign(192, {y, y, y});
+            in.stats.sharpness.assign(192, 0.1f);
+            const auto out = ta.process(in);
+            const double cmd_total =
+                static_cast<double>(out.target_exposure_ns) * static_cast<double>(out.target_analog_gain);
+            sensor_pipe.push_back(cmd_total);
+            if (out.ae_state == AeState::Converged && std::fabs(y - 0.18f) < 0.03f) {
+                converged = true;
+            }
+        }
+        CHECK(converged);
+        CHECK(big_reversals == 0U);
+        CHECK(std::fabs(prev_y - 0.18) < 0.03);
+    }
+
+    {
+        OpenThreeAEngine ta(profile);
+        uint16_t cur_code = profile.vcm_gravity.infinity_code_horiz;
+        bool locked = false;
+        for (int f = 0; f < 50; ++f) {
+            ThreeAInput in;
+            in.frame_number = static_cast<uint64_t>(f + 1);
+            in.sof_boottime_ns = 1000000000ULL + static_cast<uint64_t>(f) * 33333333ULL;
+            in.af_mode = AfMode::ContinuousPicture;
+            in.current_vcm_code = cur_code;
+            in.has_pdaf_result = true;
+            in.pdaf_result.valid = true;
+            in.pdaf_result.confidence = 0.85f;
+            const float err_codes = static_cast<float>(500 - static_cast<int32_t>(cur_code));
+            in.pdaf_result.phase_shift_px = -err_codes / 18.0f;
+            in.pdaf_result.delta_vcm_code = -err_codes;
+            in.stats.cols = 16;
+            in.stats.rows = 12;
+            in.stats.linear_rgb.assign(192, {0.18f, 0.18f, 0.18f});
+            const float dist = static_cast<float>(static_cast<int32_t>(cur_code) - 500);
+            const float sharp = 1.0f / (1.0f + (dist * dist) / 2500.0f);
+            in.stats.sharpness.assign(192, sharp);
+            const auto out = ta.process(in);
+            cur_code = out.uncompensated_vcm_code;
+            if (out.af_state == AfState::PassiveFocused) {
+                locked = true;
+                break;
+            }
+        }
+        CHECK(locked);
+        CHECK(std::abs(static_cast<int32_t>(cur_code) - 500) <= 32);
+    }
+
+    {
+        OpenThreeAEngine ta(profile);
+        uint16_t cur_code = profile.vcm_gravity.infinity_code_horiz;
+        uint16_t prev_code = cur_code;
+        bool locked = false;
+        bool snapped_back = false;
+        for (int f = 0; f < 160; ++f) {
+            ThreeAInput in;
+            in.frame_number = static_cast<uint64_t>(f + 1);
+            in.sof_boottime_ns = 1000000000ULL + static_cast<uint64_t>(f) * 33333333ULL;
+            in.af_mode = AfMode::ContinuousVideo;
+            in.vcm_pipeline_lag_frames = 2U;
+            in.current_vcm_code = cur_code;
+            in.has_pdaf_result = true;
+            in.pdaf_result.valid = true;
+            in.pdaf_result.confidence = 0.85f;
+            const float err_codes = static_cast<float>(600 - static_cast<int32_t>(cur_code));
+            in.pdaf_result.phase_shift_px = err_codes / 18.0f;
+            in.pdaf_result.delta_vcm_code = err_codes;
+            in.stats.cols = 16;
+            in.stats.rows = 12;
+            in.stats.linear_rgb.assign(192, {0.18f, 0.18f, 0.18f});
+            const float dist = static_cast<float>(static_cast<int32_t>(cur_code) - 600);
+            in.stats.sharpness.assign(192, 1.0f / (1.0f + (dist * dist) / 2500.0f));
+            const auto out = ta.process(in);
+            if (out.uncompensated_vcm_code < prev_code) {
+                snapped_back = true;
+            }
+            prev_code = out.uncompensated_vcm_code;
+            cur_code = out.uncompensated_vcm_code;
+            if (out.af_state == AfState::PassiveFocused) {
+                locked = true;
+                break;
+            }
+        }
+        CHECK(locked);
+        CHECK(!snapped_back);
+        CHECK(std::abs(static_cast<int32_t>(cur_code) - 600) <= 12);
+    }
+
+    {
+        OpenThreeAEngine ta(profile);
+        uint16_t cur_code = profile.vcm_gravity.infinity_code_horiz;
+        bool cdaf_locked = false;
+        for (int f = 0; f < 60; ++f) {
+            ThreeAInput in;
+            in.frame_number = static_cast<uint64_t>(f + 1);
+            in.sof_boottime_ns = 1000000000ULL + static_cast<uint64_t>(f) * 33333333ULL;
+            in.af_mode = AfMode::ContinuousPicture;
+            in.current_vcm_code = cur_code;
+            in.has_pdaf_result = true;
+            in.pdaf_result.valid = true;
+            in.pdaf_result.confidence = 0.85f;
+            const float err_codes = static_cast<float>(500 - static_cast<int32_t>(cur_code));
+            in.pdaf_result.phase_shift_px = -err_codes / 18.0f;
+            in.pdaf_result.delta_vcm_code = -err_codes;
+            in.stats.cols = 16;
+            in.stats.rows = 12;
+            in.stats.linear_rgb.assign(192, {0.18f, 0.18f, 0.18f});
+            const float dist = static_cast<float>(static_cast<int32_t>(cur_code) - 500);
+            in.stats.sharpness.assign(192, 1.0f / (1.0f + (dist * dist) / 2500.0f));
+            const auto out = ta.process(in);
+            cur_code = out.uncompensated_vcm_code;
+            if (out.af_state == AfState::PassiveFocused) {
+                cdaf_locked = true;
+                break;
+            }
+        }
+        CHECK(cdaf_locked);
+        bool pdaf_rearmed = false;
+        for (int f = 60; f < 75; ++f) {
+            ThreeAInput in;
+            in.frame_number = static_cast<uint64_t>(f + 1);
+            in.sof_boottime_ns = 1000000000ULL + static_cast<uint64_t>(f) * 33333333ULL;
+            in.af_mode = AfMode::ContinuousPicture;
+            in.current_vcm_code = cur_code;
+            in.has_pdaf_result = true;
+            in.pdaf_result.valid = true;
+            in.pdaf_result.confidence = 0.85f;
+            const float err_codes = static_cast<float>(300 - static_cast<int32_t>(cur_code));
+            in.pdaf_result.phase_shift_px = err_codes / 18.0f;
+            in.pdaf_result.delta_vcm_code = err_codes;
+            in.stats.cols = 16;
+            in.stats.rows = 12;
+            in.stats.linear_rgb.assign(192, {0.18f, 0.18f, 0.18f});
+            const float dist = static_cast<float>(static_cast<int32_t>(cur_code) - 300);
+            in.stats.sharpness.assign(192, 1.0f / (1.0f + (dist * dist) / 2500.0f));
+            const auto out = ta.process(in);
+            cur_code = out.uncompensated_vcm_code;
+            if (out.af_state == AfState::PassiveFocused &&
+                std::abs(static_cast<int32_t>(cur_code) - 300) <= 12) {
+                pdaf_rearmed = true;
+                break;
+            }
+        }
+        CHECK(pdaf_rearmed);
+    }
+    std::cout << "Delayed AE stability & diverging PDAF fallback: PASS\n";
+}
+
+void testVideoAntiflickerAndGyroShutterStability() {
+    auto profile = createImx766MindOneProfile();
+    OpenThreeAEngine ta(profile);
+    uint64_t exp_ns = 30000000ULL;
+    float gain = 1.5f;
+    for (int f = 0; f < 20; ++f) {
+        ThreeAInput in;
+        in.frame_number = static_cast<uint64_t>(f + 1);
+        in.sof_boottime_ns = 1000000000ULL + static_cast<uint64_t>(f) * 33333333ULL;
+        in.video_mode = true;
+        in.af_mode = AfMode::ContinuousVideo;
+        in.antiflicker_hz = 50U;
+        in.max_shutter_ns = 32533333ULL;
+        in.ae_pipeline_lag_frames = 4U;
+        in.current_exposure_ns = exp_ns;
+        in.current_analog_gain = gain;
+        in.gyro_rps = {(f & 1) ? 0.28f : 0.05f, 0.12f, 0.0f};
+        in.stats.cols = 16;
+        in.stats.rows = 12;
+        in.stats.linear_rgb.assign(192, {0.07f, 0.07f, 0.07f});
+        in.stats.sharpness.assign(192, 0.2f);
+        const auto out = ta.process(in);
+        CHECK(out.target_exposure_ns == 30000000ULL);
+        CHECK(out.target_exposure_ns % 10000000ULL == 0ULL);
+        exp_ns = out.target_exposure_ns;
+        gain = out.target_analog_gain;
+    }
+
+    OpenThreeAEngine still_ta(profile);
+    ThreeAInput sin;
+    sin.frame_number = 1;
+    sin.sof_boottime_ns = 2000000000ULL;
+    sin.video_mode = false;
+    sin.af_mode = AfMode::ContinuousPicture;
+    sin.antiflicker_hz = 50U;
+    sin.current_exposure_ns = 20000000ULL;
+    sin.current_analog_gain = 1.0f;
+    sin.gyro_rps = {0.22f, 0.0f, 0.0f};
+    sin.stats.cols = 16;
+    sin.stats.rows = 12;
+    sin.stats.linear_rgb.assign(192, {0.08f, 0.08f, 0.08f});
+    sin.stats.sharpness.assign(192, 0.2f);
+    const auto sout = still_ta.process(sin);
+    CHECK(sout.target_exposure_ns >= 20000000ULL);
+    CHECK(sout.target_exposure_ns <= 20000000ULL);
+    CHECK(sout.target_exposure_ns % 10000000ULL == 0ULL);
+
+    ThreeAOutput wout;
+    for (int f = 20; f < 32; ++f) {
+        ThreeAInput whip;
+        whip.frame_number = static_cast<uint64_t>(f + 1);
+        whip.sof_boottime_ns = 1000000000ULL + static_cast<uint64_t>(f) * 33333333ULL;
+        whip.video_mode = true;
+        whip.af_mode = AfMode::ContinuousVideo;
+        whip.antiflicker_hz = 50U;
+        whip.max_shutter_ns = 32533333ULL;
+        whip.ae_pipeline_lag_frames = 4U;
+        whip.current_exposure_ns = exp_ns;
+        whip.current_analog_gain = gain;
+        whip.gyro_rps = {0.95f, 0.0f, 0.0f};
+        whip.stats.cols = 16;
+        whip.stats.rows = 12;
+        whip.stats.linear_rgb.assign(192, {0.07f, 0.07f, 0.07f});
+        whip.stats.sharpness.assign(192, 0.2f);
+        wout = ta.process(whip);
+        exp_ns = wout.target_exposure_ns;
+        gain = wout.target_analog_gain;
+    }
+    CHECK(wout.target_exposure_ns == 10000000ULL);
+    std::cout << "Video 50Hz antibanding clamp & handheld gyro stability: PASS\n";
+}
+
+void testFlashModesNightPreviewCapEepromDccAndAdaptiveVideoCaf() {
+    auto profile = createImx766MindOneProfile();
+
+    {
+        OpenThreeAEngine ta(profile);
+        ThreeAInput in;
+        in.af_mode = AfMode::Off;
+        in.ae_mode = 2U;
+        in.current_exposure_ns = 30000000ULL;
+        in.current_analog_gain = 6.0f;
+        in.stats.cols = 8;
+        in.stats.rows = 6;
+        in.stats.linear_rgb.assign(48, {0.03f, 0.03f, 0.03f});
+        in.stats.sharpness.assign(48, 0.1f);
+        auto out_dark0 = ta.process(in);
+        CHECK(out_dark0.ae_state == AeState::Searching);
+
+        in.current_exposure_ns = out_dark0.target_exposure_ns;
+        in.current_analog_gain = out_dark0.target_analog_gain;
+        in.stats.linear_rgb.assign(48, {0.18f, 0.18f, 0.18f});
+        auto out_dark_conv = ta.process(in);
+        CHECK(out_dark_conv.ae_state == AeState::FlashRequired);
+
+        ta.reset(profile);
+        in.ae_mode = 4U;
+        in.current_exposure_ns = 30000000ULL;
+        in.current_analog_gain = 6.0f;
+        in.stats.linear_rgb.assign(48, {0.03f, 0.03f, 0.03f});
+        auto out_redeye0 = ta.process(in);
+        CHECK(out_redeye0.ae_state == AeState::Searching);
+        in.current_exposure_ns = out_redeye0.target_exposure_ns;
+        in.current_analog_gain = out_redeye0.target_analog_gain;
+        in.stats.linear_rgb.assign(48, {0.18f, 0.18f, 0.18f});
+        CHECK(ta.process(in).ae_state == AeState::FlashRequired);
+
+        ta.reset(profile);
+        in.ae_mode = 2U;
+        in.user_ev_compensation = 2.0f;
+        in.current_exposure_ns = 10000000ULL;
+        in.current_analog_gain = 1.0f;
+        in.stats.linear_rgb.assign(48, {0.18f, 0.18f, 0.18f});
+        const double room_lux_per_ns = 0.18 / 10000000.0;
+        bool saw_spurious_flash = false;
+        AeState ev_final = AeState::Inactive;
+        for (int f = 0; f < 12; ++f) {
+            auto out_ev = ta.process(in);
+            ev_final = out_ev.ae_state;
+            if (out_ev.ae_state == AeState::FlashRequired) {
+                saw_spurious_flash = true;
+            }
+            in.current_exposure_ns = out_ev.target_exposure_ns;
+            in.current_analog_gain = out_ev.target_analog_gain;
+            const float y = static_cast<float>(std::clamp(
+                static_cast<double>(in.current_exposure_ns) *
+                    static_cast<double>(in.current_analog_gain) * room_lux_per_ns,
+                0.001, 1.0));
+            in.stats.linear_rgb.assign(48, {y, y, y});
+        }
+        CHECK(!saw_spurious_flash);
+        CHECK(ev_final == AeState::Converged);
+        in.user_ev_compensation = 0.0f;
+
+        ta.reset(profile);
+        in.current_exposure_ns = 10000000ULL;
+        in.current_analog_gain = 1.0f;
+        in.stats.linear_rgb.assign(48, {0.18f, 0.18f, 0.18f});
+        auto out_bright = ta.process(in);
+        CHECK(out_bright.ae_state == AeState::Converged);
+
+        ta.reset(profile);
+        in.ae_precapture_start = true;
+        in.current_exposure_ns = 30000000ULL;
+        in.current_analog_gain = 6.0f;
+        in.stats.linear_rgb.assign(48, {0.03f, 0.03f, 0.03f});
+        auto out_pre0 = ta.process(in);
+        CHECK(out_pre0.ae_state == AeState::Precapture);
+        in.ae_precapture_start = false;
+        AeState last_st = out_pre0.ae_state;
+        for (int i = 0; i < 6; ++i) {
+            last_st = ta.process(in).ae_state;
+            if (last_st == AeState::FlashRequired) {
+                break;
+            }
+        }
+        CHECK(last_st == AeState::FlashRequired);
+
+        for (const std::pair<uint32_t, uint64_t>& cfg :
+             std::array<std::pair<uint32_t, uint64_t>, 2>{
+                 {{50U, 33333333ULL}, {60U, 100000000ULL}}}) {
+            ta.reset(profile);
+            ThreeAInput dark_in;
+            dark_in.ae_mode = 2U;
+            dark_in.antiflicker_hz = cfg.first;
+            dark_in.max_shutter_ns = cfg.second;
+            dark_in.current_exposure_ns = 10000000ULL;
+            dark_in.current_analog_gain = 4.0f;
+            dark_in.stats.cols = 8;
+            dark_in.stats.rows = 6;
+            dark_in.stats.linear_rgb.assign(48, {0.005f, 0.005f, 0.005f});
+            auto st0 = ta.process(dark_in);
+            CHECK(st0.ae_state == AeState::Searching);
+            AeState settled = st0.ae_state;
+            for (int f = 0; f < 6; ++f) {
+                dark_in.current_exposure_ns = st0.target_exposure_ns;
+                dark_in.current_analog_gain = st0.target_analog_gain;
+                st0 = ta.process(dark_in);
+                settled = st0.ae_state;
+                if (settled == AeState::FlashRequired) {
+                    break;
+                }
+            }
+            CHECK(settled == AeState::FlashRequired);
+        }
+    }
+
+    {
+        class FlashTrackTransport : public FakeV4l2Transport {
+          public:
+            Status armStrobe(uint32_t duration_ms) override {
+                ++strobe_count;
+                last_duration_ms = duration_ms;
+                return Status::Ok();
+            }
+            Status pullFrame(const SensorProfile& prof, const SensorMode& mode, uint64_t seq,
+                             CapturedFrame* out_frame) override {
+                Status st = FakeV4l2Transport::pullFrame(prof, mode, seq, out_frame);
+                out_frame->exposure_ns = dark ? 30000000ULL : 10000000ULL;
+                out_frame->analog_gain = dark ? 8.0f : 1.0f;
+                const uint16_t dn = dark ? 72U : 260U;
+                out_frame->raw.pixels.assign(64U * 48U, dn);
+                return st;
+            }
+            bool dark = false;
+            uint32_t strobe_count = 0U;
+            uint32_t last_duration_ms = 0U;
+        };
+
+        auto ft = std::make_shared<FlashTrackTransport>();
+        auto fb = std::make_shared<V4l2CaptureBackend>(V4l2DevicePaths{}, ft);
+        LogicalCameraInfo rear{"0", profile.sensor_id, false, 90, true};
+        CameraSessionCore sess(profile, rear, fb, nullptr);
+        CHECK(sess.open().ok());
+        std::vector<StreamConfig> streams = {
+            {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+            {2, 64, 48, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
+        };
+        CHECK(sess.configureStreams(streams).ok());
+
+        CaptureRequest preq;
+        preq.frame_number = 1;
+        preq.android_ae_mode = 3;
+        preq.output_stream_ids = {1};
+        CaptureResult pres;
+        CHECK(sess.processCaptureRequest(preq, &pres).ok());
+        CHECK(!pres.flash_fired && ft->strobe_count == 0U);
+
+        CaptureRequest always_still;
+        always_still.frame_number = 2;
+        always_still.is_still_capture = true;
+        always_still.android_ae_mode = 3;
+        always_still.output_stream_ids = {2};
+        CaptureResult always_res;
+        CHECK(sess.processCaptureRequest(always_still, &always_res).ok());
+        CHECK(always_res.flash_fired && ft->strobe_count == 1U && ft->last_duration_ms == 300U);
+
+        CaptureRequest auto_bright;
+        auto_bright.frame_number = 3;
+        auto_bright.is_still_capture = true;
+        auto_bright.android_ae_mode = 2;
+        auto_bright.output_stream_ids = {2};
+        CaptureResult auto_bright_res;
+        CHECK(sess.processCaptureRequest(auto_bright, &auto_bright_res).ok());
+        CHECK(!auto_bright_res.flash_fired && ft->strobe_count == 1U);
+
+        ft->dark = true;
+        CaptureRequest auto_dark_prev;
+        auto_dark_prev.frame_number = 4;
+        auto_dark_prev.android_ae_mode = 2;
+        auto_dark_prev.output_stream_ids = {1};
+        CaptureResult auto_dark_prev_res;
+        CHECK(sess.processCaptureRequest(auto_dark_prev, &auto_dark_prev_res).ok());
+        CHECK(auto_dark_prev_res.three_a.ae_state == AeState::Searching);
+        CHECK(!auto_dark_prev_res.flash_fired && ft->strobe_count == 1U);
+
+        CaptureResult auto_dark_prev_settled;
+        for (uint32_t fn = 5; fn <= 10; ++fn) {
+            auto_dark_prev.frame_number = fn;
+            CHECK(sess.processCaptureRequest(auto_dark_prev, &auto_dark_prev_settled).ok());
+            if (auto_dark_prev_settled.three_a.ae_state == AeState::FlashRequired) {
+                break;
+            }
+        }
+        CHECK(auto_dark_prev_settled.three_a.ae_state == AeState::FlashRequired);
+        CHECK(!auto_dark_prev_settled.flash_fired && ft->strobe_count == 1U);
+
+        CaptureRequest auto_dark_still;
+        auto_dark_still.frame_number = 11;
+        auto_dark_still.is_still_capture = true;
+        auto_dark_still.android_ae_mode = 2;
+        auto_dark_still.output_stream_ids = {2};
+        CaptureResult auto_dark_still_res;
+        CHECK(sess.processCaptureRequest(auto_dark_still, &auto_dark_still_res).ok());
+        CHECK(auto_dark_still_res.flash_fired && ft->strobe_count == 2U);
+        sess.close();
+    }
+
+    {
+        auto backend = std::make_shared<NightLagFakeBackend>();
+        LogicalCameraInfo rear{"0", profile.sensor_id, false, 90, true};
+        CameraSessionCore sess(profile, rear, backend, nullptr, nullptr, 4);
+        CHECK(sess.open().ok());
+        std::vector<StreamConfig> streams = {
+            {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+            {2, 64, 48, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
+        };
+        CHECK(sess.configureStreams(streams).ok());
+        backend->active_exp_ns_ = 20000000ULL;
+        backend->active_gain_ = 16.0f;
+        backend->applied_log.clear();
+
+        for (uint32_t fn = 1; fn <= 4; ++fn) {
+            CaptureRequest np_req;
+            np_req.frame_number = fn;
+            np_req.is_still_capture = false;
+            np_req.android_scene_mode = 5;
+            np_req.antiflicker_hz = 50;
+            np_req.output_stream_ids = {1};
+            CaptureResult np_res;
+            CHECK(sess.processCaptureRequest(np_req, &np_res).ok());
+            CHECK(!np_res.used_hdr_plus_burst);
+            CHECK(np_res.three_a.target_exposure_ns <= 80000000ULL);
+            CHECK(np_res.three_a.target_exposure_ns % 10000000ULL == 0ULL);
+        }
+        for (const auto& entry : backend->applied_log) {
+            CHECK(entry.exp_ns <= 80000000ULL);
+        }
+        sess.close();
+    }
+
+    {
+        auto calcChk = [](const std::vector<uint8_t>& blob, size_t start, size_t end_incl) {
+            uint64_t sum = 0ULL;
+            for (size_t i = start; i <= end_incl; ++i) {
+                sum += blob[i];
+            }
+            return static_cast<uint8_t>((sum % 255ULL) + 1ULL);
+        };
+
+        std::vector<uint8_t> d602_blob(0x2000U, 0xFFU);
+        d602_blob[0x0AF8U] = 0x01U;
+        d602_blob[0x0AF9U] = 0x03U;
+        d602_blob[0x0AFAU] = 0xECU;
+        d602_blob[0x0AFBU] = 'D';
+        d602_blob[0x0AFCU] = '6';
+        d602_blob[0x0AFDU] = '0';
+        d602_blob[0x0AFEU] = '2';
+        d602_blob[0x0B07U] = 8U;
+        d602_blob[0x0B08U] = 8U;
+        d602_blob[0x0B09U] = 10U;
+        d602_blob[0x0B0AU] = 0U;
+        for (size_t i = 0; i < 64U; ++i) {
+            const uint16_t raw = static_cast<uint16_t>(30720U);
+            d602_blob[0x0B0BU + i * 2U] = static_cast<uint8_t>(raw & 0xFFU);
+            d602_blob[0x0B0BU + i * 2U + 1U] = static_cast<uint8_t>((raw >> 8U) & 0xFFU);
+        }
+        d602_blob[0x0EE7U] = calcChk(d602_blob, 0x0AF9U, 0x0EE6U);
+
+        Imx766EepromData ee_d602{};
+        CHECK(parseImx766Eeprom(d602_blob, &ee_d602).ok());
+        CHECK(ee_d602.pdaf_dcc_valid && ee_d602.pdaf_dcc_grid_w == 8U &&
+              ee_d602.pdaf_dcc_grid_h == 8U);
+        CHECK(std::fabs(ee_d602.pdaf_dcc_coeff - 30.0f) < 0.05f);
+
+        SensorProfile prof_dcc = profile;
+        applyImx766EepromToProfile(ee_d602, &prof_dcc, false);
+        CHECK(std::fabs(prof_dcc.samplePdafDcc(0.5f, 0.5f) - 30.0f) < 0.05f);
+
+        static constexpr uint16_t kGoldenMindOneD602Grid[64] = {
+            0xE7FAU, 0x8B7EU, 0x7C29U, 0x9425U, 0x7E4DU, 0x7CD8U, 0x9DF5U, 0x73D4U,
+            0xFE00U, 0x953DU, 0x70AAU, 0x724BU, 0x72FEU, 0x711FU, 0x7D3CU, 0x7D61U,
+            0xC1C7U, 0x8CAFU, 0x6A58U, 0x7697U, 0x7867U, 0x7415U, 0x7229U, 0x8B7BU,
+            0x777DU, 0x7D2BU, 0x68D4U, 0x74FAU, 0x835FU, 0x82BDU, 0x6EF8U, 0x7C9FU,
+            0x9F83U, 0x766AU, 0x7584U, 0x74F7U, 0x854BU, 0x6B37U, 0x6F65U, 0x54C6U,
+            0x7CF8U, 0x88E8U, 0x68D1U, 0x6FB9U, 0x98F3U, 0x7DE0U, 0x63D3U, 0x60D3U,
+            0x6F69U, 0x7AF0U, 0x697DU, 0x783CU, 0x9207U, 0x851DU, 0x6C53U, 0x7D99U,
+            0x6F77U, 0x69EFU, 0x869FU, 0x8021U, 0x65FEU, 0x78C2U, 0x8134U, 0x9104U,
+        };
+        std::vector<uint8_t> golden_blob(0x2000U, 0x00U);
+        golden_blob[0x0AF8U] = 0x01U;
+        golden_blob[0x0AF9U] = 0x03U;
+        golden_blob[0x0AFAU] = 0xECU;
+        golden_blob[0x0AFBU] = 'D';
+        golden_blob[0x0AFCU] = '6';
+        golden_blob[0x0AFDU] = '0';
+        golden_blob[0x0AFEU] = '2';
+        golden_blob[0x0B07U] = 8U;
+        golden_blob[0x0B08U] = 8U;
+        golden_blob[0x0B09U] = 10U;
+        golden_blob[0x0B0AU] = 0U;
+        for (size_t i = 0; i < 64U; ++i) {
+            const uint16_t raw = kGoldenMindOneD602Grid[i];
+            golden_blob[0x0B0BU + i * 2U] = static_cast<uint8_t>(raw & 0xFFU);
+            golden_blob[0x0B0BU + i * 2U + 1U] = static_cast<uint8_t>((raw >> 8U) & 0xFFU);
+        }
+        golden_blob[0x0EE7U] = calcChk(golden_blob, 0x0AF9U, 0x0EE6U);
+
+        Imx766EepromData ee_golden{};
+        CHECK(parseImx766Eeprom(golden_blob, &ee_golden).ok());
+        CHECK(ee_golden.pdaf_dcc_valid && ee_golden.pdaf_dcc_grid_w == 8U &&
+              ee_golden.pdaf_dcc_grid_h == 8U);
+        CHECK(std::fabs(ee_golden.pdaf_dcc_coeff - 29.9326f) < 0.05f);
+        SensorProfile prof_golden = profile;
+        applyImx766EepromToProfile(ee_golden, &prof_golden, false);
+        CHECK(std::fabs(prof_golden.samplePdafDcc(0.5f, 0.5f) - 30.0f) < 1.5f);
+        CHECK(prof_golden.samplePdafDcc(0.0f, 1.0f / 7.0f) <= 60.0f &&
+              prof_golden.samplePdafDcc(0.0f, 1.0f / 7.0f) >= 55.0f);
+
+        std::vector<uint8_t> oos_d602 = d602_blob;
+        oos_d602[0x0B0BU] = 0x00U;
+        oos_d602[0x0B0CU] = 0x08U;
+        oos_d602[0x0EE7U] = calcChk(oos_d602, 0x0AF9U, 0x0EE6U);
+        Imx766EepromData ee_oos{};
+        CHECK(!parseImx766Eeprom(oos_d602, &ee_oos).ok());
+        CHECK(!ee_oos.pdaf_dcc_valid);
+
+        std::vector<uint8_t> oversized_d602 = d602_blob;
+        oversized_d602[0x0B07U] = 10U;
+        oversized_d602[0x0B08U] = 8U;
+        oversized_d602[0x0EE7U] = calcChk(oversized_d602, 0x0AF9U, 0x0EE6U);
+        Imx766EepromData ee_over{};
+        CHECK(!parseImx766Eeprom(oversized_d602, &ee_over).ok());
+        CHECK(!ee_over.pdaf_dcc_valid);
+
+        std::vector<uint8_t> sony_blob(0x1000U, 0xFFU);
+        sony_blob[0x0B05U] = 0x01U;
+        for (size_t i = 0; i < 48U; ++i) {
+            const uint16_t raw = static_cast<uint16_t>(24U * 16U);
+            sony_blob[0x0B06U + i * 2U] = static_cast<uint8_t>((raw >> 8U) & 0xFFU);
+            sony_blob[0x0B06U + i * 2U + 1U] = static_cast<uint8_t>(raw & 0xFFU);
+        }
+        sony_blob[0x0B06U + 96U] = calcChk(sony_blob, 0x0B06U, 0x0B06U + 95U);
+        Imx766EepromData ee_sony{};
+        CHECK(!parseImx766Eeprom(sony_blob, &ee_sony).ok());
+        CHECK(!ee_sony.pdaf_dcc_valid);
+        SensorProfile prof_fallback = profile;
+        applyImx766EepromToProfile(ee_sony, &prof_fallback, false);
+        CHECK(std::fabs(prof_fallback.samplePdafDcc(0.5f, 0.5f) - 18.0f) < 1e-4f);
+
+        std::vector<uint8_t> bad_blob(0x1000U, 0xFFU);
+        bad_blob[0x0B05U] = 0x01U;
+        for (size_t i = 0; i < 48U; ++i) {
+            bad_blob[0x0B06U + i * 2U] = 0x00U;
+            bad_blob[0x0B06U + i * 2U + 1U] = 0x08U;
+        }
+        bad_blob[0x0B06U + 96U] = calcChk(bad_blob, 0x0B06U, 0x0B06U + 95U);
+        Imx766EepromData ee_bad{};
+        CHECK(!parseImx766Eeprom(bad_blob, &ee_bad).ok());
+        CHECK(!ee_bad.pdaf_dcc_valid);
+
+        std::vector<uint8_t> pdaf_buf(160U * 16U, 0x40U);
+        PdafRoiSamples p_valid{};
+        PdafRoiSamples p_oob{};
+        V4l2CaptureBackend::decodePdafMetaBuffer(pdaf_buf.data(), pdaf_buf.size(), 160U, 16U,
+                                                 {0.3f, 0.3f, 0.7f, 0.7f}, &p_valid, 29.5f);
+        V4l2CaptureBackend::decodePdafMetaBuffer(pdaf_buf.data(), pdaf_buf.size(), 160U, 16U,
+                                                 {0.3f, 0.3f, 0.7f, 0.7f}, &p_oob, 120.0f);
+        CHECK(std::fabs(p_valid.dcc_coeff - 29.5f) < 1e-4f);
+        CHECK(std::fabs(p_oob.dcc_coeff - 18.0f) < 1e-4f);
+    }
+
+    {
+        OpenThreeAEngine ta(profile);
+        ThreeAInput fine_in;
+        fine_in.af_mode = AfMode::ContinuousVideo;
+        fine_in.current_vcm_code = 240U;
+        fine_in.has_pdaf_result = true;
+        fine_in.pdaf_result.valid = true;
+        fine_in.pdaf_result.confidence = 0.90f;
+        fine_in.pdaf_result.phase_shift_px = 1.0f;
+        fine_in.pdaf_result.delta_vcm_code = 20.0f;
+        fine_in.stats.cols = 4;
+        fine_in.stats.rows = 4;
+        fine_in.stats.linear_rgb.assign(16, {0.18f, 0.18f, 0.18f});
+        fine_in.stats.sharpness.assign(16, 0.2f);
+        auto out_fine = ta.process(fine_in);
+        const int32_t fine_step =
+            static_cast<int32_t>(out_fine.uncompensated_vcm_code) - 240;
+        CHECK(fine_step > 0 && fine_step <= 12);
+
+        ta.reset(profile);
+        ThreeAInput big_in = fine_in;
+        big_in.pdaf_result.phase_shift_px = 10.0f;
+        big_in.pdaf_result.delta_vcm_code = 240.0f;
+        auto out_big = ta.process(big_in);
+        const int32_t big_step =
+            static_cast<int32_t>(out_big.uncompensated_vcm_code) - 240;
+        CHECK(big_step >= 35 && big_step <= 40);
+
+        ta.reset(profile);
+        ThreeAInput lowc_in = big_in;
+        lowc_in.pdaf_result.confidence = 0.45f;
+        auto out_lowc = ta.process(lowc_in);
+        const int32_t lowc_step =
+            static_cast<int32_t>(out_lowc.uncompensated_vcm_code) - 240;
+        CHECK(lowc_step > 0 && lowc_step <= 12);
+    }
+
+    {
+        OpenThreeAEngine night_gyro_ta(profile);
+        ThreeAInput ng_in;
+        ng_in.frame_number = 1;
+        ng_in.sof_boottime_ns = 1000000000ULL;
+        ng_in.af_mode = AfMode::ContinuousPicture;
+        ng_in.video_mode = false;
+        ng_in.night_scene = true;
+        ng_in.antiflicker_hz = 50U;
+        ng_in.gyro_rps = {0.30f, 0.0f, 0.0f};
+        ng_in.current_exposure_ns = 20000000ULL;
+        ng_in.current_analog_gain = 4.0f;
+        ng_in.stats.cols = 8;
+        ng_in.stats.rows = 6;
+        ng_in.stats.linear_rgb.assign(48, {0.01f, 0.01f, 0.01f});
+        ng_in.stats.sharpness.assign(48, 0.2f);
+        const auto ng_out = night_gyro_ta.process(ng_in);
+        CHECK(ng_out.target_exposure_ns <= 20000000ULL);
+
+        OpenThreeAEngine day_fast_ta(profile);
+        ThreeAInput df_in = ng_in;
+        df_in.night_scene = false;
+        df_in.antiflicker_hz = 0U;
+        df_in.gyro_rps = {0.40f, 0.0f, 0.0f};
+        const auto df_out = day_fast_ta.process(df_in);
+        CHECK(df_out.target_exposure_ns <= 8333333ULL);
+    }
+
+    {
+        for (uint8_t lag : {uint8_t{0}, uint8_t{3}}) {
+            OpenThreeAEngine warm_ta(profile);
+            WarmThreeASeed seed;
+            seed.valid = true;
+            seed.exposure_ns = 30000000ULL;
+            seed.analog_gain = 4.0f;
+            seed.wb_gains = {2.1f, 1.0f, 1.7f};
+            seed.estimated_cct = 4800.0f;
+            warm_ta.seedWarmState(seed);
+
+            ThreeAInput win;
+            win.frame_number = 1;
+            win.sof_boottime_ns = 1000000000ULL;
+            win.af_mode = AfMode::Off;
+            win.video_mode = true;
+            win.antiflicker_hz = 50U;
+            win.ae_pipeline_lag_frames = lag;
+            win.current_exposure_ns = 10000000ULL;
+            win.current_analog_gain = 1.0f;
+            win.stats.cols = 8;
+            win.stats.rows = 6;
+            win.stats.linear_rgb.assign(48, {0.18f, 0.18f, 0.18f});
+            win.stats.sharpness.assign(48, 0.2f);
+            const auto wout = warm_ta.process(win);
+            CHECK(wout.target_exposure_ns == 30000000ULL);
+            CHECK(std::fabs(wout.target_analog_gain - 4.0f) < 0.05f);
+
+            OpenThreeAEngine warm_still(profile);
+            warm_still.seedWarmState(seed);
+            ThreeAInput swin = win;
+            swin.video_mode = false;
+            const auto swout = warm_still.process(swin);
+            const double still_total =
+                static_cast<double>(swout.target_exposure_ns) *
+                static_cast<double>(swout.target_analog_gain);
+            CHECK(std::fabs(still_total - 120000000.0) < 1500000.0);
+        }
+
+        OpenThreeAEngine warm_ramp_ta(profile);
+        WarmThreeASeed seed;
+        seed.valid = true;
+        seed.exposure_ns = 30000000ULL;
+        seed.analog_gain = 4.0f;
+        warm_ramp_ta.seedWarmState(seed);
+        ThreeAInput rin;
+        rin.frame_number = 1;
+        rin.sof_boottime_ns = 1000000000ULL;
+        rin.af_mode = AfMode::Off;
+        rin.antiflicker_hz = 50U;
+        rin.ae_pipeline_lag_frames = 3U;
+        rin.current_exposure_ns = 10000000ULL;
+        rin.current_analog_gain = 1.0f;
+        rin.stats.cols = 8;
+        rin.stats.rows = 6;
+        rin.stats.linear_rgb.assign(48, {0.09f, 0.09f, 0.09f});
+        rin.stats.sharpness.assign(48, 0.2f);
+        const auto rout = warm_ramp_ta.process(rin);
+        const double total_out =
+            static_cast<double>(rout.target_exposure_ns) * static_cast<double>(rout.target_analog_gain);
+        CHECK(total_out > 135000000.0 && total_out < 190000000.0);
+    }
+
+    {
+        SensorProfile inv_prof = profile;
+        inv_prof.vcm_gravity.min_code = 700U;
+        inv_prof.vcm_gravity.max_code = 900U;
+        inv_prof.vcm_gravity.infinity_code_horiz = 700U;
+        inv_prof.vcm_gravity.macro_code_horiz = 500U;
+        OpenThreeAEngine inv_ta(inv_prof);
+        ThreeAInput iin;
+        iin.af_mode = AfMode::ContinuousPicture;
+        iin.current_vcm_code = 750U;
+        iin.has_pdaf_result = true;
+        iin.pdaf_result.valid = true;
+        iin.pdaf_result.confidence = 0.85f;
+        iin.pdaf_result.phase_shift_px = 2.0f;
+        iin.pdaf_result.delta_vcm_code = 36.0f;
+        iin.stats.cols = 4;
+        iin.stats.rows = 4;
+        iin.stats.linear_rgb.assign(16, {0.18f, 0.18f, 0.18f});
+        iin.stats.sharpness.assign(16, 0.2f);
+        const auto iout = inv_ta.process(iin);
+        CHECK(iout.uncompensated_vcm_code >= 700U && iout.uncompensated_vcm_code <= 900U);
+
+        OpenThreeAEngine rec_ta(profile);
+        uint16_t cur_code = profile.vcm_gravity.infinity_code_horiz;
+        for (int f = 0; f < 6; ++f) {
+            ThreeAInput pin;
+            pin.frame_number = static_cast<uint64_t>(f + 1);
+            pin.sof_boottime_ns = 1000000000ULL + static_cast<uint64_t>(f) * 33333333ULL;
+            pin.af_mode = AfMode::ContinuousPicture;
+            pin.current_vcm_code = cur_code;
+            pin.has_pdaf_result = true;
+            pin.pdaf_result.valid = true;
+            pin.pdaf_result.confidence = 0.85f;
+            pin.pdaf_result.phase_shift_px = -5.0f;
+            pin.pdaf_result.delta_vcm_code = -90.0f;
+            pin.stats.cols = 4;
+            pin.stats.rows = 4;
+            pin.stats.linear_rgb.assign(16, {0.18f, 0.18f, 0.18f});
+            pin.stats.sharpness.assign(16, 0.01f);
+            cur_code = rec_ta.process(pin).uncompensated_vcm_code;
+        }
+        bool recovered = false;
+        for (int f = 6; f < 24; ++f) {
+            ThreeAInput pin;
+            pin.frame_number = static_cast<uint64_t>(f + 1);
+            pin.sof_boottime_ns = 1000000000ULL + static_cast<uint64_t>(f) * 33333333ULL;
+            pin.af_mode = AfMode::ContinuousPicture;
+            pin.current_vcm_code = cur_code;
+            pin.has_pdaf_result = true;
+            pin.pdaf_result.valid = true;
+            pin.pdaf_result.confidence = 0.85f;
+            const float err = static_cast<float>(520 - static_cast<int32_t>(cur_code));
+            pin.pdaf_result.phase_shift_px = err / 18.0f;
+            pin.pdaf_result.delta_vcm_code = err;
+            pin.stats.cols = 4;
+            pin.stats.rows = 4;
+            pin.stats.linear_rgb.assign(16, {0.18f, 0.18f, 0.18f});
+            pin.stats.sharpness.assign(16, 0.01f);
+            const auto pout = rec_ta.process(pin);
+            cur_code = pout.uncompensated_vcm_code;
+            if (pout.af_state == AfState::PassiveFocused &&
+                std::abs(static_cast<int32_t>(cur_code) - 520) <= 12) {
+                recovered = true;
+                break;
+            }
+        }
+        CHECK(recovered);
+    }
+
+    std::cout << "Flash ON/AUTO, Night preview cap, EEPROM DCC & adaptive video CAF: PASS\n";
+}
+
+void testPortraitModeAndSuperResZoomSessionIntegration() {
+    auto profile = createImx766MindOneProfile();
+
+    {
+        class PortraitSceneTransport : public IV4l2Transport {
+          public:
+            Status openDevices(const V4l2DevicePaths&) override { return Status::Ok(); }
+            Status negotiateFormat(const SensorMode& mode, V4l2NegotiatedFormat* out_fmt) override {
+                *out_fmt = V4l2CaptureBackend::computeFormatForMode(mode);
+                return Status::Ok();
+            }
+            Status setStreaming(bool) override { return Status::Ok(); }
+            Status pullFrame(const SensorProfile& prof, const SensorMode& mode, uint64_t seq,
+                             CapturedFrame* out_frame) override {
+                out_frame->sequence = seq;
+                out_frame->sof_boottime_ns = 3000000000ULL + seq * 33333333ULL;
+                out_frame->mode_id = mode.id;
+                out_frame->vcm_code = 300U;
+                out_frame->exposure_ns = 10000000ULL;
+                out_frame->analog_gain = 1.0f;
+                out_frame->raw.width = 192U;
+                out_frame->raw.height = 144U;
+                out_frame->raw.sensor_full_width = 192U;
+                out_frame->raw.sensor_full_height = 144U;
+                out_frame->raw.bit_depth = 10U;
+                out_frame->raw.cfa = prof.cfa;
+                out_frame->raw.is_quad_bayer = false;
+                out_frame->raw.black_level = prof.black_level;
+                out_frame->raw.white_level = prof.white_level;
+                out_frame->raw.pixels.resize(192U * 144U);
+                for (uint32_t y = 0; y < 144U; ++y) {
+                    const float dy = (static_cast<float>(y) - 72.0f) / 48.0f;
+                    for (uint32_t x = 0; x < 192U; ++x) {
+                        const float dx = (static_cast<float>(x) - 96.0f) / 51.0f;
+                        const bool in_subj = (dx * dx + dy * dy) <= 1.0f;
+                        const float lin = in_subj ? (((x / 4U + y / 4U) & 1U) ? 0.50f : 0.25f)
+                                                  : (((x / 2U + y / 2U) & 1U) ? 0.72f : 0.08f);
+                        const uint8_t ch = cfaChannelAt(prof.cfa, x, y);
+                        const float bl = prof.black_level[ch];
+                        out_frame->raw.pixels[static_cast<size_t>(y) * 192U + x] =
+                            static_cast<uint16_t>(std::clamp(
+                                std::lround(bl + lin * (prof.white_level - bl)), 0L, 1023L));
+                    }
+                }
+                return Status::Ok();
+            }
+            void closeDevices() override {}
+        };
+
+#if !defined(MINDONE_ENABLE_MNN) && defined(MINDONE_TEST_MNN_BRIDGE_PATH)
+        std::error_code ec;
+        const std::filesystem::path work =
+            std::filesystem::temp_directory_path(ec) /
+            ("mindone_test_portrait_models_" + std::to_string(static_cast<long>(::getpid())));
+        std::filesystem::remove_all(work, ec);
+        std::filesystem::create_directories(work, ec);
+        {
+            std::ofstream f(work / "selfie_segmenter_fp16.mnn", std::ios::binary);
+            CHECK(f.good());
+            f.write("SELFP", 5);
+        }
+        ::setenv("MINDONE_MNN_BRIDGE_PATH", MINDONE_TEST_MNN_BRIDGE_PATH, 1);
+
+        auto ai = std::make_shared<AiPhotoEngine>();
+        AiPhotoConfig aicfg;
+        aicfg.model_dir = work.string();
+        aicfg.enable_pmrid = false;
+        aicfg.enable_ia3dlut = false;
+        aicfg.enable_c5_awb = false;
+        aicfg.enable_sci_night = false;
+        aicfg.enable_selfie_mask = true;
+        CHECK(ai->initialize(aicfg).ok());
+        CHECK(ai->stats().selfie_loaded);
+
+        auto regionVar = [](const RgbImageU8& img, uint32_t x0, uint32_t y0, uint32_t x1,
+                            uint32_t y1) -> double {
+            double s = 0.0;
+            double s2 = 0.0;
+            uint64_t n = 0;
+            for (uint32_t y = y0; y < y1; ++y) {
+                for (uint32_t x = x0; x < x1; ++x) {
+                    const size_t o = (static_cast<size_t>(y) * img.width + x) * 3U;
+                    const double l = 0.2126 * img.rgb[o] + 0.7152 * img.rgb[o + 1U] +
+                                     0.0722 * img.rgb[o + 2U];
+                    s += l;
+                    s2 += l * l;
+                    ++n;
+                }
+            }
+            const double m = s / static_cast<double>(std::max<uint64_t>(n, 1ULL));
+            return std::max(0.0, s2 / static_cast<double>(std::max<uint64_t>(n, 1ULL)) - m * m);
+        };
+
+        for (bool front : {false, true}) {
+            auto tr = std::make_shared<PortraitSceneTransport>();
+            auto bk = std::make_shared<V4l2CaptureBackend>(V4l2DevicePaths{}, tr);
+            auto isp = std::make_shared<LinearIspPipeline>();
+            LogicalCameraInfo cam{front ? "1" : "0", profile.sensor_id, front, front ? 270 : 90,
+                                  true};
+            CameraSessionCore sess(profile, cam, bk, isp);
+            sess.setAiEngine(ai);
+            CHECK(sess.open().ok());
+            CHECK(sess.configureStreams(
+                          {{1, 192, 144, StreamFormat::Blob, StreamUseCase::StillCapture, false,
+                            false}})
+                      .ok());
+
+            CaptureRequest normal_req;
+            normal_req.frame_number = 1;
+            normal_req.is_still_capture = true;
+            normal_req.android_scene_mode = 0;
+            normal_req.output_stream_ids = {1};
+            CaptureResult normal_res;
+            CHECK(sess.processCaptureRequest(normal_req, &normal_res).ok());
+            CHECK(normal_res.applied_scene_mode == 0U);
+            CHECK(!normal_res.used_ai_bokeh);
+            CHECK(!normal_res.outputs.empty() && normal_res.outputs[0].preview_or_still.valid());
+
+            CaptureRequest port_req;
+            port_req.frame_number = 2;
+            port_req.is_still_capture = true;
+            port_req.android_scene_mode = 3;
+            port_req.output_stream_ids = {1};
+            CaptureResult port_res;
+            CHECK(sess.processCaptureRequest(port_req, &port_res).ok());
+            CHECK(port_res.applied_scene_mode == 3U);
+            CHECK(port_res.applied_control_mode == 2U);
+            CHECK(port_res.used_ai_bokeh);
+            CHECK(!port_res.outputs.empty() && port_res.outputs[0].preview_or_still.valid());
+
+            const double bg_norm =
+                regionVar(normal_res.outputs[0].preview_or_still, 8U, 8U, 44U, 44U);
+            const double bg_port =
+                regionVar(port_res.outputs[0].preview_or_still, 8U, 8U, 44U, 44U);
+            const double fg_norm =
+                regionVar(normal_res.outputs[0].preview_or_still, 76U, 54U, 116U, 90U);
+            const double fg_port =
+                regionVar(port_res.outputs[0].preview_or_still, 76U, 54U, 116U, 90U);
+            CHECK(bg_port < bg_norm * 0.40);
+            CHECK(std::fabs(fg_port - fg_norm) < fg_norm * 0.05 + 1.0);
+
+            CaptureRequest custom_ccm_req = port_req;
+            custom_ccm_req.frame_number = 3;
+            custom_ccm_req.android_color_correction_mode = 0;
+            custom_ccm_req.has_custom_color_transform = true;
+            custom_ccm_req.custom_color_transform = Matrix3x3{};
+            CaptureResult custom_ccm_res;
+            CHECK(sess.processCaptureRequest(custom_ccm_req, &custom_ccm_res).ok());
+            CHECK(!custom_ccm_res.used_ai_bokeh);
+
+            std::unique_ptr<DeferredStillTask> deferred;
+            CaptureResult imm_res;
+            port_req.frame_number = 4;
+            CHECK(sess.processCaptureRequestSplit(port_req, &imm_res, &deferred).ok());
+            CHECK(deferred != nullptr && deferred->portrait_scene);
+            std::vector<OutputFrame> def_frames;
+            CHECK(CameraSessionCore::executeDeferredStillTask(*deferred, &def_frames).ok());
+            CHECK(def_frames.size() == 1U && def_frames[0].jpeg_bytes.size() > 100U);
+
+            sess.close();
+        }
+
+        {
+            std::ofstream f(work / "selfie_segmenter_fp16.mnn", std::ios::binary | std::ios::trunc);
+            CHECK(f.good());
+            f.write("SELF", 4);
+        }
+        auto ai_full = std::make_shared<AiPhotoEngine>();
+        CHECK(ai_full->initialize(aicfg).ok());
+        auto tr_full = std::make_shared<PortraitSceneTransport>();
+        auto bk_full = std::make_shared<V4l2CaptureBackend>(V4l2DevicePaths{}, tr_full);
+        auto isp_full = std::make_shared<LinearIspPipeline>();
+        LogicalCameraInfo rear{"0", profile.sensor_id, false, 90, true};
+        CameraSessionCore sess_full(profile, rear, bk_full, isp_full);
+        sess_full.setAiEngine(ai_full);
+        CHECK(sess_full.open().ok());
+        CHECK(sess_full
+                  .configureStreams({{1, 192, 144, StreamFormat::Blob, StreamUseCase::StillCapture,
+                                      false, false}})
+                  .ok());
+        CaptureRequest req_noop;
+        req_noop.frame_number = 1;
+        req_noop.is_still_capture = true;
+        req_noop.android_scene_mode = 3;
+        req_noop.output_stream_ids = {1};
+        CaptureResult res_noop;
+        CHECK(sess_full.processCaptureRequest(req_noop, &res_noop).ok());
+        CHECK(!res_noop.used_ai_bokeh);
+        sess_full.close();
+
+        ::unsetenv("MINDONE_MNN_BRIDGE_PATH");
+        std::filesystem::remove_all(work, ec);
+#endif
+    }
+
+    {
+        class ZoomBurstTransport : public IV4l2Transport {
+          public:
+            Status openDevices(const V4l2DevicePaths&) override { return Status::Ok(); }
+            Status negotiateFormat(const SensorMode& mode, V4l2NegotiatedFormat* out_fmt) override {
+                *out_fmt = V4l2CaptureBackend::computeFormatForMode(mode);
+                return Status::Ok();
+            }
+            Status setStreaming(bool) override { return Status::Ok(); }
+            Status pullFrame(const SensorProfile& prof, const SensorMode& mode, uint64_t seq,
+                             CapturedFrame* out_frame) override {
+                static constexpr float kShifts[4][2] = {
+                    {0.0f, 0.0f}, {0.5f, 0.0f}, {0.0f, 0.5f}, {0.5f, 0.5f}};
+                const float sx = kShifts[seq & 3U][0];
+                const float sy = kShifts[seq & 3U][1];
+                out_frame->sequence = seq;
+                out_frame->sof_boottime_ns = 4000000000ULL + seq * 33333333ULL;
+                out_frame->mode_id = mode.id;
+                out_frame->vcm_code = 280U;
+                out_frame->exposure_ns = 10000000ULL;
+                out_frame->analog_gain = 1.0f;
+                out_frame->raw.width = 256U;
+                out_frame->raw.height = 192U;
+                out_frame->raw.sensor_full_width = 256U;
+                out_frame->raw.sensor_full_height = 192U;
+                out_frame->raw.bit_depth = 10U;
+                out_frame->raw.cfa = prof.cfa;
+                out_frame->raw.is_quad_bayer = false;
+                out_frame->raw.black_level = prof.black_level;
+                out_frame->raw.white_level = prof.white_level;
+                out_frame->raw.pixels.resize(256U * 192U);
+                for (uint32_t y = 0; y < 192U; ++y) {
+                    const float fy = static_cast<float>(y) - sy;
+                    for (uint32_t x = 0; x < 256U; ++x) {
+                        const float fx = static_cast<float>(x) - sx;
+                        const bool inner_box =
+                            (fx >= 96.0f && fx < 160.0f && fy >= 72.0f && fy < 120.0f);
+                        const float wave = 0.08f * std::sin(fx * 0.45f) * std::cos(fy * 0.35f);
+                        const float lin = std::clamp((inner_box ? 0.65f : 0.14f) + wave, 0.03f, 0.92f);
+                        const uint8_t ch = cfaChannelAt(prof.cfa, x, y);
+                        const float bl = prof.black_level[ch];
+                        out_frame->raw.pixels[static_cast<size_t>(y) * 256U + x] =
+                            static_cast<uint16_t>(std::clamp(
+                                std::lround(bl + lin * (prof.white_level - bl)), 0L, 1023L));
+                    }
+                }
+                return Status::Ok();
+            }
+            void closeDevices() override {}
+        };
+
+        auto tr = std::make_shared<ZoomBurstTransport>();
+        auto bk = std::make_shared<V4l2CaptureBackend>(V4l2DevicePaths{}, tr);
+        auto isp = std::make_shared<LinearIspPipeline>();
+        LogicalCameraInfo rear{"0", profile.sensor_id, false, 90, true};
+        CameraSessionCore sess(profile, rear, bk, isp);
+        CHECK(sess.open().ok());
+        CHECK(sess.configureStreams(
+                      {{1, 256, 192, StreamFormat::Blob, StreamUseCase::StillCapture, false,
+                        false}})
+                  .ok());
+
+        CaptureRequest req_2x;
+        req_2x.frame_number = 1;
+        req_2x.is_still_capture = true;
+        req_2x.has_zoom_ratio = true;
+        req_2x.zoom_ratio = 2.0f;
+        req_2x.output_stream_ids = {1};
+        CaptureResult res_2x;
+        CHECK(sess.processCaptureRequest(req_2x, &res_2x).ok());
+        CHECK(res_2x.used_wronski_mfsr);
+        CHECK(res_2x.used_hdr_plus_burst);
+        CHECK(res_2x.hdr_frames_merged >= 3U);
+        CHECK(std::fabs(res_2x.applied_zoom_ratio - 2.0f) < 1e-4f);
+        CHECK(res_2x.outputs.size() == 1U && res_2x.outputs[0].preview_or_still.valid() &&
+              res_2x.outputs[0].jpeg_bytes.size() > 100U);
+
+        const RgbImageU8& zimg = res_2x.outputs[0].preview_or_still;
+        auto sampleLuma = [&](uint32_t x, uint32_t y) -> float {
+            const size_t o = (static_cast<size_t>(y) * zimg.width + x) * 3U;
+            return 0.2126f * zimg.rgb[o] + 0.7152f * zimg.rgb[o + 1U] + 0.0722f * zimg.rgb[o + 2U];
+        };
+        CHECK(sampleLuma(128U, 96U) > sampleLuma(16U, 16U) + 40.0f);
+        CHECK(sampleLuma(20U, 20U) < sampleLuma(128U, 96U) - 40.0f);
+
+        CaptureRequest req_15x = req_2x;
+        req_15x.frame_number = 2;
+        req_15x.zoom_ratio = 1.5f;
+        CaptureResult res_15x;
+        CHECK(sess.processCaptureRequest(req_15x, &res_15x).ok());
+        CHECK(!res_15x.used_wronski_mfsr);
+
+        CaptureRequest req_night_2x = req_2x;
+        req_night_2x.frame_number = 3;
+        req_night_2x.android_scene_mode = 5;
+        CaptureResult res_night_2x;
+        CHECK(sess.processCaptureRequest(req_night_2x, &res_night_2x).ok());
+        CHECK(!res_night_2x.used_wronski_mfsr);
+
+        CaptureRequest req_ccm_2x = req_2x;
+        req_ccm_2x.frame_number = 4;
+        req_ccm_2x.android_color_correction_mode = 0;
+        req_ccm_2x.has_custom_color_transform = true;
+        req_ccm_2x.custom_color_transform = Matrix3x3{};
+        CaptureResult res_ccm_2x;
+        CHECK(sess.processCaptureRequest(req_ccm_2x, &res_ccm_2x).ok());
+        CHECK(!res_ccm_2x.used_wronski_mfsr);
+
+        std::unique_ptr<DeferredStillTask> zdef;
+        CaptureResult zimm;
+        req_2x.frame_number = 5;
+        CHECK(sess.processCaptureRequestSplit(req_2x, &zimm, &zdef).ok());
+        CHECK(zdef != nullptr && zdef->burst_holders.size() >= 3U);
+        std::vector<OutputFrame> zframes;
+        CHECK(CameraSessionCore::executeDeferredStillTask(*zdef, &zframes).ok());
+        CHECK(zframes.size() == 1U && zframes[0].jpeg_bytes.size() > 100U);
+
+        sess.close();
+    }
+
+    std::cout << "Portrait Mode & 2x Super-Res Zoom session integration: PASS\n";
+}
+
 }
 
 int main() {
@@ -1340,6 +2508,10 @@ int main() {
     testWaveD1VideoRangeExifAndThreeACaps();
     testWaveG3ThreeAStabilityPdafRoiAndFpsInvariantEis();
     testNightModeEndToEndBurstAndExposureRestore();
+    testDelayedAeStabilityAndPdafDivergenceFallback();
+    testVideoAntiflickerAndGyroShutterStability();
+    testFlashModesNightPreviewCapEepromDccAndAdaptiveVideoCaf();
+    testPortraitModeAndSuperResZoomSessionIntegration();
     std::cout << "test_hal_and_3a: ALL PASSED\n";
     return 0;
 }

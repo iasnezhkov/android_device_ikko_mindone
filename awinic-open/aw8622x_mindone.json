@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "base_addr": "0x0800",
+  "hdr_ver": "0x55",
+  "sample_rate_hz": 12000,
+  "lra_f0_hz": 175.8,
+  "max_abs_sample": 115,
+  "waveforms": [
+    {
+      "id": 1,
+      "name": "click",
+      "kind": "lra_burst",
+      "samples": 125,
+      "frequency_hz": 172.0,
+      "amplitude": 108,
+      "peak_position": 0.36,
+      "envelope_power": 2.8
+    },
+    {
+      "id": 2,
+      "name": "thud",
+      "kind": "lra_burst",
+      "samples": 176,
+      "frequency_hz": 165.0,
+      "amplitude": 102,
+      "peak_position": 0.42,
+      "envelope_power": 2.4
+    },
+    {
+      "id": 3,
+      "name": "tick",
+      "kind": "lra_burst",
+      "samples": 80,
+      "frequency_hz": 175.0,
+      "amplitude": 112,
+      "peak_position": 0.45,
+      "envelope_power": 2.6
+    },
+    {
+      "id": 4,
+      "name": "loop",
+      "kind": "loop_sine",
+      "samples": 71,
+      "cycles": 1,
+      "amplitude": 56
+    }
+  ]
+}

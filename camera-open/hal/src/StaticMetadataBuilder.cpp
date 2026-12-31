@@ -15,7 +15,7 @@ StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& pr
     StaticCameraCharacteristics c;
     c.camera_id = logical.camera_id;
     c.sensor_id = profile.sensor_id;
-    c.hardware_level = 3;
+    c.hardware_level = 0;
     c.facing_front = logical.facing_front;
     c.sensor_orientation = logical.orientation_deg;
 
@@ -83,8 +83,9 @@ StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& pr
     c.hyperfocal_distance = 0.25f;
     c.max_digital_zoom = 8.0f;
     c.available_ois_modes = c.supports_ois ? std::vector<uint8_t>{0, 1} : std::vector<uint8_t>{0};
+    c.available_scene_modes = {0, 3, 5, 18};
     c.available_video_stabilization_modes = {0, 1, 2};
-    c.available_ae_fps_ranges = {{10, 30}, {15, 30}, {30, 30}, {60, 60}, {120, 120}};
+    c.available_ae_fps_ranges = {{15, 30}, {30, 30}, {15, 60}, {30, 60}, {60, 60}};
     c.available_stream_use_cases = {
         StreamUseCase::Default,           StreamUseCase::Preview,
         StreamUseCase::StillCapture,      StreamUseCase::VideoRecord,
@@ -110,26 +111,26 @@ StaticCameraCharacteristics StaticMetadataBuilder::build(const SensorProfile& pr
             addDefault(fmt, w, h, min_dur, stall);
         }
     };
-    addIfFits(StreamFormat::ImplementationDefined, 640, 480, 33333333ULL, 0);
-    addIfFits(StreamFormat::ImplementationDefined, 1080, 1080, 33333333ULL, 0);
-    addIfFits(StreamFormat::ImplementationDefined, 1280, 720, 8333333ULL, 0);
-    addIfFits(StreamFormat::ImplementationDefined, 1440, 1080, 33333333ULL, 0);
+    addIfFits(StreamFormat::ImplementationDefined, 640, 480, 35971223ULL, 0);
+    addIfFits(StreamFormat::ImplementationDefined, 1080, 1080, 35971223ULL, 0);
+    addIfFits(StreamFormat::ImplementationDefined, 1280, 720, 16666667ULL, 0);
+    addIfFits(StreamFormat::ImplementationDefined, 1440, 1080, 35971223ULL, 0);
     addIfFits(StreamFormat::ImplementationDefined, 1920, 1080, 16666667ULL, 0);
     addIfFits(StreamFormat::ImplementationDefined, 2560, 1440, 33333333ULL, 0);
     addIfFits(StreamFormat::ImplementationDefined, 3840, 2160, 33333333ULL, 0);
-    addIfFits(StreamFormat::Ycbcr420888, 640, 480, 33333333ULL, 0);
-    addIfFits(StreamFormat::Ycbcr420888, 1080, 1080, 33333333ULL, 0);
-    addIfFits(StreamFormat::Ycbcr420888, 1280, 720, 8333333ULL, 0);
-    addIfFits(StreamFormat::Ycbcr420888, 1440, 1080, 33333333ULL, 0);
+    addIfFits(StreamFormat::Ycbcr420888, 640, 480, 35971223ULL, 0);
+    addIfFits(StreamFormat::Ycbcr420888, 1080, 1080, 35971223ULL, 0);
+    addIfFits(StreamFormat::Ycbcr420888, 1280, 720, 16666667ULL, 0);
+    addIfFits(StreamFormat::Ycbcr420888, 1440, 1080, 35971223ULL, 0);
     addIfFits(StreamFormat::Ycbcr420888, 1920, 1080, 16666667ULL, 0);
     addIfFits(StreamFormat::Ycbcr420888, 2560, 1440, 33333333ULL, 0);
     addIfFits(StreamFormat::Ycbcr420888, 3840, 2160, 33333333ULL, 0);
     addDefault(StreamFormat::Ycbcr420888, bw, bh, 35971223ULL, 0);
-    addIfFits(StreamFormat::Blob, 640, 480, 33333333ULL, 60000000ULL);
-    addIfFits(StreamFormat::Blob, 1280, 720, 33333333ULL, 80000000ULL);
-    addIfFits(StreamFormat::Blob, 1440, 1080, 33333333ULL, 100000000ULL);
-    addIfFits(StreamFormat::Blob, 1920, 1080, 33333333ULL, 120000000ULL);
-    addIfFits(StreamFormat::Blob, 2560, 1440, 33333333ULL, 160000000ULL);
+    addIfFits(StreamFormat::Blob, 640, 480, 35971223ULL, 60000000ULL);
+    addIfFits(StreamFormat::Blob, 1280, 720, 35971223ULL, 80000000ULL);
+    addIfFits(StreamFormat::Blob, 1440, 1080, 35971223ULL, 100000000ULL);
+    addIfFits(StreamFormat::Blob, 1920, 1080, 35971223ULL, 120000000ULL);
+    addIfFits(StreamFormat::Blob, 2560, 1440, 35971223ULL, 160000000ULL);
     addIfFits(StreamFormat::Blob, 3072, 3072, 35971223ULL, 220000000ULL);
     addIfFits(StreamFormat::Blob, 3840, 2160, 35971223ULL, 220000000ULL);
     addDefault(StreamFormat::Blob, bw, bh, 35971223ULL, 250000000ULL);
@@ -179,6 +180,22 @@ bool StaticMetadataBuilder::validate(const StaticCameraCharacteristics& chars,
     }
     if (chars.available_capabilities.empty()) {
         return fail("available_capabilities empty");
+    }
+    if (chars.available_scene_modes.empty() ||
+        std::find(chars.available_scene_modes.begin(), chars.available_scene_modes.end(), 0U) ==
+            chars.available_scene_modes.end()) {
+        return fail("available_scene_modes must include DISABLED");
+    }
+    for (size_t i = 0; i < chars.available_scene_modes.size(); ++i) {
+        const uint8_t sm = chars.available_scene_modes[i];
+        if (sm != 0U && sm != 3U && sm != 5U && sm != 18U) {
+            return fail("unsupported scene mode value");
+        }
+        for (size_t j = i + 1U; j < chars.available_scene_modes.size(); ++j) {
+            if (sm == chars.available_scene_modes[j]) {
+                return fail("duplicate scene mode value");
+            }
+        }
     }
     if (chars.sensor_orientation != 0 && chars.sensor_orientation != 90 &&
         chars.sensor_orientation != 180 && chars.sensor_orientation != 270) {

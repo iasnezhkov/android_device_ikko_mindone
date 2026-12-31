@@ -845,7 +845,10 @@ bool AiPhotoEngine::shouldRunPmrid(uint32_t width, uint32_t height, float analog
         return true;
     }
     const bool is_50mp = (width >= 6000U || height >= 4500U);
-    const float thresh = is_50mp ? cfg_.pmrid_min_gain_50mp : cfg_.pmrid_min_gain;
+    float thresh = is_50mp ? cfg_.pmrid_min_gain_50mp : cfg_.pmrid_min_gain;
+    if (!impl_->stats.pmrid_using_opencl && !is_50mp) {
+        thresh = std::max(thresh, 16.0f);
+    }
     return analog_gain >= thresh;
 }
 

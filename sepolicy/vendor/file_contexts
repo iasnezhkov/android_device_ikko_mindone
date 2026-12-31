@@ -33,6 +33,7 @@
 /vendor/bin/hw/vendor\.lineage\.livedisplay-service\.mindone u:object_r:hal_mindone_livedisplay_default_exec:s0
 
 /vendor/bin(/mt[0-9]+)?/v3avpud-64b(\.mt[0-9]+)? u:object_r:vpud_native_exec:s0
+/vendor/bin/v3avpud_open   u:object_r:vpud_native_exec:s0
 
 /vendor/bin/hw/rild-mindone   u:object_r:rild_exec:s0
 

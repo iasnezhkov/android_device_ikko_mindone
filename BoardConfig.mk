@@ -64,6 +64,11 @@ endif
 BOARD_KERNEL_CMDLINE += randomize_kstack_offset=on
 BOARD_KERNEL_CMDLINE += pm.dpm_watchdog_enabled=1 pm.dpm_watchdog_all_cpu_backtrace=1
 
+MINDONE_OPEN_FUELGAUGE ?= false
+ifeq ($(MINDONE_OPEN_FUELGAUGE),true)
+BOARD_KERNEL_CMDLINE += mt6358_battery.kernel_algo=1
+endif
+
 BOARD_MKBOOTIMG_ARGS := --ramdisk_offset $(BOARD_RAMDISK_OFFSET)
 BOARD_MKBOOTIMG_ARGS += --tags_offset $(BOARD_KERNEL_TAGS_OFFSET)
 BOARD_MKBOOTIMG_ARGS += --dtb_offset $(BOARD_DTB_OFFSET)

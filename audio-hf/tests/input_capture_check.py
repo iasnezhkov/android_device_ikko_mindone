@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -57,7 +58,8 @@ def main():
     )
     sco_defs = "\n".join(
         re.search(r"^#define " + name + r" .+$", audio_hw, re.M).group()
-        for name in ("SCO_TX_PERIOD_FRAMES", "SCO_TX_PERIOD_COUNT",
+        for name in ("IN_DMIC_S32_MAX_BYTES",
+                     "SCO_TX_PERIOD_FRAMES", "SCO_TX_PERIOD_COUNT",
                      "SCO_RX_PERIOD_FRAMES", "SCO_RX_PERIOD_COUNT")
     )
     fns = [
@@ -86,6 +88,7 @@ def main():
         extract(audio_hw, "static int in_capture_position_locked("),
         extract(audio_hw, "static int do_in_standby("),
         extract(audio_hw, "static int in_standby("),
+        extract(audio_hw, "static void in_refresh_mic_dsp("),
         extract(audio_hw, "static int start_input_stream("),
         extract(audio_hw, "static void apply_dmic_anti_pop("),
         extract(audio_hw, "static ssize_t in_read("),
@@ -93,6 +96,7 @@ def main():
         extract(audio_hw, "static int open_input_stream("),
         extract(audio_hw, "static void close_input_stream("),
         extract(audio_hw, "static int set_mic_mute("),
+        extract(audio_hw, "int mindone_audio_input_set_source("),
         extract(audio_hw, "int mindone_audio_input_get_config("),
     ]
     code = (
@@ -108,14 +112,42 @@ def main():
         src = tmp_path / "input_capture.c"
         bin_path = tmp_path / "input_capture"
         src.write_text(code, encoding="utf-8")
+        mic_dsp_dir = audio_hf_dir / "mic_dsp"
+        rnnoise_dir = mic_dsp_dir / "rnnoise"
+        rnnoise_objs = []
+        for c_name in ("celt_lpc.c", "denoise.c", "kiss_fft.c", "pitch.c", "rnn.c", "rnn_data.c"):
+            obj = tmp_path / f"{c_name}.o"
+            subprocess.run([
+                cc, "-O2", "-g", "-c", f"-I{rnnoise_dir}",
+                "-Wall", "-Wextra", "-Werror",
+                "-Wno-unused-parameter", "-Wno-unused-function",
+                "-Wno-unused-variable", "-Wno-sign-compare",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                str(rnnoise_dir / c_name), "-o", str(obj),
+            ], check=True, timeout=60)
+            rnnoise_objs.append(str(obj))
+        mic_dsp_obj = tmp_path / "mic_dsp.o"
+        subprocess.run([
+            cc, "-std=c11", "-O2", "-g", "-c",
+            "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            f"-I{mic_dsp_dir}", f"-I{rnnoise_dir}",
+            str(mic_dsp_dir / "mic_dsp.c"), "-o", str(mic_dsp_obj),
+        ], check=True, timeout=60)
         subprocess.run([
             cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
             "-pthread", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-            f"-I{audio_hf_dir}", str(src), str(archive), *native, "-o", str(bin_path),
+            f"-I{audio_hf_dir}", str(src), str(mic_dsp_obj), *rnnoise_objs,
+            str(archive), *native, "-lm", "-o", str(bin_path),
         ], check=True, timeout=60)
+        asan_opts = (
+            "detect_leaks=0:abort_on_error=1"
+            if sys.platform == "darwin"
+            else "abort_on_error=1"
+        )
         env = dict(
             os.environ,
-            ASAN_OPTIONS="detect_leaks=0:abort_on_error=1",
+            ASAN_OPTIONS=asan_opts,
             UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1",
         )
         subprocess.run([str(bin_path)], check=True, env=env, timeout=20)

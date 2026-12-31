@@ -31,6 +31,7 @@ class DriverMindone : virtual public DriverInterface {
   protected:
     ndk::ScopedAStatus routeDevices(
             const std::vector<::aidl::android::media::audio::common::AudioDevice>& devices);
+    void setInputSource(int audioSource);
 
   private:
     bool hasStream() const;
@@ -41,6 +42,7 @@ class DriverMindone : virtual public DriverInterface {
     const bool mIsInput;
     mindone_stream_out* mOutput = nullptr;
     mindone_stream_in* mInput = nullptr;
+    int mInputSource = 0;
     uint64_t mFramesWritten = 0;
     bool mStarted = false;
     bool mPaused = false;
@@ -60,6 +62,7 @@ class StreamInMindone final : public StreamIn, public StreamCommonImpl, public D
     ndk::ScopedAStatus setConnectedDevices(
             const std::vector<::aidl::android::media::audio::common::AudioDevice>& devices)
             override;
+    ndk::ScopedAStatus updateMetadataCommon(const Metadata& metadata) override;
 
   private:
     void onClose(StreamDescriptor::State) override { defaultOnClose(); }

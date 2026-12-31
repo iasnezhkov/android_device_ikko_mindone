@@ -122,6 +122,11 @@ static unsigned int g_voice_change_sco_calls;
 static enum output_device g_last_voice_enable_out;
 static int g_voice_enable_rc;
 
+static void in_refresh_mic_dsp(struct mindone_stream_in *in, enum input_device dev) {
+    (void)in;
+    (void)dev;
+}
+
 static int do_out_standby(struct mindone_stream_out *out)
 {
     ++g_out_standby_calls;

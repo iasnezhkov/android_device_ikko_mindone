@@ -34,6 +34,7 @@ add_library(mindone_isp_core STATIC
     core/src/ThreeAEngine.cpp
     core/src/BurstAlignMerge.cpp
     core/src/WronskiMfsr.cpp
+    core/src/PortraitBokeh.cpp
     core/src/UltraHdrGainmap.cpp
     core/src/YuvEncoder.cpp
     core/src/JpegEncoder.cpp
@@ -144,6 +145,10 @@ endif()
 if(MINDONE_CAMERA_OPEN_BUILD_TESTS)
     enable_testing()
 
+    add_library(mindone_test_mnn_bridge SHARED tests/mock_mnn_bridge.cpp)
+    target_include_directories(mindone_test_mnn_bridge PRIVATE core/include)
+    target_compile_options(mindone_test_mnn_bridge PRIVATE ${MINDONE_WARN_FLAGS})
+
     add_executable(test_isp_core tests/test_isp_core.cpp)
     target_link_libraries(test_isp_core PRIVATE mindone_isp_core)
     target_compile_options(test_isp_core PRIVATE ${MINDONE_WARN_FLAGS})
@@ -152,6 +157,10 @@ if(MINDONE_CAMERA_OPEN_BUILD_TESTS)
     add_executable(test_hal_and_3a tests/test_hal_and_3a.cpp)
     target_link_libraries(test_hal_and_3a PRIVATE mindone_open_camera_hal)
     target_compile_options(test_hal_and_3a PRIVATE ${MINDONE_WARN_FLAGS})
+    target_compile_definitions(test_hal_and_3a PRIVATE
+        MINDONE_TEST_MNN_BRIDGE_PATH="$<TARGET_FILE:mindone_test_mnn_bridge>"
+    )
+    add_dependencies(test_hal_and_3a mindone_test_mnn_bridge)
     add_test(NAME test_hal_and_3a COMMAND test_hal_and_3a)
 
     add_executable(test_comp_photo tests/test_comp_photo.cpp)
@@ -175,10 +184,6 @@ if(MINDONE_CAMERA_OPEN_BUILD_TESTS)
         MINDONE_TEST_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders"
     )
     add_test(NAME test_v4l2_and_provider COMMAND test_v4l2_and_provider)
-
-    add_library(mindone_test_mnn_bridge SHARED tests/mock_mnn_bridge.cpp)
-    target_include_directories(mindone_test_mnn_bridge PRIVATE core/include)
-    target_compile_options(mindone_test_mnn_bridge PRIVATE ${MINDONE_WARN_FLAGS})
 
     add_executable(test_ai_engine tests/test_ai_engine.cpp)
     target_link_libraries(test_ai_engine PRIVATE mindone_open_camera_hal mindone_isp_gpu mindone_isp_core)

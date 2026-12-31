@@ -74,6 +74,10 @@ ndk::ScopedAStatus StreamInMindone::setConnectedDevices(
     return ndk::ScopedAStatus::ok();
 }
 
+ndk::ScopedAStatus StreamInMindone::updateMetadataCommon(const Metadata&) {
+    return ndk::ScopedAStatus::ok();
+}
+
 StreamOutMindone::StreamOutMindone(
         StreamContext&& context,
         const ::aidl::android::hardware::audio::common::SourceMetadata&,
@@ -90,14 +94,21 @@ ndk::ScopedAStatus StreamOutMindone::setConnectedDevices(
 
 }
 
+using aidl::android::hardware::audio::common::RecordTrackMetadata;
+using aidl::android::hardware::audio::common::SinkMetadata;
 using aidl::android::hardware::audio::core::IBluetooth;
 using aidl::android::hardware::audio::core::Module;
 using aidl::android::hardware::audio::core::mindone::BluetoothMindone;
 using aidl::android::hardware::audio::core::mindone::LegacyBackend;
 using aidl::android::hardware::audio::core::mindone::ModuleMindone;
+using aidl::android::media::audio::common::AudioSource;
 using aidl::android::media::audio::common::Boolean;
 using aidl::android::media::audio::common::Float;
 using aidl::android::media::audio::common::Int;
+
+namespace {
+#include "stream_source_prod.inc"
+}
 
 using ScoConfig = IBluetooth::ScoConfig;
 using HfpConfig = IBluetooth::HfpConfig;
@@ -446,6 +457,32 @@ int main() {
         assert(!sco_test_bt_nrec());
         assert(!sco_test_bt_wb());
         sco_test_set_nrec_error(0);
+    }
+    {
+        auto pick = [](std::initializer_list<AudioSource> sources) {
+            SinkMetadata md{};
+            for (AudioSource s : sources) {
+                md.tracks.push_back(RecordTrackMetadata{s});
+            }
+            return selectPrimaryAudioSource(md);
+        };
+        assert(pick({}) == 0);
+        assert(pick({AudioSource::DEFAULT}) == 0);
+        assert(pick({AudioSource::MIC}) == 1);
+        assert(pick({AudioSource::VOICE_RECOGNITION}) == 6);
+        assert(pick({AudioSource::CAMCORDER}) == 5);
+        assert(pick({AudioSource::VOICE_COMMUNICATION}) == 7);
+        assert(pick({AudioSource::UNPROCESSED}) == 9);
+        assert(pick({AudioSource::VOICE_PERFORMANCE}) == 9);
+        assert(pick({AudioSource::HOTWORD}) == 9);
+        assert(pick({AudioSource::ULTRASOUND}) == 9);
+        assert(pick({AudioSource::MIC, AudioSource::UNPROCESSED}) == 9);
+        assert(pick({AudioSource::MIC, AudioSource::VOICE_COMMUNICATION}) == 7);
+        assert(pick({AudioSource::MIC, AudioSource::CAMCORDER}) == 5);
+        const auto unknownSource = static_cast<AudioSource>(1997);
+        assert(pick({unknownSource}) == 9);
+        assert(pick({unknownSource, AudioSource::MIC}) == 1);
+        assert(pick({AudioSource::DEFAULT, unknownSource}) == 0);
     }
     assert(sco_test_close_count() == 1);
     std::cout << "PASS bridges/audio SCO, external device ports & patch wiring: getBluetooth, "

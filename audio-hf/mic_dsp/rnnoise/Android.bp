@@ -1,0 +1,45 @@
+// SPDX-FileCopyrightText: 2017 Mozilla
+// SPDX-FileCopyrightText: 2005-2017 Xiph.Org Foundation
+// SPDX-FileCopyrightText: 2003-2004 Mark Borgerding
+// SPDX-License-Identifier: BSD-3-Clause
+
+package {
+    default_applicable_licenses: ["mindone_rnnoise_license"],
+}
+
+license {
+    name: "mindone_rnnoise_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-BSD-3-Clause",
+    ],
+    license_text: ["NOTICE"],
+}
+
+cc_library_static {
+    name: "libmindone_rnnoise",
+    vendor: true,
+    host_supported: true,
+    compile_multilib: "64",
+    srcs: [
+        "celt_lpc.c",
+        "denoise.c",
+        "kiss_fft.c",
+        "pitch.c",
+        "rnn.c",
+        "rnn_data.c",
+    ],
+    export_include_dirs: ["."],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-Wno-unused-function",
+        "-Wno-unused-variable",
+        "-Wno-sign-compare",
+        "-Wno-implicit-fallthrough",
+        "-fvisibility=hidden",
+    ],
+}

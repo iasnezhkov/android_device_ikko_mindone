@@ -1,0 +1,1128 @@
+From 3503914007bee0bd1b45f59c5689061d00729ab8 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Thu, 31 Dec 2026 18:08:19 +0700
+Subject: [PATCH] mediatek: wake vsync wait, dim layer offload, 1440p MDP cap
+ and client guard
+
+---
+ backend/MediatekBackend.cpp     | 239 +++++++++++++++++++++++++-------
+ compositor/CompositionPlanner.h |   1 +
+ compositor/ICompositorDisplay.h |   4 +
+ compositor/LayerData.h          |   1 +
+ drm/DrmFbImporter.cpp           |  66 ++++++++-
+ drm/DrmFbImporter.h             |  13 ++
+ drm/DrmPlane.cpp                |  18 +++
+ drm/DrmPlane.h                  |   2 +
+ drm/VSyncWorker.cpp             |  47 +++++++
+ drm/VSyncWorker.h               |   3 +
+ hwc/HwcDisplay.cpp              | 130 +++++++++++++++--
+ hwc/HwcDisplay.h                |   6 +-
+ hwc/HwcLayer.cpp                |  62 +++++++++
+ hwc/HwcLayer.h                  |   9 ++
+ 14 files changed, 541 insertions(+), 60 deletions(-)
+
+diff --git a/backend/MediatekBackend.cpp b/backend/MediatekBackend.cpp
+index 009c166..5974d96 100644
+--- a/backend/MediatekBackend.cpp
++++ b/backend/MediatekBackend.cpp
+@@ -32,6 +32,7 @@ namespace {
+ 
+ constexpr size_t kMtkRszMaxPlanes = 5;
+ constexpr size_t kMtkMaxMdpLayers = 2;
++constexpr uint64_t kMtkMdpSingleLayerPixelBudget = 2304000ULL;
+ constexpr uint64_t kMtkMdpMultiLayerPixelBudget = 2500000ULL;
+ constexpr int32_t kMtkRszMinInput = 5;
+ constexpr int32_t kMtkRszMaxInputWidth = 1200;
+@@ -299,10 +300,10 @@ bool CanUseMtkRsz0(const ICompositorDisplay* display, const HwcLayer* layer,
+ }
+ 
+ const HwcLayer* GetCursorLayer(const std::vector<const HwcLayer*>& layers) {
+-  auto it = std::find_if(layers.begin(), layers.end(), [](const auto* layer) {
+-    return layer->GetSfType() == CompositionType::kCursor;
+-  });
+-  return it == layers.end() ? nullptr : *it;
++  if (layers.empty() || layers.back()->GetSfType() != CompositionType::kCursor) {
++    return nullptr;
++  }
++  return layers.back();
+ }
+ 
+ bool IsMediatekSolidBlackLayer(const HwcLayer* layer) {
+@@ -310,6 +311,35 @@ bool IsMediatekSolidBlackLayer(const HwcLayer* layer) {
+          layer->IsOpaqueBlackSolidColor();
+ }
+ 
++bool IsMediatekTransparentSolidLayer(const HwcLayer* layer) {
++  return layer->GetSfType() == CompositionType::kSolidColor &&
++         layer->IsTransparentSolidColor();
++}
++
++bool IsMediatekDimLayer(const ICompositorDisplay* display,
++                        const HwcLayer* layer) {
++  if (display->CtmByGpu() ||
++      layer->GetSfType() != CompositionType::kSolidColor) {
++    return false;
++  }
++  if (!layer->GetBlackDimEffectiveAlpha().has_value()) {
++    return false;
++  }
++  const auto [disp_w, disp_h] = display->GetSize();
++  if (disp_w == 0 || disp_h == 0) {
++    return false;
++  }
++  const auto& df = layer->GetLayerData().pi.display_frame.i_rect;
++  IRect dst{0, 0, static_cast<int32_t>(disp_w),
++            static_cast<int32_t>(disp_h)};
++  if (df.has_value()) {
++    dst = *df;
++  }
++  return dst.Width() > 0 && dst.Height() > 0 && dst.left >= 0 && dst.top >= 0 &&
++         dst.right <= static_cast<int32_t>(disp_w) &&
++         dst.bottom <= static_cast<int32_t>(disp_h);
++}
++
+ bool IsMediatekClientLayer(const ICompositorDisplay* display, const HwcLayer* layer,
+                       size_t z_index, bool allow_rsz0, bool& uses_rsz0) {
+   uses_rsz0 = false;
+@@ -443,12 +473,16 @@ uint64_t MdpLayerWorkPixels(const ICompositorDisplay* display,
+ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+     const ICompositorDisplay* display,
+     const std::vector<const HwcLayer*>& layers, bool use_cursor_plane,
+-    bool allow_rsz0, bool allow_mdp, bool& using_rsz0,
+-    std::set<const HwcLayer*>& mdp_layers, size_t& solid_bg_count) {
++    bool allow_rsz0, bool allow_mdp, bool allow_dim, bool& using_rsz0,
++    std::set<const HwcLayer*>& mdp_layers,
++    std::set<const HwcLayer*>& dim_layers,
++    std::set<const HwcLayer*>& skip_solid_layers, size_t& solid_bg_count) {
+   size_t client_start = 0;
+   size_t client_size = 0;
+   using_rsz0 = false;
+   mdp_layers.clear();
++  dim_layers.clear();
++  skip_solid_layers.clear();
+   solid_bg_count = 0;
+ 
+   size_t layers_size = layers.size();
+@@ -474,6 +508,14 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+   bool has_forced_client = false;
+ 
+   for (size_t z_order = solid_bg_count; z_order < layers_size; ++z_order) {
++    if (IsMediatekTransparentSolidLayer(layers[z_order])) {
++      skip_solid_layers.insert(layers[z_order]);
++      continue;
++    }
++    if (allow_dim && IsMediatekDimLayer(display, layers[z_order])) {
++      dim_layers.insert(layers[z_order]);
++      continue;
++    }
+     bool layer_uses_rsz = false;
+     if (!IsMediatekClientLayer(display, layers[z_order], z_order, allow_rsz0,
+                           layer_uses_rsz)) {
+@@ -551,6 +593,9 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+     uint64_t best_pixops = 0;
+ 
+     for (size_t i = 0; i < cand_n; ++i) {
++      if (work_px[i] > kMtkMdpSingleLayerPixelBudget) {
++        continue;
++      }
+       const size_t p1[1] = {outside_candidates[i]};
+       if (is_non_straddling(1, p1) &&
+           (best_count == 0 || pixops[i] > best_pixops)) {
+@@ -562,8 +607,12 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+ 
+     if (kMtkMaxMdpLayers >= 2) {
+       for (size_t i = 0; i < cand_n; ++i) {
++        if (work_px[i] > kMtkMdpSingleLayerPixelBudget) {
++          continue;
++        }
+         for (size_t j = i + 1; j < cand_n; ++j) {
+-          if (work_px[i] + work_px[j] > kMtkMdpMultiLayerPixelBudget) {
++          if (work_px[j] > kMtkMdpSingleLayerPixelBudget ||
++              work_px[i] + work_px[j] > kMtkMdpMultiLayerPixelBudget) {
+             continue;
+           }
+           const size_t p2[2] = {outside_candidates[i], outside_candidates[j]};
+@@ -610,50 +659,85 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+     }
+   }
+ 
+-  size_t active_layers = layers_size - solid_bg_count;
+-  if (avail_planes > 0 && avail_planes < active_layers) {
+-    --avail_planes;
++  auto count_device_planes = [&](size_t c_start, size_t c_size,
++                                 size_t limit) -> size_t {
++    size_t count = 0;
++    for (size_t z = solid_bg_count; z < limit; ++z) {
++      if (c_size > 0 && z >= c_start && z < c_start + c_size) {
++        continue;
++      }
++      if (skip_solid_layers.count(layers[z]) == 0) {
++        ++count;
++      }
++    }
++    return count;
++  };
++
++  size_t non_skip_total = count_device_planes(0, 0, layers_size);
++  if (non_skip_total == 0 && !skip_solid_layers.empty()) {
++    skip_solid_layers.clear();
++    solid_bg_count = 0;
++    return std::make_tuple(static_cast<size_t>(0), layers_size);
+   }
+ 
+-  if (!use_cursor_plane && avail_planes > 0 && active_layers > 0 &&
++  if (!use_cursor_plane && avail_planes > 0 && non_skip_total > 0 &&
+       client_start + client_size < layers_size &&
+       layers.back()->GetSfType() == CompositionType::kCursor) {
+     --avail_planes;
+     --layers_size;
+-    --active_layers;
++    non_skip_total = count_device_planes(0, 0, layers_size);
+   }
+ 
+-  if (active_layers > client_size && active_layers - client_size > avail_planes) {
+-    const size_t extra_client = (active_layers - client_size) - avail_planes;
+-    const size_t new_size = client_size + extra_client;
+-    if (using_rsz0 && min_start > 0 && new_size > layers_size - min_start) {
++  const size_t initial_device_planes =
++      count_device_planes(client_start, client_size, layers_size);
++  const size_t initial_total_planes =
++      initial_device_planes + (client_size > 0 ? 1U : 0U);
++
++  if (initial_total_planes > avail_planes) {
++    const size_t max_device_planes = avail_planes > 0 ? avail_planes - 1U : 0U;
++    if (using_rsz0 && min_start > 0 &&
++        count_device_planes(min_start, layers_size - min_start, layers_size) >
++            max_device_planes) {
+       return ComputeMediatekClientRange(display, layers, use_cursor_plane, false,
+-                                   allow_mdp, using_rsz0, mdp_layers,
++                                   allow_mdp, allow_dim, using_rsz0, mdp_layers,
++                                   dim_layers, skip_solid_layers,
+                                    solid_bg_count);
+     }
+ 
+-    size_t win_min = min_start;
+-    size_t win_max = layers_size - new_size;
+-    if (client_size != 0) {
+-      win_min = client_start > min_start + extra_client
+-                    ? client_start - extra_client
+-                    : min_start;
+-      win_max = std::min(client_start, layers_size - new_size);
+-    }
+-
+-    uint64_t gpu_pixops = UINT64_MAX;
+-    client_size = new_size;
+-    client_start = win_min;
+-    for (size_t pos = win_min; pos <= win_max; ++pos) {
+-      const uint64_t po = CalcRangePixOps(layers, pos, client_size);
+-      if (pos == win_min || po < gpu_pixops) {
+-        gpu_pixops = po;
+-        client_start = pos;
++    const size_t req_start = client_size > 0 ? client_start : layers_size;
++    const size_t req_end = client_size > 0 ? client_start + client_size : 0;
++    const size_t pos_max =
++        client_size > 0 ? std::min(req_start, layers_size - 1U)
++                        : (layers_size > 0 ? layers_size - 1U : 0);
++
++    bool found = false;
++    size_t best_start = min_start;
++    size_t best_size = layers_size - min_start;
++    uint64_t best_pixops = UINT64_MAX;
++    for (size_t pos = min_start; pos <= pos_max; ++pos) {
++      const size_t end_min =
++          client_size > 0 ? std::max(pos + 1U, req_end) : pos + 1U;
++      for (size_t end = end_min; end <= layers_size; ++end) {
++        if (count_device_planes(pos, end - pos, layers_size) <=
++            max_device_planes) {
++          const uint64_t po = CalcRangePixOps(layers, pos, end - pos);
++          if (!found || po < best_pixops ||
++              (po == best_pixops && (end - pos) < best_size)) {
++            found = true;
++            best_start = pos;
++            best_size = end - pos;
++            best_pixops = po;
++          }
++          break;
++        }
+       }
+     }
++    client_start = best_start;
++    client_size = best_size;
+   }
+ 
+-  if (solid_bg_count > 0 && client_size > 0 && client_size == active_layers) {
++  if (solid_bg_count > 0 && client_size > 0 &&
++      count_device_planes(client_start, client_size, layers_size) == 0) {
+     client_start = 0;
+     client_size = layers_size;
+     solid_bg_count = 0;
+@@ -663,6 +747,8 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+        ++z_order) {
+     if (z_order < layers.size()) {
+       mdp_layers.erase(layers[z_order]);
++      dim_layers.erase(layers[z_order]);
++      skip_solid_layers.erase(layers[z_order]);
+     }
+   }
+ 
+@@ -721,6 +807,8 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+   ValidatedComposition validated_composition{};
+ 
+   auto validate_and_test = [&](const std::set<const HwcLayer*>& mdp_set,
++                               const std::set<const HwcLayer*>& dim_set,
++                               const std::set<const HwcLayer*>& skip_solid_set,
+                                size_t solid_bg) -> bool {
+     validated_composition.composition_types =
+         GetCompositionTypes(layers, client_start, client_size, use_cursor_plane);
+@@ -731,6 +819,22 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+         it->second = CompositionType::kSolidColor;
+       }
+     }
++    for (const auto* layer : skip_solid_set) {
++      auto it = validated_composition.composition_types.find(layer);
++      if (it != validated_composition.composition_types.end() &&
++          it->second == CompositionType::kDevice) {
++        it->second = CompositionType::kSolidColor;
++      }
++    }
++    validated_composition.dim_layers.clear();
++    for (const auto* layer : dim_set) {
++      auto it = validated_composition.composition_types.find(layer);
++      if (it != validated_composition.composition_types.end() &&
++          it->second == CompositionType::kDevice) {
++        it->second = CompositionType::kSolidColor;
++        validated_composition.dim_layers.insert(layer);
++      }
++    }
+     validated_composition.preprocessed_layers.clear();
+     for (const auto* layer : mdp_set) {
+       auto it = validated_composition.composition_types.find(layer);
+@@ -739,6 +843,15 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+         validated_composition.preprocessed_layers.insert(layer);
+       }
+     }
++    for (const auto* layer : layers) {
++      if (layer->GetSfType() == CompositionType::kClient) {
++        auto it = validated_composition.composition_types.find(layer);
++        if (it == validated_composition.composition_types.end() ||
++            it->second != CompositionType::kClient) {
++          return false;
++        }
++      }
++    }
+     validated_composition.composition_plan.reset();
+     const bool testing_needed = client_start != 0 ||
+                                 client_size != layers.size();
+@@ -748,39 +861,69 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+     return true;
+   };
+ 
++  const bool supports_dim = display->SupportsDimLayer();
+   bool using_rsz0 = false;
+   size_t solid_bg_count = 0;
+   std::set<const HwcLayer*> mdp_layers;
++  std::set<const HwcLayer*> dim_layers;
++  std::set<const HwcLayer*> skip_solid_layers;
+   std::tie(client_start, client_size) = ComputeMediatekClientRange(
+-      display, layers, use_cursor_plane, true, true, using_rsz0, mdp_layers,
+-      solid_bg_count);
++      display, layers, use_cursor_plane, true, true, supports_dim, using_rsz0,
++      mdp_layers, dim_layers, skip_solid_layers, solid_bg_count);
+   const bool initial_had_mdp = !mdp_layers.empty();
+-  bool success = validate_and_test(mdp_layers, solid_bg_count);
++  bool attempted_dim = !dim_layers.empty();
++  bool success = validate_and_test(mdp_layers, dim_layers, skip_solid_layers,
++                                   solid_bg_count);
+ 
+   bool retry_had_mdp = false;
+   if (!success && using_rsz0) {
+     bool retry_rsz0 = false;
+     std::tie(client_start, client_size) = ComputeMediatekClientRange(
+-        display, layers, use_cursor_plane, false, true, retry_rsz0, mdp_layers,
+-        solid_bg_count);
++        display, layers, use_cursor_plane, false, true, supports_dim,
++        retry_rsz0, mdp_layers, dim_layers, skip_solid_layers, solid_bg_count);
+     retry_had_mdp = !mdp_layers.empty();
+-    success = validate_and_test(mdp_layers, solid_bg_count);
++    attempted_dim = attempted_dim || !dim_layers.empty();
++    success = validate_and_test(mdp_layers, dim_layers, skip_solid_layers,
++                                solid_bg_count);
+   }
+ 
+   if (!success && (initial_had_mdp || retry_had_mdp)) {
+     bool retry_rsz0 = false;
+     if (initial_had_mdp) {
+       std::tie(client_start, client_size) = ComputeMediatekClientRange(
+-          display, layers, use_cursor_plane, true, false, retry_rsz0,
+-          mdp_layers, solid_bg_count);
+-      success = validate_and_test(mdp_layers, solid_bg_count);
++          display, layers, use_cursor_plane, true, false, supports_dim,
++          retry_rsz0, mdp_layers, dim_layers, skip_solid_layers,
++          solid_bg_count);
++      attempted_dim = attempted_dim || !dim_layers.empty();
++      success = validate_and_test(mdp_layers, dim_layers, skip_solid_layers,
++                                  solid_bg_count);
+     }
+     if (!success && (!initial_had_mdp || retry_rsz0)) {
+       bool retry2_rsz0 = false;
+       std::tie(client_start, client_size) =
+-          ComputeMediatekClientRange(display, layers, use_cursor_plane, false, false,
+-                                retry2_rsz0, mdp_layers, solid_bg_count);
+-      success = validate_and_test(mdp_layers, solid_bg_count);
++          ComputeMediatekClientRange(display, layers, use_cursor_plane, false,
++                                false, supports_dim, retry2_rsz0, mdp_layers,
++                                dim_layers, skip_solid_layers, solid_bg_count);
++      attempted_dim = attempted_dim || !dim_layers.empty();
++      success = validate_and_test(mdp_layers, dim_layers, skip_solid_layers,
++                                  solid_bg_count);
++    }
++  }
++
++  if (!success && attempted_dim) {
++    bool retry_rsz0 = false;
++    std::tie(client_start, client_size) = ComputeMediatekClientRange(
++        display, layers, use_cursor_plane, true, true, false, retry_rsz0,
++        mdp_layers, dim_layers, skip_solid_layers, solid_bg_count);
++    success = validate_and_test(mdp_layers, dim_layers, skip_solid_layers,
++                                solid_bg_count);
++    if (!success && (retry_rsz0 || !mdp_layers.empty())) {
++      bool retry2_rsz0 = false;
++      std::tie(client_start, client_size) = ComputeMediatekClientRange(
++          display, layers, use_cursor_plane, false, false, false, retry2_rsz0,
++          mdp_layers, dim_layers, skip_solid_layers, solid_bg_count);
++      success = validate_and_test(mdp_layers, dim_layers, skip_solid_layers,
++                                  solid_bg_count);
+     }
+   }
+ 
+@@ -790,7 +933,7 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+     } else {
+       client_start = 0;
+       client_size = layers.size() - 1;
+-      success = validate_and_test({}, 0);
++      success = validate_and_test({}, {}, {}, 0);
+     }
+   }
+ 
+diff --git a/compositor/CompositionPlanner.h b/compositor/CompositionPlanner.h
+index 2dba254..8d8dc77 100644
+--- a/compositor/CompositionPlanner.h
++++ b/compositor/CompositionPlanner.h
+@@ -60,6 +60,7 @@ class CompositionPlanner {
+     // wasn't attempted.
+     std::optional<bool> cursor_plane_validated = std::nullopt;
+     std::set<const HwcLayer*> preprocessed_layers;
++    std::set<const HwcLayer*> dim_layers;
+   };
+ 
+   virtual ~CompositionPlanner() = default;
+diff --git a/compositor/ICompositorDisplay.h b/compositor/ICompositorDisplay.h
+index 131b87a..674b195 100644
+--- a/compositor/ICompositorDisplay.h
++++ b/compositor/ICompositorDisplay.h
+@@ -56,6 +56,10 @@ class ICompositorDisplay {
+   virtual const LayerPreprocessor *GetLayerPreprocessor() const {
+     return nullptr;
+   }
++
++  virtual bool SupportsDimLayer() const {
++    return false;
++  }
+ };
+ 
+ }  // namespace android::drm_hwcomposer
+\ No newline at end of file
+diff --git a/compositor/LayerData.h b/compositor/LayerData.h
+index 1a0d821..fc1962c 100644
+--- a/compositor/LayerData.h
++++ b/compositor/LayerData.h
+@@ -128,6 +128,7 @@ struct LayerData {
+   SharedFd acquire_fence;
+   Colorspace colorspace;
+   TransferFunction transfer_func;
++  std::optional<uint32_t> dim_color;
+ };
+ 
+ }  // namespace android::drm_hwcomposer
+diff --git a/drm/DrmFbImporter.cpp b/drm/DrmFbImporter.cpp
+index d8f5e1b..ed167c2 100644
+--- a/drm/DrmFbImporter.cpp
++++ b/drm/DrmFbImporter.cpp
+@@ -20,11 +20,14 @@
+ 
+ #include "DrmFbImporter.h"
+ 
++#include <drm/drm.h>
++#include <drm/drm_mode.h>
+ #include <hardware/gralloc.h>
+ #include <utils/Trace.h>
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
+ 
++#include <cerrno>
+ #include <cinttypes>
+ #include <system_error>
+ 
+@@ -92,12 +95,53 @@ auto DrmFbIdHandle::CreateInstance(BufferInfo *bo, GemHandle first_gem_handle,
+   return local;
+ }
+ 
++auto DrmFbIdHandle::CreateDimInstance(uint32_t width, uint32_t height,
++                                      DrmDevice &drm)
++    -> std::shared_ptr<DrmFbIdHandle> {
++  if (width == 0 || height == 0) {
++    return {};
++  }
++  struct drm_mode_create_dumb create_arg {};
++  create_arg.width = 1;
++  create_arg.height = 1;
++  create_arg.bpp = 8;
++  if (drmIoctl(*drm.GetFd(), DRM_IOCTL_MODE_CREATE_DUMB, &create_arg) != 0 ||
++      create_arg.handle == 0) {
++    ALOGE("Failed to create dummy dumb buffer for dim fb errno=%d", errno);
++    return {};
++  }
++
++  uint32_t handles[4] = {create_arg.handle, 0, 0, 0};
++  uint32_t pitches[4] = {width, 0, 0, 0};
++  uint32_t offsets[4] = {0, 0, 0, 0};
++  uint32_t fb_id = 0;
++  const int err = drmModeAddFB2(*drm.GetFd(), width, height, DRM_FORMAT_C8,
++                                handles, pitches, offsets, &fb_id, 0);
++
++  struct drm_mode_destroy_dumb destroy_arg {};
++  destroy_arg.handle = create_arg.handle;
++  if (drmIoctl(*drm.GetFd(), DRM_IOCTL_MODE_DESTROY_DUMB, &destroy_arg) != 0) {
++    ALOGW("Failed to destroy dummy dumb buffer %u errno=%d", create_arg.handle,
++          errno);
++  }
++
++  if (err != 0 || fb_id == 0) {
++    ALOGE("Failed to create C8 dim fb %ux%u err=%d errno=%d", width, height,
++          err, errno);
++    return {};
++  }
++
++  std::shared_ptr<DrmFbIdHandle> local(new DrmFbIdHandle(drm));
++  local->fb_id_ = fb_id;
++  return local;
++}
++
+ DrmFbIdHandle::~DrmFbIdHandle() {
+   // NOLINTNEXTLINE(misc-const-correctness)
+   ATRACE_NAME("Close FB and dmabufs");
+ 
+   /* Destroy framebuffer object */
+-  if (drmModeRmFB(*drm_fd_, fb_id_) != 0) {
++  if (fb_id_ != 0 && drmModeRmFB(*drm_fd_, fb_id_) != 0) {
+     ALOGE("Failed to rm fb");
+   }
+ 
+@@ -175,4 +219,24 @@ auto DrmFbCachedImporter::GetOrCreateFbId(BufferInfo *bo)
+   return fb_id_handle;
+ }
+ 
++auto DrmFbCachedImporter::GetOrCreateDimFbId(uint32_t width, uint32_t height)
++    -> std::shared_ptr<DrmFbIdHandle> {
++  if (width == 0 || height == 0) {
++    return {};
++  }
++  if (drm_fd_ == nullptr) {
++    drm_fd_ = drm_->GetFd();
++  }
++  if (dim_fb_cache_ && dim_fb_width_ == width && dim_fb_height_ == height) {
++    return dim_fb_cache_;
++  }
++  auto fb_handle = DrmFbIdHandle::CreateDimInstance(width, height, *drm_);
++  if (fb_handle) {
++    dim_fb_width_ = width;
++    dim_fb_height_ = height;
++    dim_fb_cache_ = fb_handle;
++  }
++  return fb_handle;
++}
++
+ }  // namespace android::drm_hwcomposer
+diff --git a/drm/DrmFbImporter.h b/drm/DrmFbImporter.h
+index 5438f79..c32cc0f 100644
+--- a/drm/DrmFbImporter.h
++++ b/drm/DrmFbImporter.h
+@@ -52,6 +52,8 @@ class DrmFbIdHandle : public IDrmFbIdHandle {
+  public:
+   static auto CreateInstance(BufferInfo *bo, GemHandle first_gem_handle,
+                              DrmDevice &drm) -> std::shared_ptr<DrmFbIdHandle>;
++  static auto CreateDimInstance(uint32_t width, uint32_t height, DrmDevice &drm)
++      -> std::shared_ptr<DrmFbIdHandle>;
+ 
+   ~DrmFbIdHandle() override;
+   DrmFbIdHandle(DrmFbIdHandle &&) = delete;
+@@ -77,6 +79,12 @@ class DrmFbImporter {
+  public:
+   virtual auto GetOrCreateFbId(BufferInfo *bo)
+       -> std::shared_ptr<DrmFbIdHandle> = 0;
++  virtual auto GetOrCreateDimFbId(uint32_t width, uint32_t height)
++      -> std::shared_ptr<DrmFbIdHandle> {
++    (void)width;
++    (void)height;
++    return {};
++  }
+   virtual ~DrmFbImporter() = default;
+ };
+ 
+@@ -93,6 +101,8 @@ class DrmFbCachedImporter : public DrmFbImporter {
+ 
+   auto GetOrCreateFbId(BufferInfo *bo)
+       -> std::shared_ptr<DrmFbIdHandle> override;
++  auto GetOrCreateDimFbId(uint32_t width, uint32_t height)
++      -> std::shared_ptr<DrmFbIdHandle> override;
+ 
+  private:
+   void CleanupEmptyCacheElements() {
+@@ -108,6 +118,9 @@ class DrmFbCachedImporter : public DrmFbImporter {
+ 
+   DrmDevice *const drm_;
+   SharedFd drm_fd_;
++  uint32_t dim_fb_width_ = 0;
++  uint32_t dim_fb_height_ = 0;
++  std::shared_ptr<DrmFbIdHandle> dim_fb_cache_;
+ 
+   std::map<GemHandle, std::weak_ptr<DrmFbIdHandle>> drm_fb_id_handle_cache_;
+ };
+diff --git a/drm/DrmPlane.cpp b/drm/DrmPlane.cpp
+index 05ce16a..30009cf 100644
+--- a/drm/DrmPlane.cpp
++++ b/drm/DrmPlane.cpp
+@@ -267,6 +267,7 @@ int DrmPlane::Init() {
+ 
+   GetPlaneProperty("FB_DAMAGE_CLIPS", fb_damage_clips_property_,
+                    Presence::kOptional);
++  GetPlaneProperty("DIM_COLOR", dim_color_property_, Presence::kOptional);
+ 
+   DrmProperty in_formats_property;
+   if (GetPlaneProperty("IN_FORMATS", in_formats_property,
+@@ -395,6 +396,11 @@ bool DrmPlane::IsValidForLayer(const LayerData *layer) {
+     return false;
+   }
+ 
++  if (layer->dim_color.has_value() && !dim_color_property_) {
++    ALOGV("DIM_COLOR is not supported on plane %d", GetId());
++    return false;
++  }
++
+   auto format = layer->bi->format;
+   auto modifier = layer->bi->modifiers[0];
+   if (!IsFormatModifierSupported(format, modifier)) {
+@@ -435,6 +441,11 @@ bool DrmPlane::HasNonRgbFormat() const {
+                           }) != std::end(formats_);
+ }
+ 
++bool DrmPlane::SupportsDimLayer() const {
++  return static_cast<bool>(dim_color_property_) &&
++         IsFormatModifierSupported(DRM_FORMAT_C8, DRM_FORMAT_MOD_LINEAR);
++}
++
+ /* Convert float to 16.16 fixed point */
+ static int To1616FixPt(float in) {
+   constexpr int kBitShift = 16;
+@@ -525,6 +536,13 @@ auto DrmPlane::AtomicSetState(drmModeAtomicReq &pset, LayerData &layer,
+     return -EINVAL;
+   }
+ 
++  if (layer.dim_color.has_value()) {
++    if (!dim_color_property_ ||
++        !dim_color_property_.AtomicSet(pset, *layer.dim_color)) {
++      return -EINVAL;
++    }
++  }
++
+   if (rotation_property_ &&
+       !rotation_property_.AtomicSet(pset, ToDrmRotation(layer.pi.transform))) {
+     return -EINVAL;
+diff --git a/drm/DrmPlane.h b/drm/DrmPlane.h
+index 3298600..1553f03 100644
+--- a/drm/DrmPlane.h
++++ b/drm/DrmPlane.h
+@@ -75,6 +75,7 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
+   bool IsFormatSupported(uint32_t format) const;
+   bool IsFormatModifierSupported(uint32_t format, uint64_t modifier) const;
+   bool HasNonRgbFormat() const;
++  bool SupportsDimLayer() const;
+ 
+   auto AtomicSetState(drmModeAtomicReq &pset, LayerData &layer, uint32_t zpos,
+                       uint32_t crtc_id, DstRectInfo &whole_display_rect,
+@@ -140,6 +141,7 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
+   DrmProperty size_hints_property_;
+   DrmProperty fb_damage_clips_property_;
+   DrmProperty color_pipeline_property_;
++  DrmProperty dim_color_property_;
+ 
+   std::map<BufferBlendMode, uint64_t> blending_enum_map_;
+   std::map<BufferColorEncoding, uint64_t> color_encoding_enum_map_;
+diff --git a/drm/VSyncWorker.cpp b/drm/VSyncWorker.cpp
+index 530d1a1..e0a1a25 100644
+--- a/drm/VSyncWorker.cpp
++++ b/drm/VSyncWorker.cpp
+@@ -24,6 +24,7 @@
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
+ 
++#include <cerrno>
+ #include <cstdlib>
+ #include <cstring>
+ #include <ctime>
+@@ -102,6 +103,20 @@ void VSyncWorker::SetVsyncPeriodNs(uint32_t vsync_period_ns) {
+   vsync_period_ns_ = vsync_period_ns;
+   last_timestamp_ = std::nullopt;
+   last_present_fence_.reset();
++  pending_wake_fence_.reset();
++}
++
++void VSyncWorker::ResetTimestampTracking() {
++  const std::lock_guard<std::mutex> lock(mutex_);
++  last_timestamp_ = std::nullopt;
++  last_timestamp_is_fresh_ = false;
++  last_present_fence_.reset();
++  pending_wake_fence_.reset();
++}
++
++void VSyncWorker::SetPendingWakeFence(SharedFd fence) {
++  const std::lock_guard<std::mutex> lock(mutex_);
++  pending_wake_fence_ = std::move(fence);
+ }
+ 
+ void VSyncWorker::SetVsyncTimestampTracking(bool enabled) {
+@@ -242,6 +257,38 @@ void VSyncWorker::ThreadFn() {
+         continue;
+     }
+ 
++    SharedFd wake_fence;
++    {
++      const std::lock_guard<std::mutex> lock(mutex_);
++      wake_fence = pending_wake_fence_;
++    }
++    if (wake_fence) {
++      bool cancelled = false;
++      for (int slice = 0; slice < 6; ++slice) {
++        const int wret = sync_wait(*wake_fence, 10);
++        if (wret == 0 || (wret < 0 && errno != ETIME && errno != EINTR)) {
++          break;
++        }
++        const std::lock_guard<std::mutex> lock(mutex_);
++        if (thread_exit_ || !enabled_ || pending_wake_fence_ != wake_fence) {
++          cancelled = true;
++          break;
++        }
++      }
++      {
++        const std::lock_guard<std::mutex> lock(mutex_);
++        if (pending_wake_fence_ == wake_fence) {
++          pending_wake_fence_.reset();
++        }
++        if (thread_exit_ || !enabled_) {
++          continue;
++        }
++      }
++      if (cancelled) {
++        continue;
++      }
++    }
++
+     ret = -EAGAIN;
+     int64_t timestamp = 0;
+     drmVBlank vblank{};
+diff --git a/drm/VSyncWorker.h b/drm/VSyncWorker.h
+index f25ae74..98c19c6 100644
+--- a/drm/VSyncWorker.h
++++ b/drm/VSyncWorker.h
+@@ -43,6 +43,8 @@ class VSyncWorker {
+   // Set the expected vsync period. Resets internal timestamp tracking until the
+   // next vsync event is tracked.
+   void SetVsyncPeriodNs(uint32_t vsync_period_ns);
++  void ResetTimestampTracking();
++  void SetPendingWakeFence(SharedFd fence);
+ 
+   // Set or clear a callback to be fired on vsync.
+   void SetTimestampCallback(std::optional<VsyncTimestampCallback> &&callback);
+@@ -89,6 +91,7 @@ class VSyncWorker {
+   std::optional<VsyncTimestampCallback> callback_ GUARDED_BY(mutex_);
+ 
+   SharedFd last_present_fence_ GUARDED_BY(mutex_);
++  SharedFd pending_wake_fence_ GUARDED_BY(mutex_);
+ 
+   std::condition_variable cv_;
+   std::thread vswt_;
+diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+index 790dd99..a8d767f 100644
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -336,6 +336,8 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
+     }
+     layer.SetNeedsPreprocessing(
+         validated_composition_->preprocessed_layers.count(&layer) != 0);
++    layer.SetUsesDimPlane(
++        validated_composition_->dim_layers.count(&layer) != 0);
+     if (layer.IsTypeChanged()) {
+       changed_layers.emplace_back(id, layer.GetValidatedType());
+     }
+@@ -424,6 +426,10 @@ auto HwcDisplay::PresentStagedComposition(
+           layer.GetValidatedType() == CompositionType::kDevice) {
+         validated_composition_->preprocessed_layers.insert(&layer);
+       }
++      if (layer.UsesDimPlane() &&
++          layer.GetValidatedType() == CompositionType::kSolidColor) {
++        validated_composition_->dim_layers.insert(&layer);
++      }
+     }
+   }
+ 
+@@ -440,6 +446,9 @@ auto HwcDisplay::PresentStagedComposition(
+         ++stats.used_plane_count;
+         break;
+       case CompositionType::kSolidColor:
++        if (layer.UsesDimPlane()) {
++          ++stats.used_plane_count;
++        }
+         break;
+       case CompositionType::kInvalid:
+         ALOGE("Invalid layer type: %d",
+@@ -617,6 +626,7 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
+ 
+   if (!enabled && !GetPipe().atomic_commit_sink->IsActive()) {
+     if (vsync_worker_) {
++      vsync_worker_->ResetTimestampTracking();
+       vsync_worker_->SetVsyncTimestampTracking(false);
+       vsync_worker_->SetTimestampCallback(std::nullopt);
+     }
+@@ -670,7 +680,8 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
+   }
+   last_validated_sig_.reset();
+ 
+-  bool commit_success = ExecuteAtomicCommit(a_args).has_value();
++  auto commit_result = ExecuteAtomicCommit(a_args);
++  bool commit_success = commit_result.has_value();
+   if (!commit_success && enabled) {
+     const HwcDisplayConfig *last_requested_config = GetLastRequestedConfig();
+     if (last_requested_config &&
+@@ -686,10 +697,16 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
+     return HwcDisplay::Error::kBadParameter;
+   }
+   if (!enabled && vsync_worker_) {
++    vsync_worker_->ResetTimestampTracking();
+     vsync_worker_->SetVsyncTimestampTracking(false);
+     vsync_worker_->SetTimestampCallback(std::nullopt);
+-  } else if (enabled && commit_success && vsync_event_en_) {
+-    SetVsyncCallbacksEnabled(true);
++  } else if (enabled && commit_success) {
++    if (vsync_worker_ && commit_result && commit_result->present_fence) {
++      vsync_worker_->SetPendingWakeFence(commit_result->present_fence);
++    }
++    if (vsync_event_en_) {
++      SetVsyncCallbacksEnabled(true);
++    }
+   }
+   if (!enabled) {
+     for (auto &l : layers_) {
+@@ -1181,6 +1198,8 @@ bool HwcDisplay::TestComposition(
+       }
+       ls.colorspace = ld.colorspace;
+       ls.transfer_func = ld.transfer_func;
++      ls.has_dim_color = ld.dim_color.has_value();
++      ls.dim_color = ld.dim_color.value_or(0U);
+       s.layers.push_back(ls);
+     }
+     if (sig_valid) {
+@@ -1271,12 +1290,16 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
+ 
+   bool all_client_layers = a_args.composition->client_z_order.has_value();
+   if (all_client_layers) {
+-    for (const auto &[_, type] : composition.composition_types) {
+-      if (type != CompositionType::kClient &&
+-          type != CompositionType::kDeviceOccluded &&
+-          type != CompositionType::kSolidColor) {
+-        all_client_layers = false;
+-        break;
++    if (!composition.dim_layers.empty()) {
++      all_client_layers = false;
++    } else {
++      for (const auto &[_, type] : composition.composition_types) {
++        if (type != CompositionType::kClient &&
++            type != CompositionType::kDeviceOccluded &&
++            type != CompositionType::kSolidColor) {
++          all_client_layers = false;
++          break;
++        }
+       }
+     }
+   }
+@@ -1307,6 +1330,7 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+     const CompositionPlanner::ValidatedComposition &composition) const {
+   const auto &composition_types = composition.composition_types;
+   const auto &preprocessed_layers = composition.preprocessed_layers;
++  const auto &dim_layers = composition.dim_layers;
+   std::optional<uint32_t> client_z_order;
+   std::map<uint32_t, const HwcLayer *> z_map;
+   std::optional<LayerData> cursor_layer = std::nullopt;
+@@ -1334,6 +1358,9 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+       case CompositionType::kDeviceOccluded:
+         break;
+       case CompositionType::kSolidColor:
++        if (dim_layers.count(&layer) != 0) {
++          z_map.emplace(layer.GetZOrder(), &layer);
++        }
+         continue;
+       case CompositionType::kInvalid:
+         ALOGE("Invalid layer type: %d", static_cast<int>(type));
+@@ -1357,6 +1384,49 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+   const auto [disp_w, disp_h] = GetSize();
+ 
+   for (const auto &[_, layer] : z_map) {
++    if (layer != &client_layer_ && dim_layers.count(layer) != 0) {
++      auto eff_alpha = layer->GetBlackDimEffectiveAlpha();
++      if (!eff_alpha || disp_w == 0 || disp_h == 0 || !pipeline_->importer) {
++        return nullptr;
++      }
++      auto dim_fb = pipeline_->importer->GetOrCreateDimFbId(disp_w, disp_h);
++      if (!dim_fb) {
++        return nullptr;
++      }
++      const auto &src_ld = layer->GetLayerData();
++      IRect dst{0, 0, static_cast<int32_t>(disp_w),
++                static_cast<int32_t>(disp_h)};
++      if (src_ld.pi.display_frame.i_rect) {
++        dst = *src_ld.pi.display_frame.i_rect;
++      }
++      if (dst.Width() <= 0 || dst.Height() <= 0 || dst.left < 0 ||
++          dst.top < 0 || dst.right > static_cast<int32_t>(disp_w) ||
++          dst.bottom > static_cast<int32_t>(disp_h)) {
++        return nullptr;
++      }
++      BufferInfo bi{};
++      bi.width = disp_w;
++      bi.height = disp_h;
++      bi.format = DRM_FORMAT_C8;
++      bi.pitches[0] = disp_w;
++      bi.modifiers[0] = DRM_FORMAT_MOD_LINEAR;
++      bi.blend_mode = BufferBlendMode::kNone;
++      LayerData dim_ld{};
++      dim_ld.bi = bi;
++      dim_ld.fb = std::move(dim_fb);
++      dim_ld.dim_color = 0xFF000000U;
++      dim_ld.pi.alpha = *eff_alpha;
++      dim_ld.pi.display_frame.i_rect = dst;
++      dim_ld.pi.source_crop.f_rect = FRect{0.0F, 0.0F,
++                                           static_cast<float>(dst.Width()),
++                                           static_cast<float>(dst.Height())};
++      dim_ld.colorspace = Colorspace::kDefault;
++      dim_ld.transfer_func = TransferFunction::kUnknown;
++      composition_layers.emplace_back(std::move(dim_ld));
++      preprocessed_sources.emplace_back(std::nullopt);
++      preprocessed_cache_tags.push_back({});
++      continue;
++    }
+     if (layer != &client_layer_ && preprocessed_layers.count(layer) != 0) {
+       if (!pipeline_->layer_preprocessor || !layer->HasBufferInfo()) {
+         return nullptr;
+@@ -1712,6 +1782,29 @@ bool HwcDisplay::NeedsRevalidation() const {
+   size_t preprocessed_count = 0;
+   uint64_t total_work_px = 0;
+   for (const auto &[_, layer] : layers_) {
++    if (layer.GetValidatedType() == CompositionType::kSolidColor) {
++      if (layer.GetSfType() != CompositionType::kSolidColor || CtmByGpu()) {
++        return true;
++      }
++      if (layer.UsesDimPlane()) {
++        if (!SupportsDimLayer() || !layer.GetBlackDimEffectiveAlpha()) {
++          return true;
++        }
++        const auto &ld = layer.GetLayerData();
++        const IRect dst = ld.pi.display_frame.i_rect.value_or(
++            IRect{0, 0, static_cast<int32_t>(disp_w),
++                  static_cast<int32_t>(disp_h)});
++        if (dst.Width() <= 0 || dst.Height() <= 0 || dst.left < 0 ||
++            dst.top < 0 || dst.right > static_cast<int32_t>(disp_w) ||
++            dst.bottom > static_cast<int32_t>(disp_h)) {
++          return true;
++        }
++      } else if (!layer.IsOpaqueBlackSolidColor() &&
++                 !layer.IsTransparentSolidColor()) {
++        return true;
++      }
++      continue;
++    }
+     if (!layer.NeedsPreprocessing() ||
+         layer.GetValidatedType() != CompositionType::kDevice) {
+       continue;
+@@ -1752,7 +1845,11 @@ bool HwcDisplay::NeedsRevalidation() const {
+     const uint64_t dst_px =
+         static_cast<uint64_t>(std::max(0, dst.Width())) *
+         static_cast<uint64_t>(std::max(0, dst.Height()));
+-    total_work_px += std::max(src_px, dst_px);
++    const uint64_t layer_work_px = std::max(src_px, dst_px);
++    if (layer_work_px > 2304000ULL) {
++      return true;
++    }
++    total_work_px += layer_work_px;
+     if (preprocessed_count > 2 ||
+         (preprocessed_count > 1 && total_work_px > 2500000ULL)) {
+       return true;
+@@ -1765,6 +1862,19 @@ const LayerPreprocessor *HwcDisplay::GetLayerPreprocessor() const {
+   return pipeline_ ? pipeline_->layer_preprocessor.get() : nullptr;
+ }
+ 
++bool HwcDisplay::SupportsDimLayer() const {
++  if (IsInHeadlessMode() || !pipeline_) {
++    return false;
++  }
++  const auto [planes, _] = pipeline_->GetUsablePlanes();
++  if (planes.empty()) {
++    return false;
++  }
++  return std::all_of(planes.begin(), planes.end(), [](const auto &plane) {
++    return plane && plane->Get() && plane->Get()->SupportsDimLayer();
++  });
++}
++
+ auto HwcDisplay::SetBrightness(float brightness) -> bool {
+   if (!HasBacklight()) {
+     return false;
+diff --git a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+index 80f227e..a06a1d2 100644
+--- a/hwc/HwcDisplay.h
++++ b/hwc/HwcDisplay.h
+@@ -287,6 +287,7 @@ class HwcDisplay : public ICompositorDisplay {
+   bool NeedsRevalidation() const;
+ 
+   const LayerPreprocessor *GetLayerPreprocessor() const override;
++  bool SupportsDimLayer() const override;
+ 
+   // Enable or disable the display.
+   HwcDisplay::Error SetPowerMode(PowerMode mode);
+@@ -438,6 +439,8 @@ class HwcDisplay : public ICompositorDisplay {
+     int32_t dst_b = 0;
+     Colorspace colorspace{};
+     TransferFunction transfer_func{};
++    bool has_dim_color = false;
++    uint32_t dim_color = 0;
+ 
+     bool operator==(const ValidatedLayerSig &o) const {
+       return plane_id == o.plane_id && z_pos == o.z_pos &&
+@@ -456,7 +459,8 @@ class HwcDisplay : public ICompositorDisplay {
+              src_b_bits == o.src_b_bits && has_dst == o.has_dst &&
+              dst_l == o.dst_l && dst_t == o.dst_t && dst_r == o.dst_r &&
+              dst_b == o.dst_b && colorspace == o.colorspace &&
+-             transfer_func == o.transfer_func;
++             transfer_func == o.transfer_func &&
++             has_dim_color == o.has_dim_color && dim_color == o.dim_color;
+     }
+   };
+ 
+diff --git a/hwc/HwcLayer.cpp b/hwc/HwcLayer.cpp
+index 89de8b0..ea630bd 100644
+--- a/hwc/HwcLayer.cpp
++++ b/hwc/HwcLayer.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include "HwcLayer.h"
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <cmath>
+ 
+@@ -150,6 +151,67 @@ bool HwcLayer::IsOpaqueBlackSolidColor() const {
+          alpha_u16 == UINT16_MAX && color_a_u16 == UINT16_MAX;
+ }
+ 
++bool HwcLayer::IsTransparentSolidColor() const {
++  if (!solid_color_ || has_color_transform_offset_) {
++    return false;
++  }
++  const auto& c = *solid_color_;
++  if (!std::isfinite(c.r) || !std::isfinite(c.g) || !std::isfinite(c.b) ||
++      !std::isfinite(c.a) || !std::isfinite(layer_data_.pi.alpha) ||
++      c.a < 0.0F || c.a > 1.0F || layer_data_.pi.alpha < 0.0F ||
++      layer_data_.pi.alpha > 1.0F) {
++    return false;
++  }
++  if (blend_mode_ != BufferBlendMode::kPreMult &&
++      blend_mode_ != BufferBlendMode::kCoverage) {
++    return false;
++  }
++  const long plane_alpha_u16 =
++      std::lround(layer_data_.pi.alpha * static_cast<float>(UINT16_MAX));
++  if (plane_alpha_u16 <= 0L) {
++    return true;
++  }
++  if (c.r == 0.0F && c.g == 0.0F && c.b == 0.0F) {
++    const float eff = std::clamp(c.a * layer_data_.pi.alpha, 0.0F, 1.0F);
++    return std::lround(eff * static_cast<float>(UINT16_MAX)) <= 0L;
++  }
++  return false;
++}
++
++std::optional<float> HwcLayer::GetBlackDimEffectiveAlpha() const {
++  if (!solid_color_ || has_color_transform_offset_) {
++    return std::nullopt;
++  }
++  const auto& c = *solid_color_;
++  if (!std::isfinite(c.r) || !std::isfinite(c.g) || !std::isfinite(c.b) ||
++      !std::isfinite(c.a) || !std::isfinite(layer_data_.pi.alpha) ||
++      c.a < 0.0F || c.a > 1.0F || layer_data_.pi.alpha < 0.0F ||
++      layer_data_.pi.alpha > 1.0F) {
++    return std::nullopt;
++  }
++  if (c.r != 0.0F || c.g != 0.0F || c.b != 0.0F) {
++    return std::nullopt;
++  }
++  if (blend_mode_ == BufferBlendMode::kPreMult ||
++      blend_mode_ == BufferBlendMode::kCoverage) {
++    const float eff = std::clamp(c.a * layer_data_.pi.alpha, 0.0F, 1.0F);
++    if (std::lround(eff * static_cast<float>(UINT16_MAX)) <= 0L) {
++      return std::nullopt;
++    }
++    return eff;
++  }
++  const long alpha_u16 =
++      std::lround(layer_data_.pi.alpha * static_cast<float>(UINT16_MAX));
++  const long color_a_u16 = std::lround(c.a * static_cast<float>(UINT16_MAX));
++  if (blend_mode_ == BufferBlendMode::kNone && alpha_u16 == UINT16_MAX) {
++    return 1.0F;
++  }
++  if (alpha_u16 == UINT16_MAX && color_a_u16 == UINT16_MAX) {
++    return 1.0F;
++  }
++  return std::nullopt;
++}
++
+ uint32_t HwcLayer::GetPixOps() const {
+   const auto& df = GetLayerData().pi.display_frame;
+   if (df.i_rect.has_value()) {
+diff --git a/hwc/HwcLayer.h b/hwc/HwcLayer.h
+index e2b45d5..655c2ed 100644
+--- a/hwc/HwcLayer.h
++++ b/hwc/HwcLayer.h
+@@ -145,6 +145,7 @@ class HwcLayer {
+ 
+   bool has_buffer_set_ = false;
+   bool needs_preprocessing_ = false;
++  bool uses_dim_plane_ = false;
+   uint64_t layer_uid_ = 0;
+   uint64_t buffer_gen_ = 0;
+   std::optional<SolidColor> solid_color_;
+@@ -154,6 +155,14 @@ class HwcLayer {
+   void InvalidateBuffer();
+   bool IsLayerUsableAsDevice() const;
+   bool IsOpaqueBlackSolidColor() const;
++  bool IsTransparentSolidColor() const;
++  std::optional<float> GetBlackDimEffectiveAlpha() const;
++  void SetUsesDimPlane(bool uses) {
++    uses_dim_plane_ = uses;
++  }
++  bool UsesDimPlane() const {
++    return uses_dim_plane_;
++  }
+   bool HasBufferInfo() const {
+     return has_buffer_set_ && layer_data_.bi.has_value();
+   }
+-- 
+2.54.0 (Apple Git-157)
+

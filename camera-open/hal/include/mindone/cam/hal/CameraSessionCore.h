@@ -9,6 +9,7 @@
 #include "StaticMetadataBuilder.h"
 #include "mindone/cam/AiPhotoEngine.h"
 #include "mindone/cam/IspPipeline.h"
+#include "mindone/cam/LookPreset.h"
 #include "mindone/cam/SensorProfile.h"
 #include "mindone/cam/ThreeAEngine.h"
 #include "mindone/cam/TileWorkerPool.h"
@@ -87,6 +88,8 @@ struct DeferredStillTask {
     bool want_hdr_burst = false;
     bool want_pmrid = false;
     bool night_scene = false;
+    bool portrait_scene = false;
+    bool is_still_photo = false;
     bool need_linear = false;
     uint8_t eff_nr_mode = 2;
     float eff_zoom = 1.0f;
@@ -128,9 +131,26 @@ class CameraSessionCore {
     void pushGyroSample(const ImuGyroSample& sample);
     void setAiEngine(std::shared_ptr<AiPhotoEngine> ai);
     void setAiEngineIfUnset(std::shared_ptr<AiPhotoEngine> ai);
+    void setWarmThreeASeed(const WarmThreeASeed& seed);
+    WarmThreeASeed warmThreeASeed() const;
+    void setDefaultLookPreset(const LookPreset& look);
+    void clearDefaultLookPreset();
+    Status loadDefaultLookPresetFromDir(const std::string& looks_dir,
+                                        const std::string& look_name = "");
+    bool hasDefaultLookPreset() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return has_default_look_;
+    }
     void setEepromLoaded(bool loaded) {
         std::lock_guard<std::mutex> lock(mu_);
         eeprom_loaded_ = loaded;
+    }
+    void setAdvertisedLscMapSize(uint32_t width, uint32_t height) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (width >= 2U && height >= 2U) {
+            characteristics_.lsc_map_width = width;
+            characteristics_.lsc_map_height = height;
+        }
     }
     bool eepromLoaded() const {
         std::lock_guard<std::mutex> lock(mu_);
@@ -228,9 +248,20 @@ class CameraSessionCore {
     uint64_t upload_token_counter_ = 0ULL;
     StatsGrid cached_video_stats_;
     StatsGrid gpu_prev_stats_;
+    uint64_t gpu_prev_exp_ns_ = 10000000ULL;
+    float gpu_prev_gain_ = 1.0f;
     bool gpu_prev_stats_valid_ = false;
     bool gpu_prev_stats_has_sharpness_ = false;
     bool last_3a_converged_ = false;
+    AeState last_ae_state_ = AeState::Inactive;
+    bool has_3a_state_ = false;
+    std::array<float, 3> last_wb_gains_ = {1.96f, 1.0f, 1.56f};
+    float last_estimated_cct_ = 5200.0f;
+    WarmThreeASeed warm_seed_;
+    bool pending_warm_exposure_apply_ = false;
+    bool default_look_loaded_ = false;
+    bool has_default_look_ = false;
+    LookPreset default_look_;
     uint32_t video_stats_skip_ctr_ = 0U;
     uint64_t c5_last_seq_ = 0;
     bool c5_has_cached_ = false;
@@ -261,6 +292,9 @@ class CameraProviderCore {
     std::vector<std::string> getCameraIdList() const;
     Status getCharacteristics(const std::string& camera_id,
                               StaticCameraCharacteristics* out_chars) const;
+    uint64_t characteristicsVersion() const {
+        return chars_version_.load(std::memory_order_acquire);
+    }
     Status openSession(const std::string& camera_id,
                        std::shared_ptr<CameraSessionCore>* out_session);
     void closeSession(const std::string& camera_id);
@@ -271,6 +305,12 @@ class CameraProviderCore {
     std::shared_ptr<IImuGyroDriver> imuGyroDriver() const;
     void setIspPipeline(std::shared_ptr<IIspPipeline> isp);
     void setAiEngine(std::shared_ptr<AiPhotoEngine> ai);
+    std::shared_ptr<AiPhotoEngine> aiEngine() const;
+    void prewarmAiEngine();
+    void setDefaultLookPreset(const LookPreset& look);
+    void clearDefaultLookPreset();
+    Status loadDefaultLookPresetFromDir(const std::string& looks_dir,
+                                        const std::string& look_name = "");
     std::shared_ptr<IIspPipeline> ispPipeline() const;
     void setPresenceCallback(PresenceCallback cb);
     void setTorchCallback(TorchCallback cb);
@@ -308,6 +348,15 @@ class CameraProviderCore {
     std::shared_ptr<IImuGyroDriver> imu_;
     std::shared_ptr<IIspPipeline> isp_;
     std::shared_ptr<AiPhotoEngine> ai_engine_;
+    std::atomic<bool> ai_prewarm_started_{false};
+    std::atomic<uint64_t> chars_version_{1ULL};
+    bool default_look_loaded_ = false;
+    bool default_look_explicit_ = false;
+    bool has_default_look_ = false;
+    std::string default_look_name_;
+    LookPreset default_look_;
+    WarmThreeASeed warm_3a_seed_;
+    std::chrono::steady_clock::time_point warm_3a_seed_time_{};
     std::unordered_map<std::string, SensorProfile> cached_eeprom_profiles_;
     std::unordered_map<std::string, LogicalCameraInfo> cameras_;
     FlipSensorArbiter arbiter_;

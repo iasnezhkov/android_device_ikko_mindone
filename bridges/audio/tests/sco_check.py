@@ -23,11 +23,13 @@ def main():
     stub_dir = tests_dir / "stub"
 
     audio_hw = (audio_hf_dir / "audio_hw.c").read_text(encoding="utf-8")
+    stream_cpp = (bridge_dir / "StreamMindone.cpp").read_text(encoding="utf-8")
     template = (tests_dir / "sco_backend.c").read_text(encoding="utf-8")
     out_enum = re.search(r"enum output_device \{.*?\n\};", audio_hw, re.S).group()
     in_enum = re.search(r"enum input_device \{.*?\n\};", audio_hw, re.S).group()
     set_sco_fn = extract(audio_hw, "int mindone_audio_set_sco(")
     set_bt_nrec_fn = extract(audio_hw, "int mindone_audio_set_bt_nrec(")
+    select_src_fn = extract(stream_cpp, "int selectPrimaryAudioSource(")
     backend_c = (
         template
         .replace("PRODUCTION_ENUMS", out_enum + "\n\n" + in_enum)
@@ -40,8 +42,10 @@ def main():
         root = Path(temporary)
         backend_src = root / "sco_backend.c"
         backend_obj = root / "sco_backend.o"
+        src_hdr = root / "stream_source_prod.inc"
         binary = root / "sco_check"
         backend_src.write_text(backend_c, encoding="utf-8")
+        src_hdr.write_text(select_src_fn + "\n", encoding="utf-8")
 
         subprocess.run([
             cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
@@ -54,7 +58,7 @@ def main():
             cxx, "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
             "-Wthread-safety", "-pthread", "-fsanitize=address,undefined",
             "-fno-omit-frame-pointer",
-            "-I", str(stub_dir), "-I", str(audio_hf_dir), "-I", str(bridge_dir),
+            "-I", str(root), "-I", str(stub_dir), "-I", str(audio_hf_dir), "-I", str(bridge_dir),
             str(bridge_dir / "Backend.cpp"),
             str(bridge_dir / "BluetoothMindone.cpp"),
             str(bridge_dir / "TelephonyMindone.cpp"),

@@ -24,6 +24,10 @@ from camera_metastore_fixup import fix_imx766_stream_table
 from camera_pdbuf_fixup import enable_imx766_sub_pdaf_buf
 from camera_video_aspect_fixup import fix_4cell_video_aspect_selection
 from halsensor_poweron_fixup import drop_poweron_sleep
+from vcodec_needed_fixup import (
+    remove_vcodec_utility_bwc_needed,
+    remove_vpud_ion_mtk_needed,
+)
 from volte_ua_fixup import disable_t311_expired_release_call
 from wifi_suspend_action_fixup import filter_suspend_foreign_action_frames
 
@@ -71,6 +75,14 @@ def fixup_wifi_suspend_action_filter(ctx, file, file_path, *args, **kwargs):
 
 def fixup_volte_ua_t311_release(ctx, file, file_path, *args, **kwargs):
     disable_t311_expired_release_call(file_path)
+
+
+def fixup_vcodec_utility_remove_bwc(ctx, file, file_path, *args, **kwargs):
+    remove_vcodec_utility_bwc_needed(file_path)
+
+
+def fixup_vpud_remove_ion_mtk(ctx, file, file_path, *args, **kwargs):
+    remove_vpud_ion_mtk_needed(file_path)
 
 
 def fixup_camera_lenslist(ctx, file, file_path, *args, **kwargs):
@@ -629,6 +641,12 @@ DONOR_FIXUPS['vendor/etc/init/android.hardware.graphics.composer@3.4-service.rc'
 DONOR_FIXUPS['vendor/firmware/WIFI_RAM_CODE_soc2_2_1d_1.bin'] = blob_fixup().call(
     fixup_wifi_suspend_action_filter, need_tmp_dir=False
 )
+DONOR_FIXUPS['vendor/lib64/mt6789/libvcodec_utility_v3a.so'] = blob_fixup().call(
+    fixup_vcodec_utility_remove_bwc, need_tmp_dir=False
+)
+DONOR_FIXUPS['vendor/lib64/mt6789/libvpudv3a_vcodec.so'] = blob_fixup().call(
+    fixup_vpud_remove_ion_mtk, need_tmp_dir=False
+)
 
 OPEN_HWC_DROPPED_DONOR_PATHS = {
     'vendor/bin/hw/android.hardware.graphics.composer@3.4-service',
@@ -666,6 +684,12 @@ OPEN_CONNSYS_WMT_DROPPED_STOCK_PATHS = {
     'vendor/lib64/libconnfem.so',
 }
 
+OPEN_BT_VENDOR_DROPPED_STOCK_PATHS = {
+    'vendor/firmware/BT_FW.cfg',
+    'vendor/lib64/libbluetooth_mtk.so',
+    'vendor/lib64/libbt-vendor.so',
+}
+
 OPEN_GNSS_DIRECT_DROPPED_STOCK_PATHS = {
     'vendor/lib64/hw/android.hardware.gnss@2.1-impl-mediatek.so',
     'vendor/lib64/hw/gps.default.so',
@@ -687,6 +711,7 @@ OPEN_MODEM_PLUMBING_DROPPED_DONOR_PATHS = {
 }
 
 OPEN_TEE_REE_DROPPED_STOCK_PATHS = {
+    'vendor/app/t6/cfg.ini',
     'vendor/bin/hw/android.hardware.security.keymint-service.trustkernel',
     'vendor/bin/teed',
     'vendor/etc/init/android.hardware.security.keymint-service.trustkernel.rc',
@@ -1061,6 +1086,7 @@ OPEN_CAMERA_DROPPED_STOCK_PATHS = {
     'vendor/lib64/libmtkcam_tuning_utils.so',
     'vendor/lib64/libmtkcam_ulog.so',
     'vendor/lib64/libmtkisp_metadata.so',
+    'vendor/lib64/libneuron_runtime.5.so',
     'vendor/lib64/libremosaic_wrapper.so',
     'vendor/lib64/libremosaiclib.so',
     'vendor/lib64/libstereoinfoaccessor_vsdof.so',
@@ -1137,11 +1163,39 @@ OPEN_GRAPHICS_SHARED_DROPPED_DONOR_PATHS = {
     'vendor/lib64/vendor.mediatek.hardware.pq_aidl-V7-ndk.so',
 }
 
+OPEN_FUELGAUGE_DROPPED_STOCK_PATHS = {
+    'vendor/bin/fuelgauged',
+    'vendor/bin/fuelgauged_nvram',
+    'vendor/etc/init/fuelgauged_init.rc',
+    'vendor/etc/init/fuelgauged_nvram_init.rc',
+    'vendor/lib64/libfgauge_gm30.so',
+}
+
+OPEN_VIDEO_SHIMS_DROPPED_DONOR_PATHS = {
+    'vendor/lib64/libbwc.so',
+    'vendor/lib64/libion_mtk.so',
+    'vendor/lib64/libion_ulit.so',
+}
+
+OPEN_VCU_DROPPED_DONOR_PATHS = {
+    'vendor/bin/mt6789/v3avpud-64b.mt6789',
+    'vendor/bin/v3avpud-64b',
+    'vendor/etc/init/v3avpud-64b.rc',
+}
+
+OPEN_SPEECH_PARSER_DROPPED_STOCK_PATHS = {
+    'vendor/lib64/libspeechparser_vendor.so',
+    'vendor/lib64/libaudio_param_parser-vnd.so',
+    'vendor/lib64/libaudiocustparam_vendor.so',
+    'vendor/lib64/libaudioprimarydevicehalifclient.so',
+}
+
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, '').strip().lower() == 'true'
 
 open_hwc = _env_flag('MINDONE_OPEN_HWC')
 open_connsys_wmt = _env_flag('MINDONE_OPEN_CONNSYS_WMT')
+open_bt_vendor = _env_flag('MINDONE_OPEN_BT_VENDOR')
 open_gnss_direct = _env_flag('MINDONE_OPEN_GNSS_DIRECT')
 open_modem_plumbing = _env_flag('MINDONE_OPEN_MODEM_PLUMBING')
 open_tee_ree = _env_flag('MINDONE_OPEN_TEE_REE')
@@ -1149,6 +1203,10 @@ open_fingerprint = _env_flag('MINDONE_OPEN_FINGERPRINT')
 open_modem_boot = _env_flag('MINDONE_OPEN_MODEM_BOOT')
 open_radio = _env_flag('MINDONE_OPEN_RADIO')
 open_vowifi = _env_flag('MINDONE_OPEN_VOWIFI')
+open_fuelgauge = _env_flag('MINDONE_OPEN_FUELGAUGE')
+open_video_shims = _env_flag('MINDONE_OPEN_VIDEO_SHIMS')
+open_vcu = _env_flag('MINDONE_OPEN_VCU')
+open_speech_parser = _env_flag('MINDONE_OPEN_SPEECH_PARSER')
 open_camera = os.environ.get('MINDONE_OPEN_CAMERA', '').strip().lower() == 'open'
 open_gpu = os.environ.get('MINDONE_OPEN_GPU', '').strip().lower() == 'panfrost'
 open_gralloc = os.environ.get('MINDONE_OPEN_GRALLOC', '').strip().lower() == 'minigbm'
@@ -1164,6 +1222,8 @@ if open_connsys_wmt:
         **lib_fixups,
         'libconnfem': lambda lib, partition, *args, **kwargs: 'libconnfem_open',
     }
+if open_bt_vendor:
+    open_stock_drops.update(OPEN_BT_VENDOR_DROPPED_STOCK_PATHS)
 if open_gnss_direct:
     open_stock_drops.update(OPEN_GNSS_DIRECT_DROPPED_STOCK_PATHS)
 if open_modem_plumbing:
@@ -1184,6 +1244,19 @@ if open_radio:
     open_donor_drops.update(OPEN_RADIO_DROPPED_DONOR_PATHS)
 if open_vowifi:
     open_stock_drops.update(OPEN_VOWIFI_DROPPED_STOCK_PATHS)
+if open_fuelgauge:
+    open_stock_drops.update(OPEN_FUELGAUGE_DROPPED_STOCK_PATHS)
+if open_video_shims:
+    open_donor_drops.update(OPEN_VIDEO_SHIMS_DROPPED_DONOR_PATHS)
+    namespace_imports.append('device/ikko/mindone/ion-open')
+    lib_fixups = {
+        **lib_fixups,
+        'libion_mtk': lambda lib, partition, *args, **kwargs: 'libion_mtk_open',
+    }
+if open_vcu:
+    open_donor_drops.update(OPEN_VCU_DROPPED_DONOR_PATHS)
+if open_speech_parser:
+    open_stock_drops.update(OPEN_SPEECH_PARSER_DROPPED_STOCK_PATHS)
 if open_camera:
     open_stock_drops.update(OPEN_CAMERA_DROPPED_STOCK_PATHS)
     open_donor_drops.update(OPEN_CAMERA_DROPPED_DONOR_PATHS)
@@ -1194,6 +1267,7 @@ if open_gralloc:
     open_donor_drops.update(OPEN_GRALLOC_DROPPED_DONOR_PATHS)
 if open_hwc and open_gralloc:
     open_donor_drops.update(OPEN_GRAPHICS_SHARED_DROPPED_DONOR_PATHS)
+    open_stock_drops.add('vendor/lib64/libpq_prot.so')
 if open_modem_plumbing and open_modem_boot:
     open_stock_drops.add('vendor/lib64/libsysenv.so')
 if open_modem_plumbing and open_radio:

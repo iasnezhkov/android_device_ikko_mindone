@@ -1,0 +1,23 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+soong_namespace {}
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_shared {
+    name: "libion_mtk_open",
+    stem: "libion_mtk",
+    overrides: ["libion_mtk"],
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["ion_mtk_open.c"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fvisibility=hidden",
+    ],
+}

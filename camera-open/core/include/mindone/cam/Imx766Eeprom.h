@@ -41,6 +41,12 @@ struct Imx766EepromData {
 
     bool qsc_valid = false;
     std::vector<uint8_t> qsc_bytes;
+
+    bool pdaf_dcc_valid = false;
+    uint8_t pdaf_dcc_grid_w = 0;
+    uint8_t pdaf_dcc_grid_h = 0;
+    float pdaf_dcc_coeff = 18.0f;
+    std::vector<float> pdaf_dcc_grid;
 };
 
 Status parseImx766Eeprom(const std::vector<uint8_t>& blob, Imx766EepromData* out);

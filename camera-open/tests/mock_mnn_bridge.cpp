@@ -19,6 +19,7 @@ struct MindoneMnnModel {
     int32_t is_nhwc = 0;
     bool using_opencl = false;
     bool reject_resize = false;
+    bool portrait_ellipse = false;
 };
 
 extern "C" {
@@ -49,7 +50,8 @@ MINDONE_MOCK_EXPORT MindoneMnnModel* mindone_mnn_model_load(const uint8_t* model
         m->c = 4;
         m->w = 256;
         m->h = 256;
-        m->using_opencl = (try_opencl != 0);
+        const bool force_cpu = (model_bytes >= 5U && model_buf[4] == 'C');
+        m->using_opencl = (try_opencl != 0) && !force_cpu;
         m->reject_resize = (model_bytes >= 5U && model_buf[4] == 'F');
     } else if (std::memcmp(model_buf, "3DLT", 4) == 0) {
         m->tag = 'L';
@@ -72,6 +74,7 @@ MINDONE_MOCK_EXPORT MindoneMnnModel* mindone_mnn_model_load(const uint8_t* model
         m->w = 256;
         m->h = 256;
         m->is_nhwc = 1;
+        m->portrait_ellipse = (model_bytes >= 5U && model_buf[4] == 'P');
     } else {
         delete m;
         return nullptr;
@@ -211,6 +214,17 @@ MINDONE_MOCK_EXPORT int32_t mindone_mnn_model_run_f32(MindoneMnnModel* model, co
     if (model->tag == 'F') {
         if (!use_nhwc) {
             return -3;
+        }
+        if (model->portrait_ellipse && out_elems >= 256U * 256U) {
+            for (uint32_t y = 0; y < 256U; ++y) {
+                const float dy = (static_cast<float>(y) - 128.0f) / 84.0f;
+                for (uint32_t x = 0; x < 256U; ++x) {
+                    const float dx = (static_cast<float>(x) - 128.0f) / 68.0f;
+                    const float r2 = dx * dx + dy * dy;
+                    out_data[static_cast<size_t>(y) * 256U + x] = (r2 <= 1.0f) ? 0.95f : 0.02f;
+                }
+            }
+            return 0;
         }
         for (size_t i = 0; i < out_elems; ++i) {
             out_data[i] = 0.85f;

@@ -171,8 +171,10 @@ struct CaptureResult {
     float applied_focus_distance = 0.0f;
     bool lens_moving = false;
     uint8_t applied_flash_mode = 0;
+    bool flash_fired = false;
     uint8_t applied_capture_intent = 1;
     uint8_t applied_control_mode = 1;
+    uint8_t applied_scene_mode = 0;
     uint8_t applied_ae_mode = 1;
     bool applied_ae_lock = false;
     bool applied_awb_lock = false;
@@ -201,6 +203,8 @@ struct CaptureResult {
     bool used_ai_pmrid = false;
     bool used_ai_lut = false;
     bool used_ai_sci = false;
+    bool used_ai_bokeh = false;
+    bool used_wronski_mfsr = false;
     bool used_max_resolution = false;
     Matrix3x3 color_correction_transform;
     std::array<float, 4> color_correction_gains = {1.96f, 1.0f, 1.0f, 1.56f};

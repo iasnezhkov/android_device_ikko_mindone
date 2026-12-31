@@ -163,7 +163,7 @@ class PosixV4l2FdOps : public V4l2FdOps {
 
 void decodePdafMetaBufferImpl(const uint8_t* data, size_t bytes, uint32_t width_bytes,
                               uint32_t height_lines, const std::array<float, 4>& af_roi_norm,
-                              PdafRoiSamples* out_pdaf) {
+                              PdafRoiSamples* out_pdaf, float dcc_coeff = 18.0f) {
     if (!data || !out_pdaf || bytes < 64U || width_bytes < 5U || height_lines < 4U) {
         return;
     }
@@ -182,8 +182,8 @@ void decodePdafMetaBufferImpl(const uint8_t* data, size_t bytes, uint32_t width_
     const uint32_t roi_h = std::min<uint32_t>(16U, rows);
     const float rx0 = std::isfinite(af_roi_norm[0]) ? std::clamp(af_roi_norm[0], 0.0f, 1.0f) : 0.30f;
     const float ry0 = std::isfinite(af_roi_norm[1]) ? std::clamp(af_roi_norm[1], 0.0f, 1.0f) : 0.30f;
-    const float rx1 = std::isfinite(af_roi_norm[2]) ? std::clamp(af_roi_norm[2], rx0, 1.0f) : 0.70f;
-    const float ry1 = std::isfinite(af_roi_norm[3]) ? std::clamp(af_roi_norm[3], ry0, 1.0f) : 0.70f;
+    const float rx1 = std::clamp(std::isfinite(af_roi_norm[2]) ? af_roi_norm[2] : 0.70f, rx0, 1.0f);
+    const float ry1 = std::clamp(std::isfinite(af_roi_norm[3]) ? af_roi_norm[3] : 0.70f, ry0, 1.0f);
     const float cx = 0.5f * (rx0 + rx1);
     const float cy = 0.5f * (ry0 + ry1);
     const uint32_t max_x_start = pairs_per_row - roi_w;
@@ -200,7 +200,8 @@ void decodePdafMetaBufferImpl(const uint8_t* data, size_t bytes, uint32_t width_
         std::clamp(raw_y_start, 0, static_cast<int32_t>(max_y_start)));
     out_pdaf->width = roi_w;
     out_pdaf->height = roi_h;
-    out_pdaf->dcc_coeff = 18.0f;
+    out_pdaf->dcc_coeff =
+        (std::isfinite(dcc_coeff) && dcc_coeff >= 4.0f && dcc_coeff <= 60.0f) ? dcc_coeff : 18.0f;
     out_pdaf->left.resize(static_cast<size_t>(roi_w) * roi_h);
     out_pdaf->right.resize(static_cast<size_t>(roi_w) * roi_h);
     auto unpackRaw10At = [](const uint8_t* row, uint32_t px_idx) -> float {
@@ -230,6 +231,34 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
 
     ~MediaControllerV4l2Transport() override { closeDevices(); }
 
+    struct CachedEntityLinks {
+        uint32_t entity_id = 0U;
+        uint16_t pads = 0U;
+        uint16_t links = 0U;
+    };
+
+    struct CachedTopologyEntry {
+        std::string media_dev;
+        std::string media_model;
+        V4l2MediaTopology topology;
+        std::vector<CachedEntityLinks> entity_links;
+        bool valid = false;
+    };
+
+    static std::mutex& topologyCacheMutex() {
+        static std::mutex mu;
+        return mu;
+    }
+
+    static CachedTopologyEntry& topologyCacheEntry() {
+        static CachedTopologyEntry entry;
+        return entry;
+    }
+
+    bool canUseTopologyCache() const {
+        return dynamic_cast<const PosixV4l2FdOps*>(fd_ops_.get()) != nullptr;
+    }
+
     Status openDevices(const V4l2DevicePaths& paths) override {
         closeDevices();
         if (!fd_ops_) {
@@ -258,18 +287,111 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             containsSubstring(minfo.driver, "mtk-isp6s") ||
             containsSubstring(minfo.model, "mtk-isp6s");
 
-        Status est = discoverTopology();
-        if (!est.ok()) {
-            closeDevices();
-            return est;
+        const bool use_cache = canUseTopologyCache();
+        bool loaded_from_cache = false;
+        std::vector<CachedEntityLinks> entity_links;
+        if (use_cache) {
+            std::lock_guard<std::mutex> lk(topologyCacheMutex());
+            const auto& cached = topologyCacheEntry();
+            if (cached.valid && cached.media_dev == paths_.media_dev &&
+                cached.media_model == topology_.media_model) {
+                topology_ = cached.topology;
+                topology_.link_raw_enabled = false;
+                topology_.link_pdaf_enabled = false;
+                topology_.link_cama_enabled = false;
+                entity_links = cached.entity_links;
+                loaded_from_cache = true;
+            }
+        }
+        if (loaded_from_cache) {
+            Status lst = enumerateMediaLinks(entity_links);
+            if (!lst.ok()) {
+                loaded_from_cache = false;
+                topology_ = {};
+                topology_.media_model = minfo.model;
+                links_.clear();
+                entity_links.clear();
+            }
+        }
+        if (!loaded_from_cache) {
+            Status est = discoverTopology(&entity_links);
+            if (!est.ok()) {
+                closeDevices();
+                return est;
+            }
+            if (use_cache) {
+                std::lock_guard<std::mutex> lk(topologyCacheMutex());
+                auto& cached = topologyCacheEntry();
+                cached.media_dev = paths_.media_dev;
+                cached.media_model = topology_.media_model;
+                cached.topology = topology_;
+                cached.topology.link_raw_enabled = false;
+                cached.topology.link_pdaf_enabled = false;
+                cached.topology.link_cama_enabled = false;
+                cached.entity_links = entity_links;
+                cached.valid = true;
+            }
         }
 
-        const std::string sensor_path =
-            !topology_.sensor_dev_node.empty() ? topology_.sensor_dev_node : paths_.sensor_subdev;
+        auto tryOpenNodes = [&]() -> bool {
+            const std::string sensor_path =
+                !topology_.sensor_dev_node.empty() ? topology_.sensor_dev_node : paths_.sensor_subdev;
+            const std::string raw_path =
+                !topology_.raw_dev_node.empty() ? topology_.raw_dev_node : paths_.raw_video_dev;
+            sensor_fd_ = fd_ops_->open(sensor_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+            if (sensor_fd_ < 0) {
+                return false;
+            }
+            raw_fd_ = fd_ops_->open(raw_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+            if (raw_fd_ < 0) {
+                (void)fd_ops_->close(sensor_fd_);
+                sensor_fd_ = -1;
+                return false;
+            }
+            return true;
+        };
+
+        if (!tryOpenNodes()) {
+            if (loaded_from_cache) {
+                if (use_cache) {
+                    std::lock_guard<std::mutex> lk(topologyCacheMutex());
+                    topologyCacheEntry().valid = false;
+                }
+                topology_ = {};
+                topology_.media_model = minfo.model;
+                links_.clear();
+                entity_links.clear();
+                Status est = discoverTopology(&entity_links);
+                if (!est.ok()) {
+                    closeDevices();
+                    return est;
+                }
+                if (use_cache) {
+                    std::lock_guard<std::mutex> lk(topologyCacheMutex());
+                    auto& cached = topologyCacheEntry();
+                    cached.media_dev = paths_.media_dev;
+                    cached.media_model = topology_.media_model;
+                    cached.topology = topology_;
+                    cached.topology.link_raw_enabled = false;
+                    cached.topology.link_pdaf_enabled = false;
+                    cached.topology.link_cama_enabled = false;
+                    cached.entity_links = entity_links;
+                    cached.valid = true;
+                }
+                if (!tryOpenNodes()) {
+                    closeDevices();
+                    return Status::Error(ErrorCode::IoError,
+                                         "failed opening sensor or CAMSV RAW video node");
+                }
+            } else {
+                closeDevices();
+                return Status::Error(ErrorCode::IoError,
+                                     "failed opening sensor or CAMSV RAW video node");
+            }
+        }
+
         const std::string seninf_path =
             !topology_.seninf_dev_node.empty() ? topology_.seninf_dev_node : paths_.seninf_subdev;
-        const std::string raw_path =
-            !topology_.raw_dev_node.empty() ? topology_.raw_dev_node : paths_.raw_video_dev;
         const std::string cama_path =
             !topology_.cama_dev_node.empty() ? topology_.cama_dev_node : paths_.raw_full_dev;
         const std::string pdaf_path =
@@ -278,20 +400,6 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             !topology_.vcm_dev_node.empty() ? topology_.vcm_dev_node : paths_.vcm_subdev;
         const std::string flash_path =
             !topology_.flash_dev_node.empty() ? topology_.flash_dev_node : paths_.flash_subdev;
-
-        sensor_fd_ = fd_ops_->open(sensor_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-        if (sensor_fd_ < 0) {
-            closeDevices();
-            return Status::Error(ErrorCode::IoError,
-                                 "failed opening sensor subdev: " + sensor_path);
-        }
-
-        raw_fd_ = fd_ops_->open(raw_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-        if (raw_fd_ < 0) {
-            closeDevices();
-            return Status::Error(ErrorCode::IoError,
-                                 "failed opening CAMSV RAW video node: " + raw_path);
-        }
 
         if (!seninf_path.empty()) {
             seninf_fd_ = fd_ops_->open(seninf_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -955,10 +1063,21 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                         std::lock_guard<std::mutex> rlk(pdaf_roi_mu_);
                         roi_copy = pdaf_roi_norm_;
                     }
+                    const float rx0 =
+                        std::isfinite(roi_copy[0]) ? std::clamp(roi_copy[0], 0.0f, 1.0f) : 0.30f;
+                    const float ry0 =
+                        std::isfinite(roi_copy[1]) ? std::clamp(roi_copy[1], 0.0f, 1.0f) : 0.30f;
+                    const float rx1 =
+                        std::clamp(std::isfinite(roi_copy[2]) ? roi_copy[2] : 0.70f, rx0, 1.0f);
+                    const float ry1 =
+                        std::clamp(std::isfinite(roi_copy[3]) ? roi_copy[3] : 0.70f, ry0, 1.0f);
+                    const std::array<float, 4> roi_safe = {rx0, ry0, rx1, ry1};
+                    const float dcc_coeff =
+                        profile.samplePdafDcc(0.5f * (rx0 + rx1), 0.5f * (ry0 + ry1));
                     decodePdafMetaBufferImpl(
                         static_cast<const uint8_t*>(pdaf_bufs_[pbuf.index].addr), plen,
-                        mode.pdaf_width_bytes, mode.pdaf_height_lines, roi_copy,
-                        &out_frame->pdaf);
+                        mode.pdaf_width_bytes, mode.pdaf_height_lines, roi_safe,
+                        &out_frame->pdaf, dcc_coeff);
                 }
                 pbuf.flags = 0;
 #ifdef V4L2_BUF_FLAG_NO_CACHE_CLEAN
@@ -1365,9 +1484,38 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
         int expbuf_fd = -1;
     };
 
-    Status discoverTopology() {
+    Status enumerateMediaLinks(const std::vector<CachedEntityLinks>& entity_links) {
+        links_.clear();
+        topology_.link_raw_enabled = false;
+        topology_.link_pdaf_enabled = false;
+        topology_.link_cama_enabled = false;
+        for (const auto& ent : entity_links) {
+            if (ent.links == 0U) {
+                continue;
+            }
+            std::vector<struct media_pad_desc> pads(ent.pads);
+            std::vector<struct media_link_desc> elinks(ent.links);
+            struct media_links_enum lenum{};
+            lenum.entity = ent.entity_id;
+            lenum.pads = pads.empty() ? nullptr : pads.data();
+            lenum.links = elinks.data();
+            if (fd_ops_->ioctl(media_fd_, MEDIA_IOC_ENUM_LINKS, &lenum) == 0) {
+                for (const auto& lk : elinks) {
+                    if (lk.source.entity == ent.entity_id) {
+                        links_.push_back(lk);
+                        updateTopologyLinkFlag(lk);
+                    }
+                }
+            } else {
+                return Status::Error(ErrorCode::HardwareError, "MEDIA_IOC_ENUM_LINKS failed");
+            }
+        }
+        return Status::Ok();
+    }
+
+    Status discoverTopology(std::vector<CachedEntityLinks>* out_entity_links = nullptr) {
         uint32_t next_id = MEDIA_ENT_ID_FLAG_NEXT;
-        std::vector<struct media_entity_desc> entities;
+        std::vector<CachedEntityLinks> entity_links;
         for (uint32_t i = 0; i < kMaxMediaEntities; ++i) {
             struct media_entity_desc ent{};
             ent.id = next_id;
@@ -1379,7 +1527,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 return Status::Error(ErrorCode::HardwareError, "MEDIA_IOC_ENUM_ENTITIES failed");
             }
             ent.name[sizeof(ent.name) - 1U] = '\0';
-            entities.push_back(ent);
+            entity_links.push_back(CachedEntityLinks{ent.id, ent.pads, ent.links});
             next_id = ent.id | MEDIA_ENT_ID_FLAG_NEXT;
 
             std::string resolved = fd_ops_->resolveDevNode(ent.dev.major, ent.dev.minor);
@@ -1408,28 +1556,13 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             }
         }
 
-        if (entities.empty()) {
+        if (entity_links.empty()) {
             return Status::Error(ErrorCode::NotFound, "no media entities discovered");
         }
 
-        for (const auto& ent : entities) {
-            if (ent.links == 0U) {
-                continue;
-            }
-            std::vector<struct media_pad_desc> pads(ent.pads);
-            std::vector<struct media_link_desc> elinks(ent.links);
-            struct media_links_enum lenum{};
-            lenum.entity = ent.id;
-            lenum.pads = pads.empty() ? nullptr : pads.data();
-            lenum.links = elinks.data();
-            if (fd_ops_->ioctl(media_fd_, MEDIA_IOC_ENUM_LINKS, &lenum) == 0) {
-                for (const auto& lk : elinks) {
-                    if (lk.source.entity == ent.id) {
-                        links_.push_back(lk);
-                        updateTopologyLinkFlag(lk);
-                    }
-                }
-            }
+        (void)enumerateMediaLinks(entity_links);
+        if (out_entity_links) {
+            *out_entity_links = std::move(entity_links);
         }
         return Status::Ok();
     }
@@ -2352,11 +2485,17 @@ void V4l2CaptureBackend::setSkipCpuCacheInvalidate(bool skip_inval) {
     }
 }
 
+void V4l2CaptureBackend::updateProfile(const SensorProfile& profile) {
+    std::lock_guard<std::mutex> lk(mu_);
+    profile_ = profile;
+}
+
 void V4l2CaptureBackend::decodePdafMetaBuffer(const uint8_t* data, size_t bytes,
                                               uint32_t width_bytes, uint32_t height_lines,
                                               const std::array<float, 4>& af_roi_norm,
-                                              PdafRoiSamples* out_pdaf) {
-    decodePdafMetaBufferImpl(data, bytes, width_bytes, height_lines, af_roi_norm, out_pdaf);
+                                              PdafRoiSamples* out_pdaf, float dcc_coeff) {
+    decodePdafMetaBufferImpl(data, bytes, width_bytes, height_lines, af_roi_norm, out_pdaf,
+                             dcc_coeff);
 }
 
 }

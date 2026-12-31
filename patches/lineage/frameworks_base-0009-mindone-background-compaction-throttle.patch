@@ -1,25 +1,26 @@
 From ea32b9ec267946f6731b6dd29571a3dc91f75abd Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Wed, 30 Dec 2026 12:59:59 +0700
-Subject: [PATCH] CachedAppOptimizer: throttle proactive ZRAM compaction on 8
- GB devices
+Subject: [PATCH] CachedAppOptimizer: disable proactive ZRAM compaction on 8 GB
+ devices
 
-Default 5s/500ms/10s compaction throttles triggered continuous LZ4
-compaction bursts and tens of thousands of major page faults during
-active scrolling with >5 GB RAM free. Raise DEFAULT_COMPACT_THROTTLE_1..4
-to 60s/5m/60s/5m while keeping CachedAppOptimizerThread in
-THREAD_GROUP_SYSTEM to avoid AMS/FreezeHandler priority inversion.
+Proactive background compaction swapped out >1 GB of recently used apps
+during active interaction with 3.5-5 GB free RAM, triggering major page
+faults and CPU stalls. Disable DEFAULT_USE_COMPACTION by default while
+keeping raised DEFAULT_COMPACT_THROTTLE_1..4 bounds if re-enabled via
+DeviceConfig.
 ---
- .../java/com/android/server/am/CachedAppOptimizer.java    | 8 ++++----
- 1 file changed, 4 insertions(+), 4 deletions(-)
+ .../java/com/android/server/am/CachedAppOptimizer.java | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
 
 diff --git a/services/core/java/com/android/server/am/CachedAppOptimizer.java b/services/core/java/com/android/server/am/CachedAppOptimizer.java
-index 8f0a95e..f6cb807 100644
+index 8f0a95e..73a2c41 100644
 --- a/services/core/java/com/android/server/am/CachedAppOptimizer.java
 +++ b/services/core/java/com/android/server/am/CachedAppOptimizer.java
 @@ -312,10 +312,10 @@ public class CachedAppOptimizer {
      // Defaults for phenotype flags.
-     @VisibleForTesting static final boolean DEFAULT_USE_COMPACTION = true;
+-    @VisibleForTesting static final boolean DEFAULT_USE_COMPACTION = true;
++    @VisibleForTesting static final boolean DEFAULT_USE_COMPACTION = false;
      @VisibleForTesting static final boolean DEFAULT_USE_FREEZER = true;
 -    @VisibleForTesting static final long DEFAULT_COMPACT_THROTTLE_1 = 5_000;
 -    @VisibleForTesting static final long DEFAULT_COMPACT_THROTTLE_2 = 10_000;

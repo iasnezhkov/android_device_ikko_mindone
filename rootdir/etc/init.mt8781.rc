@@ -39,9 +39,6 @@ on charger
     chmod 0660 /sys/power/wakeup_count
     write /sys/power/pm_freeze_timeout 2000
 
-    start fuelgauged
-    start fuelgauged_nvram
-
     chown system system /sys/class/leds/lcd-backlight/brightness
     start vendor.light-default
 
@@ -69,6 +66,7 @@ on post-fs-data
     chmod 0660 /sys/class/cmd_charge_disable/cmd_charge_disable
 
     write /proc/sys/vm/watermark_boost_factor 0
+    write /proc/sys/vm/watermark_scale_factor 100
     write /proc/sys/vm/page-cluster 0
     write /proc/sys/vm/swappiness 30
     write /sys/kernel/mm/swap/vma_ra_enabled false
@@ -275,7 +273,7 @@ on property:sys.boot_completed=1
     write /sys/block/dm-63/queue/read_ahead_kb 128
     write /sys/kernel/rcu_expedited 0
     write /sys/kernel/mm/lru_gen/min_ttl_ms 1000
-    write /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled always
+    write /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled madvise
     write /dev/cpuset/restricted/cpus 0-3
 
 on property:persist.vendor.mediatek.fg.disable=1

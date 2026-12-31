@@ -103,6 +103,8 @@ struct ThreeAInput {
     bool has_ae_roi = false;
     std::array<float, 4> ae_roi_norm = {0.25f, 0.25f, 0.75f, 0.75f};
     uint8_t vcm_pipeline_lag_frames = 0;
+    uint8_t ae_pipeline_lag_frames = 0;
+    uint8_t ae_mode = 1;
     bool ae_lock = false;
     bool ae_precapture_start = false;
     bool ae_precapture_cancel = false;
@@ -140,6 +142,14 @@ struct ThreeAOutput {
     float estimated_cct = 5200.0f;
 };
 
+struct WarmThreeASeed {
+    bool valid = false;
+    uint64_t exposure_ns = 10000000ULL;
+    float analog_gain = 1.0f;
+    std::array<float, 3> wb_gains = {1.96f, 1.0f, 1.56f};
+    float estimated_cct = 5200.0f;
+};
+
 class IThreeAEngine {
   public:
     virtual ~IThreeAEngine() = default;
@@ -152,7 +162,11 @@ class OpenThreeAEngine : public IThreeAEngine {
     explicit OpenThreeAEngine(const SensorProfile& profile);
 
     void reset(const SensorProfile& profile) override;
+    void seedWarmState(const WarmThreeASeed& seed);
     ThreeAOutput process(const ThreeAInput& input) override;
+    bool isAfScanning() const {
+        return af_state_ == AfState::ActiveScan || af_state_ == AfState::PassiveScan;
+    }
 
     static PdafResult solvePdafPhase(const PdafRoiSamples& samples, int32_t max_lag = 12);
 
@@ -171,7 +185,17 @@ class OpenThreeAEngine : public IThreeAEngine {
     float cdaf_locked_sharpness_ = 0.0f;
     float cdaf_locked_luma_ = 0.0f;
     uint8_t vcm_settle_skip_ = 0;
+    uint8_t ae_settle_skip_ = 0;
     uint32_t af_stable_frames_ = 0;
+    uint32_t pdaf_moves_ = 0;
+    uint32_t pdaf_diverge_count_ = 0;
+    uint32_t pdaf_rail_hits_ = 0;
+    float pdaf_prev_abs_phase_ = 1e9f;
+    bool pdaf_fallback_cdaf_ = false;
+    uint32_t pdaf_recovery_frames_ = 0;
+    float pdaf_recovery_prev_phase_ = 1e9f;
+    uint16_t pdaf_recovery_prev_vcm_ = 0;
+    bool pdaf_recovery_has_prev_ = false;
     float smooth_log_rg_ = 0.67f;
     float smooth_log_bg_ = 0.44f;
     bool awb_initialized_ = false;
@@ -179,7 +203,10 @@ class OpenThreeAEngine : public IThreeAEngine {
     float smooth_ev_ = 0.0f;
     float smooth_ettr_ev_ = 0.0f;
     bool ettr_initialized_ = false;
+    float smooth_gyro_omega_ = 0.0f;
+    bool gyro_initialized_ = false;
     bool ae_initialized_ = false;
+    bool ae_warm_seeded_ = false;
     bool ae_converged_ = false;
     bool ae_precapture_active_ = false;
     uint32_t ae_precapture_frames_ = 0;

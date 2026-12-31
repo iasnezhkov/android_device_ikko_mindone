@@ -516,11 +516,20 @@ void Sensors::readerLoop() {
     kevents.reserve(128);
     std::vector<Event> aidlEvents;
     aidlEvents.reserve(128);
+    unsigned int consecutiveFailures = 0;
     while (!stopReader_.load()) {
         if (!hf_.waitAndReadEvents(5000, &kevents)) {
-            ALOGE("hf_manager event stream broken - reader thread exiting");
-            return;
+            if (stopReader_.load()) return;
+            ++consecutiveFailures;
+            ALOGE("hf_manager event read failed (%u consecutive)", consecutiveFailures);
+            if (consecutiveFailures >= 64) {
+                ALOGE("hf_manager event stream permanently broken - exiting for init restart");
+                ::_exit(1);
+            }
+            ::usleep(10000);
+            continue;
         }
+        consecutiveFailures = 0;
         if (kevents.empty()) continue;
 
         aidlEvents.clear();

@@ -1,0 +1,116 @@
+{
+  "schema_version": 1,
+  "header": {
+    "file_id": "0x0a15f908",
+    "hdr_version": "0x00000001",
+    "project": "mindone",
+    "custom": "LineageOS",
+    "version": "1.0",
+    "author_id": 0
+  },
+  "device": {
+    "dev_name": "aw87391",
+    "product": "AW87391",
+    "i2c_addr": "0x58",
+    "dev_index": 0,
+    "dde_type": "default",
+    "ui_ver": "0x00010200"
+  },
+  "monitor": {
+    "ui_ver": "0x01000000",
+    "monitor_switch": 1,
+    "monitor_time_ms": 3000,
+    "monitor_count": 5,
+    "steps": [
+      {"vbat_min": 85, "vbat_max": 100, "vmax_vol": 0},
+      {"vbat_min": 70, "vbat_max": 85, "vmax_vol": 0},
+      {"vbat_min": 60, "vbat_max": 70, "vmax_vol": 0},
+      {"vbat_min": 50, "vbat_max": 60, "vmax_vol": 0},
+      {"vbat_min": 40, "vbat_max": 50, "vmax_vol": 0},
+      {"vbat_min": 0, "vbat_max": 40, "vmax_vol": 0}
+    ]
+  },
+  "profiles": [
+    {
+      "name": "Music",
+      "profile_id": 0,
+      "registers": [
+        {"reg": "0x64", "val": "0x3a", "name": "DFT_THGEN1"},
+        {"reg": "0x02", "val": "0x58", "name": "CP"},
+        {"reg": "0x04", "val": "0x47", "name": "AGCPO"},
+        {"reg": "0x05", "val": "0x4e", "name": "AGC2PA"},
+        {"reg": "0x5d", "val": "0x00", "name": "DFT_SYSCTRL0"},
+        {"reg": "0x5e", "val": "0xb4", "name": "DFT_SYSCTRL1"},
+        {"reg": "0x5f", "val": "0x30", "name": "DFT_CP"},
+        {"reg": "0x60", "val": "0x39", "name": "DFT_TRIM0"},
+        {"reg": "0x61", "val": "0x10", "name": "DFT_TRIM1"},
+        {"reg": "0x62", "val": "0x03", "name": "DFT_OC"},
+        {"reg": "0x63", "val": "0x7d", "name": "DFT_THGEN0"},
+        {"reg": "0x65", "val": "0xa0", "name": "DFT_AGC"},
+        {"reg": "0x66", "val": "0x21", "name": "DFT_LPMODE"},
+        {"reg": "0x67", "val": "0x41", "name": "DFT_RAMPGEN"},
+        {"reg": "0x68", "val": "0x3b", "name": "DFT_BIAS"},
+        {"reg": "0x6e", "val": "0x00", "name": "TESTCTRL0"},
+        {"reg": "0x6f", "val": "0x00", "name": "TESTCTRL1"},
+        {"reg": "0x70", "val": "0x00", "name": "EFWH"},
+        {"reg": "0x71", "val": "0x00", "name": "EFWL"},
+        {"reg": "0x72", "val": "0x34", "name": "EFCTRL1"},
+        {"reg": "0x73", "val": "0x06", "name": "EFCTRL2"},
+        {"reg": "0x74", "val": "0x10", "name": "EFCTRL3"},
+        {"reg": "0x75", "val": "0x00", "name": "EFCTRL4"},
+        {"reg": "0x7a", "val": "0x00", "name": "TM"},
+        {"reg": "0x7b", "val": "0x00", "name": "TESTIN"},
+        {"reg": "0x7c", "val": "0x00", "name": "TESTIN1"},
+        {"reg": "0x7d", "val": "0x00", "name": "TESTIN2"},
+        {"reg": "0x03", "val": "0x00", "name": "PAG"},
+        {"reg": "0x01", "val": "0x07", "name": "SYSCTRL"},
+        {"reg": "0x01", "val": "0x3f", "name": "SYSCTRL"},
+        {"reg": "0x03", "val": "0x02", "name": "PAG"}
+      ]
+    },
+    {
+      "name": "Off",
+      "profile_id": 11,
+      "registers": [
+        {"reg": "0x01", "val": "0x00", "name": "SYSCTRL"}
+      ]
+    },
+    {
+      "name": "Receiver",
+      "profile_id": 10,
+      "registers": [
+        {"reg": "0x64", "val": "0x3a", "name": "DFT_THGEN1"},
+        {"reg": "0x02", "val": "0x58", "name": "CP"},
+        {"reg": "0x04", "val": "0x5f", "name": "AGCPO"},
+        {"reg": "0x05", "val": "0x4e", "name": "AGC2PA"},
+        {"reg": "0x5d", "val": "0x00", "name": "DFT_SYSCTRL0"},
+        {"reg": "0x5e", "val": "0xb4", "name": "DFT_SYSCTRL1"},
+        {"reg": "0x5f", "val": "0x30", "name": "DFT_CP"},
+        {"reg": "0x60", "val": "0x26", "name": "DFT_TRIM0"},
+        {"reg": "0x61", "val": "0x10", "name": "DFT_TRIM1"},
+        {"reg": "0x62", "val": "0x03", "name": "DFT_OC"},
+        {"reg": "0x63", "val": "0x7d", "name": "DFT_THGEN0"},
+        {"reg": "0x65", "val": "0xa0", "name": "DFT_AGC"},
+        {"reg": "0x66", "val": "0x21", "name": "DFT_LPMODE"},
+        {"reg": "0x67", "val": "0x41", "name": "DFT_RAMPGEN"},
+        {"reg": "0x68", "val": "0x3b", "name": "DFT_BIAS"},
+        {"reg": "0x6e", "val": "0x00", "name": "TESTCTRL0"},
+        {"reg": "0x6f", "val": "0x00", "name": "TESTCTRL1"},
+        {"reg": "0x70", "val": "0x00", "name": "EFWH"},
+        {"reg": "0x71", "val": "0x00", "name": "EFWL"},
+        {"reg": "0x72", "val": "0x34", "name": "EFCTRL1"},
+        {"reg": "0x73", "val": "0x06", "name": "EFCTRL2"},
+        {"reg": "0x74", "val": "0x10", "name": "EFCTRL3"},
+        {"reg": "0x75", "val": "0x00", "name": "EFCTRL4"},
+        {"reg": "0x7a", "val": "0x00", "name": "TM"},
+        {"reg": "0x7b", "val": "0x00", "name": "TESTIN"},
+        {"reg": "0x7c", "val": "0x00", "name": "TESTIN1"},
+        {"reg": "0x7d", "val": "0x00", "name": "TESTIN2"},
+        {"reg": "0x03", "val": "0x00", "name": "PAG"},
+        {"reg": "0x01", "val": "0x07", "name": "SYSCTRL"},
+        {"reg": "0x01", "val": "0x87", "name": "SYSCTRL"},
+        {"reg": "0x03", "val": "0x00", "name": "PAG"}
+      ]
+    }
+  ]
+}

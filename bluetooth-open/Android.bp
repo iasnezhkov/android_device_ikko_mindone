@@ -1,0 +1,27 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+soong_namespace {}
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_shared {
+    name: "libbt_vendor_open",
+    stem: "libbt-vendor",
+    overrides: ["libbt-vendor"],
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["bt_vendor_mindone.c"],
+    shared_libs: [
+        "libcutils",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fvisibility=hidden",
+    ],
+}

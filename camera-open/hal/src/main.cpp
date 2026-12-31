@@ -59,6 +59,9 @@ int main() {
     std::thread([core]() {
         core->prewarmEeprom();
     }).detach();
+    std::thread([core]() {
+        core->prewarmAiEngine();
+    }).detach();
 #endif
 
 #if defined(MINDONE_ANDROID_SOONG_BUILD)

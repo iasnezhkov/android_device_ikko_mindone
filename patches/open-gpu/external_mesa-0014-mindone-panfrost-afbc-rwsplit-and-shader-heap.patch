@@ -1,22 +1,19 @@
-From 33c4b64c13eeaccb21f17a606dc6ec71e2dab2ac Mon Sep 17 00:00:00 2001
+From 9f052533ee01422340ba93260d07dcacd68c05b6 Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
-Date: Thu, 31 Dec 2026 06:18:41 +0700
-Subject: [PATCH] mesa/panfrost: skip AFBC reverse issue order on cleared RTs,
- split RW submit fences, fix overdraw_alpha, and trim GLES shader heap
+Date: Thu, 31 Dec 2026 17:00:29 +0700
+Subject: [PATCH] mesa/panfrost: split RW submit fences, fix overdraw_alpha,
+ and trim GLES shader heap
 
 ---
  src/gallium/drivers/panfrost/pan_cmdstream.h |  6 +-
  src/gallium/drivers/panfrost/pan_jm.c        | 88 +++++++++++++-------
- src/gallium/drivers/panfrost/pan_job.c       | 12 +++
  src/gallium/drivers/panfrost/pan_shader.c    | 17 ++++
  src/mesa/state_tracker/st_glsl_to_nir.cpp    |  3 +-
  src/mesa/state_tracker/st_program.c          |  8 +-
  src/mesa/state_tracker/st_shader_cache.c     |  7 +-
  src/panfrost/lib/kmod/pan_kmod.h             |  2 +
  src/panfrost/lib/kmod/panfrost_kmod.c        |  4 +
- src/panfrost/lib/pan_desc.c                  |  4 +
- src/panfrost/lib/pan_desc.h                  |  2 +
- 11 files changed, 113 insertions(+), 40 deletions(-)
+ 8 files changed, 95 insertions(+), 40 deletions(-)
 
 diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.h b/src/gallium/drivers/panfrost/pan_cmdstream.h
 index 416fc10..8b31ff4 100644
@@ -148,31 +145,8 @@ index 3a35e66..88f10f1 100644
  
     submit.bo_handles = (uint64_t)(uintptr_t)bo_handles;
     if (ctx->is_noop)
-diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
-index dc11075..5b03c18 100644
---- a/src/gallium/drivers/panfrost/pan_job.c
-+++ b/src/gallium/drivers/panfrost/pan_job.c
-@@ -552,6 +552,18 @@ panfrost_batch_to_fb_info(const struct panfrost_batch *batch,
-            ((batch->draws & mask) &&
-             BITSET_TEST(prsrc->valid.data, fb->rts[i].view->first_level))))
-          fb->rts[i].preload = true;
-+
-+      if (!reserve && dev->arch <= 9 && fb->rts[i].clear &&
-+          !fb->rts[i].preload && !(batch->read & mask) && prsrc->bo) {
-+         const pan_bo_access *flags = util_dynarray_begin(&batch->bos);
-+         unsigned end_bo =
-+            util_dynarray_num_elements(&batch->bos, pan_bo_access);
-+         uint32_t handle = panfrost_bo_handle(prsrc->bo);
-+         bool bo_read =
-+            handle < end_bo && (flags[handle] & PAN_BO_ACCESS_READ);
-+         if (!bo_read)
-+            fb->rts[i].no_reverse_issue_order = true;
-+      }
-    }
- 
-    const struct pan_image_view *s_view = NULL, *z_view = NULL;
 diff --git a/src/gallium/drivers/panfrost/pan_shader.c b/src/gallium/drivers/panfrost/pan_shader.c
-index 59ea215..7a07523 100644
+index 64ddbb4..df78ae5 100644
 --- a/src/gallium/drivers/panfrost/pan_shader.c
 +++ b/src/gallium/drivers/panfrost/pan_shader.c
 @@ -9,6 +9,7 @@
@@ -316,48 +290,6 @@ index 2a33283..088f33c 100644
     }
  
     props->pgsize_bitmap = PAN_PGSIZE_4K | PAN_PGSIZE_2M;
-diff --git a/src/panfrost/lib/pan_desc.c b/src/panfrost/lib/pan_desc.c
-index 57c65d1..58dd0ba 100644
---- a/src/panfrost/lib/pan_desc.c
-+++ b/src/panfrost/lib/pan_desc.c
-@@ -81,6 +81,9 @@ static bool
- pan_needs_afbc_reverse_issue_order(const struct pan_attachment_info *att,
-                                    const struct pan_image *image)
- {
-+   if (att->no_reverse_issue_order)
-+      return false;
-+
-    return pan_afbc_superblock_exceeds_tile_size(image->props.modifier,
-                                                 att->fb_tile_size_px);
- }
-@@ -1046,6 +1049,7 @@ pan_emit_rt(const struct pan_fb_info *fb, unsigned layer_idx, unsigned idx,
-       .iview = fb->rts[idx].view,
-       .layer_or_z_slice = layer_idx + rt->first_layer_or_z_slice,
-       .fb_tile_size_px = fb->tile_size,
-+      .no_reverse_issue_order = fb->rts[idx].no_reverse_issue_order,
-    };
- 
-    struct mali_render_target_packed desc;
-diff --git a/src/panfrost/lib/pan_desc.h b/src/panfrost/lib/pan_desc.h
-index 34bdabe..5924a87 100644
---- a/src/panfrost/lib/pan_desc.h
-+++ b/src/panfrost/lib/pan_desc.h
-@@ -40,6 +40,7 @@ struct pan_fb_color_attachment {
-    bool clear;
-    bool preload;
-    bool discard;
-+   bool no_reverse_issue_order;
-    uint32_t clear_value[4];
- };
- 
-@@ -401,6 +402,7 @@ struct pan_attachment_info {
-    const struct pan_image_view *iview;
-    unsigned layer_or_z_slice;
-    unsigned fb_tile_size_px;
-+   bool no_reverse_issue_order;
- };
- 
- #if PAN_ARCH >= 5
 -- 
 2.54.0 (Apple Git-157)
 

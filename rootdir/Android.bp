@@ -116,6 +116,20 @@ prebuilt_etc {
 }
 
 prebuilt_etc {
+    name: "init.fuelgauged_charger.rc",
+    src: "etc/init.fuelgauged_charger.rc",
+    sub_dir: "init",
+    vendor: true,
+}
+
+prebuilt_etc {
+    name: "init.mindone-open-fuelgauge.rc",
+    src: "etc/init.mindone-open-fuelgauge.rc",
+    sub_dir: "init",
+    vendor: true,
+}
+
+prebuilt_etc {
     name: "init.mindone-open-gpu.rc",
     src: "etc/init.mindone-open-gpu.rc",
     sub_dir: "init",

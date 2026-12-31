@@ -6,9 +6,9 @@ Subject: [PATCH] mindone: fix DNG RAW GainMap highlight clipping and
 
 Save CameraX RAW DNG captures to a private temporary file, moderate excessive IMX766 OpcodeList2 GainMap amplification (alpha=0.75), and write a matching negative TIFFTAG_BASELINEEXPOSURE taken from a center-weighted Gaussian mean of the patched gain map (sigma=0.40 of the half-side), so the tag tracks the amplification the metered image area actually receives, before atomically publishing to MediaStore (IS_PENDING 1 -> 0) so Coil and gallery apps never observe unpatched frames.
 ---
- .../org/lineageos/aperture/MindOneDngFixup.kt | 263 ++++++++++++++++++
- .../aperture/viewmodels/CameraViewModel.kt    | 137 ++++++---
- 2 files changed, 368 insertions(+), 32 deletions(-)
+ .../org/lineageos/aperture/MindOneDngFixup.kt | 276 ++++++++++++++++++
+ .../aperture/viewmodels/CameraViewModel.kt    | 138 ++++++---
+ 2 files changed, 382 insertions(+), 32 deletions(-)
  create mode 100644 app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt
 
 diff --git a/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt b/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt
@@ -16,7 +16,7 @@ new file mode 100644
 index 0000000..0c874ed
 --- /dev/null
 +++ b/app/src/main/java/org/lineageos/aperture/MindOneDngFixup.kt
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,276 @@
 +/*
 + * SPDX-FileCopyrightText: 2026 The LineageOS Project
 + * SPDX-License-Identifier: Apache-2.0
@@ -121,7 +121,20 @@ index 0000000..0c874ed
 +        }
 +    }
 +
++    private val isOpenStack: Boolean by lazy {
++        try {
++            val cls = Class.forName("android.os.SystemProperties")
++            val get = cls.getMethod("get", String::class.java, String::class.java)
++            (get.invoke(null, "persist.vendor.camera.stack", "") as? String) == "open"
++        } catch (_: Throwable) {
++            true
++        }
++    }
++
++    fun shouldPatchDng(): Boolean = !isOpenStack
++
 +    private fun patchFd(fd: FileDescriptor, label: String): Boolean {
++        if (!shouldPatchDng()) return true
 +        val fileSize = Os.fstat(fd).st_size
 +        if (fileSize < 16L) return false
 +
@@ -303,7 +316,7 @@ index de4dd68..ce69bf7 100644
  import java.util.concurrent.atomic.AtomicInteger
  import kotlin.reflect.safeCast
  
-@@ -1152,20 +1155,38 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1152,20 +1155,39 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
  
          // Create output options object which contains file + metadata
          val timestamp = System.currentTimeMillis()
@@ -321,7 +334,8 @@ index de4dd68..ce69bf7 100644
 -            timestamp,
 -            photoOutputStream,
 -        )
-+        val rawTempFile: File? = if (!inSingleCaptureMode.value &&
++        val needDngFixup = MindOneDngFixup.shouldPatchDng()
++        val rawTempFile: File? = if (needDngFixup && !inSingleCaptureMode.value &&
 +            (imageOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW ||
 +                imageOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
 +        ) {
@@ -356,7 +370,7 @@ index de4dd68..ce69bf7 100644
  
          // Set up image capture listener, which is triggered after photo has
          // been taken
-@@ -1182,19 +1203,61 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1182,19 +1204,61 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                      "Photo capture succeeded: ${output.savedUri} format = ${output.imageFormat}"
                  )
  
@@ -366,7 +380,7 @@ index de4dd68..ce69bf7 100644
 +                val savedUri = output.savedUri
 +                val isRaw = output.imageFormat in RAW_FORMATS
 +
-+                if (isRaw && (rawTempFile != null || savedUri != null)) {
++                if (needDngFixup && isRaw && (rawTempFile != null || savedUri != null)) {
 +                    val suppressEvent = imageOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW_JPEG
 +                    val singleCapture = inSingleCaptureMode.value
 +                    val tempToPublish =
@@ -423,7 +437,7 @@ index de4dd68..ce69bf7 100644
                  ) {
                      return
                  }
-@@ -1208,6 +1271,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1208,6 +1272,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
              }
  
              override fun onError(exc: ImageCaptureException) {
@@ -433,7 +447,7 @@ index de4dd68..ce69bf7 100644
                  emitEvent(Event.PhotoCaptureStatus.Error(exc))
  
                  Log.e(LOG_TAG, "Photo capture failed", exc)
-@@ -1218,19 +1284,26 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1218,19 +1285,26 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
          when (imageOutputFormat) {
              ImageCapture.OUTPUT_FORMAT_RAW_JPEG -> {
                  // Create output options object which contains raw file + metadata

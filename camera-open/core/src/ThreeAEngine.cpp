@@ -33,22 +33,30 @@ float gyroNorm(const Vec3f& g) {
     return std::isfinite(m) ? m : 0.0f;
 }
 
-uint64_t quantizeAntiflicker(uint64_t exp_ns, uint32_t hz, uint64_t prev_exp_ns = 0ULL) {
+uint64_t quantizeAntiflicker(uint64_t exp_ns, uint32_t hz, uint64_t max_shutter_ns = 0ULL,
+                             uint64_t prev_exp_ns = 0ULL) {
+    const uint64_t capped_exp =
+        (max_shutter_ns > 0ULL) ? std::min(exp_ns, max_shutter_ns) : exp_ns;
     if (hz != 50 && hz != 60) {
-        return exp_ns;
+        return capped_exp;
     }
-    uint64_t half_period_ns = hz == 50 ? 10000000ULL : 8333333ULL;
-    if (exp_ns < half_period_ns) {
-        return exp_ns;
+    const uint64_t half_period_ns = hz == 50 ? 10000000ULL : 8333333ULL;
+    const uint64_t max_n =
+        (max_shutter_ns > 0ULL) ? (max_shutter_ns / half_period_ns) : 1000000ULL;
+    if (capped_exp < half_period_ns || max_n == 0ULL) {
+        return capped_exp;
     }
-    if (prev_exp_ns >= half_period_ns && (prev_exp_ns % half_period_ns) == 0ULL) {
+    const uint64_t max_quant_ns = max_n * half_period_ns;
+    if (prev_exp_ns >= half_period_ns && prev_exp_ns <= max_quant_ns &&
+        (prev_exp_ns % half_period_ns) == 0ULL) {
         const double prev_n = static_cast<double>(prev_exp_ns / half_period_ns);
-        const double cur_n = static_cast<double>(exp_ns) / static_cast<double>(half_period_ns);
+        const double cur_n = static_cast<double>(capped_exp) / static_cast<double>(half_period_ns);
         if (std::fabs(cur_n - prev_n) <= 0.65) {
             return prev_exp_ns;
         }
     }
-    uint64_t n = std::max<uint64_t>(1ULL, (exp_ns + half_period_ns / 2ULL) / half_period_ns);
+    const uint64_t n = std::clamp<uint64_t>(
+        (capped_exp + half_period_ns / 2ULL) / half_period_ns, 1ULL, max_n);
     return n * half_period_ns;
 }
 
@@ -62,13 +70,15 @@ float estimateCctFromWb(const SensorProfile& profile, float rg, float bg) {
     if (profile.illuminants.empty()) {
         return 5200.0f;
     }
-    float best_dist = std::numeric_limits<float>::max();
+    float best_dist2 = std::numeric_limits<float>::max();
     float best_cct = 5200.0f;
     for (size_t i = 0; i < profile.illuminants.size(); ++i) {
         const auto& a = profile.illuminants[i];
-        float da = std::hypot(rg - a.wb_rg, bg - a.wb_bg);
-        if (da < best_dist) {
-            best_dist = da;
+        float dr = rg - a.wb_rg;
+        float db = bg - a.wb_bg;
+        float da2 = dr * dr + db * db;
+        if (da2 < best_dist2) {
+            best_dist2 = da2;
             best_cct = a.cct;
         }
         if (i + 1 < profile.illuminants.size()) {
@@ -80,9 +90,11 @@ float estimateCctFromWb(const SensorProfile& profile, float rg, float bg) {
                 float t = std::clamp(((rg - a.wb_rg) * vx + (bg - a.wb_bg) * vy) / len2, 0.0f, 1.0f);
                 float px = a.wb_rg + t * vx;
                 float py = a.wb_bg + t * vy;
-                float d = std::hypot(rg - px, bg - py);
-                if (d < best_dist && a.cct > 0.0f && b.cct > 0.0f) {
-                    best_dist = d;
+                float er = rg - px;
+                float eb = bg - py;
+                float d2 = er * er + eb * eb;
+                if (d2 < best_dist2 && a.cct > 0.0f && b.cct > 0.0f) {
+                    best_dist2 = d2;
                     float inv_cct = (1.0f / a.cct) * (1.0f - t) + (1.0f / b.cct) * t;
                     best_cct = 1.0f / std::max(inv_cct, 1e-6f);
                 }
@@ -92,14 +104,16 @@ float estimateCctFromWb(const SensorProfile& profile, float rg, float bg) {
     return std::clamp(best_cct, 2300.0f, 9000.0f);
 }
 
-float distanceToPlanckian(const SensorProfile& profile, float rg, float bg) {
+float distanceToPlanckianSq(const SensorProfile& profile, float rg, float bg) {
     if (profile.illuminants.empty()) {
         return 0.0f;
     }
-    float best = std::numeric_limits<float>::max();
+    float best2 = std::numeric_limits<float>::max();
     for (size_t i = 0; i < profile.illuminants.size(); ++i) {
         const auto& a = profile.illuminants[i];
-        best = std::min(best, std::hypot(rg - a.wb_rg, bg - a.wb_bg));
+        float dr = rg - a.wb_rg;
+        float db = bg - a.wb_bg;
+        best2 = std::min(best2, dr * dr + db * db);
         if (i + 1U < profile.illuminants.size()) {
             const auto& b = profile.illuminants[i + 1U];
             float vx = b.wb_rg - a.wb_rg;
@@ -110,11 +124,13 @@ float distanceToPlanckian(const SensorProfile& profile, float rg, float bg) {
                     std::clamp(((rg - a.wb_rg) * vx + (bg - a.wb_bg) * vy) / len2, 0.0f, 1.0f);
                 float px = a.wb_rg + t * vx;
                 float py = a.wb_bg + t * vy;
-                best = std::min(best, std::hypot(rg - px, bg - py));
+                float er = rg - px;
+                float eb = bg - py;
+                best2 = std::min(best2, er * er + eb * eb);
             }
         }
     }
-    return best;
+    return best2;
 }
 
 }
@@ -411,7 +427,17 @@ void OpenThreeAEngine::reset(const SensorProfile& profile) {
     cdaf_locked_sharpness_ = 0.0f;
     cdaf_locked_luma_ = 0.0f;
     vcm_settle_skip_ = 0;
+    ae_settle_skip_ = 0;
     af_stable_frames_ = 0;
+    pdaf_moves_ = 0;
+    pdaf_diverge_count_ = 0;
+    pdaf_rail_hits_ = 0;
+    pdaf_prev_abs_phase_ = 1e9f;
+    pdaf_fallback_cdaf_ = false;
+    pdaf_recovery_frames_ = 0;
+    pdaf_recovery_prev_phase_ = 1e9f;
+    pdaf_recovery_prev_vcm_ = 0;
+    pdaf_recovery_has_prev_ = false;
     auto init_wb = profile_.interpolateWbGains(5200.0f);
     smooth_log_rg_ = std::log(init_wb[0]);
     smooth_log_bg_ = std::log(init_wb[2]);
@@ -420,7 +446,10 @@ void OpenThreeAEngine::reset(const SensorProfile& profile) {
     smooth_ev_ = 0.0f;
     smooth_ettr_ev_ = 0.0f;
     ettr_initialized_ = false;
+    smooth_gyro_omega_ = 0.0f;
+    gyro_initialized_ = false;
     ae_initialized_ = false;
+    ae_warm_seeded_ = false;
     ae_converged_ = false;
     ae_precapture_active_ = false;
     ae_precapture_frames_ = 0;
@@ -433,6 +462,35 @@ void OpenThreeAEngine::reset(const SensorProfile& profile) {
     ae_locked_last_user_ev_ = 0.0f;
     ae_locked_exp_ns_ = 10000000ULL;
     ae_locked_gain_ = profile_.min_analog_gain;
+}
+
+void OpenThreeAEngine::seedWarmState(const WarmThreeASeed& seed) {
+    if (!seed.valid) {
+        return;
+    }
+    const uint64_t exp_ns = std::clamp<uint64_t>(seed.exposure_ns, 50000ULL, 2000000000ULL);
+    const float gain = std::isfinite(seed.analog_gain)
+                           ? std::clamp(seed.analog_gain, profile_.min_analog_gain,
+                                        profile_.max_analog_gain_binned)
+                           : profile_.min_analog_gain;
+    ae_last_exp_ns_ = exp_ns;
+    ae_last_gain_ = gain;
+    ae_locked_exp_ns_ = exp_ns;
+    ae_locked_gain_ = gain;
+    ae_last_antiflicker_hz_ = 0U;
+    ae_settle_skip_ = 0U;
+    ae_was_locked_ = false;
+    ae_converged_ = false;
+    ae_initialized_ = true;
+    ae_warm_seeded_ = true;
+    if (std::isfinite(seed.wb_gains[0]) && std::isfinite(seed.wb_gains[2]) &&
+        seed.wb_gains[0] > 0.1f && seed.wb_gains[2] > 0.1f) {
+        const float rg = std::clamp(seed.wb_gains[0], 0.85f, 4.8f);
+        const float bg = std::clamp(seed.wb_gains[2], 0.85f, 4.8f);
+        smooth_log_rg_ = std::log(rg);
+        smooth_log_bg_ = std::log(bg);
+        awb_initialized_ = true;
+    }
 }
 
 PdafResult OpenThreeAEngine::solvePdafPhase(const PdafRoiSamples& samples, int32_t max_lag) {
@@ -529,7 +587,7 @@ PdafResult OpenThreeAEngine::solvePdafPhase(const PdafRoiSamples& samples, int32
 ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
     ThreeAOutput out;
     Vec3f grav_unit = normalizeGravity(input.accel_mps2);
-    float omega = gyroNorm(input.gyro_rps);
+    float raw_omega = gyroNorm(input.gyro_rps);
     double frame_dt_s = 1.0 / 30.0;
     if (input.sof_boottime_ns > last_sof_ns_ && last_sof_ns_ > 0ULL) {
         frame_dt_s = std::clamp(
@@ -538,11 +596,27 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
     if (input.sof_boottime_ns > 0ULL) {
         last_sof_ns_ = input.sof_boottime_ns;
     }
+    if (!gyro_initialized_) {
+        smooth_gyro_omega_ = raw_omega;
+        gyro_initialized_ = true;
+    } else {
+        const float gyro_alpha = scaleAlphaForDt(0.18f, frame_dt_s);
+        smooth_gyro_omega_ = (1.0f - gyro_alpha) * smooth_gyro_omega_ + gyro_alpha * raw_omega;
+    }
+    const float omega = smooth_gyro_omega_;
+    const float peak_omega = std::max(raw_omega, smooth_gyro_omega_);
 
     if (input.af_mode == AfMode::Off) {
         af_state_ = AfState::Inactive;
         horiz_vcm_code_ = input.current_vcm_code;
         vcm_settle_skip_ = 0;
+        pdaf_moves_ = 0;
+        pdaf_diverge_count_ = 0;
+        pdaf_rail_hits_ = 0;
+        pdaf_prev_abs_phase_ = 1e9f;
+        pdaf_fallback_cdaf_ = false;
+        pdaf_recovery_frames_ = 0;
+        pdaf_recovery_has_prev_ = false;
         out.ois_mode = OisRequestMode::StabilizeStill;
     } else {
         const uint16_t inf_code = std::clamp(profile_.vcm_gravity.infinity_code_horiz,
@@ -569,6 +643,13 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
             cdaf_best_sharpness_ = -1.0f;
             vcm_settle_skip_ = 0;
             af_stable_frames_ = 0;
+            pdaf_moves_ = 0;
+            pdaf_diverge_count_ = 0;
+            pdaf_rail_hits_ = 0;
+            pdaf_prev_abs_phase_ = 1e9f;
+            pdaf_fallback_cdaf_ = false;
+            pdaf_recovery_frames_ = 0;
+            pdaf_recovery_has_prev_ = false;
             skip_af_step = true;
         } else if (input.af_trigger_start) {
             af_state_ = AfState::ActiveScan;
@@ -581,6 +662,13 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
             cdaf_best_code_ = (input.af_mode == AfMode::Macro) ? macro_code : horiz_vcm_code_;
             vcm_settle_skip_ = 0;
             af_stable_frames_ = 0;
+            pdaf_moves_ = 0;
+            pdaf_diverge_count_ = 0;
+            pdaf_rail_hits_ = 0;
+            pdaf_prev_abs_phase_ = 1e9f;
+            pdaf_fallback_cdaf_ = false;
+            pdaf_recovery_frames_ = 0;
+            pdaf_recovery_has_prev_ = false;
             if (!(pdaf.valid && pdaf.confidence >= 0.35f) && horiz_vcm_code_ != inf_code) {
                 horiz_vcm_code_ = inf_code;
                 vcm_settle_skip_ = input.vcm_pipeline_lag_frames;
@@ -648,13 +736,55 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
             return (sw > 0.0) ? static_cast<float>(ss / sw) : 0.0f;
         };
 
+        if (pdaf_fallback_cdaf_ && vcm_settle_skip_ == 0U) {
+            if (pdaf.valid && pdaf.confidence >= 0.65f &&
+                std::isfinite(pdaf.phase_shift_px) &&
+                std::abs(pdaf.phase_shift_px) <= 8.0f) {
+                if (pdaf_recovery_has_prev_) {
+                    const int32_t d_vcm = static_cast<int32_t>(horiz_vcm_code_) -
+                                          static_cast<int32_t>(pdaf_recovery_prev_vcm_);
+                    const float d_phase = pdaf.phase_shift_px - pdaf_recovery_prev_phase_;
+                    const bool consistent_motion =
+                        (d_vcm != 0) && (static_cast<float>(d_vcm) * d_phase < -0.15f);
+                    const bool stable_still = (d_vcm == 0) && (std::abs(d_phase) <= 0.35f);
+                    if (consistent_motion || stable_still) {
+                        ++pdaf_recovery_frames_;
+                    } else {
+                        pdaf_recovery_frames_ = 0U;
+                    }
+                } else {
+                    pdaf_recovery_frames_ = 1U;
+                }
+                pdaf_recovery_prev_phase_ = pdaf.phase_shift_px;
+                pdaf_recovery_prev_vcm_ = horiz_vcm_code_;
+                pdaf_recovery_has_prev_ = true;
+                if (pdaf_recovery_frames_ >= 4U) {
+                    pdaf_fallback_cdaf_ = false;
+                    pdaf_moves_ = 0U;
+                    pdaf_diverge_count_ = 0U;
+                    pdaf_rail_hits_ = 0U;
+                    pdaf_prev_abs_phase_ = 1e9f;
+                    pdaf_recovery_frames_ = 0U;
+                    pdaf_recovery_has_prev_ = false;
+                }
+            } else {
+                pdaf_recovery_frames_ = 0U;
+                pdaf_recovery_has_prev_ = false;
+            }
+        }
+
         if (vcm_settle_skip_ > 0U) {
             --vcm_settle_skip_;
             out.ois_mode = OisRequestMode::Center;
-        } else if (pdaf.valid && pdaf.confidence >= 0.35f) {
+        } else if (!pdaf_fallback_cdaf_ && pdaf.valid && pdaf.confidence >= 0.35f) {
             const float deadband = video_mode ? 0.35f : 0.20f;
-            if (std::abs(pdaf.phase_shift_px) <= deadband) {
+            const float abs_phase = std::abs(pdaf.phase_shift_px);
+            if (abs_phase <= deadband) {
                 af_stable_frames_++;
+                pdaf_moves_ = 0U;
+                pdaf_diverge_count_ = 0U;
+                pdaf_rail_hits_ = 0U;
+                pdaf_prev_abs_phase_ = 1e9f;
                 if (af_state_ == AfState::ActiveScan) {
                     af_state_ = AfState::FocusedLocked;
                 } else if (af_stable_frames_ >= 2U) {
@@ -664,17 +794,70 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
                                           : OisRequestMode::StabilizeStill;
             } else {
                 af_stable_frames_ = 0;
-                const float step = std::clamp(pdaf.delta_vcm_code * 0.85f, -max_step, max_step);
+                const int32_t pdaf_lo = std::max(static_cast<int32_t>(profile_.vcm_gravity.min_code),
+                                                 static_cast<int32_t>(inf_code) - 32);
+                const int32_t pdaf_hi = std::max(
+                    pdaf_lo,
+                    std::min(static_cast<int32_t>(profile_.vcm_gravity.max_code),
+                             static_cast<int32_t>(macro_code) + 48));
+                const float raw_step = pdaf.delta_vcm_code * 0.85f;
+                float eff_max_step = max_step;
+                if (video_mode) {
+                    const float abs_delta = std::abs(pdaf.delta_vcm_code);
+                    if (abs_delta > 24.0f && pdaf.confidence >= 0.50f) {
+                        const float t_err = std::clamp((abs_delta - 24.0f) / 136.0f, 0.0f, 1.0f);
+                        const float smooth_err = t_err * t_err * (3.0f - 2.0f * t_err);
+                        const float t_conf =
+                            std::clamp((pdaf.confidence - 0.50f) / 0.30f, 0.0f, 1.0f);
+                        eff_max_step = 12.0f + 28.0f * smooth_err * t_conf;
+                    }
+                }
+                const bool step_clamped = std::abs(raw_step) > eff_max_step;
+                const float step = std::clamp(raw_step, -eff_max_step, eff_max_step);
                 const int32_t next_code = static_cast<int32_t>(std::lround(
                     static_cast<float>(horiz_vcm_code_) + step));
-                const uint16_t clamped_code = static_cast<uint16_t>(std::clamp(
-                    next_code, static_cast<int32_t>(profile_.vcm_gravity.min_code),
-                    static_cast<int32_t>(profile_.vcm_gravity.max_code)));
-                if (std::abs(static_cast<int32_t>(clamped_code) -
-                             static_cast<int32_t>(horiz_vcm_code_)) > 2) {
-                    vcm_settle_skip_ = input.vcm_pipeline_lag_frames;
+                const uint16_t clamped_code = static_cast<uint16_t>(
+                    std::clamp(next_code, pdaf_lo, pdaf_hi));
+                if (pdaf_moves_ > 0U && !step_clamped &&
+                    abs_phase >= pdaf_prev_abs_phase_ * 0.95f) {
+                    ++pdaf_diverge_count_;
+                } else {
+                    pdaf_diverge_count_ = 0U;
                 }
-                horiz_vcm_code_ = clamped_code;
+                if ((static_cast<int32_t>(clamped_code) == pdaf_lo && step < 0.0f) ||
+                    (static_cast<int32_t>(clamped_code) == pdaf_hi && step > 0.0f)) {
+                    ++pdaf_rail_hits_;
+                } else {
+                    pdaf_rail_hits_ = 0U;
+                }
+                pdaf_prev_abs_phase_ = abs_phase;
+                ++pdaf_moves_;
+                const uint32_t max_pdaf_moves =
+                    static_cast<uint32_t>(
+                        std::max<int32_t>(0, pdaf_hi - pdaf_lo) / std::max(1.0f, max_step)) +
+                    4U;
+                if (!input.stats.sharpness.empty() &&
+                    (pdaf_diverge_count_ >= 3U || pdaf_rail_hits_ >= 2U ||
+                     pdaf_moves_ >= max_pdaf_moves)) {
+                    pdaf_fallback_cdaf_ = true;
+                    pdaf_recovery_frames_ = 0U;
+                    pdaf_recovery_has_prev_ = false;
+                    cdaf_coarse_sweep_ = true;
+                    cdaf_local_search_ = false;
+                    cdaf_defocus_frames_ = 0U;
+                    cdaf_dir_ = 1;
+                    cdaf_step_ = 48;
+                    cdaf_best_sharpness_ = -1.0f;
+                    cdaf_best_code_ = inf_code;
+                    horiz_vcm_code_ = inf_code;
+                    vcm_settle_skip_ = input.vcm_pipeline_lag_frames;
+                } else {
+                    if (std::abs(static_cast<int32_t>(clamped_code) -
+                                 static_cast<int32_t>(horiz_vcm_code_)) > 2) {
+                        vcm_settle_skip_ = input.vcm_pipeline_lag_frames;
+                    }
+                    horiz_vcm_code_ = clamped_code;
+                }
                 if (af_state_ != AfState::ActiveScan) {
                     af_state_ = AfState::PassiveScan;
                 }
@@ -690,7 +873,7 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
                 const bool luma_shifted =
                     (cdaf_locked_luma_ > 1e-4f) &&
                     (std::abs(cur_luma - cdaf_locked_luma_) >
-                     std::max(0.04f, cdaf_locked_luma_ * 0.22f));
+                     std::max(0.07f, cdaf_locked_luma_ * 0.38f));
                 if ((sharp_dropped || luma_shifted) && omega < 0.25f) {
                     ++cdaf_defocus_frames_;
                 } else if (!sharp_dropped && !luma_shifted) {
@@ -783,6 +966,13 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
                         horiz_vcm_code_ = cdaf_best_code_;
                         cdaf_locked_sharpness_ = peak_sharp;
                         cdaf_locked_luma_ = cur_luma;
+                        pdaf_fallback_cdaf_ = false;
+                        pdaf_recovery_frames_ = 0U;
+                        pdaf_recovery_has_prev_ = false;
+                        pdaf_moves_ = 0U;
+                        pdaf_diverge_count_ = 0U;
+                        pdaf_rail_hits_ = 0U;
+                        pdaf_prev_abs_phase_ = 1e9f;
                         af_state_ = (af_state_ == AfState::ActiveScan) ? AfState::FocusedLocked
                                                                        : AfState::PassiveFocused;
                         out.ois_mode = video_mode ? OisRequestMode::StabilizeVideo
@@ -820,25 +1010,31 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
                               ? std::clamp(input.user_ev_compensation, -4.0f, 4.0f)
                               : 0.0f;
     uint64_t max_shutter_ns = 33333333ULL;
-    if (omega > 0.35f) {
-        max_shutter_ns = 4000000ULL;
-    } else if (omega > 0.15f) {
-        max_shutter_ns = 8333333ULL;
-    } else if (!input.video_mode) {
-        if (input.night_scene) {
-            if (omega < 0.02f) {
+    if (!input.video_mode) {
+        if (omega > 0.45f) {
+            max_shutter_ns = 4000000ULL;
+        } else if (input.night_scene) {
+            if (peak_omega > 0.15f) {
+                max_shutter_ns = 20000000ULL;
+            } else if (peak_omega < 0.02f) {
                 max_shutter_ns = 1000000000ULL;
-            } else if (out.ois_mode == OisRequestMode::StabilizeStill && omega < 0.08f) {
+            } else if (out.ois_mode == OisRequestMode::StabilizeStill && peak_omega < 0.08f) {
                 max_shutter_ns = 500000000ULL;
             } else {
                 max_shutter_ns = 250000000ULL;
             }
-        } else if (out.ois_mode == OisRequestMode::StabilizeStill && omega < 0.08f) {
+        } else if (peak_omega > 0.35f) {
+            max_shutter_ns = 8333333ULL;
+        } else if (peak_omega > 0.15f) {
+            max_shutter_ns = 20000000ULL;
+        } else if (out.ois_mode == OisRequestMode::StabilizeStill && peak_omega < 0.08f) {
             max_shutter_ns = 100000000ULL;
         } else if (out.ois_mode == OisRequestMode::StabilizeStill ||
                    out.ois_mode == OisRequestMode::Center) {
             max_shutter_ns = 50000000ULL;
         }
+    } else if (omega > 0.55f) {
+        max_shutter_ns = 10000000ULL;
     }
     if (input.max_shutter_ns > 0ULL) {
         max_shutter_ns = std::min(max_shutter_ns, input.max_shutter_ns);
@@ -847,6 +1043,9 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
     if (max_shutter_ns < min_shutter_ns) {
         max_shutter_ns = min_shutter_ns;
     }
+    const uint64_t effective_max_shutter_ns = std::clamp(
+        quantizeAntiflicker(max_shutter_ns, input.antiflicker_hz, max_shutter_ns),
+        min_shutter_ns, max_shutter_ns);
 
     if (input.ae_precapture_cancel) {
         ae_precapture_active_ = false;
@@ -883,7 +1082,8 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
             uint64_t desired_exp = static_cast<uint64_t>(
                 std::clamp(target_total, static_cast<double>(min_shutter_ns),
                            static_cast<double>(locked_max_shutter_ns)));
-            desired_exp = quantizeAntiflicker(desired_exp, input.antiflicker_hz);
+            desired_exp = quantizeAntiflicker(desired_exp, input.antiflicker_hz,
+                                              locked_max_shutter_ns);
             desired_exp = std::clamp(desired_exp, min_shutter_ns, locked_max_shutter_ns);
             float desired_gain =
                 static_cast<float>(target_total / static_cast<double>(desired_exp));
@@ -894,6 +1094,8 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
             ae_locked_last_user_ev_ = user_ev;
         }
         ae_converged_ = false;
+        ae_warm_seeded_ = false;
+        ae_settle_skip_ = 0U;
         ae_precapture_active_ = false;
         ae_precapture_frames_ = 0;
         ae_last_exp_ns_ = ae_locked_exp_ns_;
@@ -951,49 +1153,118 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
                                 0.25f * std::log(std::max(median_y, 1e-5f)));
         }
 
+        const bool user_ev_changed = std::fabs(user_ev - prev_user_ev) > 1e-4f;
+        const bool antiflicker_changed = (input.antiflicker_hz != ae_last_antiflicker_hz_);
+        if (was_locked || user_ev_changed || antiflicker_changed || input.ae_precapture_start) {
+            ae_settle_skip_ = 0U;
+        }
+        const bool can_hold_settle =
+            ae_initialized_ && ae_settle_skip_ > 0U && !was_locked && !user_ev_changed &&
+            !antiflicker_changed && !input.ae_precapture_start &&
+            ae_last_exp_ns_ >= min_shutter_ns && ae_last_exp_ns_ <= max_shutter_ns;
+
         float target_y = 0.18f;
         const float clipped = std::isfinite(input.stats.highlight_clipped_fraction)
                                   ? std::clamp(input.stats.highlight_clipped_fraction, 0.0f, 1.0f)
                                   : 0.0f;
         const float ettr_u = std::clamp((clipped - 0.008f) / (0.070f - 0.008f), 0.0f, 1.0f);
-        const float raw_ettr_ev = -(ettr_u * ettr_u * (3.0f - 2.0f * ettr_u)) * 1.8f;
+        const float max_ettr_ev = input.video_mode ? 0.9f : 1.2f;
+        const float raw_ettr_ev = -(ettr_u * ettr_u * (3.0f - 2.0f * ettr_u)) * max_ettr_ev;
         if (!ettr_initialized_) {
             smooth_ettr_ev_ = raw_ettr_ev;
             ettr_initialized_ = true;
-        } else {
-            const float ettr_alpha = scaleAlphaForDt(0.25f, frame_dt_s);
+        } else if (!can_hold_settle) {
+            const float ettr_alpha = scaleAlphaForDt(0.10f, frame_dt_s);
             smooth_ettr_ev_ = (1.0f - ettr_alpha) * smooth_ettr_ev_ + ettr_alpha * raw_ettr_ev;
         }
         const float total_shift_ev = std::clamp(smooth_ettr_ev_ + user_ev, -4.5f, 4.0f);
         target_y *= std::pow(2.0f, total_shift_ev);
         out.exposure_ev_compensation = total_shift_ev;
 
+        const bool auto_flash_mode = (input.ae_mode == 2U || input.ae_mode == 4U);
+        const float flash_ref_y = 0.18f * std::pow(2.0f, std::clamp(user_ev, -4.0f, 4.0f));
+        auto resolveAeState = [&](bool converged, uint64_t exp_ns, float gain) -> AeState {
+            const bool railed_dark =
+                (exp_ns >= effective_max_shutter_ns && gain >= profile_.max_analog_gain_binned - 0.5f &&
+                 median_y < flash_ref_y * 0.4f);
+            const bool flash_needed =
+                auto_flash_mode && (gain >= 4.0f || median_y < flash_ref_y * 0.4f);
+            if (ae_precapture_active_) {
+                ++ae_precapture_frames_;
+                if (converged || railed_dark || ae_precapture_frames_ >= 6U) {
+                    ae_precapture_active_ = false;
+                    ae_precapture_frames_ = 0;
+                    return flash_needed ? AeState::FlashRequired : AeState::Converged;
+                }
+                return AeState::Precapture;
+            }
+            if (flash_needed && converged) {
+                return AeState::FlashRequired;
+            }
+            return converged ? AeState::Converged : AeState::Searching;
+        };
+
         float err_ev = std::clamp(std::log2(target_y / std::max(median_y, 1e-5f)), -4.0f, 4.0f);
-        const bool user_ev_changed = std::fabs(user_ev - prev_user_ev) > 1e-4f;
+        const float hold_deadband_ev = input.video_mode ? 0.15f : 0.10f;
         const bool can_hold_deadband =
             ae_initialized_ && ae_converged_ && !was_locked && !user_ev_changed &&
-            input.antiflicker_hz == ae_last_antiflicker_hz_ &&
-            std::abs(err_ev) < 0.08f &&
+            !antiflicker_changed && std::abs(err_ev) < hold_deadband_ev &&
             ae_last_exp_ns_ >= min_shutter_ns && ae_last_exp_ns_ <= max_shutter_ns;
-        if (can_hold_deadband) {
+        if (can_hold_settle) {
+            --ae_settle_skip_;
+            out.target_exposure_ns = ae_last_exp_ns_;
+            out.target_analog_gain = ae_last_gain_;
+            out.ae_state = resolveAeState(ae_converged_, ae_last_exp_ns_, ae_last_gain_);
+        } else if (can_hold_deadband) {
             out.target_exposure_ns = ae_last_exp_ns_;
             out.target_analog_gain = ae_last_gain_;
             if (ae_precapture_active_) {
                 ae_precapture_active_ = false;
                 ae_precapture_frames_ = 0;
             }
-            out.ae_state = AeState::Converged;
+            const bool flash_needed =
+                auto_flash_mode && (ae_last_gain_ >= 4.0f || median_y < flash_ref_y * 0.4f);
+            out.ae_state = flash_needed ? AeState::FlashRequired : AeState::Converged;
         } else {
             const uint64_t prev_exp_ns = ae_initialized_ ? ae_last_exp_ns_ : 0ULL;
-            float step_gain = (!ae_initialized_ || std::abs(err_ev) > 1.5f) ? 0.85f : 0.45f;
-            float step_ev = std::clamp(err_ev * step_gain, -3.5f, 3.5f);
+            const bool was_initialized = ae_initialized_;
+            const bool was_warm_seeded = ae_warm_seeded_;
+            const bool prev_railed_dark =
+                was_initialized && !was_warm_seeded && ae_last_exp_ns_ >= effective_max_shutter_ns &&
+                ae_last_gain_ >= profile_.max_analog_gain_binned - 0.5f;
+            float step_gain;
+            if (!was_initialized) {
+                step_gain = 0.85f;
+            } else if (input.ae_pipeline_lag_frames > 0U) {
+                step_gain = input.video_mode ? 0.35f : (ae_precapture_active_ ? 0.55f : 0.45f);
+            } else {
+                step_gain = (std::abs(err_ev) > 1.5f)
+                                ? 0.55f
+                                : (input.video_mode ? 0.24f : 0.40f);
+            }
+            const float max_step_ev =
+                (!was_initialized || input.ae_pipeline_lag_frames == 0U)
+                    ? 3.5f
+                    : (input.video_mode ? 0.85f : 1.25f);
+            float step_ev = std::clamp(err_ev * step_gain, -max_step_ev, max_step_ev);
             ae_initialized_ = true;
+            ae_warm_seeded_ = false;
             smooth_ev_ = step_ev;
 
             float safe_gain =
                 std::isfinite(input.current_analog_gain) ? std::max(input.current_analog_gain, 1.0f) : 1.0f;
-            double cur_total = static_cast<double>(std::max<uint64_t>(input.current_exposure_ns, 50000ULL)) *
-                               static_cast<double>(safe_gain);
+            const bool use_settled_base =
+                was_initialized && (input.ae_pipeline_lag_frames > 0U || was_warm_seeded) &&
+                !was_locked;
+            const double base_exp =
+                use_settled_base
+                    ? static_cast<double>(std::max<uint64_t>(ae_last_exp_ns_, 50000ULL))
+                    : static_cast<double>(std::max<uint64_t>(input.current_exposure_ns, 50000ULL));
+            const double base_gain =
+                use_settled_base
+                    ? static_cast<double>(std::max(ae_last_gain_, profile_.min_analog_gain))
+                    : static_cast<double>(safe_gain);
+            double cur_total = base_exp * base_gain;
             double target_total = cur_total * std::pow(2.0, static_cast<double>(step_ev));
             if (!std::isfinite(target_total)) {
                 target_total = cur_total;
@@ -1002,35 +1273,35 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
             uint64_t desired_exp = static_cast<uint64_t>(
                 std::clamp(target_total, static_cast<double>(min_shutter_ns),
                            static_cast<double>(max_shutter_ns)));
-            desired_exp = quantizeAntiflicker(desired_exp, input.antiflicker_hz, prev_exp_ns);
+            desired_exp = quantizeAntiflicker(desired_exp, input.antiflicker_hz, max_shutter_ns,
+                                              prev_exp_ns);
             desired_exp = std::clamp(desired_exp, min_shutter_ns, max_shutter_ns);
 
             float desired_gain = static_cast<float>(target_total / static_cast<double>(desired_exp));
             desired_gain = std::clamp(desired_gain, profile_.min_analog_gain,
                                       profile_.max_analog_gain_binned);
 
+            const double new_total =
+                static_cast<double>(desired_exp) * static_cast<double>(desired_gain);
+            if (input.ae_pipeline_lag_frames > 0U && cur_total > 0.0 && new_total > 0.0 &&
+                std::fabs(std::log2(new_total / cur_total)) > 0.03) {
+                ae_settle_skip_ = input.ae_pipeline_lag_frames;
+            }
             ae_last_exp_ns_ = desired_exp;
             ae_last_gain_ = desired_gain;
             ae_last_antiflicker_hz_ = input.antiflicker_hz;
+            const bool now_railed_dark =
+                desired_exp >= effective_max_shutter_ns &&
+                desired_gain >= profile_.max_analog_gain_binned - 0.5f &&
+                median_y < flash_ref_y * 0.4f;
             if (ae_converged_) {
-                ae_converged_ = std::abs(err_ev) <= 0.16f;
+                ae_converged_ = (std::abs(err_ev) <= 0.18f) || (prev_railed_dark && now_railed_dark);
             } else {
-                ae_converged_ = std::abs(err_ev) < 0.15f;
+                ae_converged_ = (std::abs(err_ev) < 0.14f) || (prev_railed_dark && now_railed_dark);
             }
             out.target_exposure_ns = desired_exp;
             out.target_analog_gain = desired_gain;
-            if (ae_precapture_active_) {
-                ++ae_precapture_frames_;
-                if (ae_converged_ || ae_precapture_frames_ >= 6U) {
-                    ae_precapture_active_ = false;
-                    ae_precapture_frames_ = 0;
-                    out.ae_state = AeState::Converged;
-                } else {
-                    out.ae_state = AeState::Precapture;
-                }
-            } else {
-                out.ae_state = ae_converged_ ? AeState::Converged : AeState::Searching;
-            }
+            out.ae_state = resolveAeState(ae_converged_, desired_exp, desired_gain);
         }
     } else {
         ae_was_locked_ = false;
@@ -1088,8 +1359,8 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
             gw_r += static_cast<double>(rx) * luma_w;
             gw_g += static_cast<double>(c.y) * luma_w;
             gw_b += static_cast<double>(bz) * luma_w;
-            float dist_planck = distanceToPlanckian(profile_, rg, bg);
-            float w = std::exp(-(dist_planck * dist_planck) / (2.0f * 0.15f * 0.15f)) * luma_w;
+            float dist2_planck = distanceToPlanckianSq(profile_, rg, bg);
+            float w = std::exp(-dist2_planck / (2.0f * 0.15f * 0.15f)) * luma_w;
             sum_r += static_cast<double>(rx) * w;
             sum_g += static_cast<double>(c.y) * w;
             sum_b += static_cast<double>(bz) * w;

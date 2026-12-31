@@ -30,6 +30,24 @@ cc_defaults {
     ],
 }
 
+cc_library_static {
+    name: "libmindone_mic_dsp",
+    vendor: true,
+    host_supported: true,
+    compile_multilib: "64",
+    srcs: ["mic_dsp/mic_dsp.c"],
+    export_include_dirs: ["mic_dsp"],
+    static_libs: ["libmindone_rnnoise"],
+    shared_libs: ["libcutils"],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fvisibility=hidden",
+    ],
+}
+
 cc_library_shared {
     name: "libmindone_audio_backend",
     defaults: ["mindone_audio_impl_defaults"],
@@ -39,6 +57,8 @@ cc_library_shared {
         "libmindone_audio_routes_ffi",
         "libmindone_sco_codec_ffi",
         "libmindone_speech_param_ffi",
+        "libmindone_mic_dsp",
+        "libmindone_rnnoise",
     ],
     export_include_dirs: ["."],
     compile_multilib: "64",

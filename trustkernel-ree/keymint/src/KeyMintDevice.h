@@ -67,6 +67,8 @@ class MindOneKeyMintDevice : public ::aidl::android::hardware::security::keymint
         return client_;
     }
 
+    bool ensureConfigured(unsigned int max_attempts, unsigned int retry_delay_ms);
+
     ::ndk::ScopedAStatus getHardwareInfo(
         ::aidl::android::hardware::security::keymint::KeyMintHardwareInfo* info) override;
 
@@ -135,6 +137,7 @@ class MindOneKeyMintDevice : public ::aidl::android::hardware::security::keymint
   private:
     std::shared_ptr<KeyMintTaClient> client_;
     ::aidl::android::hardware::security::keymint::SecurityLevel security_level_;
+    bool configured_ok_ = false;
 };
 
 }

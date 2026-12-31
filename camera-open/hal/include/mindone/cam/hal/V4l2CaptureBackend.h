@@ -552,12 +552,14 @@ class V4l2CaptureBackend : public ICaptureBackend,
     void setPdafRoi(const std::array<float, 4>& roi_norm);
     void setVideoOnlyBuffers(bool video_only);
     void setSkipCpuCacheInvalidate(bool skip_inval);
+    void updateProfile(const SensorProfile& profile);
     Status readEeprom(uint32_t offset, uint32_t length, std::vector<uint8_t>* out) const;
 
     static void decodePdafMetaBuffer(const uint8_t* data, size_t bytes, uint32_t width_bytes,
                                      uint32_t height_lines,
                                      const std::array<float, 4>& af_roi_norm,
-                                     PdafRoiSamples* out_pdaf);
+                                     PdafRoiSamples* out_pdaf,
+                                     float dcc_coeff = 18.0f);
 
     const V4l2NegotiatedFormat& negotiatedFormat() const { return negotiated_; }
     V4l2MediaTopology mediaTopology() const;

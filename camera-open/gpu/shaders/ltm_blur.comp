@@ -81,6 +81,13 @@ float srgbOetfScalar(float lin) {
 vec4 ccmSatDespillAt(uint idx) {
     uvec2 packed_rgb = cam_rgb[idx];
     vec3 cin = vec3(unpackHalf2x16(packed_rgb.x), unpackHalf2x16(packed_rgb.y).x);
+    if (u.color_params.z < 1.0) {
+        float min_rb = min(cin.r, cin.b);
+        if (min_rb > cin.g && min_rb > 0.95) {
+            float rec = smoothstep(0.95, 1.35, min_rb);
+            cin = mix(cin, vec3(max(cin.g, min_rb)), rec);
+        }
+    }
     vec3 c = vec3(dot(u.ccm_row0.rgb, cin), dot(u.ccm_row1.rgb, cin), dot(u.ccm_row2.rgb, cin));
     float y_lin = dot(c, vec3(0.2126, 0.7152, 0.0722));
     if (y_lin <= 0.0) {
@@ -98,7 +105,8 @@ vec4 ccmSatDespillAt(uint idx) {
 
     float c_max = max(sat_c.r, max(sat_c.g, sat_c.b));
     float c_min = min(sat_c.r, min(sat_c.g, sat_c.b));
-    float hi_shoulder = smoothstep(0.92, 1.38, c_max) * smoothstep(0.45, 0.85, c_min);
+    float hi_shoulder =
+        smoothstep(0.92, 1.38, c_max) * smoothstep(0.45, 0.85, max(c_min, y_lin * 0.85));
     float sm = max(sat_mask[idx], hi_shoulder);
     if (sm > 0.0) {
         float neutral = max(y_lin, max(sat_c.g, c_min));
@@ -119,7 +127,8 @@ vec4 ccmSatDespillAt(uint idx) {
             float srgb_chroma = (smax - smin) / smax;
             float luma_hi = max(0.83, despill_thresh + 0.02);
             float luma_w = smoothstep(despill_thresh, luma_hi, srgb_l);
-            float neutral_w = 1.0 - smoothstep(0.22, 0.38, srgb_chroma);
+            float clip_mag = smoothstep(0.95, 1.30, min(sat_c.r, sat_c.b));
+            float neutral_w = max(1.0 - smoothstep(0.22, 0.38, srgb_chroma), clip_mag);
             sat_c = mix(sat_c, vec3(y_post), luma_w * neutral_w * 0.92);
         }
     }

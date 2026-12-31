@@ -139,6 +139,10 @@ struct SensorProfile {
     VcmGravityModel vcm_gravity;
     EepromLayout eeprom;
     FlipHingeGeometry flip_hinge;
+    float pdaf_dcc_coeff = 18.0f;
+    uint8_t pdaf_dcc_grid_w = 0;
+    uint8_t pdaf_dcc_grid_h = 0;
+    std::vector<float> pdaf_dcc_grid;
     std::vector<SensorMode> modes;
     std::vector<IlluminantCalibration> illuminants;
     Matrix3x3 dng_color_matrix1;
@@ -150,6 +154,7 @@ struct SensorProfile {
     const SensorMode* findModeBySize(uint32_t width, uint32_t height) const;
     Matrix3x3 interpolateCcm(float cct) const;
     std::array<float, 3> interpolateWbGains(float cct) const;
+    float samplePdafDcc(float norm_x = 0.5f, float norm_y = 0.5f) const;
 };
 
 class SensorRegistry {

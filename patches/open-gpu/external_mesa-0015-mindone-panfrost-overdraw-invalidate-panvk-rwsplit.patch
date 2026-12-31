@@ -1,28 +1,24 @@
-From dee75c55d77e8841c477cb18cf7b97c52e2e78a9 Mon Sep 17 00:00:00 2001
+From 04ba3273304e599a709bb435fefabfe87089bebf Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
-Date: Thu, 31 Dec 2026 10:31:50 +0700
-Subject: [PATCH] mesa/panfrost: fix overdraw_alpha and resource invalidation,
- stage-filter JM BOs, cap BO cache, and enable PanVK overdraw_alpha,
- no_reverse_issue_order, and RW-split
+Date: Thu, 31 Dec 2026 17:00:29 +0700
+Subject: [PATCH] mesa/panfrost: align AFBC draw_extent, fix color invalidate
+ and overdraw_alpha, stage-filter JM BOs, cap BO cache, and enable PanVK
+ RW-split
 
 ---
  src/gallium/drivers/panfrost/pan_bo.c        |  35 +++-
- src/gallium/drivers/panfrost/pan_cmdstream.c |  65 ++++++-
+ src/gallium/drivers/panfrost/pan_cmdstream.c |  63 ++++++-
  src/gallium/drivers/panfrost/pan_device.h    |   1 +
  src/gallium/drivers/panfrost/pan_jm.c        |  47 +++--
+ src/gallium/drivers/panfrost/pan_job.c       | 162 +++++++++++++++--
  src/gallium/drivers/panfrost/pan_job.h       |   2 +
- src/gallium/drivers/panfrost/pan_resource.c  |  39 +++-
+ src/gallium/drivers/panfrost/pan_resource.c  |  25 ++-
  src/panfrost/lib/pan_blend.c                 |  16 ++
- src/panfrost/lib/pan_fb.c                    |   4 +
- src/panfrost/lib/pan_fb.h                    |   1 +
- src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c |  15 ++
  src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c   |   2 +
  src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c  | 179 ++++++++++++-------
  src/panfrost/vulkan/panvk_blend.h            |   2 +
- src/panfrost/vulkan/panvk_cmd_draw.h         |   1 +
  src/panfrost/vulkan/panvk_vX_blend.c         |  10 ++
- src/panfrost/vulkan/panvk_vX_cmd_draw.c      |   2 +
- 16 files changed, 333 insertions(+), 88 deletions(-)
+ 12 files changed, 447 insertions(+), 97 deletions(-)
 
 diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
 index c1e9e85..b702f36 100644
@@ -113,7 +109,7 @@ index c1e9e85..b702f36 100644
  }
  
 diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
-index 3f2b0c7..6ec3ba6 100644
+index 3f2b0c7..2b898af 100644
 --- a/src/gallium/drivers/panfrost/pan_cmdstream.c
 +++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
 @@ -14,6 +14,7 @@
@@ -156,7 +152,7 @@ index 3f2b0c7..6ec3ba6 100644
  /* Generate a fragment job. This should be called once per frame. (Usually,
   * this corresponds to eglSwapBuffers or one of glFlush, glFinish)
   */
-@@ -3043,10 +3069,37 @@ emit_fragment_job(struct panfrost_batch *batch, const struct pan_fb_info *pfb)
+@@ -3043,10 +3069,35 @@ emit_fragment_job(struct panfrost_batch *batch, const struct pan_fb_info *pfb)
  
     struct pipe_framebuffer_state *fb = &batch->key;
  
@@ -166,8 +162,6 @@ index 3f2b0c7..6ec3ba6 100644
 +      unsigned mask = PIPE_CLEAR_COLOR0 << i;
 +      if (batch->resolve & mask)
 +         panfrost_initialize_surface(batch, &fb->cbufs[i]);
-+      else if (batch->invalidated & mask)
-+         panfrost_invalidate_surface_level(&fb->cbufs[i], true, false);
 +   }
  
 -   panfrost_initialize_surface(batch, &fb->zsbuf);
@@ -197,7 +191,7 @@ index 3f2b0c7..6ec3ba6 100644
  
     /* The passed tile coords can be out of range in some cases, so we need
      * to clamp them to the framebuffer size to avoid a TILE_RANGE_FAULT.
-@@ -4617,8 +4670,10 @@ panfrost_create_blend_state(struct pipe_context *pipe,
+@@ -4617,8 +4668,10 @@ panfrost_create_blend_state(struct pipe_context *pipe,
              pan_blend_can_fixed_function(PAN_ARCH, float_equation, supports_2src) &&
              (!constant_mask || pan_blend_supports_constant(PAN_ARCH, c)),
  
@@ -318,6 +312,211 @@ index 88f10f1..4fba8b3 100644
        if (ret)
           goto done;
     }
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+index dc11075..8c42304 100644
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -13,6 +13,7 @@
+ #include "util/rounding.h"
+ #include "util/u_framebuffer.h"
+ #include "util/u_pack_color.h"
++#include "pan_afbc.h"
+ #include "pan_bo.h"
+ #include "pan_context.h"
+ #include "pan_trace.h"
+@@ -554,6 +555,61 @@ panfrost_batch_to_fb_info(const struct panfrost_batch *batch,
+          fb->rts[i].preload = true;
+    }
+ 
++   if (fb->width > 0 && fb->height > 0 &&
++       fb->draw_extent.minx < fb->width &&
++       fb->draw_extent.miny < fb->height &&
++       fb->draw_extent.minx <= fb->draw_extent.maxx &&
++       fb->draw_extent.miny <= fb->draw_extent.maxy) {
++      fb->draw_extent.maxx = MIN2(fb->draw_extent.maxx, fb->width - 1);
++      fb->draw_extent.maxy = MIN2(fb->draw_extent.maxy, fb->height - 1);
++
++      unsigned orig_minx = fb->draw_extent.minx;
++      unsigned orig_miny = fb->draw_extent.miny;
++      unsigned orig_maxx = fb->draw_extent.maxx;
++      unsigned orig_maxy = fb->draw_extent.maxy;
++
++      for (unsigned i = 0; i < fb->rt_count; i++) {
++         const struct pipe_surface *surf = &batch->key.cbufs[i];
++
++         if (!surf->texture || fb->rts[i].discard)
++            continue;
++
++         struct panfrost_resource *prsrc = pan_resource(surf->texture);
++         if (!drm_is_afbc(prsrc->image.props.modifier))
++            continue;
++
++         struct pan_image_block_size rb =
++            pan_afbc_renderblock_size(prsrc->image.props.modifier);
++
++         fb->draw_extent.minx &= ~(rb.width - 1);
++         fb->draw_extent.miny &= ~(rb.height - 1);
++         fb->draw_extent.maxx =
++            ALIGN_POT(fb->draw_extent.maxx + 1, rb.width) - 1;
++         fb->draw_extent.maxy =
++            ALIGN_POT(fb->draw_extent.maxy + 1, rb.height) - 1;
++      }
++
++      unsigned clamped_maxx = MIN2(fb->draw_extent.maxx, fb->width - 1);
++      unsigned clamped_maxy = MIN2(fb->draw_extent.maxy, fb->height - 1);
++
++      if (fb->draw_extent.minx < orig_minx ||
++          fb->draw_extent.miny < orig_miny ||
++          clamped_maxx > orig_maxx ||
++          clamped_maxy > orig_maxy) {
++         for (unsigned i = 0; i < fb->rt_count; i++) {
++            const struct pipe_surface *surf = &batch->key.cbufs[i];
++            unsigned mask = PIPE_CLEAR_COLOR0 << i;
++
++            if (!surf->texture || fb->rts[i].discard || (batch->clear & mask))
++               continue;
++
++            struct panfrost_resource *prsrc = pan_resource(surf->texture);
++            if (BITSET_TEST(prsrc->valid.data, fb->rts[i].view->first_level))
++               fb->rts[i].preload = true;
++         }
++      }
++   }
++
+    const struct pan_image_view *s_view = NULL, *z_view = NULL;
+    struct panfrost_resource *z_rsrc = NULL, *s_rsrc = NULL;
+ 
+@@ -863,10 +919,73 @@ panfrost_batch_clear(struct panfrost_batch *batch, unsigned buffers,
+ {
+    struct panfrost_context *ctx = batch->ctx;
+    struct panfrost_device *dev = pan_device(ctx->base.screen);
++   unsigned afbc_align_w = 0, afbc_align_h = 0;
++   unsigned quad_color_mask = 0;
++   unsigned quad_minx[PIPE_MAX_COLOR_BUFS] = { 0 };
++   unsigned quad_miny[PIPE_MAX_COLOR_BUFS] = { 0 };
++   unsigned quad_maxx[PIPE_MAX_COLOR_BUFS] = { 0 };
++   unsigned quad_maxy[PIPE_MAX_COLOR_BUFS] = { 0 };
+ 
+    if (buffers & PIPE_CLEAR_COLOR) {
+       for (unsigned i = 0; i < ctx->pipe_framebuffer.nr_cbufs; ++i) {
+-         if (!(buffers & (PIPE_CLEAR_COLOR0 << i)))
++         struct pipe_surface *surf = &ctx->pipe_framebuffer.cbufs[i];
++         if (!surf->texture)
++            continue;
++
++         struct panfrost_resource *prsrc = pan_resource(surf->texture);
++         if (!drm_is_afbc(prsrc->image.props.modifier))
++            continue;
++
++         struct pan_image_block_size rb =
++            pan_afbc_renderblock_size(prsrc->image.props.modifier);
++         afbc_align_w = MAX2(afbc_align_w, rb.width);
++         afbc_align_h = MAX2(afbc_align_h, rb.height);
++      }
++
++      if (afbc_align_w > 0) {
++         for (unsigned i = 0; i < ctx->pipe_framebuffer.nr_cbufs; ++i) {
++            unsigned mask = PIPE_CLEAR_COLOR0 << i;
++            if (!(buffers & mask))
++               continue;
++
++            struct pipe_surface *surf = &ctx->pipe_framebuffer.cbufs[i];
++            if (!surf->texture)
++               continue;
++
++            struct panfrost_resource *prsrc = pan_resource(surf->texture);
++            if (!BITSET_TEST(prsrc->valid.data, surf->level))
++               continue;
++
++            unsigned dminx = prsrc->damage.extent.minx;
++            unsigned dminy = prsrc->damage.extent.miny;
++            unsigned dmaxx =
++               MIN2(prsrc->damage.extent.maxx, ctx->pipe_framebuffer.width);
++            unsigned dmaxy =
++               MIN2(prsrc->damage.extent.maxy, ctx->pipe_framebuffer.height);
++
++            if (dminx >= dmaxx || dminy >= dmaxy)
++               continue;
++
++            if ((dminx > 0 && (dminx & (afbc_align_w - 1))) ||
++                (dminy > 0 && (dminy & (afbc_align_h - 1))) ||
++                (dmaxx < ctx->pipe_framebuffer.width &&
++                 (dmaxx & (afbc_align_w - 1))) ||
++                (dmaxy < ctx->pipe_framebuffer.height &&
++                 (dmaxy & (afbc_align_h - 1)))) {
++               quad_minx[i] = dminx;
++               quad_miny[i] = dminy;
++               quad_maxx[i] = dmaxx;
++               quad_maxy[i] = dmaxy;
++               quad_color_mask |= mask;
++            }
++         }
++      }
++   }
++
++   unsigned hw_buffers = buffers & ~quad_color_mask;
++   if (hw_buffers & PIPE_CLEAR_COLOR) {
++      for (unsigned i = 0; i < ctx->pipe_framebuffer.nr_cbufs; ++i) {
++         if (!(hw_buffers & (PIPE_CLEAR_COLOR0 << i)))
+             continue;
+ 
+          enum pipe_format format = ctx->pipe_framebuffer.cbufs[i].format;
+@@ -875,24 +994,45 @@ panfrost_batch_clear(struct panfrost_batch *batch, unsigned buffers,
+       }
+    }
+ 
+-   if (buffers & PIPE_CLEAR_DEPTH) {
++   if (hw_buffers & PIPE_CLEAR_DEPTH) {
+       batch->clear_depth = depth;
+    }
+ 
+-   if (buffers & PIPE_CLEAR_STENCIL) {
++   if (hw_buffers & PIPE_CLEAR_STENCIL) {
+       batch->clear_stencil = stencil;
+    }
+ 
+-   batch->clear |= buffers;
+-   batch->resolve |= buffers;
++   if (hw_buffers) {
++      batch->clear |= hw_buffers;
++      batch->resolve |= hw_buffers;
+ 
+-   /* Clearing affects the entire framebuffer (by definition -- this is
+-    * the Gallium clear callback, which clears the whole framebuffer. If
+-    * the scissor test were enabled from the GL side, the gallium frontend
+-    * would emit a quad instead and we wouldn't go down this code path) */
++      /* Clearing affects the entire framebuffer (by definition -- this is
++       * the Gallium clear callback, which clears the whole framebuffer. If
++       * the scissor test were enabled from the GL side, the gallium frontend
++       * would emit a quad instead and we wouldn't go down this code path) */
+ 
+-   panfrost_batch_union_scissor(batch, 0, 0, ctx->pipe_framebuffer.width,
+-                                ctx->pipe_framebuffer.height);
++      panfrost_batch_union_scissor(batch, 0, 0, ctx->pipe_framebuffer.width,
++                                   ctx->pipe_framebuffer.height);
++   }
++
++   if (quad_color_mask) {
++      batch->clear &= ~quad_color_mask;
++
++      for (unsigned i = 0; i < ctx->pipe_framebuffer.nr_cbufs; ++i) {
++         unsigned mask = PIPE_CLEAR_COLOR0 << i;
++         if (!(quad_color_mask & mask))
++            continue;
++
++         struct pipe_surface surf = ctx->pipe_framebuffer.cbufs[i];
++
++         panfrost_blitter_save(
++            ctx, PAN_RENDER_BASE | PAN_SAVE_FRAGMENT_CONSTANT);
++         util_blitter_clear_render_target(ctx->blitter, &surf, color,
++                                          quad_minx[i], quad_miny[i],
++                                          quad_maxx[i] - quad_minx[i],
++                                          quad_maxy[i] - quad_miny[i]);
++      }
++   }
+ }
+ 
+ /* Given a new bounding rectangle (scissor), let the job cover the union of the
 diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
 index d16c8dc..4bad280 100644
 --- a/src/gallium/drivers/panfrost/pan_job.h
@@ -332,7 +531,7 @@ index d16c8dc..4bad280 100644
      * Essentially, a single pixel is packed, with some padding to bring it
      * up to a 32-bit interval; that pixel is then duplicated over to fill
 diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
-index a2dfcd8..e0c9c9a 100644
+index a2dfcd8..5f7967d 100644
 --- a/src/gallium/drivers/panfrost/pan_resource.c
 +++ b/src/gallium/drivers/panfrost/pan_resource.c
 @@ -18,6 +18,7 @@
@@ -353,7 +552,7 @@ index a2dfcd8..e0c9c9a 100644
     struct panfrost_context *ctx = pan_context(pctx);
     struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
     struct panfrost_resource *rsrc = pan_resource(prsrc);
-@@ -2505,14 +2509,41 @@ panfrost_invalidate_resource(struct pipe_context *pctx,
+@@ -2505,14 +2509,31 @@ panfrost_invalidate_resource(struct pipe_context *pctx,
     rsrc->constant_stencil = true;
  
     /* Handle the glInvalidateFramebuffer case */
@@ -379,23 +578,11 @@ index a2dfcd8..e0c9c9a 100644
  
     for (unsigned i = 0; i < batch->key.nr_cbufs; ++i) {
        struct pipe_surface *surf = &batch->key.cbufs[i];
--
--      if (surf->texture == prsrc)
--         batch->resolve &= ~(PIPE_CLEAR_COLOR0 << i);
 +      unsigned mask = PIPE_CLEAR_COLOR0 << i;
-+
-+      if (surf->texture == prsrc) {
-+         bool whole_level =
-+            surf->first_layer == 0 &&
-+            surf->last_layer == util_max_layer(prsrc, surf->level);
-+
+ 
+       if (surf->texture == prsrc)
+-         batch->resolve &= ~(PIPE_CLEAR_COLOR0 << i);
 +         batch->resolve &= ~mask;
-+         batch->invalidated |= mask;
-+         if (whole_level && !(batch->draws & mask) && !(batch->read & mask)) {
-+            batch->clear &= ~mask;
-+            BITSET_CLEAR(rsrc->valid.data, surf->level);
-+         }
-+      }
     }
  }
  
@@ -441,66 +628,6 @@ index d618d0b..6ba0d8c 100644
     if (eq.color_mask != 0xf)
        return false;
  
-diff --git a/src/panfrost/lib/pan_fb.c b/src/panfrost/lib/pan_fb.c
-index cb8e17b..bb7f2e1 100644
---- a/src/panfrost/lib/pan_fb.c
-+++ b/src/panfrost/lib/pan_fb.c
-@@ -330,6 +330,8 @@ GENX(pan_fill_fb_info)(const struct pan_fb_desc_info *info,
-                   info->load->rts[rt].in_bounds_load == PAN_FB_LOAD_CLEAR,
-          .preload = info->load->rts[rt].in_bounds_load == PAN_FB_LOAD_IMAGE,
-          .discard = !info->store->rts[rt].store,
-+         .no_reverse_issue_order =
-+            !!(info->no_reverse_issue_order_mask & BITFIELD_BIT(rt)),
-       };
- 
-       if (fbinfo->rts[rt].clear) {
-@@ -614,6 +616,8 @@ emit_rgb_rt_desc(const struct pan_fb_desc_info *info,
-          .iview = iview,
-          .layer_or_z_slice = iview->first_layer_or_z_slice + info->layer,
-          .fb_tile_size_px = fb->tile_size_px,
-+         .no_reverse_issue_order =
-+            !!(info->no_reverse_issue_order_mask & BITFIELD_BIT(rt)),
-       };
- 
-       mod_handler->emit_color_attachment(&att, &desc);
-diff --git a/src/panfrost/lib/pan_fb.h b/src/panfrost/lib/pan_fb.h
-index e807798..b654730 100644
---- a/src/panfrost/lib/pan_fb.h
-+++ b/src/panfrost/lib/pan_fb.h
-@@ -472,6 +472,7 @@ struct pan_fb_desc_info {
-    bool allow_hsr_prepass;
- 
-    uint16_t layer;
-+   uint8_t no_reverse_issue_order_mask;
- 
-    const struct pan_tls_info *tls;
-    const struct pan_tiler_context *tiler_ctx;
-diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
-index ec0174d..6d463c2 100644
---- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
-+++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
-@@ -192,6 +192,21 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
-             .tiler_ctx = &batch->tiler.ctx,
-          };
- 
-+#if PAN_ARCH <= 9
-+         if (fbd_info.load && fbd_info.store &&
-+             !pan_fb_has_partial_tiles(&fb_layout) &&
-+             !(render->flags &
-+               VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) {
-+            for (unsigned rt = 0; rt < fb_layout.rt_count; rt++) {
-+               if (fbd_info.store->rts[rt].store &&
-+                   fbd_info.load->rts[rt].in_bounds_load == PAN_FB_LOAD_CLEAR &&
-+                   (render->color_attachments.no_feedback_mask &
-+                    BITFIELD_BIT(rt)))
-+                  fbd_info.no_reverse_issue_order_mask |= BITFIELD_BIT(rt);
-+            }
-+         }
-+#endif
-+
-          struct pan_fb_frame_shaders fs;
-          VkResult result = panvk_per_arch(cmd_get_frame_shaders)(
-             cmdbuf, &fb_layout, fbd_info.load,
 diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
 index 12118b5..92b756a 100644
 --- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
@@ -789,18 +916,6 @@ index d7cadaa..f0760f4 100644
  };
  
  VkResult panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
-diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
-index 590d15c..d3c4f1e 100644
---- a/src/panfrost/vulkan/panvk_cmd_draw.h
-+++ b/src/panfrost/vulkan/panvk_cmd_draw.h
-@@ -64,6 +64,7 @@ struct panvk_rendering_state {
-       struct panvk_image_view *preload_iviews[MAX_RTS];
-       VkFormat fmts[MAX_RTS];
-       uint8_t samples[MAX_RTS];
-+      uint8_t no_feedback_mask;
-       struct panvk_resolve_attachment resolve[MAX_RTS];
-    } color_attachments;
- 
 diff --git a/src/panfrost/vulkan/panvk_vX_blend.c b/src/panfrost/vulkan/panvk_vX_blend.c
 index c5518a7..b5422e3 100644
 --- a/src/panfrost/vulkan/panvk_vX_blend.c
@@ -829,19 +944,6 @@ index c5518a7..b5422e3 100644
        if (blend_needs_shader(&bs, i, &ff_blend_constant)) {
           nir_alu_type src0_type = fs_info->bifrost.blend[loc].type;
           nir_alu_type src1_type = fs_info->bifrost.blend_src1_type;
-diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
-index 23d63e3..601e5ac 100644
---- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
-+++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
-@@ -180,6 +180,8 @@ render_state_set_color_attachment(struct panvk_cmd_buffer *cmdbuf,
-       ms2ss ? iview_ss : NULL;
-    render->color_attachments.fmts[index] = iview->vk.format;
-    render->color_attachments.samples[index] = img->vk.samples;
-+   if (att->imageLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
-+      render->color_attachments.no_feedback_mask |= BITFIELD_BIT(index);
- 
- #if PAN_ARCH < 10
-    render_fb_add_color_iview_bos(render, iview);
 -- 
 2.54.0 (Apple Git-157)
 

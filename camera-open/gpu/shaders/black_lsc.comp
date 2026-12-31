@@ -110,6 +110,7 @@ void main() {
     float wb = (ch == 0u) ? pc.wb_ev.x : ((ch == 3u) ? pc.wb_ev.z : pc.wb_ev.y);
 
     float gain = 1.0;
+    float gain_g = 1.0;
     if (pc.enable_lsc != 0u && pc.lsc_w >= 2u && pc.lsc_h >= 2u) {
         float inv_fw = (pc.full_w > 1u) ? (1.0 / float(pc.full_w - 1u)) : 0.0;
         float inv_fh = (pc.full_h > 1u) ? (1.0 / float(pc.full_h - 1u)) : 0.0;
@@ -126,6 +127,15 @@ void main() {
         float g01 = lsc_gains[(y1 * pc.lsc_w + x0) * 4u + ch];
         float g11 = lsc_gains[(y1 * pc.lsc_w + x1) * 4u + ch];
         gain = clamp(mix(mix(g00, g10, tx), mix(g01, g11, tx), ty), 1.0, pc.white_sat.w);
+        if (ch == 1u || ch == 2u) {
+            gain_g = gain;
+        } else {
+            float gg00 = lsc_gains[(y0 * pc.lsc_w + x0) * 4u + 1u];
+            float gg10 = lsc_gains[(y0 * pc.lsc_w + x1) * 4u + 1u];
+            float gg01 = lsc_gains[(y1 * pc.lsc_w + x0) * 4u + 1u];
+            float gg11 = lsc_gains[(y1 * pc.lsc_w + x1) * 4u + 1u];
+            gain_g = clamp(mix(mix(gg00, gg10, tx), mix(gg01, gg11, tx), ty), 1.0, pc.white_sat.w);
+        }
     }
 
     float scale = inv_denom * gain * wb * pc.wb_ev.w;
@@ -147,6 +157,23 @@ void main() {
             float span = max(nmax - nmin, 0.08);
             if (v > nmax + 1.5 * span || v < nmin - 1.5 * span) {
                 v = 0.5 * (n0 + n1 + n2 + n3 - nmin - nmax);
+            }
+        }
+    }
+
+    if (pc.is_quad_bayer == 0u && ch != 1u && ch != 2u) {
+        uint cfa_m = pc.cfa_pattern & 3u;
+        bool diag_g = (cfa_m == 0u || cfa_m == 3u);
+        float g0_raw = diag_g ? p10 : p00;
+        float g1_raw = diag_g ? p01 : p11;
+        float g_sat = smoothstep(pc.white_sat.y, sat_hi, max(g0_raw, g1_raw) / wl);
+        if (g_sat > 0.0) {
+            float bl_g = 0.5 * (pc.black_level.y + pc.black_level.z);
+            float g_quad = clamp(((0.5 * (g0_raw + g1_raw) - bl_g) / max(wl - bl_g, 1.0)) *
+                                     gain_g * pc.wb_ev.y * pc.wb_ev.w,
+                                 0.0, 3.0);
+            if (v > g_quad) {
+                v = mix(v, g_quad, g_sat);
             }
         }
     }

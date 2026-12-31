@@ -53,7 +53,7 @@ struct LinearIspConfig {
     float highlight_despill_luma = 190.0f / 255.0f;
     float local_contrast_fine = 0.14f;
     float local_contrast_mid = 0.10f;
-    uint32_t rl_iterations = 3;
+    uint32_t rl_iterations = 1;
     float rl_psf_sigma = 0.65f;
     float rl_damping = 0.04f;
     float rl_strength = 0.30f;
@@ -64,7 +64,7 @@ struct LinearIspConfig {
     float detail_boost = 0.22f;
     float chroma_nr_strength = 0.45f;
     float luma_nr_strength = 0.80f;
-    float highlight_sat_threshold = 0.88f;
+    float highlight_sat_threshold = 0.84f;
     float quad_snr_low = 6.0f;
     float quad_snr_high = 18.0f;
     bool enable_quad_row_fpn = true;

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 type mindone_open_camera_data_file, file_type, data_file_type;
+type sysfs_mindone_camera_v4l2, fs_type, sysfs_type;
 
 allow vendor_init mindone_open_camera_data_file:dir create_dir_perms;
 allow vendor_init vendor_camera_color_file:dir create_dir_perms;
@@ -9,10 +10,19 @@ allow mtk_hal_camera self:capability sys_nice;
 allow mtk_hal_camera video_device:chr_file { rw_file_perms map };
 allow mtk_hal_camera mtk_v4l2_media_device:dir r_dir_perms;
 allow mtk_hal_camera mtk_v4l2_media_device:chr_file rw_file_perms;
+allow mtk_hal_camera sysfs:dir search;
+allow mtk_hal_camera sysfs_mindone_camera_v4l2:dir search;
+allow mtk_hal_camera sysfs_mindone_camera_v4l2:file r_file_perms;
+allow mtk_hal_camera sysfs_mindone_camera_v4l2:lnk_file r_file_perms;
 allow mtk_hal_camera gpu_device:dir search;
 allow mtk_hal_camera gpu_device:chr_file { rw_file_perms map };
 allow mtk_hal_camera dmabuf_system_heap_device:chr_file r_file_perms;
+allow mtk_hal_camera hf_manager_device:chr_file rw_file_perms;
 allow mtk_hal_camera mindone_open_camera_data_file:dir create_dir_perms;
 allow mtk_hal_camera mindone_open_camera_data_file:file { create_file_perms map };
-get_prop(mtk_hal_camera, vendor_mindone_open_camera_prop)
+get_prop({
+    priv_app
+    platform_app
+    mtk_hal_camera
+}, vendor_mindone_open_camera_prop)
 set_prop(vendor_init, vendor_mindone_open_camera_prop)

@@ -19,7 +19,59 @@ using aidl::android::hardware::audio::common::SinkMetadata;
 using aidl::android::hardware::audio::common::SourceMetadata;
 using aidl::android::media::audio::common::AudioDevice;
 using aidl::android::media::audio::common::AudioOffloadInfo;
+using aidl::android::media::audio::common::AudioSource;
 using aidl::android::media::audio::common::MicrophoneInfo;
+
+namespace {
+
+int selectPrimaryAudioSource(const SinkMetadata& metadata) {
+    int best = 0;
+    int bestPriority = -1;
+    for (const auto& track : metadata.tracks) {
+        int mapped = 0;
+        int priority = 0;
+        switch (track.source) {
+            case AudioSource::UNPROCESSED:
+            case AudioSource::VOICE_PERFORMANCE:
+            case AudioSource::HOTWORD:
+            case AudioSource::ULTRASOUND:
+                mapped = 9;
+                priority = 5;
+                break;
+            case AudioSource::VOICE_COMMUNICATION:
+                mapped = 7;
+                priority = 4;
+                break;
+            case AudioSource::CAMCORDER:
+                mapped = 5;
+                priority = 3;
+                break;
+            case AudioSource::VOICE_RECOGNITION:
+                mapped = 6;
+                priority = 2;
+                break;
+            case AudioSource::MIC:
+                mapped = 1;
+                priority = 1;
+                break;
+            case AudioSource::DEFAULT:
+                mapped = 0;
+                priority = 1;
+                break;
+            default:
+                mapped = 9;
+                priority = 0;
+                break;
+        }
+        if (priority > bestPriority) {
+            best = mapped;
+            bestPriority = priority;
+        }
+    }
+    return best;
+}
+
+}
 
 namespace aidl::android::hardware::audio::core::mindone {
 
@@ -51,6 +103,9 @@ DriverMindone::DriverMindone(StreamContext& context, bool isInput,
     if (mIsInput) {
         status = mindone_audio_input_open(device, mDriverContext.getMixPortHandle(),
                                          AUDIO_DEVICE_NONE, flags.value().input, &config, &mInput);
+        if (status == 0 && mInput != nullptr) {
+            (void)mindone_audio_input_set_source(mInput, mInputSource);
+        }
     } else {
         status = mindone_audio_output_open(device, mDriverContext.getMixPortHandle(),
                                           AUDIO_DEVICE_NONE, flags.value().output, &config, &mOutput);
@@ -233,12 +288,22 @@ ndk::ScopedAStatus DriverMindone::routeDevices(const std::vector<AudioDevice>& d
                        : ndk::ScopedAStatus::fromServiceSpecificError(status);
 }
 
+void DriverMindone::setInputSource(int audioSource) {
+    std::lock_guard lock(mMutex);
+    mInputSource = audioSource;
+    if (mIsInput && mInput != nullptr) {
+        (void)mindone_audio_input_set_source(mInput, audioSource);
+    }
+}
+
 StreamInMindone::StreamInMindone(StreamContext&& context, const SinkMetadata& sinkMetadata,
                                  const std::vector<MicrophoneInfo>& microphones,
                                  std::shared_ptr<LegacyBackend> backend)
     : StreamIn(std::move(context), microphones),
       StreamCommonImpl(&mContextInstance, sinkMetadata),
-      DriverMindone(mContextInstance, true, std::move(backend)) {}
+      DriverMindone(mContextInstance, true, std::move(backend)) {
+    setInputSource(selectPrimaryAudioSource(sinkMetadata));
+}
 
 StreamInMindone::~StreamInMindone() {
     cleanupWorker();
@@ -247,6 +312,15 @@ StreamInMindone::~StreamInMindone() {
 ndk::ScopedAStatus StreamInMindone::setConnectedDevices(const std::vector<AudioDevice>& devices) {
     auto status = routeDevices(devices);
     return status.isOk() ? StreamCommonImpl::setConnectedDevices(devices) : std::move(status);
+}
+
+ndk::ScopedAStatus StreamInMindone::updateMetadataCommon(const Metadata& metadata) {
+    auto status = StreamCommonImpl::updateMetadataCommon(metadata);
+    if (!status.isOk()) return status;
+    if (std::holds_alternative<SinkMetadata>(metadata)) {
+        setInputSource(selectPrimaryAudioSource(std::get<SinkMetadata>(metadata)));
+    }
+    return ndk::ScopedAStatus::ok();
 }
 
 StreamOutMindone::StreamOutMindone(StreamContext&& context, const SourceMetadata& sourceMetadata,

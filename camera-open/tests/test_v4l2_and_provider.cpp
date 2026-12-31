@@ -11,6 +11,7 @@
 #include "mindone/cam/gpu/VulkanIspPipeline.h"
 #include "mindone/cam/hal/CameraProviderAidl.h"
 #include "mindone/cam/hal/CameraSessionCore.h"
+#include "mindone/cam/hal/CrosGrallocNv12Probe.h"
 #include "mindone/cam/hal/HallFlipMonitor.h"
 #include "mindone/cam/hal/HfImuPoller.h"
 #include "mindone/cam/hal/OisController.h"
@@ -1351,7 +1352,7 @@ void testEndToEndProviderFlipOisMultistreamHdrPlusEis() {
     auto def_vid = service.buildDefaultRequest(RequestTemplateKind::VideoRecord);
     CHECK(def_vid.enable_video_eis && def_vid.android_ois_mode == 1);
     auto def_still = service.buildDefaultRequest(RequestTemplateKind::StillCapture);
-    CHECK(def_still.is_still_capture && def_still.enable_hdr_plus && def_still.hdr_burst_frames == 4U);
+    CHECK(def_still.is_still_capture && !def_still.enable_hdr_plus && def_still.hdr_burst_frames == 4U);
     auto def_manual = service.buildDefaultRequest(RequestTemplateKind::Manual);
     CHECK(def_manual.ae_off && def_manual.android_ois_mode == 0);
 
@@ -1387,6 +1388,8 @@ void testEndToEndProviderFlipOisMultistreamHdrPlusEis() {
 
     CaptureRequest hdr_req = def_still;
     hdr_req.frame_number = 6;
+    hdr_req.enable_hdr_plus = true;
+    hdr_req.android_scene_mode = 18U;
     hdr_req.enable_video_eis = true;
     hdr_req.output_stream_ids = {1, 2, 3, 4, 5};
     CaptureResult hdr_res;
@@ -3306,6 +3309,233 @@ void testVideoOnlyBufferBudgetCacheHintAndShaders() {
     vk_pipe.shutdown();
 }
 
+void testCrosGrallocNv12Probe() {
+    auto makeHandle = [](int num_fds, uint32_t num_planes, uint32_t w, uint32_t h, uint32_t fmt,
+                         uint64_t mod, uint32_t y_stride, uint32_t uv_stride, uint32_t y_off,
+                         uint32_t uv_off, uint64_t res_sz, uint64_t tot_sz, uint32_t magic) {
+        std::array<int, kCrosGrallocHandleWords> data{};
+        data.fill(0);
+        for (int i = 0; i < kCrosGrallocMaxFds; ++i) {
+            data[i] = (i < num_fds) ? (10 + i) : -1;
+        }
+        data[kCrosGrallocStridesWord + 0] = static_cast<int>(y_stride);
+        data[kCrosGrallocStridesWord + 1] = static_cast<int>(uv_stride);
+        data[kCrosGrallocOffsetsWord + 0] = static_cast<int>(y_off);
+        data[kCrosGrallocOffsetsWord + 1] = static_cast<int>(uv_off);
+        data[kCrosGrallocWidthWord] = static_cast<int>(w);
+        data[kCrosGrallocHeightWord] = static_cast<int>(h);
+        data[kCrosGrallocFormatWord] = static_cast<int>(fmt);
+        data[kCrosGrallocModifierLoWord] = static_cast<int>(mod & 0xFFFFFFFFULL);
+        data[kCrosGrallocModifierHiWord] = static_cast<int>((mod >> 32U) & 0xFFFFFFFFULL);
+        data[kCrosGrallocMagicWord] = static_cast<int>(magic);
+        data[kCrosGrallocNumPlanesWord] = static_cast<int>(num_planes);
+        data[kCrosGrallocReservedSizeLoWord] = static_cast<int>(res_sz & 0xFFFFFFFFULL);
+        data[kCrosGrallocReservedSizeHiWord] = static_cast<int>((res_sz >> 32U) & 0xFFFFFFFFULL);
+        data[kCrosGrallocTotalSizeLoWord] = static_cast<int>(tot_sz & 0xFFFFFFFFULL);
+        data[kCrosGrallocTotalSizeHiWord] = static_cast<int>((tot_sz >> 32U) & 0xFFFFFFFFULL);
+        return data;
+    };
+
+    const uint32_t w = 1920U;
+    const uint32_t h = 1080U;
+    const uint32_t y_stride = 1920U;
+    const uint32_t uv_off = y_stride * h;
+    const uint64_t buf_sz = static_cast<uint64_t>(y_stride) * h * 3ULL / 2ULL;
+
+    auto h3 = makeHandle(3, 2U, w, h, kDrmFormatNv12, 0ULL, y_stride, y_stride, 0U, uv_off, 4096ULL,
+                         buf_sz + 4096ULL, kCrosGrallocMagic);
+    CHECK(effectiveNv12PlaneFdCount(h3.data(), 3, kCrosGrallocHandleWords - 3) == 2);
+    uint32_t yo = 1U, ys = 0U, uvo = 0U, uvs = 0U;
+    CHECK(tryParseCrosGrallocNv12Layout(h3.data(), 3, kCrosGrallocHandleWords - 3, w, h, buf_sz,
+                                        &yo, &ys, &uvo, &uvs));
+    CHECK(yo == 0U && ys == y_stride && uvo == uv_off && uvs == y_stride);
+
+    auto h2 = makeHandle(2, 2U, w, h, kDrmFormatNv12, 0ULL, y_stride, y_stride, 0U, uv_off, 0ULL,
+                         buf_sz, kCrosGrallocMagic);
+    CHECK(effectiveNv12PlaneFdCount(h2.data(), 2, kCrosGrallocHandleWords - 2) == 2);
+    CHECK(tryParseCrosGrallocNv12Layout(h2.data(), 2, kCrosGrallocHandleWords - 2, w, h, buf_sz,
+                                        &yo, &ys, &uvo, &uvs));
+
+    auto h_afbc = makeHandle(3, 2U, w, h, kDrmFormatNv12, 0x0800000000000001ULL, y_stride, y_stride,
+                             0U, uv_off, 4096ULL, buf_sz + 4096ULL, kCrosGrallocMagic);
+    CHECK(!tryParseCrosGrallocNv12Layout(h_afbc.data(), 3, kCrosGrallocHandleWords - 3, w, h,
+                                         buf_sz, &yo, &ys, &uvo, &uvs));
+
+    auto h_yv12 = makeHandle(4, 3U, w, h, 0x32315659U, 0ULL, y_stride, y_stride, 0U, uv_off, 4096ULL,
+                             buf_sz + 4096ULL, kCrosGrallocMagic);
+    CHECK(effectiveNv12PlaneFdCount(h_yv12.data(), 4, kCrosGrallocHandleWords - 4) == 3);
+    CHECK(!tryParseCrosGrallocNv12Layout(h_yv12.data(), 4, kCrosGrallocHandleWords - 4, w, h,
+                                         buf_sz, &yo, &ys, &uvo, &uvs));
+
+    auto h_bad_magic = makeHandle(3, 2U, w, h, kDrmFormatNv12, 0ULL, y_stride, y_stride, 0U, uv_off,
+                                  4096ULL, buf_sz + 4096ULL, 0x12345678U);
+    CHECK(effectiveNv12PlaneFdCount(h_bad_magic.data(), 3, kCrosGrallocHandleWords - 3) == 3);
+    CHECK(!tryParseCrosGrallocNv12Layout(h_bad_magic.data(), 3, kCrosGrallocHandleWords - 3, w, h,
+                                         buf_sz, &yo, &ys, &uvo, &uvs));
+
+    CHECK(!tryParseCrosGrallocNv12Layout(h3.data(), 3, kCrosGrallocHandleWords - 3, w, h,
+                                         buf_sz - 4096ULL, &yo, &ys, &uvo, &uvs));
+}
+
+void testVulkanStillAndHdrFlushAbort() {
+    SensorProfile profile = createImx766MindOneProfile();
+    gpu::VulkanIspConfig vcfg;
+    vcfg.force_cpu_fallback = true;
+    vcfg.shader_search_dirs = {MINDONE_TEST_SHADER_DIR};
+    gpu::VulkanIspPipeline vk_pipe(vcfg);
+    CHECK(vk_pipe.initialize().ok());
+
+    RawImage raw;
+    raw.width = 64U;
+    raw.height = 64U;
+    raw.bit_depth = 10U;
+    raw.cfa = CfaPattern::Rggb;
+    raw.black_level = {64.0f, 64.0f, 64.0f, 64.0f};
+    raw.white_level = 1023.0f;
+    raw.pixels.assign(64U * 64U, 256U);
+
+    LinearIspConfig icfg;
+    RgbImageU8 srgb;
+    std::atomic<bool> abort_flag{true};
+    Status pst = vk_pipe.processWithAbort(raw, profile, icfg, nullptr, &srgb, &abort_flag);
+    CHECK(!pst.ok() && pst.code == ErrorCode::InvalidState);
+
+    std::vector<const RawImage*> burst{&raw, &raw};
+    BurstAlignConfig bcfg;
+    BurstMergeResult mres;
+    Status mst = vk_pipe.mergeHdrPlusBurstRaw(burst, profile, bcfg, &mres, nullptr, &abort_flag);
+    CHECK(!mst.ok() && mst.code == ErrorCode::InvalidState);
+
+    Status hst = vk_pipe.processHdrPlusBurst(burst, profile, bcfg, icfg, nullptr, &srgb, nullptr,
+                                             &abort_flag);
+    CHECK(!hst.ok() && hst.code == ErrorCode::InvalidState);
+    vk_pipe.shutdown();
+}
+
+void testWarmFlipThreeASeedAndAsyncAiPrewarm() {
+    SensorProfile profile = createImx766MindOneProfile();
+    for (auto& m : profile.modes) {
+        m.width = 64;
+        m.height = 48;
+        m.is_quad_bayer = false;
+        m.has_pdaf = false;
+    }
+    SensorRegistry reg;
+    reg.registerProfile(profile);
+
+    class WarmSeedTransport : public IV4l2Transport {
+      public:
+        Status openDevices(const V4l2DevicePaths&) override { return Status::Ok(); }
+        Status negotiateFormat(const SensorMode& mode, V4l2NegotiatedFormat* out_fmt) override {
+            *out_fmt = V4l2CaptureBackend::computeFormatForMode(mode);
+            return Status::Ok();
+        }
+        Status setStreaming(bool) override { return Status::Ok(); }
+        Status enterWarmStandby() override {
+            warm_ = true;
+            return Status::Ok();
+        }
+        Status resumeFromWarmStandby(const V4l2DevicePaths&) override {
+            warm_ = false;
+            return Status::Ok();
+        }
+        bool isWarmStandby() const override { return warm_; }
+        Status applyExposure(const SensorMode&, uint64_t exp_ns, float gain, uint64_t) override {
+            last_exp_ns = exp_ns;
+            last_gain = gain;
+            return Status::Ok();
+        }
+        Status pullFrame(const SensorProfile& prof, const SensorMode& mode, uint64_t seq,
+                         CapturedFrame* out_frame) override {
+            out_frame->sequence = seq;
+            out_frame->sof_boottime_ns = 3000000000ULL + seq * 33333333ULL;
+            out_frame->mode_id = mode.id;
+            out_frame->vcm_code = 250U;
+            out_frame->exposure_ns = last_exp_ns;
+            out_frame->analog_gain = last_gain;
+            out_frame->raw.width = 64;
+            out_frame->raw.height = 48;
+            out_frame->raw.bit_depth = 10;
+            out_frame->raw.cfa = prof.cfa;
+            out_frame->raw.black_level = prof.black_level;
+            out_frame->raw.white_level = prof.white_level;
+            out_frame->raw.pixels.resize(64U * 48U);
+            for (uint32_t y = 0; y < 48U; ++y) {
+                for (uint32_t x = 0; x < 64U; ++x) {
+                    const uint8_t ch = cfaChannelAt(prof.cfa, x, y);
+                    const float lin = (ch == 0U) ? 0.25f : (ch == 3U ? 0.08f : 0.22f);
+                    const float dn = prof.black_level[ch] + lin * (prof.white_level - prof.black_level[ch]);
+                    out_frame->raw.pixels[static_cast<size_t>(y) * 64U + x] =
+                        static_cast<uint16_t>(std::clamp(std::lround(dn), 0L, 1023L));
+                }
+            }
+            return Status::Ok();
+        }
+        void closeDevices() override { warm_ = false; }
+
+        bool warm_ = false;
+        uint64_t last_exp_ns = 20000000ULL;
+        float last_gain = 3.0f;
+    };
+
+    auto tr = std::make_shared<WarmSeedTransport>();
+    auto backend = std::make_shared<V4l2CaptureBackend>(V4l2DevicePaths{}, tr);
+    auto core = std::make_shared<CameraProviderCore>(reg, backend);
+    core->setWarmStandbyMs(5000U);
+
+    std::thread prewarm_th([core]() { core->prewarmAiEngine(); });
+
+    std::vector<StreamConfig> streams = {
+        {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+    };
+    std::shared_ptr<CameraSessionCore> s0;
+    CHECK(core->openSession("0", &s0).ok());
+    CHECK(s0->configureStreams(streams).ok());
+    CaptureRequest req;
+    req.af_mode = AfMode::Off;
+    req.output_stream_ids = {1};
+    CaptureResult res0;
+    for (uint32_t f = 1; f <= 6; ++f) {
+        req.frame_number = f;
+        CHECK(s0->processCaptureRequest(req, &res0).ok());
+    }
+    const float warm_wb_b = res0.three_a.wb_gains[2];
+    const uint64_t warm_exp = res0.three_a.target_exposure_ns;
+    CHECK(warm_wb_b > 2.2f);
+
+    tr->last_exp_ns = 10000000ULL;
+    tr->last_gain = 1.0f;
+    core->closeSession("0");
+    s0.reset();
+    CHECK(core->isWarmStandby());
+
+    std::shared_ptr<CameraSessionCore> s1;
+    CHECK(core->openSession("1", &s1).ok());
+    CHECK(s1->configureStreams(streams).ok());
+    CHECK(tr->last_exp_ns == warm_exp);
+    CaptureResult res1;
+    req.frame_number = 1;
+    CHECK(s1->processCaptureRequest(req, &res1).ok());
+    CHECK(std::fabs(res1.three_a.wb_gains[2] - warm_wb_b) < 0.25f);
+    CHECK(res1.three_a.awb_state == AwbState::Converged);
+
+    prewarm_th.join();
+    CHECK(core->aiEngine() != nullptr);
+    CHECK(s1->aiEngine() == core->aiEngine());
+
+    core->closeSession("1");
+    s1.reset();
+    core->flushWarmStandby();
+
+    std::shared_ptr<CameraSessionCore> s2;
+    CHECK(core->openSession("0", &s2).ok());
+    CHECK(s2->aiEngine() == core->aiEngine());
+    CHECK(!s2->warmThreeASeed().valid);
+    core->closeSession("0");
+    s2.reset();
+    core->flushWarmStandby();
+}
+
 }
 
 int main() {
@@ -3327,6 +3557,9 @@ int main() {
     testDeferredPackedRaw10AndSquareVideoMode();
     testV4l2ExpbufZeroCopyLeaseAndLifetime();
     testVideoOnlyBufferBudgetCacheHintAndShaders();
+    testCrosGrallocNv12Probe();
+    testVulkanStillAndHdrFlushAbort();
+    testWarmFlipThreeASeedAndAsyncAiPrewarm();
     std::cout << "test_v4l2_and_provider: ALL PASSED (" << g_checks << " checks)\n";
     return 0;
 }

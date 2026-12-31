@@ -8,6 +8,7 @@
 #include "mindone/cam/IspPipeline.h"
 #include "mindone/cam/LookPreset.h"
 #include "mindone/cam/MrawContainer.h"
+#include "mindone/cam/PortraitBokeh.h"
 #include "mindone/cam/RawUnpacker.h"
 #include "mindone/cam/ThreeAEngine.h"
 #include "mindone/cam/UltraHdrGainmap.h"
@@ -18,9 +19,12 @@
 #include "mindone/cam/hal/CameraSessionCore.h"
 #include "mindone/cam/hal/MtkIsp6sLegacyBackend.h"
 #include "mindone/cam/hal/StaticMetadataBuilder.h"
+#include "mindone/cam/hal/V4l2CaptureBackend.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1384,6 +1388,761 @@ void testWaveG3ZeroCopyZslAndEvNormalizedBurst() {
     std::cout << "Wave G3 zero-copy ZSL and EV-normalized burst merge: PASS\n";
 }
 
+void testPurpleLampPreCcmNeutralityAndNormalPurplePreserved() {
+    auto profile = createImx766MindOneProfile();
+    LinearIspPipeline pipe;
+    LinearIspConfig cfg;
+    cfg.cct_kelvin = 4000.0f;
+    cfg.wb_gains = {2.15f, 1.0f, 2.85f};
+    cfg.enable_ltm = true;
+    cfg.enable_auto_exposure = false;
+    cfg.enable_local_contrast = false;
+    cfg.enable_chroma_nr = false;
+    cfg.enable_luma_nr = false;
+    cfg.enable_rl_deconv = false;
+    cfg.enable_sharpen = false;
+    cfg.enable_highlight_magenta_despill = true;
+
+    RgbImageF32 lamp_cam;
+    lamp_cam.width = 16;
+    lamp_cam.height = 16;
+    lamp_cam.rgb.resize(16U * 16U * 3U);
+    for (size_t i = 0; i < 16U * 16U; ++i) {
+        lamp_cam.rgb[i * 3U + 0U] = 2.0f;
+        lamp_cam.rgb[i * 3U + 1U] = 1.0f;
+        lamp_cam.rgb[i * 3U + 2U] = 2.0f;
+    }
+    RgbImageU8 lamp_srgb;
+    CHECK(pipe.finishLinearRgb(lamp_cam, {}, profile, cfg, nullptr, &lamp_srgb).ok());
+    const size_t mid = (8U * 16U + 8U) * 3U;
+    CHECK(std::min({lamp_srgb.rgb[mid], lamp_srgb.rgb[mid + 1U], lamp_srgb.rgb[mid + 2U]}) >= 225U);
+    CHECK(std::abs(static_cast<int>(lamp_srgb.rgb[mid]) -
+                   static_cast<int>(lamp_srgb.rgb[mid + 1U])) <= 4);
+    CHECK(std::abs(static_cast<int>(lamp_srgb.rgb[mid + 2U]) -
+                   static_cast<int>(lamp_srgb.rgb[mid + 1U])) <= 4);
+
+    RgbImageF32 purple_obj;
+    purple_obj.width = 16;
+    purple_obj.height = 16;
+    purple_obj.rgb.resize(16U * 16U * 3U);
+    for (size_t i = 0; i < 16U * 16U; ++i) {
+        purple_obj.rgb[i * 3U + 0U] = 0.55f;
+        purple_obj.rgb[i * 3U + 1U] = 0.18f;
+        purple_obj.rgb[i * 3U + 2U] = 0.52f;
+    }
+    RgbImageU8 obj_srgb;
+    CHECK(pipe.finishLinearRgb(purple_obj, {}, profile, cfg, nullptr, &obj_srgb).ok());
+    CHECK(std::min(obj_srgb.rgb[mid], obj_srgb.rgb[mid + 2U]) > obj_srgb.rgb[mid + 1U] + 40U);
+
+    RawImage bayer_lamp;
+    bayer_lamp.width = 64;
+    bayer_lamp.height = 64;
+    bayer_lamp.sensor_full_width = 4096;
+    bayer_lamp.sensor_full_height = 3072;
+    bayer_lamp.bit_depth = 10;
+    bayer_lamp.cfa = CfaPattern::Rggb;
+    bayer_lamp.black_level = profile.black_level;
+    bayer_lamp.white_level = 1023.0f;
+    bayer_lamp.pixels.assign(64U * 64U, 64U);
+    const uint8_t bayer_cfa = static_cast<uint8_t>(bayer_lamp.cfa);
+    for (uint32_t y = 0U; y < 64U; ++y) {
+        for (uint32_t x = 0U; x < 64U; ++x) {
+            const uint8_t q = static_cast<uint8_t>(((y & 1U) << 1U) | (x & 1U));
+            const uint8_t ch = static_cast<uint8_t>(q ^ bayer_cfa);
+            const float wb = (ch == 0U) ? cfg.wb_gains[0] : ((ch == 3U) ? cfg.wb_gains[2] : cfg.wb_gains[1]);
+            const float nx = static_cast<float>(x) / static_cast<float>(bayer_lamp.sensor_full_width - 1U);
+            const float ny = static_cast<float>(y) / static_cast<float>(bayer_lamp.sensor_full_height - 1U);
+            const float lsc_g = std::clamp(profile.default_lsc.sample(nx, ny, ch), 1.0f,
+                                           profile.default_lsc.max_gain_clamp);
+            const float bl = bayer_lamp.black_level[ch];
+            const float span = bayer_lamp.white_level - bl;
+            const float dx = static_cast<float>(x) - 31.5f;
+            const float dy = static_cast<float>(y) - 31.5f;
+            const float rad = std::sqrt(dx * dx + dy * dy);
+            const float lamp_w = 1.0f - std::clamp((rad - 9.0f) / 6.0f, 0.0f, 1.0f);
+            const float scene_lin = 0.14f + lamp_w * 3.5f;
+            const float dn = std::clamp(bl + scene_lin * span / (wb * lsc_g), 0.0f, 1023.0f);
+            bayer_lamp.pixels[y * 64U + x] = static_cast<uint16_t>(std::lround(dn));
+        }
+    }
+    LinearIspConfig bayer_cfg = cfg;
+    bayer_cfg.enable_chroma_nr = true;
+    RgbImageU8 bayer_srgb;
+    CHECK(pipe.process(bayer_lamp, profile, bayer_cfg, nullptr, &bayer_srgb).ok());
+    int max_mag = -255;
+    int core_max_mag = -255;
+    uint32_t mmx = 0U, mmy = 0U;
+    int mmr = 0, mmg = 0, mmb = 0;
+    for (uint32_t y = 14U; y < 50U; ++y) {
+        for (uint32_t x = 14U; x < 50U; ++x) {
+            const size_t p = (static_cast<size_t>(y) * 64U + x) * 3U;
+            const int r = bayer_srgb.rgb[p];
+            const int g = bayer_srgb.rgb[p + 1U];
+            const int b = bayer_srgb.rgb[p + 2U];
+            const int mag = std::min(r, b) - g;
+            if (mag > max_mag) {
+                max_mag = mag;
+                mmx = x;
+                mmy = y;
+                mmr = r;
+                mmg = g;
+                mmb = b;
+            }
+            const float dx = static_cast<float>(x) - 31.5f;
+            const float dy = static_cast<float>(y) - 31.5f;
+            if (dx * dx + dy * dy <= 64.0f) {
+                core_max_mag = std::max(core_max_mag, mag);
+            }
+        }
+    }
+    std::cout << "Corner lamp core_mag=" << core_max_mag << " halo_mag=" << max_mag << " at ("
+              << mmx << "," << mmy << ") rgb=(" << mmr << "," << mmg << "," << mmb << ")\n";
+    const size_t lamp_center = (32U * 64U + 32U) * 3U;
+    CHECK(std::min({bayer_srgb.rgb[lamp_center], bayer_srgb.rgb[lamp_center + 1U],
+                    bayer_srgb.rgb[lamp_center + 2U]}) >= 225U);
+    CHECK(core_max_mag <= 4);
+    CHECK(max_mag <= 24);
+
+    RawImage bright_green;
+    bright_green.width = 32;
+    bright_green.height = 32;
+    bright_green.sensor_full_width = 4096;
+    bright_green.sensor_full_height = 3072;
+    bright_green.bit_depth = 10;
+    bright_green.cfa = CfaPattern::Rggb;
+    bright_green.black_level = profile.black_level;
+    bright_green.white_level = 1023.0f;
+    bright_green.pixels.assign(32U * 32U, 64U);
+    for (uint32_t y = 0U; y < 32U; ++y) {
+        for (uint32_t x = 0U; x < 32U; ++x) {
+            const uint8_t ch = static_cast<uint8_t>((((y & 1U) << 1U) | (x & 1U)) ^ bayer_cfa);
+            if (ch == 1U) {
+                bright_green.pixels[y * 32U + x] = 950U;
+            } else if (ch == 2U) {
+                bright_green.pixels[y * 32U + x] = 740U;
+            } else {
+                bright_green.pixels[y * 32U + x] = 160U;
+            }
+        }
+    }
+    LinearIspConfig green_cfg = cfg;
+    green_cfg.wb_gains = {1.0f, 1.0f, 1.0f};
+    green_cfg.enable_ltm = false;
+    green_cfg.enable_chroma_nr = false;
+    green_cfg.use_custom_ccm = true;
+    green_cfg.custom_ccm = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    green_cfg.saturation = 1.0f;
+    RgbImageF32 green_lin;
+    CHECK(pipe.process(bright_green, profile, green_cfg, &green_lin, nullptr).ok());
+    const size_t g_gr = (16U * 32U + 17U) * 3U + 1U;
+    const size_t g_gb = (17U * 32U + 16U) * 3U + 1U;
+    CHECK(green_lin.rgb[g_gr] > green_lin.rgb[g_gb] + 0.14f);
+    green_cfg.force_scalar = true;
+    RgbImageF32 green_lin_scalar;
+    CHECK(pipe.process(bright_green, profile, green_cfg, &green_lin_scalar, nullptr).ok());
+    CHECK(green_lin_scalar.rgb[g_gr] > green_lin_scalar.rgb[g_gb] + 0.14f);
+    std::cout << "Purple lamp pre-CCM reconstruction & halo-free demosaic: PASS\n";
+}
+
+void testDefaultLookPresetWiringAndManualBypass() {
+    SensorProfile profile = createImx766MindOneProfile();
+    for (auto& m : profile.modes) {
+        m.width = 64;
+        m.height = 48;
+        m.is_quad_bayer = false;
+        m.has_pdaf = false;
+    }
+    SensorRegistry reg;
+    reg.registerProfile(profile);
+
+    class ColoredRawTransport : public mindone::cam::hal::IV4l2Transport {
+      public:
+        Status openDevices(const mindone::cam::hal::V4l2DevicePaths&) override { return Status::Ok(); }
+        Status negotiateFormat(const SensorMode& mode,
+                               mindone::cam::hal::V4l2NegotiatedFormat* out_fmt) override {
+            *out_fmt = mindone::cam::hal::V4l2CaptureBackend::computeFormatForMode(mode);
+            return Status::Ok();
+        }
+        Status setStreaming(bool) override { return Status::Ok(); }
+        Status pullFrame(const SensorProfile& prof, const SensorMode& mode, uint64_t seq,
+                         mindone::cam::hal::CapturedFrame* out_frame) override {
+            out_frame->sequence = seq;
+            out_frame->sof_boottime_ns = 4000000000ULL + seq * 33333333ULL;
+            out_frame->mode_id = mode.id;
+            out_frame->vcm_code = 250U;
+            out_frame->exposure_ns = 10000000ULL;
+            out_frame->analog_gain = 1.0f;
+            out_frame->raw.width = 64;
+            out_frame->raw.height = 48;
+            out_frame->raw.bit_depth = 10;
+            out_frame->raw.cfa = prof.cfa;
+            out_frame->raw.black_level = prof.black_level;
+            out_frame->raw.white_level = prof.white_level;
+            out_frame->raw.pixels.resize(64U * 48U);
+            for (uint32_t y = 0; y < 48U; ++y) {
+                for (uint32_t x = 0; x < 64U; ++x) {
+                    const uint8_t ch = cfaChannelAt(prof.cfa, x, y);
+                    const float lin = (ch == 0U) ? 0.50f : (ch == 3U ? 0.08f : 0.16f);
+                    const float dn =
+                        prof.black_level[ch] + lin * (prof.white_level - prof.black_level[ch]);
+                    out_frame->raw.pixels[static_cast<size_t>(y) * 64U + x] =
+                        static_cast<uint16_t>(std::clamp(std::lround(dn), 0L, 1023L));
+                }
+            }
+            return Status::Ok();
+        }
+        void closeDevices() override {}
+    };
+
+    auto tr = std::make_shared<ColoredRawTransport>();
+    auto backend = std::make_shared<mindone::cam::hal::V4l2CaptureBackend>(
+        mindone::cam::hal::V4l2DevicePaths{}, tr);
+    auto core = std::make_shared<mindone::cam::hal::CameraProviderCore>(reg, backend);
+    const std::string looks_dir = std::string(MINDONE_PROFILES_DIR) + "/looks";
+
+    CHECK(!core->loadDefaultLookPresetFromDir(looks_dir, "../etc/passwd").ok());
+    CHECK(!core->loadDefaultLookPresetFromDir("/nonexistent_mindone_looks_dir", "natural").ok());
+    CHECK(core->loadDefaultLookPresetFromDir(looks_dir, "natural").ok());
+    CHECK(core->loadDefaultLookPresetFromDir(looks_dir, "monochrome").ok());
+
+    std::shared_ptr<mindone::cam::hal::CameraSessionCore> sess;
+    CHECK(core->openSession("0", &sess).ok());
+    CHECK(sess->hasDefaultLookPreset());
+    std::vector<mindone::cam::hal::StreamConfig> streams = {
+        {1, 64, 48, mindone::cam::hal::StreamFormat::Blob,
+         mindone::cam::hal::StreamUseCase::StillCapture, false, false},
+    };
+    CHECK(sess->configureStreams(streams).ok());
+
+    mindone::cam::hal::CaptureRequest req;
+    req.frame_number = 1;
+    req.is_still_capture = true;
+    req.af_mode = AfMode::Off;
+    req.ae_off = true;
+    req.android_tonemap_mode = 2;
+    req.android_color_correction_mode = 2;
+    req.output_stream_ids = {1};
+    mindone::cam::hal::CaptureResult res_mono;
+    CHECK(sess->processCaptureRequest(req, &res_mono).ok());
+    CHECK(!res_mono.outputs.empty() && res_mono.outputs[0].preview_or_still.valid());
+    auto m_mono = evaluateIqMetrics(res_mono.outputs[0].preview_or_still);
+    CHECK(std::fabs(m_mono.mean_r - m_mono.mean_g) < 3.0f);
+    CHECK(std::fabs(m_mono.mean_g - m_mono.mean_b) < 3.0f);
+
+    req.frame_number = 2;
+    req.android_color_correction_mode = 0;
+    req.has_custom_color_transform = true;
+    req.custom_color_transform = Matrix3x3{};
+    req.has_custom_color_gains = true;
+    req.custom_color_gains = {1.0f, 1.0f, 1.0f, 1.0f};
+    mindone::cam::hal::CaptureResult res_manual_cc;
+    CHECK(sess->processCaptureRequest(req, &res_manual_cc).ok());
+    auto m_cc = evaluateIqMetrics(res_manual_cc.outputs[0].preview_or_still);
+    CHECK(m_cc.mean_r > m_cc.mean_b + 30.0f);
+
+    req.frame_number = 3;
+    req.android_color_correction_mode = 2;
+    req.has_custom_color_transform = false;
+    req.has_custom_color_gains = false;
+    req.android_tonemap_mode = 0;
+    req.tonemap_curve_r = {0.0f, 0.0f, 1.0f, 1.0f};
+    req.tonemap_curve_g = {0.0f, 0.0f, 1.0f, 1.0f};
+    req.tonemap_curve_b = {0.0f, 0.0f, 1.0f, 1.0f};
+    mindone::cam::hal::CaptureResult res_manual_tm;
+    CHECK(sess->processCaptureRequest(req, &res_manual_tm).ok());
+    auto m_tm = evaluateIqMetrics(res_manual_tm.outputs[0].preview_or_still);
+    CHECK(m_tm.mean_r > m_tm.mean_b + 15.0f);
+
+    core->closeSession("0");
+    sess.reset();
+    core->flushWarmStandby();
+    std::cout << "Default LookPreset wiring & manual tonemap/CCM bypass: PASS\n";
+}
+
+void testPortraitBokehSubjectSharpnessBackgroundBlurAndGuards() {
+    auto makePortraitTestImage = [](uint32_t w, uint32_t h) -> RgbImageU8 {
+        RgbImageU8 img;
+        img.width = w;
+        img.height = h;
+        img.rgb.resize(static_cast<size_t>(w) * h * 3U);
+        const float cx = 0.5f * static_cast<float>(w);
+        const float cy = 0.5f * static_cast<float>(h);
+        const float rx = 0.26f * static_cast<float>(w);
+        const float ry = 0.34f * static_cast<float>(h);
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const float dx = (static_cast<float>(x) - cx) / rx;
+                const float dy = (static_cast<float>(y) - cy) / ry;
+                const bool in_subj = (dx * dx + dy * dy) <= 1.0f;
+                const size_t o = (static_cast<size_t>(y) * w + x) * 3U;
+                if (in_subj) {
+                    const uint8_t stripe = ((x / 4U + y / 4U) & 1U) ? 210U : 110U;
+                    img.rgb[o + 0U] = stripe;
+                    img.rgb[o + 1U] = static_cast<uint8_t>(stripe - 20U);
+                    img.rgb[o + 2U] = static_cast<uint8_t>(stripe - 35U);
+                } else {
+                    const uint8_t bg = ((x / 3U + y / 3U) & 1U) ? 220U : 35U;
+                    img.rgb[o + 0U] = static_cast<uint8_t>(bg * 3U / 4U);
+                    img.rgb[o + 1U] = bg;
+                    img.rgb[o + 2U] = static_cast<uint8_t>(std::min<uint32_t>(255U, bg + 15U));
+                }
+            }
+        }
+        return img;
+    };
+
+    auto makeEllipseMask256 = [](float rx_frac, float ry_frac) -> std::vector<float> {
+        std::vector<float> mask(256U * 256U, 0.0f);
+        const float cx = 128.0f;
+        const float cy = 128.0f;
+        const float rx = rx_frac * 256.0f;
+        const float ry = ry_frac * 256.0f;
+        for (uint32_t y = 0; y < 256U; ++y) {
+            const float dy = (static_cast<float>(y) - cy) / std::max(ry, 1e-3f);
+            for (uint32_t x = 0; x < 256U; ++x) {
+                const float dx = (static_cast<float>(x) - cx) / std::max(rx, 1e-3f);
+                mask[static_cast<size_t>(y) * 256U + x] = (dx * dx + dy * dy <= 1.0f) ? 1.0f : 0.0f;
+            }
+        }
+        return mask;
+    };
+
+    auto regionVariance = [](const RgbImageU8& img, uint32_t x0, uint32_t y0, uint32_t x1,
+                             uint32_t y1) -> double {
+        double sum = 0.0;
+        double sum2 = 0.0;
+        uint64_t cnt = 0;
+        for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = x0; x < x1; ++x) {
+                const size_t o = (static_cast<size_t>(y) * img.width + x) * 3U;
+                const double lum = 0.2126 * img.rgb[o + 0U] + 0.7152 * img.rgb[o + 1U] +
+                                   0.0722 * img.rgb[o + 2U];
+                sum += lum;
+                sum2 += lum * lum;
+                ++cnt;
+            }
+        }
+        const double mean = sum / static_cast<double>(std::max<uint64_t>(cnt, 1ULL));
+        return std::max(0.0, sum2 / static_cast<double>(std::max<uint64_t>(cnt, 1ULL)) - mean * mean);
+    };
+
+    const RgbImageU8 orig = makePortraitTestImage(512U, 384U);
+    const std::vector<float> mask = makeEllipseMask256(0.26f, 0.34f);
+
+    const double fg_var_before = regionVariance(orig, 210U, 140U, 302U, 244U);
+    const double bg_var_before = regionVariance(orig, 16U, 16U, 110U, 110U);
+    CHECK(fg_var_before > 1000.0 && bg_var_before > 3000.0);
+
+    RgbImageU8 bokeh = orig;
+    CHECK(applyPortraitBokeh(&bokeh, mask, 1.0f));
+    const double fg_var_after = regionVariance(bokeh, 210U, 140U, 302U, 244U);
+    const double bg_var_after = regionVariance(bokeh, 16U, 16U, 110U, 110U);
+
+    uint32_t max_fg_diff = 0U;
+    for (uint32_t y = 140U; y < 244U; ++y) {
+        for (uint32_t x = 210U; x < 302U; ++x) {
+            const size_t o = (static_cast<size_t>(y) * orig.width + x) * 3U;
+            for (size_t c = 0; c < 3U; ++c) {
+                const uint32_t d = static_cast<uint32_t>(
+                    std::abs(static_cast<int>(bokeh.rgb[o + c]) - static_cast<int>(orig.rgb[o + c])));
+                max_fg_diff = std::max(max_fg_diff, d);
+            }
+        }
+    }
+    CHECK(max_fg_diff == 0U);
+    CHECK(std::fabs(fg_var_after - fg_var_before) < 1e-3);
+    CHECK(bg_var_after < bg_var_before * 0.15);
+
+    std::vector<float> empty_mask(256U * 256U, 0.0f);
+    RgbImageU8 noop_empty = orig;
+    CHECK(!applyPortraitBokeh(&noop_empty, empty_mask, 1.0f));
+    CHECK(noop_empty.rgb == orig.rgb);
+
+    std::vector<float> tiny_mask = makeEllipseMask256(0.05f, 0.05f);
+    RgbImageU8 noop_tiny = orig;
+    CHECK(!applyPortraitBokeh(&noop_tiny, tiny_mask, 1.0f));
+    CHECK(noop_tiny.rgb == orig.rgb);
+
+    std::vector<float> full_mask(256U * 256U, 0.95f);
+    RgbImageU8 noop_full = orig;
+    CHECK(!applyPortraitBokeh(&noop_full, full_mask, 1.0f));
+    CHECK(noop_full.rgb == orig.rgb);
+
+    RgbImageU8 noop_zero_str = orig;
+    CHECK(!applyPortraitBokeh(&noop_zero_str, mask, 0.0f));
+    CHECK(noop_zero_str.rgb == orig.rgb);
+
+    RgbImageU8 noop_tiny_str = orig;
+    CHECK(!applyPortraitBokeh(&noop_tiny_str, mask, 0.04f));
+    CHECK(noop_tiny_str.rgb == orig.rgb);
+
+    std::atomic<bool> bokeh_abort{true};
+    RgbImageU8 noop_abort = orig;
+    CHECK(!applyPortraitBokeh(&noop_abort, mask, 1.0f, nullptr, &bokeh_abort));
+    CHECK(noop_abort.rgb == orig.rgb);
+
+    RgbImageU8 half_str = orig;
+    CHECK(applyPortraitBokeh(&half_str, mask, 0.5f));
+    const double bg_var_half = regionVariance(half_str, 16U, 16U, 110U, 110U);
+    CHECK(bg_var_half < bg_var_before * 0.25);
+
+    {
+        constexpr uint32_t kSw = 256U;
+        constexpr uint32_t kSh = 256U;
+        RgbImageU8 spec_img;
+        spec_img.width = kSw;
+        spec_img.height = kSh;
+        spec_img.rgb.resize(static_cast<size_t>(kSw) * kSh * 3U);
+        std::vector<float> spec_mask(256U * 256U, 0.0f);
+        for (uint32_t y = 0; y < kSh; ++y) {
+            for (uint32_t x = 0; x < kSw; ++x) {
+                const bool in_fg = (x >= 176U && x < 240U && y >= 64U && y < 192U);
+                spec_mask[static_cast<size_t>(y) * 256U + x] = in_fg ? 1.0f : 0.0f;
+                const uint8_t v =
+                    in_fg ? 120U : ((((x / 2U) + (y / 2U)) & 1U) ? 255U : 20U);
+                const size_t o = (static_cast<size_t>(y) * kSw + x) * 3U;
+                spec_img.rgb[o + 0U] = v;
+                spec_img.rgb[o + 1U] = v;
+                spec_img.rgb[o + 2U] = v;
+            }
+        }
+        CHECK(applyPortraitBokeh(&spec_img, spec_mask, 1.0f));
+        double sum_spec = 0.0;
+        uint64_t cnt_spec = 0ULL;
+        for (uint32_t y = 64U; y < 192U; ++y) {
+            for (uint32_t x = 32U; x < 128U; ++x) {
+                const size_t o = (static_cast<size_t>(y) * kSw + x) * 3U;
+                sum_spec += static_cast<double>(spec_img.rgb[o + 1U]);
+                ++cnt_spec;
+            }
+        }
+        const double mean_spec = sum_spec / static_cast<double>(cnt_spec);
+        CHECK(mean_spec > 170.0);
+    }
+
+    {
+        constexpr uint32_t kBw = 512U;
+        constexpr uint32_t kBh = 384U;
+        RgbImageU8 bleed_img;
+        bleed_img.width = kBw;
+        bleed_img.height = kBh;
+        bleed_img.rgb.resize(static_cast<size_t>(kBw) * kBh * 3U);
+        std::vector<float> bleed_mask(256U * 256U, 0.0f);
+        for (uint32_t my = 0; my < 256U; ++my) {
+            for (uint32_t mx = 0; mx < 256U; ++mx) {
+                bleed_mask[static_cast<size_t>(my) * 256U + mx] = (mx < 128U) ? 1.0f : 0.0f;
+            }
+        }
+        for (uint32_t y = 0; y < kBh; ++y) {
+            for (uint32_t x = 0; x < kBw; ++x) {
+                const size_t o = (static_cast<size_t>(y) * kBw + x) * 3U;
+                if (x < 256U) {
+                    bleed_img.rgb[o + 0U] = 255U;
+                    bleed_img.rgb[o + 1U] = 0U;
+                    bleed_img.rgb[o + 2U] = 0U;
+                } else {
+                    bleed_img.rgb[o + 0U] = 255U;
+                    bleed_img.rgb[o + 1U] = 255U;
+                    bleed_img.rgb[o + 2U] = 255U;
+                }
+            }
+        }
+        CHECK(applyPortraitBokeh(&bleed_img, bleed_mask, 1.0f));
+        uint8_t min_bg_g = 255U;
+        uint8_t min_bg_b = 255U;
+        for (uint32_t y = 40U; y < kBh - 40U; ++y) {
+            for (uint32_t x = 260U; x < 300U; ++x) {
+                const size_t o = (static_cast<size_t>(y) * kBw + x) * 3U;
+                min_bg_g = std::min(min_bg_g, bleed_img.rgb[o + 1U]);
+                min_bg_b = std::min(min_bg_b, bleed_img.rgb[o + 2U]);
+            }
+        }
+        CHECK(min_bg_g >= 252U && min_bg_b >= 252U);
+    }
+
+    {
+        RgbImageU8 odd_img = makePortraitTestImage(502U, 382U);
+        CHECK(applyPortraitBokeh(&odd_img, mask, 1.0f));
+        CHECK(odd_img.valid());
+    }
+
+    std::vector<float> bad_size(128U * 128U, 1.0f);
+    RgbImageU8 noop_bad = orig;
+    CHECK(!applyPortraitBokeh(&noop_bad, bad_size, 1.0f));
+    CHECK(noop_bad.rgb == orig.rgb);
+
+    RgbImageU8 img_12mp = makePortraitTestImage(4096U, 3072U);
+    const double bg_12mp_before = regionVariance(img_12mp, 64U, 64U, 512U, 512U);
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(applyPortraitBokeh(&img_12mp, mask, 1.0f));
+    const auto t1 = std::chrono::steady_clock::now();
+    const double ms_12mp = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double bg_12mp_after = regionVariance(img_12mp, 64U, 64U, 512U, 512U);
+    CHECK(bg_12mp_after < bg_12mp_before * 0.15);
+
+    std::cout << "Portrait Bokeh: fg_max_diff=" << max_fg_diff << " bg_var=" << bg_var_before
+              << "->" << bg_var_after << " 12MP_ms=" << ms_12mp << "\n";
+}
+
+void testWronskiCroppedRoiBayerPhaseLscParityAndFallback() {
+    auto profile = createImx766MindOneProfile();
+
+    BayerRoiCropResult roi_res{};
+    const std::array<float, 4> odd_norm = {0.251f, 0.253f, 0.497f, 0.495f};
+    CHECK(computeEvenBayerRoi(4096U, 3072U, odd_norm, 16U, &roi_res).ok());
+    CHECK((roi_res.roi.x & 1U) == 0U && (roi_res.roi.y & 1U) == 0U);
+    CHECK((roi_res.roi.width & 1U) == 0U && (roi_res.roi.height & 1U) == 0U);
+    CHECK(roi_res.roi.x + roi_res.roi.width <= 4096U);
+    CHECK(roi_res.roi.y + roi_res.roi.height <= 3072U);
+    CHECK(roi_res.roi.width <= 2120U && roi_res.roi.height <= 1600U);
+    const float recon_x = static_cast<float>(roi_res.roi.x) +
+                          roi_res.remapped_norm_crop[0] * static_cast<float>(roi_res.roi.width);
+    const float recon_w = roi_res.remapped_norm_crop[2] * static_cast<float>(roi_res.roi.width);
+    CHECK(std::fabs(recon_x - odd_norm[0] * 4096.0f) < 1e-2f);
+    CHECK(std::fabs(recon_w - odd_norm[2] * 4096.0f) < 1e-2f);
+
+    for (CfaPattern pat :
+         {CfaPattern::Rggb, CfaPattern::Grbg, CfaPattern::Gbrg, CfaPattern::Bggr}) {
+        RawImage src;
+        src.width = 64U;
+        src.height = 48U;
+        src.sensor_full_width = 4096U;
+        src.sensor_full_height = 3072U;
+        src.sensor_crop_x = 100U;
+        src.sensor_crop_y = 80U;
+        src.bit_depth = 10U;
+        src.cfa = pat;
+        src.black_level = profile.black_level;
+        src.white_level = profile.white_level;
+        src.pixels.resize(64U * 48U);
+        for (uint32_t y = 0; y < 48U; ++y) {
+            for (uint32_t x = 0; x < 64U; ++x) {
+                src.pixels[static_cast<size_t>(y) * 64U + x] =
+                    static_cast<uint16_t>(100U + cfaChannelAt(pat, x, y) * 150U + (x & 31U));
+            }
+        }
+        RawImage cropped;
+        CHECK(cropBayerRawRoi(src, {14U, 10U, 32U, 24U}, &cropped).ok());
+        CHECK(cropped.cfa == pat);
+        CHECK(cropped.sensor_crop_x == 114U && cropped.sensor_crop_y == 90U);
+        CHECK(cropped.sensor_full_width == 4096U && cropped.sensor_full_height == 3072U);
+        for (uint32_t y = 0; y < cropped.height; ++y) {
+            for (uint32_t x = 0; x < cropped.width; ++x) {
+                CHECK(cropped.pixels[static_cast<size_t>(y) * cropped.width + x] ==
+                      src.pixels[static_cast<size_t>(10U + y) * 64U + (14U + x)]);
+                CHECK(cfaChannelAt(cropped.cfa, x, y) == cfaChannelAt(src.cfa, 14U + x, 10U + y));
+            }
+        }
+        RawImage bad_odd;
+        CHECK(!cropBayerRawRoi(src, {13U, 10U, 32U, 24U}, &bad_odd).ok());
+        CHECK(!cropBayerRawRoi(src, {14U, 11U, 32U, 24U}, &bad_odd).ok());
+        CHECK(!cropBayerRawRoi(src, {14U, 10U, 31U, 24U}, &bad_odd).ok());
+        CHECK(!cropBayerRawRoi(src, {14U, 10U, 32U, 24U}, &src).ok());
+    }
+
+    SensorProfile lsc_prof = profile;
+    lsc_prof.default_lsc.grid_w = 9U;
+    lsc_prof.default_lsc.grid_h = 7U;
+    lsc_prof.default_lsc.max_gain_clamp = 4.0f;
+    lsc_prof.default_lsc.gains.resize(9U * 7U * 4U);
+    for (uint32_t gy = 0; gy < 7U; ++gy) {
+        const float ny = static_cast<float>(gy) / 6.0f;
+        for (uint32_t gx = 0; gx < 9U; ++gx) {
+            const float nx = static_cast<float>(gx) / 8.0f;
+            const float dx = nx * 2.0f - 1.0f;
+            const float dy = ny * 2.0f - 1.0f;
+            const float r2 = std::min(1.0f, 0.5f * (dx * dx + dy * dy));
+            const size_t base = (static_cast<size_t>(gy) * 9U + gx) * 4U;
+            lsc_prof.default_lsc.gains[base + 0U] = 1.0f + 1.40f * r2 + 0.30f * nx;
+            lsc_prof.default_lsc.gains[base + 1U] = 1.0f + 0.85f * r2;
+            lsc_prof.default_lsc.gains[base + 2U] = 1.0f + 0.85f * r2;
+            lsc_prof.default_lsc.gains[base + 3U] = 1.0f + 1.25f * r2 + 0.25f * (1.0f - ny);
+        }
+    }
+    lsc_prof.default_lsc.bumpGeneration();
+
+    constexpr uint32_t kLscW = 256U;
+    constexpr uint32_t kLscH = 192U;
+    RawImage full_uniform;
+    full_uniform.width = kLscW;
+    full_uniform.height = kLscH;
+    full_uniform.sensor_full_width = kLscW;
+    full_uniform.sensor_full_height = kLscH;
+    full_uniform.bit_depth = 10U;
+    full_uniform.cfa = CfaPattern::Rggb;
+    full_uniform.black_level = lsc_prof.black_level;
+    full_uniform.white_level = lsc_prof.white_level;
+    full_uniform.pixels.assign(kLscW * kLscH, 320U);
+
+    LinearIspConfig lsc_cfg;
+    lsc_cfg.enable_lsc = true;
+    lsc_cfg.enable_dpc = false;
+    lsc_cfg.enable_ltm = false;
+    lsc_cfg.enable_auto_exposure = false;
+    lsc_cfg.enable_local_contrast = false;
+    lsc_cfg.enable_chroma_nr = false;
+    lsc_cfg.enable_luma_nr = false;
+    lsc_cfg.enable_rl_deconv = false;
+    lsc_cfg.enable_sharpen = false;
+    lsc_cfg.enable_highlight_magenta_despill = false;
+    lsc_cfg.wb_gains = {1.0f, 1.0f, 1.0f};
+    lsc_cfg.saturation = 1.0f;
+    lsc_cfg.use_custom_ccm = true;
+    lsc_cfg.custom_ccm = Matrix3x3{};
+
+    LinearIspPipeline pipe;
+    RgbImageF32 full_lin;
+    CHECK(pipe.process(full_uniform, lsc_prof, lsc_cfg, &full_lin, nullptr).ok());
+
+    const Rect off_roi = {120U, 88U, 128U, 96U};
+    RawImage cropped_u;
+    CHECK(cropBayerRawRoi(full_uniform, off_roi, &cropped_u).ok());
+    std::vector<RawImage> lsc_burst(3, cropped_u);
+    WronskiMfsrConfig lsc_mcfg;
+    lsc_mcfg.scale = 2.0f;
+    lsc_mcfg.ref_frame_index = 0;
+    lsc_mcfg.use_provided_shifts = true;
+    lsc_mcfg.provided_shifts_px = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+    WronskiMfsrResult lsc_mres;
+    CHECK(runWronskiMfsr(lsc_burst, lsc_prof, lsc_cfg, lsc_mcfg, &lsc_mres).ok());
+
+    double max_rel_err = 0.0;
+    double max_rg_tint_err = 0.0;
+    for (uint32_t cy = 12U; cy < off_roi.height - 12U; cy += 8U) {
+        for (uint32_t cx = 12U; cx < off_roi.width - 12U; cx += 8U) {
+            const size_t full_idx =
+                (static_cast<size_t>(off_roi.y + cy) * kLscW + (off_roi.x + cx)) * 3U;
+            const size_t mfsr_idx =
+                (static_cast<size_t>(cy * 2U) * lsc_mres.linear_camera_rgb.width + (cx * 2U)) * 3U;
+            for (size_t c = 0; c < 3U; ++c) {
+                const double f_v = full_lin.rgb[full_idx + c];
+                const double m_v = lsc_mres.linear_camera_rgb.rgb[mfsr_idx + c];
+                max_rel_err = std::max(max_rel_err, std::fabs(m_v - f_v) / std::max(f_v, 1e-4));
+            }
+            const double f_rg = full_lin.rgb[full_idx + 0U] /
+                                std::max<double>(full_lin.rgb[full_idx + 1U], 1e-4);
+            const double m_rg = lsc_mres.linear_camera_rgb.rgb[mfsr_idx + 0U] /
+                                std::max<double>(lsc_mres.linear_camera_rgb.rgb[mfsr_idx + 1U],
+                                                 1e-4);
+            max_rg_tint_err = std::max(max_rg_tint_err, std::fabs(m_rg - f_rg));
+        }
+    }
+    CHECK(max_rel_err < 0.03);
+    CHECK(max_rg_tint_err < 0.02);
+
+    constexpr uint32_t kFullW = 320U;
+    constexpr uint32_t kFullH = 240U;
+    auto groundTruth = [&](float fx, float fy) -> float {
+        const float dx = fx - 160.0f;
+        const float dy = fy - 120.0f;
+        const float r = std::hypot(dx, dy);
+        const float zone = 0.24f * std::sin(0.035f * r * r + 0.14f * dx);
+        const float slant = 0.16f * std::tanh((dx * 0.85f + dy * 0.52f) * 1.6f);
+        return std::clamp(0.50f + zone + slant, 0.08f, 0.92f);
+    };
+    const std::array<std::array<float, 2>, 6> shifts = {{
+        {0.00f, 0.00f},
+        {0.50f, 0.00f},
+        {0.00f, 0.50f},
+        {0.50f, 0.50f},
+        {0.25f, 0.75f},
+        {0.75f, 0.25f},
+    }};
+    std::vector<RawImage> full_burst(shifts.size());
+    for (size_t i = 0; i < shifts.size(); ++i) {
+        RawImage& r = full_burst[i];
+        r.width = kFullW;
+        r.height = kFullH;
+        r.sensor_full_width = kFullW;
+        r.sensor_full_height = kFullH;
+        r.bit_depth = 10U;
+        r.cfa = CfaPattern::Rggb;
+        r.black_level = profile.black_level;
+        r.white_level = profile.white_level;
+        r.pixels.resize(kFullW * kFullH);
+        for (uint32_t y = 0; y < kFullH; ++y) {
+            for (uint32_t x = 0; x < kFullW; ++x) {
+                const float v = groundTruth(static_cast<float>(x) - shifts[i][0],
+                                            static_cast<float>(y) - shifts[i][1]);
+                const float dn = r.black_level[0] + v * (r.white_level - r.black_level[0]);
+                r.pixels[static_cast<size_t>(y) * kFullW + x] = static_cast<uint16_t>(
+                    std::clamp(std::lround(dn), 0L, static_cast<long>(r.white_level)));
+            }
+        }
+    }
+    BayerRoiCropResult zcrop{};
+    CHECK(computeEvenBayerRoi(kFullW, kFullH, {0.25f, 0.25f, 0.50f, 0.50f}, 16U, &zcrop).ok());
+    std::vector<RawImage> cropped_burst(shifts.size());
+    for (size_t i = 0; i < shifts.size(); ++i) {
+        CHECK(cropBayerRawRoi(full_burst[i], zcrop.roi, &cropped_burst[i]).ok());
+    }
+    LinearIspConfig zicfg;
+    zicfg.enable_lsc = false;
+    zicfg.wb_gains = {1.0f, 1.0f, 1.0f};
+    WronskiMfsrConfig zmcfg;
+    zmcfg.scale = 2.0f;
+    zmcfg.ref_frame_index = 0;
+    zmcfg.lk_iterations = 8;
+    WronskiMfsrResult zmres;
+    CHECK(runWronskiMfsr(cropped_burst, profile, zicfg, zmcfg, &zmres).ok());
+
+    LinearIspConfig single_cfg = zicfg;
+    single_cfg.enable_dpc = false;
+    single_cfg.enable_ltm = false;
+    single_cfg.enable_local_contrast = false;
+    single_cfg.enable_chroma_nr = false;
+    single_cfg.enable_rl_deconv = false;
+    single_cfg.enable_sharpen = false;
+    single_cfg.saturation = 1.0f;
+    RgbImageF32 single_crop_lin;
+    CHECK(pipe.process(cropped_burst[0], profile, single_cfg, &single_crop_lin, nullptr).ok());
+
+    double mfsr_sq = 0.0;
+    double single_sq = 0.0;
+    uint64_t eval_cnt = 0;
+    const uint32_t out_w = zmres.linear_camera_rgb.width;
+    const uint32_t out_h = zmres.linear_camera_rgb.height;
+    for (uint32_t oy = 16U; oy < out_h - 16U; ++oy) {
+        const float fy = static_cast<float>(oy) * 0.5f;
+        const uint32_t y0 = static_cast<uint32_t>(fy);
+        const uint32_t y1 = std::min(y0 + 1U, zcrop.roi.height - 1U);
+        const float ty = fy - static_cast<float>(y0);
+        for (uint32_t ox = 16U; ox < out_w - 16U; ++ox) {
+            const float fx = static_cast<float>(ox) * 0.5f;
+            const uint32_t x0 = static_cast<uint32_t>(fx);
+            const uint32_t x1 = std::min(x0 + 1U, zcrop.roi.width - 1U);
+            const float tx = fx - static_cast<float>(x0);
+            const float gt =
+                groundTruth(static_cast<float>(zcrop.roi.x) + fx, static_cast<float>(zcrop.roi.y) + fy);
+            const float m_g =
+                zmres.linear_camera_rgb.rgb[(static_cast<size_t>(oy) * out_w + ox) * 3U + 1U];
+            mfsr_sq += static_cast<double>((m_g - gt) * (m_g - gt));
+            auto sg = [&](uint32_t ix, uint32_t iy) {
+                return single_crop_lin.rgb[(static_cast<size_t>(iy) * zcrop.roi.width + ix) * 3U + 1U];
+            };
+            const float s_g = (sg(x0, y0) * (1.0f - tx) + sg(x1, y0) * tx) * (1.0f - ty) +
+                              (sg(x0, y1) * (1.0f - tx) + sg(x1, y1) * tx) * ty;
+            single_sq += static_cast<double>((s_g - gt) * (s_g - gt));
+            ++eval_cnt;
+        }
+    }
+    const double mfsr_rmse = std::sqrt(mfsr_sq / static_cast<double>(eval_cnt));
+    const double single_rmse = std::sqrt(single_sq / static_cast<double>(eval_cnt));
+    CHECK(mfsr_rmse < single_rmse * 0.85);
+
+    std::atomic<bool> abort_now{true};
+    WronskiMfsrResult aborted_res;
+    CHECK(!runWronskiMfsr(cropped_burst, profile, zicfg, zmcfg, &aborted_res, &abort_now).ok());
+    RgbImageU8 aborted_srgb;
+    CHECK(!developWronskiMfsrBurst(cropped_burst, profile, zicfg, zmcfg, nullptr, &aborted_srgb,
+                                   nullptr, &abort_now)
+               .ok());
+
+    std::cout << "Wronski cropped ROI: lsc_max_rel_err=" << max_rel_err
+              << " rg_tint_err=" << max_rg_tint_err << " mfsr_rmse=" << mfsr_rmse
+              << " single_rmse=" << single_rmse << "\n";
+}
+
 }
 
 int main() {
@@ -1400,6 +2159,10 @@ int main() {
     testMultiSensorJsonAndLookPresetsAndPng();
     testAdversarialSecurityAndContractRegressions();
     testWaveG3ZeroCopyZslAndEvNormalizedBurst();
+    testPurpleLampPreCcmNeutralityAndNormalPurplePreserved();
+    testDefaultLookPresetWiringAndManualBypass();
+    testPortraitBokehSubjectSharpnessBackgroundBlurAndGuards();
+    testWronskiCroppedRoiBayerPhaseLscParityAndFallback();
     std::cout << "test_comp_photo: ALL PASSED\n";
     return 0;
 }

@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 iKKO MindOne Open VCU Project
+
+soong_namespace {}
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_binary {
+    name: "v3avpud_open",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "vcu_daemon.c",
+        "vcu_ipc.c",
+        "venc_mt6789_hw.c",
+        "venc_bitstream.c",
+        "venc_rc.c",
+    ],
+    cflags: [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+    ],
+    ldflags: [
+        "-Wl,-z,max-page-size=16384",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+    init_rc: [
+        "init.v3avpud_open.rc",
+    ],
+}

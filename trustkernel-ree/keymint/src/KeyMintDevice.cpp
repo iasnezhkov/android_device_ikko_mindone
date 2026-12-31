@@ -7,6 +7,7 @@
 #include "KeyMintDevice.h"
 
 #include <android-base/logging.h>
+#include <unistd.h>
 
 #include "AidlConvert.h"
 
@@ -144,9 +145,31 @@ MindOneKeyMintDevice::MindOneKeyMintDevice(
     : client_(std::move(client)), security_level_(security_level) {
     const std::vector<KmParam> boot_params = buildBootConfigureParams();
     const int32_t err = client_->configure(boot_params);
-    if (err != kKmErrorOk) {
-        LOG(WARNING) << "KeyMint TA configure returned " << err;
+    configured_ok_ = (err == kKmErrorOk);
+    if (!configured_ok_) {
+        LOG(WARNING) << "KeyMint TA initial configure returned " << err;
     }
+}
+
+bool MindOneKeyMintDevice::ensureConfigured(unsigned int max_attempts, unsigned int retry_delay_ms) {
+    if (configured_ok_) {
+        return true;
+    }
+    const std::vector<KmParam> boot_params = buildBootConfigureParams();
+    for (unsigned int attempt = 0; attempt < max_attempts; ++attempt) {
+        const int32_t err = client_->configure(boot_params);
+        if (err == kKmErrorOk) {
+            configured_ok_ = true;
+            LOG(INFO) << "KeyMint TA configured on retry attempt " << (attempt + 1u);
+            return true;
+        }
+        LOG(WARNING) << "KeyMint TA configure retry " << (attempt + 1u) << "/" << max_attempts
+                     << " returned " << err;
+        if (attempt + 1u < max_attempts && retry_delay_ms > 0u) {
+            ::usleep(retry_delay_ms * 1000u);
+        }
+    }
+    return false;
 }
 
 ::ndk::ScopedAStatus MindOneKeyMintDevice::getHardwareInfo(KeyMintHardwareInfo* info) {

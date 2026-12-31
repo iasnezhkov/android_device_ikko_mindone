@@ -353,7 +353,12 @@ jobs:
           python3 -B audio-hf/tests/routes_check.py --fault-controls --output "$RUNNER_TEMP/audio-routes"
           python3 -B audio-hf/tests/call_state_check.py
           python3 -B audio-hf/tests/input_capture_check.py
+          python3 -B audio-hf/tests/mic_dsp_check.py
           python3 -B audio-hf/tests/mixer_policy_check.py
+          python3 -B awinic-open/tests/awinic_tables_check.py
+          python3 -B bluetooth-open/tests/bt_vendor_check.py
+          python3 -B ion-open/tests/ion_mtk_check.py
+          python3 -B vcu-open/tests/vcu_open_check.py
           python3 -B bridges/audio/tests/sco_check.py
           python3 -B bridges/fingerprint/tests/lockout-persistence-check.py
           python3 -B bridges/fingerprint/tests/reset-contract-check.py

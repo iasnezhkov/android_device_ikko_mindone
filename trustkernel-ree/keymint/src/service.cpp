@@ -55,6 +55,9 @@ int main() {
 
     auto keymint = ::ndk::SharedRefBase::make<MindOneKeyMintDevice>(
         client, SecurityLevel::TRUSTED_ENVIRONMENT);
+    if (!keymint->ensureConfigured(10u, 300u)) {
+        LOG(ERROR) << "KeyMint TA not ready after startup retries; registering degraded";
+    }
     auto secure_clock = ::ndk::SharedRefBase::make<MindOneSecureClock>(client);
     auto shared_secret = ::ndk::SharedRefBase::make<MindOneSharedSecret>(client);
     auto rkp = ::ndk::SharedRefBase::make<MindOneRemotelyProvisionedComponent>(client);

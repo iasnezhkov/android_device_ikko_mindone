@@ -10,6 +10,7 @@
 #include "Types.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -26,6 +27,7 @@ struct WronskiMfsrConfig {
     uint32_t lk_iterations = 6;
     bool use_provided_shifts = false;
     std::vector<std::array<float, 2>> provided_shifts_px;
+    std::vector<float> frame_ev_scales;
 };
 
 struct WronskiMfsrResult {
@@ -36,13 +38,25 @@ struct WronskiMfsrResult {
     float mean_robustness = 1.0f;
 };
 
+struct BayerRoiCropResult {
+    Rect roi{};
+    std::array<float, 4> remapped_norm_crop = {0.0f, 0.0f, 1.0f, 1.0f};
+};
+
+Status computeEvenBayerRoi(uint32_t src_w, uint32_t src_h, const std::array<float, 4>& norm_crop,
+                           uint32_t border_margin_px, BayerRoiCropResult* out_crop);
+
+Status cropBayerRawRoi(const RawImage& src, const Rect& roi, RawImage* out_cropped);
+
 Status runWronskiMfsr(const std::vector<RawImage>& burst, const SensorProfile& profile,
                       const LinearIspConfig& isp_cfg, const WronskiMfsrConfig& mfsr_cfg,
-                      WronskiMfsrResult* out_result);
+                      WronskiMfsrResult* out_result,
+                      const std::atomic<bool>* abort_flag = nullptr);
 
 Status developWronskiMfsrBurst(const std::vector<RawImage>& burst, const SensorProfile& profile,
                                const LinearIspConfig& isp_cfg, const WronskiMfsrConfig& mfsr_cfg,
                                RgbImageF32* out_linear, RgbImageU8* out_srgb,
-                               WronskiMfsrResult* out_meta = nullptr);
+                               WronskiMfsrResult* out_meta = nullptr,
+                               const std::atomic<bool>* abort_flag = nullptr);
 
 }

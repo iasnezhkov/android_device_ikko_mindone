@@ -101,6 +101,8 @@ constexpr uint32_t kVkStructureTypePhysicalDeviceExternalBufferInfo = 1000071002
 constexpr uint32_t kVkStructureTypeExternalBufferProperties = 1000071003U;
 constexpr uint32_t kVkStructureTypeImportMemoryFdInfoKhr = 1000074000U;
 constexpr uint32_t kVkStructureTypeMemoryFdPropertiesKhr = 1000074001U;
+constexpr uint32_t kVkStructureTypeDeviceQueueGlobalPriorityCreateInfoKhr = 1000174000U;
+constexpr uint32_t kVkQueueGlobalPriorityLowKhr = 128U;
 constexpr uint32_t kVkExternalMemoryHandleTypeDmabufBitExt = 0x00000200U;
 constexpr uint32_t kVkExternalMemoryHandleTypeAndroidHardwareBufferBit = 0x00000400U;
 constexpr uint32_t kVkExternalMemoryFeatureDedicatedOnlyBit = 0x00000001U;
@@ -115,6 +117,8 @@ constexpr const char* kAhbExtensionName = "VK_ANDROID_external_memory_android_ha
 constexpr const char* kQueueFamilyForeignExtensionName = "VK_EXT_queue_family_foreign";
 constexpr const char* kExtMemFdExtensionName = "VK_KHR_external_memory_fd";
 constexpr const char* kExtMemDmabufExtensionName = "VK_EXT_external_memory_dma_buf";
+constexpr const char* kGlobalPriorityKhrExtensionName = "VK_KHR_global_priority";
+constexpr const char* kGlobalPriorityExtExtensionName = "VK_EXT_global_priority";
 
 constexpr uint32_t kVkQueueComputeBit = 0x00000002U;
 constexpr uint32_t kVkBufferUsageUniformBufferBit = 0x00000010U;
@@ -191,6 +195,12 @@ struct VkDeviceQueueCreateInfoRaw {
     uint32_t queueFamilyIndex;
     uint32_t queueCount;
     const float* pQueuePriorities;
+};
+
+struct VkDeviceQueueGlobalPriorityCreateInfoKhrRaw {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t globalPriority;
 };
 
 struct VkDeviceCreateInfoRaw {
@@ -1177,6 +1187,16 @@ inline void applyCcmSatDespillPixel(float r_in, float g_in, float b_in, float sa
                                     const Matrix3x3& ccm, float eff_sat, bool enable_despill,
                                     float despill_thresh, float despill_gate, float* out_r,
                                     float* out_g, float* out_b) {
+    if (enable_despill) {
+        const float min_rb = std::min(r_in, b_in);
+        if (min_rb > g_in && min_rb > 0.95f) {
+            const float rec = smoothstepf(0.95f, 1.35f, min_rb);
+            const float tgt = std::max(g_in, min_rb);
+            r_in = r_in * (1.0f - rec) + tgt * rec;
+            g_in = g_in * (1.0f - rec) + tgt * rec;
+            b_in = b_in * (1.0f - rec) + tgt * rec;
+        }
+    }
     float cx = ccm.m[0] * r_in + ccm.m[1] * g_in + ccm.m[2] * b_in;
     float cy = ccm.m[3] * r_in + ccm.m[4] * g_in + ccm.m[5] * b_in;
     float cz = ccm.m[6] * r_in + ccm.m[7] * g_in + ccm.m[8] * b_in;
@@ -1202,7 +1222,8 @@ inline void applyCcmSatDespillPixel(float r_in, float g_in, float b_in, float sa
 
     float c_max = std::max({ro, go, bo});
     float c_min = std::min({ro, go, bo});
-    float hi_sh = smoothstepf(0.92f, 1.38f, c_max) * smoothstepf(0.45f, 0.85f, c_min);
+    float hi_sh = smoothstepf(0.92f, 1.38f, c_max) *
+                  smoothstepf(0.45f, 0.85f, std::max(c_min, y_lin * 0.85f));
     float sm = std::max(sat_m, hi_sh);
     if (sm > 0.0f) {
         float neutral = std::max({y_lin, go, c_min});
@@ -1213,7 +1234,8 @@ inline void applyCcmSatDespillPixel(float r_in, float g_in, float b_in, float sa
 
     if (enable_despill) {
         float y_post = 0.2126f * ro + 0.7152f * go + 0.0722f * bo;
-        float mag_excess = std::min(ro, bo) - go;
+        float min_rb_post = std::min(ro, bo);
+        float mag_excess = min_rb_post - go;
         if (mag_excess > 0.0f && y_post > despill_gate) {
             float srgb_l = srgbOetfScalar(std::clamp(y_post, 0.0f, 1.0f));
             if (srgb_l <= despill_thresh) {
@@ -1230,7 +1252,8 @@ inline void applyCcmSatDespillPixel(float r_in, float g_in, float b_in, float sa
             float srgb_chroma = (smax - smin) / smax;
             float luma_hi = std::max(0.83f, despill_thresh + 0.02f);
             float luma_w = smoothstepf(despill_thresh, luma_hi, srgb_l);
-            float neutral_w = 1.0f - smoothstepf(0.22f, 0.38f, srgb_chroma);
+            float clip_mag = smoothstepf(0.95f, 1.30f, min_rb_post);
+            float neutral_w = std::max(1.0f - smoothstepf(0.22f, 0.38f, srgb_chroma), clip_mag);
             float w = luma_w * neutral_w * 0.92f;
             ro = ro * (1.0f - w) + y_post * w;
             go = go * (1.0f - w) + y_post * w;
@@ -1298,8 +1321,8 @@ AeStats computeGlobalAeStatsFromRaw(const RawImage& raw, const LinearIspConfig& 
             ? std::pow(2.0f, std::clamp(cfg.exposure_ev_offset, -12.0f, 12.0f))
             : 1.0f;
     const float wl = std::max(raw.white_level, 1.0f);
-    const float sat_lo = std::clamp(cfg.highlight_sat_threshold, 0.70f, 0.94f);
-    const float sat_hi = std::min(sat_lo + 0.08f, 0.97f);
+    const float sat_lo = std::clamp(cfg.highlight_sat_threshold, 0.70f, 0.92f);
+    const float sat_hi = std::max(std::min(sat_lo + 0.08f, 0.96f), sat_lo + 0.02f);
     const float despill_thresh = std::max(cfg.highlight_despill_luma, 0.101f);
     const float despill_gate = despillLinearGate(despill_thresh);
     const uint32_t unit = raw.is_quad_bayer ? 4U : 2U;
@@ -3278,14 +3301,14 @@ struct VulkanIspPipeline::RuntimeHandles {
                 makeLayout({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ubo(5), ssbo(6), ssbo(7),
                             ssbo(8), ssbo(9)},
                            0U, &dsl_video_eis, &pl_video_eis) &&
-                makeVidSpec(0U, 16U, 16U, 0U, 0U, 0U, &pipe_video_eis_quad[0]) &&
-                makeVidSpec(0U, 16U, 16U, 1U, 0U, 0U, &pipe_video_eis_quad[1]) &&
-                makeVidSpec(0U, 16U, 16U, 0U, 1U, 0U, &pipe_video_eis_quad[2]) &&
-                makeVidSpec(0U, 16U, 16U, 1U, 1U, 0U, &pipe_video_eis_quad[3]) &&
-                makeVidSpec(0U, 16U, 16U, 0U, 0U, 1U, &pipe_video_eis_quad_dual[0]) &&
-                makeVidSpec(0U, 16U, 16U, 1U, 0U, 1U, &pipe_video_eis_quad_dual[1]) &&
-                makeVidSpec(0U, 16U, 16U, 0U, 1U, 1U, &pipe_video_eis_quad_dual[2]) &&
-                makeVidSpec(0U, 16U, 16U, 1U, 1U, 1U, &pipe_video_eis_quad_dual[3]) &&
+                makeVidSpec(0U, 8U, 8U, 0U, 0U, 0U, &pipe_video_eis_quad[0]) &&
+                makeVidSpec(0U, 8U, 8U, 1U, 0U, 0U, &pipe_video_eis_quad[1]) &&
+                makeVidSpec(0U, 8U, 8U, 0U, 1U, 0U, &pipe_video_eis_quad[2]) &&
+                makeVidSpec(0U, 8U, 8U, 1U, 1U, 0U, &pipe_video_eis_quad[3]) &&
+                makeVidSpec(0U, 8U, 8U, 0U, 0U, 1U, &pipe_video_eis_quad_dual[0]) &&
+                makeVidSpec(0U, 8U, 8U, 1U, 0U, 1U, &pipe_video_eis_quad_dual[1]) &&
+                makeVidSpec(0U, 8U, 8U, 0U, 1U, 1U, &pipe_video_eis_quad_dual[2]) &&
+                makeVidSpec(0U, 8U, 8U, 1U, 1U, 1U, &pipe_video_eis_quad_dual[3]) &&
                 makeVidSpec(1U, 16U, 16U, 0U, 0U, 0U, &pipe_video_eis_ae1[0]) &&
                 makeVidSpec(1U, 16U, 16U, 1U, 0U, 0U, &pipe_video_eis_ae1[1]) &&
                 makeVidSpec(1U, 16U, 16U, 0U, 1U, 0U, &pipe_video_eis_ae1[2]) &&
@@ -3295,10 +3318,10 @@ struct VulkanIspPipeline::RuntimeHandles {
                 makeVidSpec(3U, 16U, 16U, 1U, 0U, 0U, &pipe_video_eis_mhc[1]) &&
                 makeVidSpec(3U, 16U, 16U, 0U, 0U, 1U, &pipe_video_eis_mhc_dual[0]) &&
                 makeVidSpec(3U, 16U, 16U, 1U, 0U, 1U, &pipe_video_eis_mhc_dual[1]) &&
-                makeVidSpec(4U, 16U, 16U, 0U, 0U, 0U, &pipe_video_eis_bilin[0]) &&
-                makeVidSpec(4U, 16U, 16U, 1U, 0U, 0U, &pipe_video_eis_bilin[1]) &&
-                makeVidSpec(4U, 16U, 16U, 0U, 0U, 1U, &pipe_video_eis_bilin_dual[0]) &&
-                makeVidSpec(4U, 16U, 16U, 1U, 0U, 1U, &pipe_video_eis_bilin_dual[1]) &&
+                makeVidSpec(4U, 8U, 8U, 0U, 0U, 0U, &pipe_video_eis_bilin[0]) &&
+                makeVidSpec(4U, 8U, 8U, 1U, 0U, 0U, &pipe_video_eis_bilin[1]) &&
+                makeVidSpec(4U, 8U, 8U, 0U, 0U, 1U, &pipe_video_eis_bilin_dual[0]) &&
+                makeVidSpec(4U, 8U, 8U, 1U, 0U, 1U, &pipe_video_eis_bilin_dual[1]) &&
                 makeVidSpec(5U, 16U, 16U, 0U, 0U, 0U, &pipe_video_eis_stats3a[0]) &&
                 makeVidSpec(5U, 16U, 16U, 1U, 0U, 0U, &pipe_video_eis_stats3a[1]) &&
                 makeVidSpec(5U, 16U, 16U, 0U, 1U, 0U, &pipe_video_eis_stats3a[2]) &&
@@ -4184,6 +4207,9 @@ Status VulkanIspPipeline::probeVulkanDevice() {
     for (const auto& cand : candidates) {
         const uint32_t req_queues = std::min<uint32_t>(2U, cand.queue_count);
         const float prios[2] = {0.5f, 1.0f};
+        VkDeviceQueueGlobalPriorityCreateInfoKhrRaw gprio{};
+        gprio.sType = kVkStructureTypeDeviceQueueGlobalPriorityCreateInfoKhr;
+        gprio.globalPriority = kVkQueueGlobalPriorityLowKhr;
         VkDeviceQueueCreateInfoRaw qci{};
         qci.sType = kVkStructureTypeDeviceQueueCreateInfo;
         qci.queueFamilyIndex = cand.queue_family;
@@ -4195,6 +4221,16 @@ Status VulkanIspPipeline::probeVulkanDevice() {
         bool ahb_dedicated_only = false;
         bool dmabuf_wanted = false;
         bool dmabuf_dedicated_only = false;
+        bool gprio_wanted = false;
+        if (deviceHasExtension(cand.handle, kGlobalPriorityKhrExtensionName)) {
+            gprio_wanted = true;
+            wanted_exts.push_back(kGlobalPriorityKhrExtensionName);
+            qci.pNext = &gprio;
+        } else if (deviceHasExtension(cand.handle, kGlobalPriorityExtExtensionName)) {
+            gprio_wanted = true;
+            wanted_exts.push_back(kGlobalPriorityExtExtensionName);
+            qci.pNext = &gprio;
+        }
         if (app.apiVersion >= kVkApiVersion11 && cand.props.apiVersion >= kVkApiVersion11) {
             auto get_ext_buf_props =
                 reinterpret_cast<PfnGetPhysicalDeviceExternalBufferProperties>(
@@ -4250,18 +4286,38 @@ Status VulkanIspPipeline::probeVulkanDevice() {
         bool dmabuf_ext_enabled = dmabuf_wanted;
         if (create_dev(cand.handle, &dci, nullptr, &rt_->device) != 0 || !rt_->device) {
             rt_->device = nullptr;
-            if (wanted_exts.empty()) {
-                continue;
+            if (gprio_wanted) {
+                qci.pNext = nullptr;
+                std::vector<const char*> ext_no_gprio;
+                ext_no_gprio.reserve(wanted_exts.size());
+                for (const char* ext : wanted_exts) {
+                    if (std::strcmp(ext, kGlobalPriorityKhrExtensionName) != 0 &&
+                        std::strcmp(ext, kGlobalPriorityExtExtensionName) != 0) {
+                        ext_no_gprio.push_back(ext);
+                    }
+                }
+                dci.enabledExtensionCount = static_cast<uint32_t>(ext_no_gprio.size());
+                dci.ppEnabledExtensionNames =
+                    ext_no_gprio.empty() ? nullptr : ext_no_gprio.data();
+                if (create_dev(cand.handle, &dci, nullptr, &rt_->device) != 0 || !rt_->device) {
+                    rt_->device = nullptr;
+                }
             }
-            ahb_ext_enabled = false;
-            ahb_dedicated_only = false;
-            dmabuf_ext_enabled = false;
-            dmabuf_dedicated_only = false;
-            dci.enabledExtensionCount = 0U;
-            dci.ppEnabledExtensionNames = nullptr;
-            if (create_dev(cand.handle, &dci, nullptr, &rt_->device) != 0 || !rt_->device) {
-                rt_->device = nullptr;
-                continue;
+            if (!rt_->device) {
+                if (wanted_exts.empty()) {
+                    continue;
+                }
+                qci.pNext = nullptr;
+                ahb_ext_enabled = false;
+                ahb_dedicated_only = false;
+                dmabuf_ext_enabled = false;
+                dmabuf_dedicated_only = false;
+                dci.enabledExtensionCount = 0U;
+                dci.ppEnabledExtensionNames = nullptr;
+                if (create_dev(cand.handle, &dci, nullptr, &rt_->device) != 0 || !rt_->device) {
+                    rt_->device = nullptr;
+                    continue;
+                }
             }
         }
 
@@ -4683,20 +4739,43 @@ std::vector<SpirvShaderAsset> VulkanIspPipeline::loadedShaders() const {
 
 bool VulkanIspPipeline::processGpu(const RawImage& raw, const SensorProfile& profile,
                                    const LinearIspConfig& cfg, RgbImageF32* out_linear,
-                                   RgbImageU8* out_srgb, VulkanPassTimings* out_timings) {
+                                   RgbImageU8* out_srgb, VulkanPassTimings* out_timings,
+                                   const std::atomic<bool>* abort_flag, bool* out_aborted) {
+    if (out_aborted) {
+        *out_aborted = false;
+    }
+    if (abort_flag && abort_flag->load(std::memory_order_acquire)) {
+        if (out_aborted) {
+            *out_aborted = true;
+        }
+        return false;
+    }
     if (cfg_.force_cpu_fallback || !rt_) {
         return false;
     }
     std::lock_guard<std::mutex> lock(rt_->gpu_mu);
-    const bool ok = processGpuLocked(raw, profile, cfg, out_linear, out_srgb, out_timings, false);
-    rt_->releaseIspBuffers();
+    const bool ok = processGpuLocked(raw, profile, cfg, out_linear, out_srgb, out_timings, false,
+                                     abort_flag, out_aborted);
     return ok;
 }
 
 bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfile& profile,
                                          const LinearIspConfig& cfg, RgbImageF32* out_linear,
                                          RgbImageU8* out_srgb, VulkanPassTimings* out_timings,
-                                         bool use_gpu_hdr_out) {
+                                         bool use_gpu_hdr_out,
+                                         const std::atomic<bool>* abort_flag, bool* out_aborted) {
+    auto checkAborted = [&]() -> bool {
+        if (abort_flag && abort_flag->load(std::memory_order_acquire)) {
+            if (out_aborted) {
+                *out_aborted = true;
+            }
+            return true;
+        }
+        return false;
+    };
+    if (checkAborted()) {
+        return false;
+    }
     if (cfg_.force_cpu_fallback || !rt_) {
         return false;
     }
@@ -4730,7 +4809,7 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
     const float safe_hi_rolloff = std::clamp(finiteOr(cfg.highlight_rolloff, 0.88f), 0.20f, 4.0f);
     const float safe_despill_luma =
         std::clamp(finiteOr(cfg.highlight_despill_luma, 190.0f / 255.0f), 0.10f, 0.99f);
-    const float safe_sat_thresh = finiteOr(cfg.highlight_sat_threshold, 0.88f);
+    const float safe_sat_thresh = finiteOr(cfg.highlight_sat_threshold, 0.84f);
     const float hi_iso_t = smoothstepf(0.85f, 4.0f, std::log2(safe_gain));
     const float eff_lc_fine = std::max(safe_lc_fine, 0.0f) * (1.0f - 0.68f * hi_iso_t);
     const float eff_lc_mid = std::max(safe_lc_mid, 0.0f);
@@ -4771,6 +4850,9 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
     }
 
     uint32_t max_ext_h = static_cast<uint32_t>(cam_budget / row_cam_bytes);
+    if (static_cast<uint64_t>(w) * h > 4194304ULL && 1024U > 2U * halo + 64U) {
+        max_ext_h = std::min<uint32_t>(max_ext_h, 1024U);
+    }
     max_ext_h &= ~3U;
     uint32_t strip_core_step = h;
     uint32_t alloc_ext_h = h;
@@ -4878,7 +4960,7 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
             : 1.0f;
     const float wl = std::max(finiteOr(raw.white_level, 1023.0f), 1.0f);
     const float sat_lo = std::clamp(safe_sat_thresh, 0.70f, 0.94f);
-    const float sat_hi = std::min(sat_lo + 0.08f, 0.97f);
+    const float sat_hi = std::min(sat_lo + 0.08f, 0.94f);
     const float despill_thresh = std::max(safe_despill_luma, 0.101f);
     const float despill_gate = despillLinearGate(despill_thresh);
     const float g_clamped = safe_gain;
@@ -5130,6 +5212,9 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
     } raw_binding_restorer{rt_.get()};
 
     for (uint32_t core_y0 = 0; core_y0 < h; core_y0 += strip_core_step) {
+        if (checkAborted()) {
+            return false;
+        }
         const uint32_t core_y1 = std::min(core_y0 + strip_core_step, h);
         const uint32_t ext_y0 =
             (multi_strip && core_y0 > halo) ? ((core_y0 - halo) & ~3U) : 0U;
@@ -5331,6 +5416,9 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
             });
 
             if (out_srgb) {
+                if (checkAborted()) {
+                    return false;
+                }
                 auto ts2 = std::chrono::steady_clock::now();
                 if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
                         recordLtmBasePasses(cb, ext_h, ds, dw, dh);
@@ -5355,23 +5443,34 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
                                 rt_->recordComputeBarrier(cb);
                             }
                         }
-                        recordRlPasses(cb, ext_h);
-                        rt_->recordHostReadBarrier(cb);
+                        if (!do_rl && !do_sharp) {
+                            rt_->recordHostReadBarrier(cb);
+                        }
                     })) {
                     return false;
                 }
                 auto ts3 = std::chrono::steady_clock::now();
                 timings.ccm_tonemap_ms +=
                     std::chrono::duration<double, std::milli>(ts3 - ts2).count();
+                if (do_rl || do_sharp) {
+                    if (checkAborted()) {
+                        return false;
+                    }
+                    auto ts4 = std::chrono::steady_clock::now();
+                    if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
+                            recordRlPasses(cb, ext_h);
+                            rt_->recordHostReadBarrier(cb);
+                        })) {
+                        return false;
+                    }
+                    auto ts5 = std::chrono::steady_clock::now();
+                    timings.rl_deconv_ms +=
+                        std::chrono::duration<double, std::milli>(ts5 - ts4).count();
+                }
             }
         } else {
             auto tg0 = std::chrono::steady_clock::now();
             if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
-                    if (rt_->query_pool != 0 && rt_->cmd_reset_query_pool) {
-                        rt_->cmd_reset_query_pool(cb, rt_->query_pool, 0U, 6U);
-                    }
-                    rt_->recordTimestamp(cb, kVkPipelineStageTopOfPipeBit, 0U);
-
                     rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_black_lsc);
                     rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_black_lsc, 0U, 1U,
                                      &rt_->ds_black_lsc, 0U, nullptr);
@@ -5379,7 +5478,6 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
                                             sizeof(BlackLscPush), &bl_pc);
                     rt_->cmd_dispatch(cb, gx, gy, 1U);
                     rt_->recordComputeBarrier(cb);
-                    rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 1U);
 
                     rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute,
                                            rt_->pipe_demosaic[raw.is_quad_bayer ? 1U : 0U]);
@@ -5389,11 +5487,8 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
                                             sizeof(DemosaicPush), &dm_pc);
                     rt_->cmd_dispatch(cb, gx, gy, 1U);
                     rt_->recordComputeBarrier(cb);
-                    rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 2U);
 
                     recordLtmBasePasses(cb, ext_h, ds, dw, dh);
-                    rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 3U);
-
                     recordTonemapPass(cb, gx, gy, 0U, ext_y0);
                     if (do_lc || do_nr_fine || do_rl || do_sharp) {
                         rt_->recordComputeBarrier(cb);
@@ -5415,27 +5510,15 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
                             rt_->recordComputeBarrier(cb);
                         }
                     }
-                    rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 4U);
-
-                    recordRlPasses(cb, ext_h);
+                    if (do_rl || do_sharp) {
+                        recordRlPasses(cb, ext_h);
+                    }
                     rt_->recordHostReadBarrier(cb);
-                    rt_->recordTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 5U);
                 })) {
                 return false;
             }
             auto tg1 = std::chrono::steady_clock::now();
-            std::array<double, 5> pass_ms{};
-            double wall_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
-            if (rt_->readTimestampsMs(&pass_ms) &&
-                (pass_ms[0] + pass_ms[1] + pass_ms[2] + pass_ms[3] + pass_ms[4]) > 0.001) {
-                timings.black_lsc_ms += pass_ms[0];
-                timings.demosaic_ms += pass_ms[1];
-                timings.ltm_prep_ms += pass_ms[2];
-                timings.ccm_tonemap_ms += pass_ms[3];
-                timings.rl_deconv_ms += pass_ms[4];
-            } else {
-                timings.ccm_tonemap_ms += wall_ms;
-            }
+            timings.ccm_tonemap_ms += std::chrono::duration<double, std::milli>(tg1 - tg0).count();
         }
 
         if (out_srgb) {
@@ -5460,8 +5543,18 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
 Status VulkanIspPipeline::process(const RawImage& raw, const SensorProfile& profile,
                                   const LinearIspConfig& cfg, RgbImageF32* out_linear,
                                   RgbImageU8* out_srgb) {
+    return processWithAbort(raw, profile, cfg, out_linear, out_srgb, nullptr);
+}
+
+Status VulkanIspPipeline::processWithAbort(const RawImage& raw, const SensorProfile& profile,
+                                           const LinearIspConfig& cfg, RgbImageF32* out_linear,
+                                           RgbImageU8* out_srgb,
+                                           const std::atomic<bool>* abort_flag) {
     if (!raw.hasUnpackedRaw16()) {
         return Status::Error(ErrorCode::InvalidArgument, "invalid input RawImage");
+    }
+    if (abort_flag && abort_flag->load(std::memory_order_acquire)) {
+        return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
     }
     if (!initialized_.load(std::memory_order_acquire)) {
         Status ist = initialize();
@@ -5471,7 +5564,8 @@ Status VulkanIspPipeline::process(const RawImage& raw, const SensorProfile& prof
     }
     auto t0 = std::chrono::steady_clock::now();
     VulkanPassTimings timings{};
-    if (processGpu(raw, profile, cfg, out_linear, out_srgb, &timings)) {
+    bool aborted = false;
+    if (processGpu(raw, profile, cfg, out_linear, out_srgb, &timings, abort_flag, &aborted)) {
         auto t1 = std::chrono::steady_clock::now();
         timings.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         {
@@ -5479,6 +5573,9 @@ Status VulkanIspPipeline::process(const RawImage& raw, const SensorProfile& prof
             last_timings_ = timings;
         }
         return Status::Ok();
+    }
+    if (aborted || (abort_flag && abort_flag->load(std::memory_order_acquire))) {
+        return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
     }
 
     Status st = cpu_fallback_.process(raw, profile, cfg, out_linear, out_srgb);
@@ -5928,8 +6025,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
         (raw.height >= ae_unit) ? ((raw.height - ae_unit) / ae_step + 1U) : 0U;
     const bool do_gpu_ae =
         cfg.enable_ltm && cfg.enable_auto_exposure && ae_ncols > 0U && ae_nrows > 0U;
-    const float sat_lo = std::clamp(cfg.highlight_sat_threshold, 0.70f, 0.94f);
-    const float sat_hi = std::min(sat_lo + 0.08f, 0.97f);
+    const float sat_lo = std::clamp(cfg.highlight_sat_threshold, 0.70f, 0.92f);
+    const float sat_hi = std::max(std::min(sat_lo + 0.08f, 0.96f), sat_lo + 0.02f);
     const float despill_thresh = std::max(cfg.highlight_despill_luma, 0.101f);
     const float despill_gate = despillLinearGate(despill_thresh);
     const uint32_t mid_s = num_slices / 2U;
@@ -6056,7 +6153,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
         std::memcpy(&ubo.sec_precomp[3], &sec_flags_bits, sizeof(uint32_t));
     }
 
-    const uint32_t gx = (stride_u32 + 3U) / 4U;
+    const uint32_t out_cols_u32 = (out_w + 3U) >> 2U;
+    const uint32_t gx = do_full_res_mhc ? ((stride_u32 + 3U) / 4U) : ((out_cols_u32 + 7U) / 8U);
     const uint32_t gy = (out_h + 15U) / 16U;
     const uint32_t ae_gx = (ae_ncols + 15U) / 16U;
     const uint32_t ae_gy = (ae_nrows + 15U) / 16U;
@@ -6082,7 +6180,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
                               (rt_->ae_frame_counter % 4U) == 0U;
             if (run_ae_dispatch) {
                 ubo.tone_extra[3] =
-                    throttled_stream ? ((rt_->ae_frame_counter == 0U) ? 1.0f : 0.42f) : 0.18f;
+                    (rt_->ae_frame_counter == 0U || ev_jumped) ? 1.0f
+                                                               : (throttled_stream ? 0.28f : 0.18f);
             }
         }
     } else {
@@ -6117,7 +6216,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
                    : (use_bilin ? rt_->pipe_video_eis_bilin[packed_mtk ? 1U : 0U]
                                 : rt_->pipe_video_eis_quad[spec_idx]));
     const VkPipelineHandle ae1_pipe = rt_->pipe_video_eis_ae1[spec_idx];
-    const uint32_t sec_gx = run_secondary_scale ? ((sec_w + 15U) / 16U) : 0U;
+    const uint32_t sec_cols_u32 = (sec_w + 3U) >> 2U;
+    const uint32_t sec_gx = run_secondary_scale ? ((sec_cols_u32 + 7U) / 8U) : 0U;
     const uint32_t sec_gy = run_secondary_scale ? ((sec_h + 15U) / 16U) : 0U;
     const bool want_video_timings = (out_timings != nullptr && out_timings->collect_gpu_timestamps);
     const VkQueryPoolHandle vid_qp =
@@ -6153,10 +6253,7 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
                 rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_nv12_scale);
                 rt_->cmd_dispatch(cb, sec_gx, sec_gy, 1U);
             }
-            if (!zero_copy_out_dmabuf || (run_secondary && !sec_zero_copy_out_dmabuf) ||
-                want_gpu_3a) {
-                rt_->recordHostReadBarrier(cb);
-            }
+            rt_->recordHostReadBarrier(cb);
             if (want_video_timings && vid_qp != 0) {
                 rt_->recordVideoTimestamp(cb, kVkPipelineStageBottomOfPipeBit, 1U);
             }
@@ -6418,8 +6515,8 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
     const float knee = 0.62f;
     const float w_span = std::max(cfg.highlight_rolloff * 2.2f - knee, 0.45f);
     const float alpha = (1.0f - knee) / w_span;
-    const float sat_lo = std::clamp(cfg.highlight_sat_threshold, 0.70f, 0.94f);
-    const float sat_hi = std::min(sat_lo + 0.08f, 0.97f);
+    const float sat_lo = std::clamp(cfg.highlight_sat_threshold, 0.70f, 0.92f);
+    const float sat_hi = std::max(std::min(sat_lo + 0.08f, 0.96f), sat_lo + 0.02f);
     const float despill_thresh = std::max(cfg.highlight_despill_luma, 0.101f);
     const float despill_gate = despillLinearGate(despill_thresh);
 
@@ -6665,6 +6762,16 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
                 float sm_raw = (c00[3] * (1.0f - tx) + c10[3] * tx) * (1.0f - ty) +
                                (c01[3] * (1.0f - tx) + c11[3] * tx) * ty;
 
+                if (cfg.enable_highlight_magenta_despill) {
+                    const float min_rb = std::min(cam_r, cam_b);
+                    if (min_rb > cam_g && min_rb > 0.95f) {
+                        const float rec = smoothstepf(0.95f, 1.35f, min_rb);
+                        const float tgt = std::max(cam_g, min_rb);
+                        cam_r = cam_r * (1.0f - rec) + tgt * rec;
+                        cam_g = cam_g * (1.0f - rec) + tgt * rec;
+                        cam_b = cam_b * (1.0f - rec) + tgt * rec;
+                    }
+                }
                 float cr = ccm.m[0] * cam_r + ccm.m[1] * cam_g + ccm.m[2] * cam_b;
                 float cg = ccm.m[3] * cam_r + ccm.m[4] * cam_g + ccm.m[5] * cam_b;
                 float cb = ccm.m[6] * cam_r + ccm.m[7] * cam_g + ccm.m[8] * cam_b;
@@ -6689,7 +6796,8 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
 
                 float c_max = std::max({sr, sg, sb});
                 float c_min = std::min({sr, sg, sb});
-                float hi_sh = smoothstepf(0.92f, 1.38f, c_max) * smoothstepf(0.45f, 0.85f, c_min);
+                float hi_sh = smoothstepf(0.92f, 1.38f, c_max) *
+                              smoothstepf(0.45f, 0.85f, std::max(c_min, y_lin * 0.85f));
                 float sm = std::max(sm_raw, hi_sh);
                 if (sm > 0.0f) {
                     float neu = std::max({y_lin, sg, c_min});
@@ -6699,7 +6807,8 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
                 }
                 if (cfg.enable_highlight_magenta_despill) {
                     const float y_post = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
-                    if (std::min(sr, sb) > sg && y_post > despill_gate) {
+                    const float min_rb_post = std::min(sr, sb);
+                    if (min_rb_post > sg && y_post > despill_gate) {
                         const float srgb_l = srgbOetfScalar(y_post);
                         if (srgb_l > despill_thresh) {
                             const float sc_r = srgbOetfScalar(sr);
@@ -6709,8 +6818,11 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
                             const float smin = std::min({sc_r, sc_g, sc_b});
                             const float chroma = (smax - smin) / smax;
                             const float luma_hi = std::max(0.83f, despill_thresh + 0.02f);
+                            const float clip_mag = smoothstepf(0.95f, 1.30f, min_rb_post);
+                            const float neutral_w =
+                                std::max(1.0f - smoothstepf(0.22f, 0.38f, chroma), clip_mag);
                             const float w = smoothstepf(despill_thresh, luma_hi, srgb_l) *
-                                            (1.0f - smoothstepf(0.22f, 0.38f, chroma)) * 0.92f;
+                                            neutral_w * 0.92f;
                             sr = sr * (1.0f - w) + y_post * w;
                             sg = sg * (1.0f - w) + y_post * w;
                             sb = sb * (1.0f - w) + y_post * w;
@@ -6737,7 +6849,10 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
                 sg *= sc;
                 sb *= sc;
                 float mn = std::min({sr, sg, sb});
-                float hi_w = smoothstepf(0.76f, 0.92f, out_l) * smoothstepf(0.48f, 0.72f, mn);
+                float mx = std::max({sr, sg, sb});
+                float hi_w = smoothstepf(0.76f, 0.92f, out_l) *
+                             std::max(smoothstepf(0.48f, 0.72f, mn),
+                                      smoothstepf(1.05f, 1.45f, mx));
                 if (hi_w > 0.0f) {
                     sr = sr * (1.0f - hi_w) + out_l * hi_w;
                     sg = sg * (1.0f - hi_w) + out_l * hi_w;
@@ -6963,6 +7078,15 @@ void VulkanIspPipeline::releaseVideoBuffers() {
     rt_->releaseVideoBuffers();
 }
 
+void VulkanIspPipeline::releaseStillBuffers() {
+    if (!rt_) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(rt_->gpu_mu);
+    rt_->releaseIspBuffers();
+    rt_->releaseHdrBuffers();
+}
+
 size_t VulkanIspPipeline::importedBufferCount() const {
     if (!rt_) {
         return 0U;
@@ -6977,19 +7101,45 @@ size_t VulkanIspPipeline::importedBufferCount() const {
 bool VulkanIspPipeline::mergeHdrPlusBurstGpu(const std::vector<const RawImage*>& burst,
                                              const SensorProfile& profile,
                                              const BurstAlignConfig& cfg,
-                                             BurstMergeResult* out_result, double* out_merge_ms) {
+                                             BurstMergeResult* out_result, double* out_merge_ms,
+                                             const std::atomic<bool>* abort_flag,
+                                             bool* out_aborted) {
+    if (out_aborted) {
+        *out_aborted = false;
+    }
+    if (abort_flag && abort_flag->load(std::memory_order_acquire)) {
+        if (out_aborted) {
+            *out_aborted = true;
+        }
+        return false;
+    }
     if (cfg_.force_cpu_fallback || !rt_) {
         return false;
     }
     std::lock_guard<std::mutex> lock(rt_->gpu_mu);
-    return mergeHdrPlusBurstGpuLocked(burst, profile, cfg, out_result, out_merge_ms, true);
+    return mergeHdrPlusBurstGpuLocked(burst, profile, cfg, out_result, out_merge_ms, true,
+                                      abort_flag, out_aborted);
 }
 
 bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawImage*>& burst,
                                                    const SensorProfile& profile,
                                                    const BurstAlignConfig& cfg,
                                                    BurstMergeResult* out_result,
-                                                   double* out_merge_ms, bool readback_raw) {
+                                                   double* out_merge_ms, bool readback_raw,
+                                                   const std::atomic<bool>* abort_flag,
+                                                   bool* out_aborted) {
+    auto checkAborted = [&]() -> bool {
+        if (abort_flag && abort_flag->load(std::memory_order_acquire)) {
+            if (out_aborted) {
+                *out_aborted = true;
+            }
+            return true;
+        }
+        return false;
+    };
+    if (checkAborted()) {
+        return false;
+    }
     if (cfg_.force_cpu_fallback || !rt_ || !out_result || burst.empty() || !burst[0]) {
         return false;
     }
@@ -7376,6 +7526,9 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
 
     const bool single_chunk = (num_alts_total <= chunk_alts);
     if (single_chunk) {
+        if (checkAborted()) {
+            return false;
+        }
         uploadChunkEvScales(0U, num_alts_total);
         for (uint32_t a = 0; a < num_alts_total; ++a) {
             rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
@@ -7390,7 +7543,17 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
                                  &rt_->ds_hdr_merge, 0U, nullptr);
                 recordUnpack(cb, num_alts_total, 4U);
                 recordAlign(cb, num_alts_total);
-                for (uint32_t ch = 0; ch < 4U; ++ch) {
+                rt_->recordHostReadBarrier(cb);
+            })) {
+            return false;
+        }
+        for (uint32_t ch = 0; ch < 4U; ++ch) {
+            if (checkAborted()) {
+                return false;
+            }
+            if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
+                    rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_hdr_merge, 0U, 1U,
+                                     &rt_->ds_hdr_merge, 0U, nullptr);
                     recordUnpack(cb, num_alts_total, ch, false);
                     HdrMergePush p = pc;
                     p.mode = 2U;
@@ -7402,10 +7565,12 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
                     rt_->recordComputeBarrier(cb);
                     recordMergeChunk(cb, num_alts_total, true, cfg.enable_spatial_wiener);
                     recordRepack(cb, ch);
-                }
-                rt_->recordHostReadBarrier(cb);
-            })) {
-            return false;
+                    if (ch == 3U) {
+                        rt_->recordHostReadBarrier(cb);
+                    }
+                })) {
+                return false;
+            }
         }
         rt_->invalidateBuffer(rt_->buf_hdr_shifts);
         std::memcpy(all_shifts.data(), rt_->buf_hdr_shifts.mapped,
@@ -7413,6 +7578,9 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
     } else {
         rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_bytes);
         for (uint32_t base = 0; base < num_alts_total; base += chunk_alts) {
+            if (checkAborted()) {
+                return false;
+            }
             const uint32_t alts = std::min(chunk_alts, num_alts_total - base);
             uploadChunkEvScales(base, alts);
             for (uint32_t a = 0; a < alts; ++a) {
@@ -7440,6 +7608,9 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
         for (uint32_t ch = 0; ch < 4U; ++ch) {
             bool first_chunk = true;
             for (uint32_t base = 0; base < num_alts_total; base += chunk_alts) {
+                if (checkAborted()) {
+                    return false;
+                }
                 const uint32_t alts = std::min(chunk_alts, num_alts_total - base);
                 uploadChunkEvScales(base, alts);
                 for (uint32_t a = 0; a < alts; ++a) {
@@ -7553,24 +7724,29 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
 Status VulkanIspPipeline::mergeHdrPlusBurstRaw(const std::vector<RawImage>& burst,
                                                const SensorProfile& profile,
                                                const BurstAlignConfig& burst_cfg,
-                                               BurstMergeResult* out_merge, bool* out_used_gpu) {
+                                               BurstMergeResult* out_merge, bool* out_used_gpu,
+                                               const std::atomic<bool>* abort_flag) {
     std::vector<const RawImage*> ptrs;
     ptrs.reserve(burst.size());
     for (const auto& img : burst) {
         ptrs.push_back(&img);
     }
-    return mergeHdrPlusBurstRaw(ptrs, profile, burst_cfg, out_merge, out_used_gpu);
+    return mergeHdrPlusBurstRaw(ptrs, profile, burst_cfg, out_merge, out_used_gpu, abort_flag);
 }
 
 Status VulkanIspPipeline::mergeHdrPlusBurstRaw(const std::vector<const RawImage*>& burst,
                                                const SensorProfile& profile,
                                                const BurstAlignConfig& burst_cfg,
-                                               BurstMergeResult* out_merge, bool* out_used_gpu) {
+                                               BurstMergeResult* out_merge, bool* out_used_gpu,
+                                               const std::atomic<bool>* abort_flag) {
     if (!out_merge) {
         return Status::Error(ErrorCode::InvalidArgument, "out_merge is null");
     }
     if (out_used_gpu) {
         *out_used_gpu = false;
+    }
+    if (abort_flag && abort_flag->load(std::memory_order_acquire)) {
+        return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
     }
     if (!initialized_.load(std::memory_order_acquire)) {
         Status ist = initialize();
@@ -7579,7 +7755,9 @@ Status VulkanIspPipeline::mergeHdrPlusBurstRaw(const std::vector<const RawImage*
         }
     }
     double hdr_merge_ms = 0.0;
-    if (mergeHdrPlusBurstGpu(burst, profile, burst_cfg, out_merge, &hdr_merge_ms)) {
+    bool aborted = false;
+    if (mergeHdrPlusBurstGpu(burst, profile, burst_cfg, out_merge, &hdr_merge_ms, abort_flag,
+                             &aborted)) {
         if (out_used_gpu) {
             *out_used_gpu = true;
         }
@@ -7589,6 +7767,9 @@ Status VulkanIspPipeline::mergeHdrPlusBurstRaw(const std::vector<const RawImage*
             last_timings_.used_gpu_device = true;
         }
         return Status::Ok();
+    }
+    if (aborted || (abort_flag && abort_flag->load(std::memory_order_acquire))) {
+        return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
     }
     auto tm0 = std::chrono::steady_clock::now();
     Status mst = mergeHdrPlusBurst(burst, profile, burst_cfg, out_merge);
@@ -7606,13 +7787,15 @@ Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<RawImage>& burst
                                               const BurstAlignConfig& burst_cfg,
                                               const LinearIspConfig& isp_cfg,
                                               RgbImageF32* out_linear, RgbImageU8* out_srgb,
-                                              BurstMergeResult* out_merge) {
+                                              BurstMergeResult* out_merge,
+                                              const std::atomic<bool>* abort_flag) {
     std::vector<const RawImage*> ptrs;
     ptrs.reserve(burst.size());
     for (const auto& img : burst) {
         ptrs.push_back(&img);
     }
-    return processHdrPlusBurst(ptrs, profile, burst_cfg, isp_cfg, out_linear, out_srgb, out_merge);
+    return processHdrPlusBurst(ptrs, profile, burst_cfg, isp_cfg, out_linear, out_srgb, out_merge,
+                               abort_flag);
 }
 
 Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<const RawImage*>& burst,
@@ -7620,7 +7803,11 @@ Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<const RawImage*>
                                               const BurstAlignConfig& burst_cfg,
                                               const LinearIspConfig& isp_cfg,
                                               RgbImageF32* out_linear, RgbImageU8* out_srgb,
-                                              BurstMergeResult* out_merge) {
+                                              BurstMergeResult* out_merge,
+                                              const std::atomic<bool>* abort_flag) {
+    if (abort_flag && abort_flag->load(std::memory_order_acquire)) {
+        return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
+    }
     if (!initialized_.load(std::memory_order_acquire)) {
         Status ist = initialize();
         if (!ist.ok()) {
@@ -7651,19 +7838,20 @@ Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<const RawImage*>
 
     bool gpu_merged = false;
     bool gpu_isp_done = false;
+    bool aborted = false;
     VulkanPassTimings isp_timings{};
     if (!cfg_.force_cpu_fallback && rt_) {
         std::lock_guard<std::mutex> glock(rt_->gpu_mu);
         gpu_merged = mergeHdrPlusBurstGpuLocked(burst, profile, burst_cfg, &merged, &hdr_merge_ms,
-                                                !can_skip_readback);
-        if (gpu_merged) {
+                                                !can_skip_readback, abort_flag, &aborted);
+        if (gpu_merged && !aborted) {
             const LinearIspConfig post_cfg = buildPostCfg(merged);
             const bool use_gpu_hdr_out = (burst.size() > 1U) && (rt_->buf_hdr_raw_out.buffer != 0);
             const RawImage& isp_in =
                 merged.merged_raw.valid() ? merged.merged_raw : *burst[merged.reference_index];
             gpu_isp_done = processGpuLocked(isp_in, profile, post_cfg, out_linear, out_srgb,
-                                            &isp_timings, use_gpu_hdr_out);
-            if (!gpu_isp_done && !merged.merged_raw.valid() && burst.size() > 1U &&
+                                            &isp_timings, use_gpu_hdr_out, abort_flag, &aborted);
+            if (!gpu_isp_done && !aborted && !merged.merged_raw.valid() && burst.size() > 1U &&
                 rt_->buf_hdr_raw_out.mapped) {
                 const RawImage& ref = *burst[merged.reference_index];
                 RawImage fallback_raw = ref;
@@ -7676,8 +7864,10 @@ Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<const RawImage*>
                 merged.merged_raw = std::move(fallback_raw);
             }
         }
-        rt_->releaseIspBuffers();
         rt_->releaseHdrBuffers();
+    }
+    if (aborted || (abort_flag && abort_flag->load(std::memory_order_acquire))) {
+        return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
     }
 
     Status st = Status::Ok();

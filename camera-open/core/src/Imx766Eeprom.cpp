@@ -126,8 +126,63 @@ Status parseImx766Eeprom(const std::vector<uint8_t>& blob, Imx766EepromData* out
         }
     }
 
+    auto computeCenterMean = [](const std::vector<float>& grid, uint8_t gw, uint8_t gh) -> float {
+        const uint32_t c0 = gw / 4U;
+        const uint32_t c1 = gw - c0;
+        const uint32_t r0 = gh / 4U;
+        const uint32_t r1 = gh - r0;
+        double sum = 0.0;
+        uint32_t cnt = 0U;
+        for (uint32_t r = r0; r < r1; ++r) {
+            for (uint32_t c = c0; c < c1; ++c) {
+                sum += static_cast<double>(grid[static_cast<size_t>(r) * gw + c]);
+                ++cnt;
+            }
+        }
+        return cnt > 0U ? static_cast<float>(sum / static_cast<double>(cnt)) : 0.0f;
+    };
+
+    constexpr size_t kD602GridOff = 0x0B0BU;
+    constexpr size_t kD602ChkOff = 0x0EE7U;
+    constexpr float kDccMin = 4.0f;
+    constexpr float kDccMax = 64.0f;
+    if (blob.size() >= kD602ChkOff + 1U && blob[0x0AF8U] == 0x01U &&
+        readBe16(blob, 0x0AF9U) == 1004U && blob[0x0AFBU] == 'D' && blob[0x0AFCU] == '6' &&
+        blob[0x0AFDU] == '0' && blob[0x0AFEU] == '2' &&
+        mtkChecksum(blob, 0x0AF9U, kD602ChkOff - 1U) == blob[kD602ChkOff]) {
+        const uint8_t gw = blob[0x0B07U];
+        const uint8_t gh = blob[0x0B08U];
+        const size_t cells = static_cast<size_t>(gw) * gh;
+        const size_t grid_bytes = cells * 2U;
+        if (gw >= 4U && gw <= 8U && gh >= 4U && gh <= 8U && grid_bytes <= 128U &&
+            kD602GridOff + grid_bytes <= kD602ChkOff && blob.size() >= kD602GridOff + grid_bytes) {
+            std::vector<float> grid(cells, 0.0f);
+            bool ok_vals = true;
+            for (size_t i = 0; i < cells; ++i) {
+                const uint16_t raw = readLe16(blob, kD602GridOff + i * 2U);
+                const float v = static_cast<float>(raw) / 1024.0f;
+                if (!std::isfinite(v) || v < kDccMin || v > kDccMax) {
+                    ok_vals = false;
+                    break;
+                }
+                grid[i] = v;
+            }
+            if (ok_vals) {
+                const float center_mean = computeCenterMean(grid, gw, gh);
+                if (std::isfinite(center_mean) && center_mean >= kDccMin &&
+                    center_mean <= kDccMax) {
+                    out->pdaf_dcc_valid = true;
+                    out->pdaf_dcc_grid_w = gw;
+                    out->pdaf_dcc_grid_h = gh;
+                    out->pdaf_dcc_coeff = center_mean;
+                    out->pdaf_dcc_grid = std::move(grid);
+                }
+            }
+        }
+    }
+
     if (!out->module_info_valid && !out->af_valid && !out->awb_valid && !out->lsc_valid &&
-        !out->qsc_valid) {
+        !out->qsc_valid && !out->pdaf_dcc_valid) {
         return Status::Error(ErrorCode::UnsupportedFormat,
                              "no valid IMX766 calibration blocks found in EEPROM");
     }
@@ -173,6 +228,13 @@ void applyImx766EepromToProfile(const Imx766EepromData& eeprom, SensorProfile* p
     }
     if (apply_lsc && eeprom.lsc_valid && eeprom.lsc.valid()) {
         profile->default_lsc = eeprom.lsc;
+    }
+    if (eeprom.pdaf_dcc_valid && std::isfinite(eeprom.pdaf_dcc_coeff) &&
+        eeprom.pdaf_dcc_coeff >= 4.0f && eeprom.pdaf_dcc_coeff <= 64.0f) {
+        profile->pdaf_dcc_coeff = eeprom.pdaf_dcc_coeff;
+        profile->pdaf_dcc_grid_w = eeprom.pdaf_dcc_grid_w;
+        profile->pdaf_dcc_grid_h = eeprom.pdaf_dcc_grid_h;
+        profile->pdaf_dcc_grid = eeprom.pdaf_dcc_grid;
     }
 }
 

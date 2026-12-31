@@ -29,9 +29,3 @@ PRODUCT_DEVICE := mindone
 PRODUCT_MANUFACTURER := iKKO
 PRODUCT_BRAND := iKKO
 PRODUCT_MODEL := MindOne
-
-
-PRODUCT_BUILD_PROP_OVERRIDES += \
-    BuildDesc="MindOne-user 15 AP3A.240905.015.A2 1788600000 release-keys" \
-    BuildFingerprint=iKKO/MindOne/MindOne:15/AP3A.240905.015.A2/1788600000:user/release-keys \
-    DeviceProduct=mindone

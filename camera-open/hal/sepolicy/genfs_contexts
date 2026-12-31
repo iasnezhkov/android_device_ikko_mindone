@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+genfscon sysfs /devices/platform/soc/soc:isp6s-v4l2-bus/1a092000.isp6s-v4l2/video4linux u:object_r:sysfs_mindone_camera_v4l2:s0
+genfscon sysfs /devices/platform/soc/1a004000.seninf-v4l2/video4linux u:object_r:sysfs_mindone_camera_v4l2:s0
+genfscon sysfs /devices/platform/soc/11eb1000.i2c/i2c-4/4-0010/video4linux u:object_r:sysfs_mindone_camera_v4l2:s0
+genfscon sysfs /devices/platform/soc/11eb1000.i2c/i2c-4/4-000c/video4linux u:object_r:sysfs_mindone_camera_v4l2:s0
+genfscon sysfs /devices/platform/mindone-flash-gpio/video4linux u:object_r:sysfs_mindone_camera_v4l2:s0

@@ -1,0 +1,46 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+python_binary_host {
+    name: "mindone_gen_awinic_tables",
+    main: "gen_awinic_tables.py",
+    srcs: [
+        "gen_awinic_tables.py",
+    ],
+}
+
+genrule {
+    name: "mindone_aw87xxx_acf_gen",
+    tools: ["mindone_gen_awinic_tables"],
+    srcs: ["aw87391_mindone.json"],
+    out: ["aw87xxx_acf.bin"],
+    cmd: "$(location mindone_gen_awinic_tables) acf --spec $(in) --out $(out)",
+}
+
+genrule {
+    name: "mindone_aw862xx_haptic_gen",
+    tools: ["mindone_gen_awinic_tables"],
+    srcs: ["aw8622x_mindone.json"],
+    out: ["aw862xx_haptic.bin"],
+    cmd: "$(location mindone_gen_awinic_tables) haptic --spec $(in) --out $(out)",
+}
+
+prebuilt_firmware {
+    name: "mindone_aw87xxx_acf_bin",
+    vendor: true,
+    src: ":mindone_aw87xxx_acf_gen",
+    filename: "aw87xxx_acf.bin",
+    overrides: ["aw87xxx_acf.bin"],
+}
+
+prebuilt_firmware {
+    name: "mindone_aw862xx_haptic_bin",
+    vendor: true,
+    src: ":mindone_aw862xx_haptic_gen",
+    filename: "aw862xx_haptic.bin",
+    overrides: ["aw862xx_haptic.bin"],
+}

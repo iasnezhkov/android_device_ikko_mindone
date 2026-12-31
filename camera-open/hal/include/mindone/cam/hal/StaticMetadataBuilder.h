@@ -27,7 +27,7 @@ struct StaticStreamEntry {
 struct StaticCameraCharacteristics {
     std::string camera_id;
     std::string sensor_id;
-    uint8_t hardware_level = 3;
+    uint8_t hardware_level = 0;
     bool facing_front = false;
     int32_t sensor_orientation = 90;
     uint32_t active_array_width = 0;
@@ -69,6 +69,7 @@ struct StaticCameraCharacteristics {
     Matrix3x3 calibration_transform2;
     Matrix3x3 color_correction_transform;
     std::vector<uint8_t> available_capabilities;
+    std::vector<uint8_t> available_scene_modes;
     std::vector<uint8_t> available_ois_modes;
     std::vector<uint8_t> available_video_stabilization_modes;
     std::vector<std::array<int32_t, 2>> available_ae_fps_ranges;

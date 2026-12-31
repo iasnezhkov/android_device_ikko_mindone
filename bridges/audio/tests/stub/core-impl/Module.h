@@ -15,17 +15,40 @@
 #include <aidl/android/hardware/audio/core/BnBluetooth.h>
 #include <aidl/android/hardware/audio/core/BnTelephony.h>
 
+namespace aidl::android::media::audio::common {
+
+enum class AudioSource : int32_t {
+    SYS_RESERVED_INVALID = -1,
+    DEFAULT = 0,
+    MIC = 1,
+    CAMCORDER = 5,
+    VOICE_RECOGNITION = 6,
+    VOICE_COMMUNICATION = 7,
+    UNPROCESSED = 9,
+    VOICE_PERFORMANCE = 10,
+    HOTWORD = 1999,
+    ULTRASOUND = 2000,
+};
+
+struct AudioOffloadInfo {};
+struct MicrophoneInfo {};
+
+}
+
 namespace aidl::android::hardware::audio::common {
 
-struct SinkMetadata {};
+struct RecordTrackMetadata {
+    ::aidl::android::media::audio::common::AudioSource source =
+            ::aidl::android::media::audio::common::AudioSource::DEFAULT;
+};
+struct SinkMetadata {
+    std::vector<RecordTrackMetadata> tracks;
+};
 struct SourceMetadata {};
 
 }
 
 namespace aidl::android::media::audio::common {
-
-struct AudioOffloadInfo {};
-struct MicrophoneInfo {};
 struct AudioDeviceDescription {
     static constexpr const char* CONNECTION_ANALOG = "analog";
     static constexpr const char* CONNECTION_BT_A2DP = "bt-a2dp";

@@ -818,6 +818,25 @@ void testMnnBridgeRuntimeLoadingAndInference() {
         ai_fb.shutdown();
     }
 
+    writeBytes("pmrid_256_fp16.mnn", "PMRDC", 5U);
+    {
+        AiPhotoEngine ai_ocl_fail;
+        AiPhotoConfig cfg;
+        cfg.model_dir = work.string();
+        cfg.pmrid_use_opencl = true;
+        cfg.enable_ia3dlut = false;
+        cfg.enable_c5_awb = false;
+        cfg.enable_sci_night = false;
+        cfg.enable_selfie_mask = false;
+        CHECK(ai_ocl_fail.initialize(cfg).ok());
+        CHECK(ai_ocl_fail.stats().pmrid_loaded);
+        CHECK(!ai_ocl_fail.stats().pmrid_using_opencl);
+        CHECK(!ai_ocl_fail.shouldRunPmrid(4096U, 3072U, 8.0f, false));
+        CHECK(ai_ocl_fail.shouldRunPmrid(4096U, 3072U, 16.0f, false));
+        CHECK(ai_ocl_fail.shouldRunPmrid(4096U, 3072U, 1.0f, true));
+        ai_ocl_fail.shutdown();
+    }
+
     ::unsetenv("MINDONE_MNN_BRIDGE_PATH");
     fs::remove_all(work, ec);
 #endif
