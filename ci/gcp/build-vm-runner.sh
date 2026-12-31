@@ -87,6 +87,7 @@ fi
 KEY_SECRET="$(meta key_secret "mindone-community-keys")"
 VENDOR_TARBALL="$(meta vendor_tarball "blobs/proprietary_vendor_ikko_mindone.tar.zst")"
 CAMERA_AI_TARBALL="$(meta camera_ai_tarball "blobs/mindone-camera-ai.tar.zst")"
+OPEN_CL_TARBALL="$(meta open_cl_tarball "blobs/mindone-open-cl.tar.zst")"
 TOOLS_TARBALL="$(meta tools_tarball "scripts/mindone-release-tools.tar.zst")"
 DEFAULT_UPDATER_URI_LINEAGE="https://mindone.nonbiri.dev/updater/{device}/{type}/{incr}"
 DEFAULT_UPDATER_URI_CRDROID="https://mindone.nonbiri.dev/updater/crdroid/{device}/{incr}"
@@ -1200,12 +1201,36 @@ if [ "$OPEN_CAMERA_MODE" = "open" ] && [ -n "$CAMERA_AI_TARBALL" ]; then
       echo "FATAL: camera-ai tarball missing camera-ai.mk or Android.bp" >&2
       exit 1
     fi
-    if [ -f "$CAMERA_AI_STAGE/SHA256SUMS" ]; then
-      (cd "$CAMERA_AI_STAGE" && sha256sum -c SHA256SUMS)
+    if [ ! -f "$CAMERA_AI_STAGE/SHA256SUMS" ]; then
+      echo "FATAL: camera-ai tarball missing SHA256SUMS" >&2
+      exit 1
     fi
+    (cd "$CAMERA_AI_STAGE" && sha256sum -c SHA256SUMS)
     echo "Verified open-camera AI bundle from gs://${ASSETS_BUCKET}/${CAMERA_AI_TARBALL}"
   else
     echo "WARN: gs://${ASSETS_BUCKET}/${CAMERA_AI_TARBALL} not found; building MINDONE_OPEN_CAMERA=open without prebuilt MNN AI bundle" >&2
+  fi
+fi
+
+OPEN_CL_STAGE="$BUILD_ROOT/open-cl-stage"
+rm -rf "$OPEN_CL_STAGE"
+if [ "$OPEN_GPU_VULKAN_MODE" = "panvk" ] && [ -n "$OPEN_CL_TARBALL" ]; then
+  if gcloud storage ls "gs://${ASSETS_BUCKET}/${OPEN_CL_TARBALL}" >/dev/null 2>&1; then
+    mkdir -p "$OPEN_CL_STAGE"
+    gcloud storage cat "gs://${ASSETS_BUCKET}/${OPEN_CL_TARBALL}" \
+      | tar -I 'zstd -d -T0' -xf - -C "$OPEN_CL_STAGE"
+    if [ ! -f "$OPEN_CL_STAGE/open-cl.mk" ] || [ ! -f "$OPEN_CL_STAGE/Android.bp" ]; then
+      echo "FATAL: open-cl tarball missing open-cl.mk or Android.bp" >&2
+      exit 1
+    fi
+    if [ ! -f "$OPEN_CL_STAGE/SHA256SUMS" ]; then
+      echo "FATAL: open-cl tarball missing SHA256SUMS" >&2
+      exit 1
+    fi
+    (cd "$OPEN_CL_STAGE" && sha256sum -c SHA256SUMS)
+    echo "Verified open-cl bundle from gs://${ASSETS_BUCKET}/${OPEN_CL_TARBALL}"
+  else
+    echo "WARN: gs://${ASSETS_BUCKET}/${OPEN_CL_TARBALL} not found; building MINDONE_OPEN_GPU_VULKAN=panvk without OpenCL clvk bundle" >&2
   fi
 fi
 
@@ -1367,11 +1392,16 @@ EOF
       --sync-lists \
       --flags "$OPEN_HAL_FLAGS"
   fi
+  rm -rf vendor/ikko/mindone/camera-ai vendor/ikko/mindone/open-cl
   if [ "$OPEN_CAMERA_MODE" = "open" ] && [ -f "$CAMERA_AI_STAGE/camera-ai.mk" ]; then
-    rm -rf vendor/ikko/mindone/camera-ai
     mkdir -p vendor/ikko/mindone/camera-ai
     cp -a "$CAMERA_AI_STAGE/." vendor/ikko/mindone/camera-ai/
     echo "Staged vendor/ikko/mindone/camera-ai for MINDONE_OPEN_CAMERA=open"
+  fi
+  if [ "$OPEN_GPU_VULKAN_MODE" = "panvk" ] && [ -f "$OPEN_CL_STAGE/open-cl.mk" ]; then
+    mkdir -p vendor/ikko/mindone/open-cl
+    cp -a "$OPEN_CL_STAGE/." vendor/ikko/mindone/open-cl/
+    echo "Staged vendor/ikko/mindone/open-cl for MINDONE_OPEN_GPU_VULKAN=panvk"
   fi
   if [ -f device/ikko/mindone/camera_metastore_fixup.py ]; then
     if [ ! -f vendor/ikko/mindone/proprietary/vendor/lib64/libmtkcam_metastore.so ]; then

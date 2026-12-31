@@ -2,3 +2,4 @@
 # SPDX-License-Identifier: Apache-2.0
 
 debug.hwui.renderer=skiagl
+debug.renderengine.backend=skiaglthreaded

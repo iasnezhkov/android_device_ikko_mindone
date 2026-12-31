@@ -1,36 +1,46 @@
-From aaf5f42342094e20928f3b0e6c9abd580e2991fc Mon Sep 17 00:00:00 2001
+From 33c4b64c13eeaccb21f17a606dc6ec71e2dab2ac Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Thu, 31 Dec 2026 06:18:41 +0700
 Subject: [PATCH] mesa/panfrost: skip AFBC reverse issue order on cleared RTs,
  split RW submit fences, fix overdraw_alpha, and trim GLES shader heap
 
 ---
- src/gallium/drivers/panfrost/pan_cmdstream.h |  2 +-
+ src/gallium/drivers/panfrost/pan_cmdstream.h |  6 +-
  src/gallium/drivers/panfrost/pan_jm.c        | 88 +++++++++++++-------
  src/gallium/drivers/panfrost/pan_job.c       | 12 +++
- src/gallium/drivers/panfrost/pan_shader.c    | 27 ++++++
+ src/gallium/drivers/panfrost/pan_shader.c    | 17 ++++
  src/mesa/state_tracker/st_glsl_to_nir.cpp    |  3 +-
- src/mesa/state_tracker/st_program.c          | 12 +--
+ src/mesa/state_tracker/st_program.c          |  8 +-
  src/mesa/state_tracker/st_shader_cache.c     |  7 +-
  src/panfrost/lib/kmod/pan_kmod.h             |  2 +
  src/panfrost/lib/kmod/panfrost_kmod.c        |  4 +
  src/panfrost/lib/pan_desc.c                  |  4 +
  src/panfrost/lib/pan_desc.h                  |  2 +
- 11 files changed, 123 insertions(+), 40 deletions(-)
+ 11 files changed, 113 insertions(+), 40 deletions(-)
 
 diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.h b/src/gallium/drivers/panfrost/pan_cmdstream.h
-index 416fc10..e7d8b6f 100644
+index 416fc10..8b31ff4 100644
 --- a/src/gallium/drivers/panfrost/pan_cmdstream.h
 +++ b/src/gallium/drivers/panfrost/pan_cmdstream.h
-@@ -122,7 +122,7 @@ panfrost_overdraw_alpha(const struct panfrost_context *ctx, bool zero)
+@@ -115,15 +115,15 @@ pan_allow_forward_pixel_to_kill(struct panfrost_context *ctx,
+  */
+ #if PAN_ARCH >= 6
+ static inline bool
+-panfrost_overdraw_alpha(const struct panfrost_context *ctx, bool zero)
++panfrost_overdraw_alpha(const struct panfrost_context *ctx, bool alpha_one)
+ {
+    const struct panfrost_blend_state *so = ctx->blend;
+ 
     for (unsigned i = 0; i < ctx->pipe_framebuffer.nr_cbufs; ++i) {
        const struct pan_blend_info info = so->info[i];
  
 -      bool enabled = ctx->pipe_framebuffer.cbufs[i].texture && !info.enabled;
+-      bool flag = zero ? info.alpha_zero_nop : info.alpha_one_store;
 +      bool enabled = ctx->pipe_framebuffer.cbufs[i].texture && info.enabled;
-       bool flag = zero ? info.alpha_zero_nop : info.alpha_one_store;
++      bool flag = alpha_one ? info.alpha_one_store : info.alpha_zero_nop;
  
        if (enabled && !flag)
+          return false;
 diff --git a/src/gallium/drivers/panfrost/pan_jm.c b/src/gallium/drivers/panfrost/pan_jm.c
 index 3a35e66..88f10f1 100644
 --- a/src/gallium/drivers/panfrost/pan_jm.c
@@ -162,7 +172,7 @@ index dc11075..5b03c18 100644
  
     const struct pan_image_view *s_view = NULL, *z_view = NULL;
 diff --git a/src/gallium/drivers/panfrost/pan_shader.c b/src/gallium/drivers/panfrost/pan_shader.c
-index 59ea215..36fd965 100644
+index 59ea215..7a07523 100644
 --- a/src/gallium/drivers/panfrost/pan_shader.c
 +++ b/src/gallium/drivers/panfrost/pan_shader.c
 @@ -9,6 +9,7 @@
@@ -204,23 +214,6 @@ index 59ea215..36fd965 100644
  }
  
  static void
-@@ -748,6 +765,16 @@ panfrost_link_shader(struct pipe_context *pctx, void** handles)
-    panfrost_new_variant_locked(ctx, fs, &key);
- 
-    simple_mtx_unlock(&fs->lock);
-+
-+   if (vs && !vs->separate_shader && !vs->xfb && fs->noperspective_varyings == 0) {
-+      simple_mtx_lock(&vs->lock);
-+      if (!vs->nir && vs->serialized_nir) {
-+         free(vs->serialized_nir);
-+         vs->serialized_nir = NULL;
-+         vs->serialized_nir_size = 0;
-+      }
-+      simple_mtx_unlock(&vs->lock);
-+   }
- }
- 
- /*
 diff --git a/src/mesa/state_tracker/st_glsl_to_nir.cpp b/src/mesa/state_tracker/st_glsl_to_nir.cpp
 index 526e483..0585049 100644
 --- a/src/mesa/state_tracker/st_glsl_to_nir.cpp
@@ -236,7 +229,7 @@ index 526e483..0585049 100644
  
        if (screen->finalize_nir)
 diff --git a/src/mesa/state_tracker/st_program.c b/src/mesa/state_tracker/st_program.c
-index e582b06..b9233f6 100644
+index e582b06..e4bc240 100644
 --- a/src/mesa/state_tracker/st_program.c
 +++ b/src/mesa/state_tracker/st_program.c
 @@ -399,7 +399,8 @@ st_prog_to_nir_postprocess(struct st_context *st, nir_shader *nir,
@@ -258,24 +251,6 @@ index e582b06..b9233f6 100644
           assert(prog->base_serialized_nir && prog->base_serialized_nir_size);
  
        /* The first shader variant takes ownership of NIR, so that there is
-@@ -1511,7 +1512,7 @@ st_serialize_nir(struct gl_program *prog)
-       size_t size;
- 
-       blob_init(&blob);
--      nir_serialize(&blob, prog->nir, false);
-+      nir_serialize(&blob, prog->nir, true);
-       blob_finish_get_buffer(&blob, &prog->serialized_nir, &size);
-       prog->serialized_nir_size = size;
-    }
-@@ -1525,7 +1526,7 @@ st_serialize_base_nir(struct gl_program *prog, nir_shader *nir)
-       size_t size;
- 
-       blob_init(&blob);
--      nir_serialize(&blob, nir, false);
-+      nir_serialize(&blob, nir, true);
-       blob_finish_get_buffer(&blob, &prog->base_serialized_nir, &size);
-       prog->base_serialized_nir_size = size;
-    }
 @@ -1585,7 +1586,8 @@ st_finalize_program(struct st_context *st, struct gl_program *prog,
         * is disabled. If the disk cache is enabled, GLSL programs are
         * serialized in write_nir_to_cache.

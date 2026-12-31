@@ -407,7 +407,7 @@
     {
       "PowerHint": "MTK_TOUCH",
       "Node": "FGUClampBoost",
-      "Value": "35",
+      "Value": "20",
       "Duration": 0
     },
     {
@@ -515,7 +515,7 @@
     {
       "PowerHint": "INTERACTION",
       "Node": "FGUClampBoost",
-      "Value": "35",
+      "Value": "20",
       "Duration": 450
     },
     {
@@ -551,7 +551,7 @@
     {
       "PowerHint": "DISPLAY_UPDATE_IMMINENT",
       "Node": "FGUClampBoost",
-      "Value": "35",
+      "Value": "20",
       "Duration": 300
     },
     {
@@ -695,7 +695,7 @@
     {
       "PowerHint": "EXPENSIVE_RENDERING",
       "Node": "FGUClampBoost",
-      "Value": "35",
+      "Value": "20",
       "Duration": 0
     },
     {
@@ -875,7 +875,7 @@
     {
       "PowerHint": "GAME",
       "Node": "FGUClampBoost",
-      "Value": "35",
+      "Value": "20",
       "Duration": 0
     },
     {

@@ -491,6 +491,8 @@ class IV4l2Transport {
     virtual uint32_t activeMbusCode() const { return 0U; }
     virtual Status setDmaBufSlots(std::vector<V4l2DmaBufSlot>) { return Status::Ok(); }
     virtual void setPdafRoi(const std::array<float, 4>&) {}
+    virtual void setVideoOnlyBuffers(bool) {}
+    virtual void setSkipCpuCacheInvalidate(bool) {}
     virtual V4l2MediaTopology topology() const { return {}; }
     virtual uint32_t lastFrameSyncSequence() const { return 0; }
 };
@@ -548,6 +550,8 @@ class V4l2CaptureBackend : public ICaptureBackend,
     Status setFlipOrientation(bool hflip, bool vflip);
     Status setDmaBufSlots(std::vector<V4l2DmaBufSlot> slots);
     void setPdafRoi(const std::array<float, 4>& roi_norm);
+    void setVideoOnlyBuffers(bool video_only);
+    void setSkipCpuCacheInvalidate(bool skip_inval);
     Status readEeprom(uint32_t offset, uint32_t length, std::vector<uint8_t>* out) const;
 
     static void decodePdafMetaBuffer(const uint8_t* data, size_t bytes, uint32_t width_bytes,

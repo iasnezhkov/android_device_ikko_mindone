@@ -143,6 +143,7 @@ StatsGrid extractStatsGridFromRaw(const RawImage& raw, uint32_t cols, uint32_t r
     uint32_t align_mask = ~(cell - 1U);
     const bool use_lsc = (lsc != nullptr && lsc->valid());
     const bool use_packed_mtk = raw.pixels.empty() && raw.hasPackedMtkRaw10();
+    RawImage::ScopedCpuReadSync cpu_sync(use_packed_mtk ? &raw : nullptr);
     const uint8_t* packed_base = use_packed_mtk ? raw.packedData() : nullptr;
     const size_t min_packed_stride = static_cast<size_t>(raw.width / 4U) * 5U;
     const size_t packed_stride = raw.packed_stride_bytes > 0U

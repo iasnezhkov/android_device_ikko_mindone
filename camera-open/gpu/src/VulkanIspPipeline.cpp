@@ -716,8 +716,12 @@ struct alignas(16) VideoParamsUbo {
     float v_coeff_hi[4];
     float ae_params[4];
     uint32_t ae_grid[4];
+    float sec_y_coeff_hi[4];
+    float sec_u_coeff_lo[4];
+    float sec_v_coeff_hi[4];
+    float sec_precomp[4];
 };
-static_assert(sizeof(VideoParamsUbo) == 304U);
+static_assert(sizeof(VideoParamsUbo) == 368U);
 static_assert(offsetof(VideoParamsUbo, black_level) == 48U);
 static_assert(offsetof(VideoParamsUbo, wb_ev) == 64U);
 static_assert(offsetof(VideoParamsUbo, lsc_white) == 80U);
@@ -728,6 +732,8 @@ static_assert(offsetof(VideoParamsUbo, meta) == 144U);
 static_assert(offsetof(VideoParamsUbo, flags) == 160U);
 static_assert(offsetof(VideoParamsUbo, inv_bl_span) == 176U);
 static_assert(offsetof(VideoParamsUbo, ae_grid) == 288U);
+static_assert(offsetof(VideoParamsUbo, sec_y_coeff_hi) == 304U);
+static_assert(offsetof(VideoParamsUbo, sec_precomp) == 352U);
 
 struct HdrMergePush {
     uint32_t width;
@@ -1719,6 +1725,13 @@ struct VulkanIspPipeline::RuntimeHandles {
     VkBufferHandle bound_vid_out_uv = 0;
     uint64_t bound_vid_out_uv_off = 0ULL;
     uint64_t bound_vid_out_uv_range = 0ULL;
+    VkBufferHandle bound_vid_sec_y = 0;
+    uint64_t bound_vid_sec_y_off = 0ULL;
+    uint64_t bound_vid_sec_y_range = 0ULL;
+    VkBufferHandle bound_vid_sec_uv = 0;
+    uint64_t bound_vid_sec_uv_off = 0ULL;
+    uint64_t bound_vid_sec_uv_range = 0ULL;
+    VkBufferHandle bound_vid_3a_stats = 0;
     VkBufferHandle bound_black_lsc_raw_buf = 0;
     uint64_t bound_black_lsc_raw_off = 0ULL;
     uint64_t bound_black_lsc_raw_range = 0ULL;
@@ -1881,10 +1894,14 @@ struct VulkanIspPipeline::RuntimeHandles {
     std::array<VkPipelineHandle, 6> pipe_rl_deconv{};
     std::array<VkPipelineHandle, 8> pipe_hdr_merge{};
     std::array<VkPipelineHandle, 4> pipe_video_eis_quad{};
+    std::array<VkPipelineHandle, 4> pipe_video_eis_quad_dual{};
     std::array<VkPipelineHandle, 4> pipe_video_eis_ae1{};
     VkPipelineHandle pipe_video_eis_ae2 = 0;
     std::array<VkPipelineHandle, 2> pipe_video_eis_mhc{};
+    std::array<VkPipelineHandle, 2> pipe_video_eis_mhc_dual{};
     std::array<VkPipelineHandle, 2> pipe_video_eis_bilin{};
+    std::array<VkPipelineHandle, 2> pipe_video_eis_bilin_dual{};
+    std::array<VkPipelineHandle, 4> pipe_video_eis_stats3a{};
     VkPipelineHandle pipe_nv12_scale = 0;
 
     VkDescriptorSetHandle ds_black_lsc = 0;
@@ -1935,6 +1952,7 @@ struct VulkanIspPipeline::RuntimeHandles {
     GpuBuffer buf_vid_uv;
     GpuBuffer buf_vid_ubo;
     GpuBuffer buf_vid_ae;
+    GpuBuffer buf_vid_3a_stats;
     GpuBuffer buf_vid2_y;
     GpuBuffer buf_vid2_uv;
     GpuBuffer buf_nv12_scale_ubo;
@@ -2293,7 +2311,8 @@ struct VulkanIspPipeline::RuntimeHandles {
     void destroyDmabufSlot(ImportedDmabufSlot& slot) {
         if (slot.buffer != 0 &&
             (bound_vid_input == slot.buffer || bound_vid_out_y == slot.buffer ||
-             bound_vid_out_uv == slot.buffer)) {
+             bound_vid_out_uv == slot.buffer || bound_vid_sec_y == slot.buffer ||
+             bound_vid_sec_uv == slot.buffer)) {
             if (bound_vid_input == slot.buffer) {
                 bound_vid_input = 0;
             }
@@ -2306,6 +2325,16 @@ struct VulkanIspPipeline::RuntimeHandles {
                 bound_vid_out_uv = 0;
                 bound_vid_out_uv_off = 0ULL;
                 bound_vid_out_uv_range = 0ULL;
+            }
+            if (bound_vid_sec_y == slot.buffer) {
+                bound_vid_sec_y = 0;
+                bound_vid_sec_y_off = 0ULL;
+                bound_vid_sec_y_range = 0ULL;
+            }
+            if (bound_vid_sec_uv == slot.buffer) {
+                bound_vid_sec_uv = 0;
+                bound_vid_sec_uv_off = 0ULL;
+                bound_vid_sec_uv_range = 0ULL;
             }
             video_descriptors_dirty = true;
         }
@@ -2735,6 +2764,7 @@ struct VulkanIspPipeline::RuntimeHandles {
         destroyBuffer(buf_vid_uv);
         destroyBuffer(buf_vid_ubo);
         destroyBuffer(buf_vid_ae);
+        destroyBuffer(buf_vid_3a_stats);
         destroyBuffer(buf_vid2_y);
         destroyBuffer(buf_vid2_uv);
         destroyBuffer(buf_nv12_scale_ubo);
@@ -2751,6 +2781,13 @@ struct VulkanIspPipeline::RuntimeHandles {
         bound_vid_out_uv = 0;
         bound_vid_out_uv_off = 0ULL;
         bound_vid_out_uv_range = 0ULL;
+        bound_vid_sec_y = 0;
+        bound_vid_sec_y_off = 0ULL;
+        bound_vid_sec_y_range = 0ULL;
+        bound_vid_sec_uv = 0;
+        bound_vid_sec_uv_off = 0ULL;
+        bound_vid_sec_uv_range = 0ULL;
+        bound_vid_3a_stats = 0;
         bound_scale_src_y = 0;
         bound_scale_src_y_off = 0ULL;
         bound_scale_src_y_range = 0ULL;
@@ -2808,10 +2845,14 @@ struct VulkanIspPipeline::RuntimeHandles {
             for (auto& p : pipe_rl_deconv) destroyPipe(p);
             for (auto& p : pipe_hdr_merge) destroyPipe(p);
             for (auto& p : pipe_video_eis_quad) destroyPipe(p);
+            for (auto& p : pipe_video_eis_quad_dual) destroyPipe(p);
             for (auto& p : pipe_video_eis_ae1) destroyPipe(p);
             destroyPipe(pipe_video_eis_ae2);
             for (auto& p : pipe_video_eis_mhc) destroyPipe(p);
+            for (auto& p : pipe_video_eis_mhc_dual) destroyPipe(p);
             for (auto& p : pipe_video_eis_bilin) destroyPipe(p);
+            for (auto& p : pipe_video_eis_bilin_dual) destroyPipe(p);
+            for (auto& p : pipe_video_eis_stats3a) destroyPipe(p);
             destroyPipe(pipe_nv12_scale);
 
             if (pl_black_lsc && destroy_pipe_layout) {
@@ -2873,10 +2914,14 @@ struct VulkanIspPipeline::RuntimeHandles {
         pipe_rl_deconv.fill(0);
         pipe_hdr_merge.fill(0);
         pipe_video_eis_quad.fill(0);
+        pipe_video_eis_quad_dual.fill(0);
         pipe_video_eis_ae1.fill(0);
         pipe_video_eis_ae2 = 0;
         pipe_video_eis_mhc.fill(0);
+        pipe_video_eis_mhc_dual.fill(0);
         pipe_video_eis_bilin.fill(0);
+        pipe_video_eis_bilin_dual.fill(0);
+        pipe_video_eis_stats3a.fill(0);
         pipe_nv12_scale = 0;
         pl_black_lsc = 0;
         pl_demosaic = 0;
@@ -2925,6 +2970,13 @@ struct VulkanIspPipeline::RuntimeHandles {
         bound_vid_out_uv = 0;
         bound_vid_out_uv_off = 0ULL;
         bound_vid_out_uv_range = 0ULL;
+        bound_vid_sec_y = 0;
+        bound_vid_sec_y_off = 0ULL;
+        bound_vid_sec_y_range = 0ULL;
+        bound_vid_sec_uv = 0;
+        bound_vid_sec_uv_off = 0ULL;
+        bound_vid_sec_uv_range = 0ULL;
+        bound_vid_3a_stats = 0;
         bound_scale_src_y = 0;
         bound_scale_src_y_off = 0ULL;
         bound_scale_src_y_range = 0ULL;
@@ -3208,35 +3260,49 @@ struct VulkanIspPipeline::RuntimeHandles {
 
         if (has_video) {
             auto makeVidSpec = [&](uint32_t mode_val, uint32_t lsz_x, uint32_t lsz_y,
-                                   uint32_t packed_mtk, uint32_t quad_bayer,
+                                   uint32_t packed_mtk, uint32_t quad_bayer, uint32_t dual_write,
                                    VkPipelineHandle* out_p) -> bool {
-                uint32_t vals[5] = {mode_val, lsz_x, lsz_y, packed_mtk, quad_bayer};
-                VkSpecializationMapEntryRaw entries[5] = {
+                uint32_t vals[6] = {mode_val, lsz_x, lsz_y, packed_mtk, quad_bayer, dual_write};
+                VkSpecializationMapEntryRaw entries[6] = {
                     {0U, 0U, sizeof(uint32_t)},
                     {1U, sizeof(uint32_t), sizeof(uint32_t)},
                     {2U, 2U * sizeof(uint32_t), sizeof(uint32_t)},
                     {3U, 3U * sizeof(uint32_t), sizeof(uint32_t)},
                     {4U, 4U * sizeof(uint32_t), sizeof(uint32_t)},
+                    {5U, 5U * sizeof(uint32_t), sizeof(uint32_t)},
                 };
-                VkSpecializationInfoRaw info{5U, entries, sizeof(vals), vals};
+                VkSpecializationInfoRaw info{6U, entries, sizeof(vals), vals};
                 return makeSpecialized(pl_video_eis, shader_modules[6], &info, out_p);
             };
             bool vid_ok =
-                makeLayout({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ubo(5), ssbo(6)}, 0U,
-                           &dsl_video_eis, &pl_video_eis) &&
-                makeVidSpec(0U, 16U, 16U, 0U, 0U, &pipe_video_eis_quad[0]) &&
-                makeVidSpec(0U, 16U, 16U, 1U, 0U, &pipe_video_eis_quad[1]) &&
-                makeVidSpec(0U, 16U, 16U, 0U, 1U, &pipe_video_eis_quad[2]) &&
-                makeVidSpec(0U, 16U, 16U, 1U, 1U, &pipe_video_eis_quad[3]) &&
-                makeVidSpec(1U, 16U, 16U, 0U, 0U, &pipe_video_eis_ae1[0]) &&
-                makeVidSpec(1U, 16U, 16U, 1U, 0U, &pipe_video_eis_ae1[1]) &&
-                makeVidSpec(1U, 16U, 16U, 0U, 1U, &pipe_video_eis_ae1[2]) &&
-                makeVidSpec(1U, 16U, 16U, 1U, 1U, &pipe_video_eis_ae1[3]) &&
-                makeVidSpec(2U, 256U, 1U, 0U, 0U, &pipe_video_eis_ae2) &&
-                makeVidSpec(3U, 16U, 16U, 0U, 0U, &pipe_video_eis_mhc[0]) &&
-                makeVidSpec(3U, 16U, 16U, 1U, 0U, &pipe_video_eis_mhc[1]) &&
-                makeVidSpec(4U, 16U, 16U, 0U, 0U, &pipe_video_eis_bilin[0]) &&
-                makeVidSpec(4U, 16U, 16U, 1U, 0U, &pipe_video_eis_bilin[1]);
+                makeLayout({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ubo(5), ssbo(6), ssbo(7),
+                            ssbo(8), ssbo(9)},
+                           0U, &dsl_video_eis, &pl_video_eis) &&
+                makeVidSpec(0U, 16U, 16U, 0U, 0U, 0U, &pipe_video_eis_quad[0]) &&
+                makeVidSpec(0U, 16U, 16U, 1U, 0U, 0U, &pipe_video_eis_quad[1]) &&
+                makeVidSpec(0U, 16U, 16U, 0U, 1U, 0U, &pipe_video_eis_quad[2]) &&
+                makeVidSpec(0U, 16U, 16U, 1U, 1U, 0U, &pipe_video_eis_quad[3]) &&
+                makeVidSpec(0U, 16U, 16U, 0U, 0U, 1U, &pipe_video_eis_quad_dual[0]) &&
+                makeVidSpec(0U, 16U, 16U, 1U, 0U, 1U, &pipe_video_eis_quad_dual[1]) &&
+                makeVidSpec(0U, 16U, 16U, 0U, 1U, 1U, &pipe_video_eis_quad_dual[2]) &&
+                makeVidSpec(0U, 16U, 16U, 1U, 1U, 1U, &pipe_video_eis_quad_dual[3]) &&
+                makeVidSpec(1U, 16U, 16U, 0U, 0U, 0U, &pipe_video_eis_ae1[0]) &&
+                makeVidSpec(1U, 16U, 16U, 1U, 0U, 0U, &pipe_video_eis_ae1[1]) &&
+                makeVidSpec(1U, 16U, 16U, 0U, 1U, 0U, &pipe_video_eis_ae1[2]) &&
+                makeVidSpec(1U, 16U, 16U, 1U, 1U, 0U, &pipe_video_eis_ae1[3]) &&
+                makeVidSpec(2U, 256U, 1U, 0U, 0U, 0U, &pipe_video_eis_ae2) &&
+                makeVidSpec(3U, 16U, 16U, 0U, 0U, 0U, &pipe_video_eis_mhc[0]) &&
+                makeVidSpec(3U, 16U, 16U, 1U, 0U, 0U, &pipe_video_eis_mhc[1]) &&
+                makeVidSpec(3U, 16U, 16U, 0U, 0U, 1U, &pipe_video_eis_mhc_dual[0]) &&
+                makeVidSpec(3U, 16U, 16U, 1U, 0U, 1U, &pipe_video_eis_mhc_dual[1]) &&
+                makeVidSpec(4U, 16U, 16U, 0U, 0U, 0U, &pipe_video_eis_bilin[0]) &&
+                makeVidSpec(4U, 16U, 16U, 1U, 0U, 0U, &pipe_video_eis_bilin[1]) &&
+                makeVidSpec(4U, 16U, 16U, 0U, 0U, 1U, &pipe_video_eis_bilin_dual[0]) &&
+                makeVidSpec(4U, 16U, 16U, 1U, 0U, 1U, &pipe_video_eis_bilin_dual[1]) &&
+                makeVidSpec(5U, 16U, 16U, 0U, 0U, 0U, &pipe_video_eis_stats3a[0]) &&
+                makeVidSpec(5U, 16U, 16U, 1U, 0U, 0U, &pipe_video_eis_stats3a[1]) &&
+                makeVidSpec(5U, 16U, 16U, 0U, 1U, 0U, &pipe_video_eis_stats3a[2]) &&
+                makeVidSpec(5U, 16U, 16U, 1U, 1U, 0U, &pipe_video_eis_stats3a[3]);
             if (vid_ok) {
                 VkDescriptorSetAllocateInfoRaw dsai{};
                 dsai.sType = kVkStructureTypeDescriptorSetAllocateInfo;
@@ -3255,6 +3321,10 @@ struct VulkanIspPipeline::RuntimeHandles {
                     if (p && destroy_pipeline) destroy_pipeline(device, p, nullptr);
                     p = 0;
                 }
+                for (auto& p : pipe_video_eis_quad_dual) {
+                    if (p && destroy_pipeline) destroy_pipeline(device, p, nullptr);
+                    p = 0;
+                }
                 for (auto& p : pipe_video_eis_ae1) {
                     if (p && destroy_pipeline) destroy_pipeline(device, p, nullptr);
                     p = 0;
@@ -3267,7 +3337,19 @@ struct VulkanIspPipeline::RuntimeHandles {
                     if (p && destroy_pipeline) destroy_pipeline(device, p, nullptr);
                     p = 0;
                 }
+                for (auto& p : pipe_video_eis_mhc_dual) {
+                    if (p && destroy_pipeline) destroy_pipeline(device, p, nullptr);
+                    p = 0;
+                }
                 for (auto& p : pipe_video_eis_bilin) {
+                    if (p && destroy_pipeline) destroy_pipeline(device, p, nullptr);
+                    p = 0;
+                }
+                for (auto& p : pipe_video_eis_bilin_dual) {
+                    if (p && destroy_pipeline) destroy_pipeline(device, p, nullptr);
+                    p = 0;
+                }
+                for (auto& p : pipe_video_eis_stats3a) {
                     if (p && destroy_pipeline) destroy_pipeline(device, p, nullptr);
                     p = 0;
                 }
@@ -3445,18 +3527,29 @@ struct VulkanIspPipeline::RuntimeHandles {
     void updateVideoDescriptors(VkBufferHandle input_buf, VkBufferHandle out_y_buf,
                                 uint64_t out_y_off, uint64_t out_y_range,
                                 VkBufferHandle out_uv_buf, uint64_t out_uv_off,
-                                uint64_t out_uv_range) {
+                                uint64_t out_uv_range, VkBufferHandle sec_y_buf,
+                                uint64_t sec_y_off, uint64_t sec_y_range,
+                                VkBufferHandle sec_uv_buf, uint64_t sec_uv_off,
+                                uint64_t sec_uv_range, VkBufferHandle stats_3a_buf) {
         const bool in_changed = (bound_vid_input != input_buf);
         const bool y_changed = (bound_vid_out_y != out_y_buf || bound_vid_out_y_off != out_y_off ||
                                 bound_vid_out_y_range != out_y_range);
         const bool uv_changed =
             (bound_vid_out_uv != out_uv_buf || bound_vid_out_uv_off != out_uv_off ||
              bound_vid_out_uv_range != out_uv_range);
-        if (!video_descriptors_dirty && !in_changed && !y_changed && !uv_changed) {
+        const bool sec_y_changed =
+            (bound_vid_sec_y != sec_y_buf || bound_vid_sec_y_off != sec_y_off ||
+             bound_vid_sec_y_range != sec_y_range);
+        const bool sec_uv_changed =
+            (bound_vid_sec_uv != sec_uv_buf || bound_vid_sec_uv_off != sec_uv_off ||
+             bound_vid_sec_uv_range != sec_uv_range);
+        const bool stats_changed = (bound_vid_3a_stats != stats_3a_buf);
+        if (!video_descriptors_dirty && !in_changed && !y_changed && !uv_changed &&
+            !sec_y_changed && !sec_uv_changed && !stats_changed) {
             return;
         }
-        std::array<VkDescriptorBufferInfoRaw, 7> infos{};
-        std::array<VkWriteDescriptorSetRaw, 7> writes{};
+        std::array<VkDescriptorBufferInfoRaw, 10> infos{};
+        std::array<VkWriteDescriptorSetRaw, 10> writes{};
         uint32_t write_cnt = 0U;
         auto bindRaw = [&](uint32_t binding, VkBufferHandle handle, uint64_t offset,
                            uint64_t range, uint32_t type) {
@@ -3479,6 +3572,9 @@ struct VulkanIspPipeline::RuntimeHandles {
             bindRaw(4U, out_uv_buf, out_uv_off, out_uv_range, kVkDescriptorTypeStorageBuffer);
             bindRaw(5U, buf_vid_ubo.buffer, 0ULL, kVkWholeSize, kVkDescriptorTypeUniformBuffer);
             bindRaw(6U, buf_vid_ae.buffer, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
+            bindRaw(7U, sec_y_buf, sec_y_off, sec_y_range, kVkDescriptorTypeStorageBuffer);
+            bindRaw(8U, sec_uv_buf, sec_uv_off, sec_uv_range, kVkDescriptorTypeStorageBuffer);
+            bindRaw(9U, stats_3a_buf, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
         } else {
             if (in_changed) {
                 bindRaw(0U, input_buf, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
@@ -3489,6 +3585,15 @@ struct VulkanIspPipeline::RuntimeHandles {
             if (uv_changed) {
                 bindRaw(4U, out_uv_buf, out_uv_off, out_uv_range, kVkDescriptorTypeStorageBuffer);
             }
+            if (sec_y_changed) {
+                bindRaw(7U, sec_y_buf, sec_y_off, sec_y_range, kVkDescriptorTypeStorageBuffer);
+            }
+            if (sec_uv_changed) {
+                bindRaw(8U, sec_uv_buf, sec_uv_off, sec_uv_range, kVkDescriptorTypeStorageBuffer);
+            }
+            if (stats_changed) {
+                bindRaw(9U, stats_3a_buf, 0ULL, kVkWholeSize, kVkDescriptorTypeStorageBuffer);
+            }
         }
         update_ds(device, write_cnt, writes.data(), 0U, nullptr);
         bound_vid_input = input_buf;
@@ -3498,6 +3603,13 @@ struct VulkanIspPipeline::RuntimeHandles {
         bound_vid_out_uv = out_uv_buf;
         bound_vid_out_uv_off = out_uv_off;
         bound_vid_out_uv_range = out_uv_range;
+        bound_vid_sec_y = sec_y_buf;
+        bound_vid_sec_y_off = sec_y_off;
+        bound_vid_sec_y_range = sec_y_range;
+        bound_vid_sec_uv = sec_uv_buf;
+        bound_vid_sec_uv_off = sec_uv_off;
+        bound_vid_sec_uv_range = sec_uv_range;
+        bound_vid_3a_stats = stats_3a_buf;
         video_descriptors_dirty = false;
     }
 
@@ -5394,7 +5506,9 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
                                              const DirectYuvWriteFn& direct_sink,
                                              bool allow_full_res_mhc,
                                              const DirectNv12DmabufTarget* direct_out_dmabuf,
-                                             const DualVideoOutputSpec* secondary_out) {
+                                             const DualVideoOutputSpec* secondary_out,
+                                             StatsGrid* out_gpu_3a_stats,
+                                             bool gpu_3a_need_sharpness) {
     if (secondary_out && secondary_out->out_zero_copy_dmabuf) {
         *secondary_out->out_zero_copy_dmabuf = false;
     }
@@ -5543,6 +5657,7 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     const uint64_t primary_out_key = zero_copy_out_dmabuf ? direct_out_dmabuf->key : 0ULL;
 
     const bool run_secondary = (secondary_out != nullptr);
+    bool fused_dual = false;
     uint32_t sec_w = 0U;
     uint32_t sec_h = 0U;
     uint32_t sec_stride_u32 = 0U;
@@ -5561,7 +5676,16 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
             (sec_h & 1U) != 0U || sec_w > 0xFFFFFFFCU) {
             return fail(ErrorCode::InvalidArgument, "invalid secondary video output dimensions");
         }
-        if (!rt_->nv12_scale_ready) {
+        const float eff_roi_w =
+            secondary_out->src_w > 0.5f ? secondary_out->src_w : static_cast<float>(out_w);
+        const float eff_roi_h =
+            secondary_out->src_h > 0.5f ? secondary_out->src_h : static_cast<float>(out_h);
+        fused_dual = (sec_w == out_w && sec_h == out_h &&
+                      std::fabs(secondary_out->src_x0) < 0.01f &&
+                      std::fabs(secondary_out->src_y0) < 0.01f &&
+                      std::fabs(eff_roi_w - static_cast<float>(out_w)) < 0.5f &&
+                      std::fabs(eff_roi_h - static_cast<float>(out_h)) < 0.5f);
+        if (!fused_dual && !rt_->nv12_scale_ready) {
             return fail(ErrorCode::InvalidState,
                         "secondary NV12 scale compute pipeline is not ready on this device");
         }
@@ -5614,6 +5738,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     const VkBufferHandle prev_lsc_buf = rt_->buf_vid_lsc.buffer;
     const VkBufferHandle prev_ae_buf = rt_->buf_vid_ae.buffer;
     constexpr uint64_t kVideoAeBufBytes = 516ULL * sizeof(uint32_t);
+    constexpr uint64_t kVideo3aStatsBytes = 3840ULL * sizeof(float);
+    const bool run_secondary_scale = run_secondary && !fused_dual;
     if ((!zero_copy && !zero_copy_dmabuf &&
          !rt_->ensureBuffer(rt_->buf_vid_raw, raw_packed_bytes, kVkBufferUsageStorageBufferBit,
                             BufferAccess::Upload, &rt_->video_descriptors_dirty)) ||
@@ -5631,13 +5757,20 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
                            BufferAccess::Upload, &rt_->video_descriptors_dirty) ||
         !rt_->ensureBuffer(rt_->buf_vid_ae, kVideoAeBufBytes, kVkBufferUsageStorageBufferBit,
                            BufferAccess::Upload, &rt_->video_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_vid_3a_stats, kVideo3aStatsBytes,
+                           kVkBufferUsageStorageBufferBit, BufferAccess::Readback,
+                           &rt_->video_descriptors_dirty) ||
         (run_secondary && !sec_zero_copy_out_dmabuf &&
          !rt_->ensureBuffer(rt_->buf_vid2_y, sec_y_bytes, kVkBufferUsageStorageBufferBit,
-                            BufferAccess::Readback, &rt_->nv12_scale_descriptors_dirty)) ||
+                            BufferAccess::Readback,
+                            fused_dual ? &rt_->video_descriptors_dirty
+                                       : &rt_->nv12_scale_descriptors_dirty)) ||
         (run_secondary && !sec_zero_copy_out_dmabuf &&
          !rt_->ensureBuffer(rt_->buf_vid2_uv, sec_uv_bytes, kVkBufferUsageStorageBufferBit,
-                            BufferAccess::Readback, &rt_->nv12_scale_descriptors_dirty)) ||
-        (run_secondary &&
+                            BufferAccess::Readback,
+                            fused_dual ? &rt_->video_descriptors_dirty
+                                       : &rt_->nv12_scale_descriptors_dirty)) ||
+        (run_secondary_scale &&
          !rt_->ensureBuffer(rt_->buf_nv12_scale_ubo, sizeof(Nv12ScaleParamsUbo),
                             kVkBufferUsageUniformBufferBit, BufferAccess::Upload,
                             &rt_->nv12_scale_descriptors_dirty))) {
@@ -5657,17 +5790,32 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     if (out_y_buf == 0 || out_uv_buf == 0) {
         return fail(ErrorCode::UnsupportedFormat, "video ISP output storage buffer is not bound");
     }
-    rt_->updateVideoDescriptors(input_buf, out_y_buf, out_y_off, out_y_range, out_uv_buf,
-                                out_uv_off, out_uv_range);
+    VkBufferHandle sec_y_buf = out_y_buf;
+    VkBufferHandle sec_uv_buf = out_uv_buf;
+    uint64_t bind_sec_y_off = out_y_off;
+    uint64_t bind_sec_y_range = out_y_range;
+    uint64_t bind_sec_uv_off = out_uv_off;
+    uint64_t bind_sec_uv_range = out_uv_range;
     if (run_secondary) {
-        const VkBufferHandle sec_y_buf =
-            sec_zero_copy_out_dmabuf ? sec_out_dmabuf_buf : rt_->buf_vid2_y.buffer;
-        const VkBufferHandle sec_uv_buf =
-            sec_zero_copy_out_dmabuf ? sec_out_dmabuf_buf : rt_->buf_vid2_uv.buffer;
+        sec_y_buf = sec_zero_copy_out_dmabuf ? sec_out_dmabuf_buf : rt_->buf_vid2_y.buffer;
+        sec_uv_buf = sec_zero_copy_out_dmabuf ? sec_out_dmabuf_buf : rt_->buf_vid2_uv.buffer;
         if (sec_y_buf == 0 || sec_uv_buf == 0) {
             return fail(ErrorCode::UnsupportedFormat,
                         "secondary NV12 output storage buffer is not bound");
         }
+        if (fused_dual) {
+            bind_sec_y_off = sec_y_off;
+            bind_sec_y_range = sec_y_range;
+            bind_sec_uv_off = sec_uv_off;
+            bind_sec_uv_range = sec_uv_range;
+        }
+    }
+    rt_->updateVideoDescriptors(input_buf, out_y_buf, out_y_off, out_y_range, out_uv_buf,
+                                out_uv_off, out_uv_range, fused_dual ? sec_y_buf : out_y_buf,
+                                bind_sec_y_off, bind_sec_y_range,
+                                fused_dual ? sec_uv_buf : out_uv_buf, bind_sec_uv_off,
+                                bind_sec_uv_range, rt_->buf_vid_3a_stats.buffer);
+    if (run_secondary_scale) {
         rt_->updateNv12ScaleDescriptors(out_y_buf, out_y_off, out_y_range, out_uv_buf, out_uv_off,
                                         out_uv_range, sec_y_buf, sec_y_off, sec_y_range, sec_uv_buf,
                                         sec_uv_off, sec_uv_range);
@@ -5682,6 +5830,7 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
             rt_->buf_vid_raw.buffer == rt_->uploaded_vid_raw_buf;
         if (!reuse_uploaded_raw) {
             if (packed_mtk) {
+                RawImage::ScopedCpuReadSync cpu_sync(&raw);
                 rt_->parallelMemcpy(rt_->buf_vid_raw.mapped, raw.packedData(),
                                     static_cast<size_t>(packed_copy_bytes));
                 if (raw_packed_bytes > packed_copy_bytes) {
@@ -5790,9 +5939,13 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     const bool do_full_res_mhc = allow_full_res_mhc && !raw.is_quad_bayer && raw.width >= 8U &&
                                  raw.height >= 8U && std::min(eff_scale_x, eff_scale_y) < 1.35f;
 
+    const uint32_t spec_idx = (packed_mtk ? 1U : 0U) | (raw.is_quad_bayer ? 2U : 0U);
+    const bool want_gpu_3a =
+        (out_gpu_3a_stats != nullptr && rt_->pipe_video_eis_stats3a[spec_idx] != 0);
     const uint32_t yuv_flags = (bt709 ? 1U : 0U) | (full_range ? 2U : 0U) |
                                (do_gpu_ae ? 4U : 0U) | (do_full_res_mhc ? 8U : 0U) |
-                               (packed_mtk ? 16U : 0U);
+                               (packed_mtk ? 16U : 0U) |
+                               ((want_gpu_3a && gpu_3a_need_sharpness) ? 32U : 0U);
     VideoParamsUbo ubo{};
     ubo.ccm_row0[0] = ccm.m[0];
     ubo.ccm_row0[1] = ccm.m[1];
@@ -5868,6 +6021,40 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     ubo.ae_grid[2] = ae_nrows;
     ubo.ae_grid[3] = (cfg.enable_highlight_magenta_despill ? 1U : 0U) |
                      (packed_mtk ? ((packed_stride >> 2U) << 1U) : 0U);
+    if (fused_dual) {
+        const bool s709 = (secondary_out->standard == YuvColorStandard::Bt709);
+        const bool sfull = (secondary_out->range == YuvRange::Full);
+        const float skr = s709 ? 0.2126f : 0.2990f;
+        const float skb = s709 ? 0.0722f : 0.1140f;
+        const float skg = 1.0f - skr - skb;
+        const float sy_sc = sfull ? 1.0f : (219.0f / 255.0f);
+        const float suv_sc = sfull ? 1.0f : (224.0f / 255.0f);
+        const float sy_off = sfull ? 0.0f : 16.0f;
+        const float sy_lo = sfull ? 0.0f : 16.0f;
+        const float sy_hi = sfull ? 255.0f : 235.0f;
+        const float suv_lo = sfull ? 0.0f : 16.0f;
+        const float suv_hi = sfull ? 255.0f : 240.0f;
+        const float su_den = 2.0f * (1.0f - skb);
+        const float sv_den = 2.0f * (1.0f - skr);
+        const uint32_t sec_flags_bits =
+            (secondary_out->standard == standard && secondary_out->range == range) ? 1U : 0U;
+        ubo.sec_y_coeff_hi[0] = skr * sy_sc;
+        ubo.sec_y_coeff_hi[1] = skg * sy_sc;
+        ubo.sec_y_coeff_hi[2] = skb * sy_sc;
+        ubo.sec_y_coeff_hi[3] = sy_hi;
+        ubo.sec_u_coeff_lo[0] = (-skr / su_den) * suv_sc;
+        ubo.sec_u_coeff_lo[1] = (-skg / su_den) * suv_sc;
+        ubo.sec_u_coeff_lo[2] = 0.5f * suv_sc;
+        ubo.sec_u_coeff_lo[3] = suv_lo;
+        ubo.sec_v_coeff_hi[0] = 0.5f * suv_sc;
+        ubo.sec_v_coeff_hi[1] = (-skg / sv_den) * suv_sc;
+        ubo.sec_v_coeff_hi[2] = (-skb / sv_den) * suv_sc;
+        ubo.sec_v_coeff_hi[3] = suv_hi;
+        ubo.sec_precomp[0] = sy_off;
+        ubo.sec_precomp[1] = sy_lo;
+        std::memcpy(&ubo.sec_precomp[2], &sec_eff_stride_u32, sizeof(uint32_t));
+        std::memcpy(&ubo.sec_precomp[3], &sec_flags_bits, sizeof(uint32_t));
+    }
 
     const uint32_t gx = (stride_u32 + 3U) / 4U;
     const uint32_t gy = (out_h + 15U) / 16U;
@@ -5906,7 +6093,7 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     }
     std::memcpy(rt_->buf_vid_ubo.mapped, &ubo, sizeof(VideoParamsUbo));
     rt_->flushBuffer(rt_->buf_vid_ubo, sizeof(VideoParamsUbo));
-    if (run_secondary) {
+    if (run_secondary_scale) {
         const Nv12ScaleParamsUbo sc_ubo = buildNv12ScaleUbo(
             out_w, out_h, eff_stride_u32, eff_stride_u32, standard, range, sec_w, sec_h,
             sec_eff_stride_u32, sec_eff_stride_u32, secondary_out->standard, secondary_out->range,
@@ -5916,18 +6103,22 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
         rt_->flushBuffer(rt_->buf_nv12_scale_ubo, sizeof(Nv12ScaleParamsUbo));
     }
     auto tu1 = std::chrono::steady_clock::now();
-    const uint32_t spec_idx = (packed_mtk ? 1U : 0U) | (raw.is_quad_bayer ? 2U : 0U);
     const bool use_bilin = !do_full_res_mhc && !raw.is_quad_bayer && raw.width >= 8U &&
                            raw.height >= 8U && std::max(eff_scale_x, eff_scale_y) < 1.50f &&
                            rt_->pipe_video_eis_bilin[packed_mtk ? 1U : 0U] != 0;
     const VkPipelineHandle main_pipe =
-        do_full_res_mhc
-            ? rt_->pipe_video_eis_mhc[packed_mtk ? 1U : 0U]
-            : (use_bilin ? rt_->pipe_video_eis_bilin[packed_mtk ? 1U : 0U]
-                         : rt_->pipe_video_eis_quad[spec_idx]);
+        fused_dual
+            ? (do_full_res_mhc
+                   ? rt_->pipe_video_eis_mhc_dual[packed_mtk ? 1U : 0U]
+                   : (use_bilin ? rt_->pipe_video_eis_bilin_dual[packed_mtk ? 1U : 0U]
+                                : rt_->pipe_video_eis_quad_dual[spec_idx]))
+            : (do_full_res_mhc
+                   ? rt_->pipe_video_eis_mhc[packed_mtk ? 1U : 0U]
+                   : (use_bilin ? rt_->pipe_video_eis_bilin[packed_mtk ? 1U : 0U]
+                                : rt_->pipe_video_eis_quad[spec_idx]));
     const VkPipelineHandle ae1_pipe = rt_->pipe_video_eis_ae1[spec_idx];
-    const uint32_t sec_gx = run_secondary ? ((sec_w + 15U) / 16U) : 0U;
-    const uint32_t sec_gy = run_secondary ? ((sec_h + 15U) / 16U) : 0U;
+    const uint32_t sec_gx = run_secondary_scale ? ((sec_w + 15U) / 16U) : 0U;
+    const uint32_t sec_gy = run_secondary_scale ? ((sec_h + 15U) / 16U) : 0U;
     const bool want_video_timings = (out_timings != nullptr && out_timings->collect_gpu_timestamps);
     const VkQueryPoolHandle vid_qp =
         rt_->video_has_dedicated_queue.load(std::memory_order_acquire) ? rt_->video_query_pool
@@ -5950,14 +6141,20 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
             }
             rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, main_pipe);
             rt_->cmd_dispatch(cb, gx, gy, 1U);
-            if (run_secondary) {
+            if (want_gpu_3a) {
+                rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute,
+                                       rt_->pipe_video_eis_stats3a[spec_idx]);
+                rt_->cmd_dispatch(cb, 2U, 2U, 1U);
+            }
+            if (run_secondary_scale) {
                 rt_->recordComputeBarrier(cb);
                 rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_nv12_scale, 0U, 1U,
                                  &rt_->ds_nv12_scale, 0U, nullptr);
                 rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_nv12_scale);
                 rt_->cmd_dispatch(cb, sec_gx, sec_gy, 1U);
             }
-            if (!zero_copy_out_dmabuf || (run_secondary && !sec_zero_copy_out_dmabuf)) {
+            if (!zero_copy_out_dmabuf || (run_secondary && !sec_zero_copy_out_dmabuf) ||
+                want_gpu_3a) {
                 rt_->recordHostReadBarrier(cb);
             }
             if (want_video_timings && vid_qp != 0) {
@@ -6076,6 +6273,32 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
                 sec_nv12->uv_plane.clear();
             }
         }
+    }
+    if (want_gpu_3a) {
+        rt_->invalidateBuffer(rt_->buf_vid_3a_stats);
+        const auto* stats_ptr = static_cast<const float*>(rt_->buf_vid_3a_stats.mapped);
+        const uint32_t cell = raw.is_quad_bayer ? 4U : 2U;
+        const uint32_t s_cols = std::min(32U, raw.width / cell);
+        const uint32_t s_rows = std::min(24U, raw.height / cell);
+        const size_t ncells = static_cast<size_t>(s_cols) * s_rows;
+        out_gpu_3a_stats->cols = s_cols;
+        out_gpu_3a_stats->rows = s_rows;
+        out_gpu_3a_stats->linear_rgb.resize(ncells);
+        out_gpu_3a_stats->sharpness.resize(ncells);
+        uint32_t clipped_cnt = 0U;
+        for (size_t idx = 0U; idx < ncells; ++idx) {
+            out_gpu_3a_stats->linear_rgb[idx] = {
+                stats_ptr[idx * 4U + 0U],
+                stats_ptr[idx * 4U + 1U],
+                stats_ptr[idx * 4U + 2U],
+            };
+            out_gpu_3a_stats->sharpness[idx] = stats_ptr[idx * 4U + 3U];
+            if (stats_ptr[3072U + idx] >= 0.5f) {
+                ++clipped_cnt;
+            }
+        }
+        out_gpu_3a_stats->highlight_clipped_fraction =
+            ncells > 0U ? static_cast<float>(clipped_cnt) / static_cast<float>(ncells) : 0.0f;
     }
     auto tr1 = std::chrono::steady_clock::now();
 
@@ -6543,7 +6766,9 @@ Status VulkanIspPipeline::processVideoFrame(const RawImage& raw, const SensorPro
                                             const DirectYuvWriteFn& direct_sink,
                                             bool allow_full_res_mhc,
                                             const DirectNv12DmabufTarget* direct_out_dmabuf,
-                                            const DualVideoOutputSpec* secondary_out) {
+                                            const DualVideoOutputSpec* secondary_out,
+                                            StatsGrid* out_gpu_3a_stats,
+                                            bool gpu_3a_need_sharpness) {
     const uint32_t min_raw_dim = raw.is_quad_bayer ? 4U : 2U;
     if (!raw.valid() || !out_nv12 || raw.width < min_raw_dim || raw.height < min_raw_dim ||
         out_w < 2U || out_h < 2U || (out_w & 1U) != 0U || (out_h & 1U) != 0U) {
@@ -6567,7 +6792,8 @@ Status VulkanIspPipeline::processVideoFrame(const RawImage& raw, const SensorPro
     const uint16_t* host_pixels = raw.pixels.empty() ? nullptr : raw.pixels.data();
     if (processVideoFrameGpu(raw, host_pixels, nullptr, profile, cfg, eis_mesh, out_w, out_h,
                              standard, range, out_nv12, &vt, nullptr, raw_frame_token,
-                             direct_sink, allow_full_res_mhc, direct_out_dmabuf, secondary_out)) {
+                             direct_sink, allow_full_res_mhc, direct_out_dmabuf, secondary_out,
+                             out_gpu_3a_stats, gpu_3a_need_sharpness)) {
         auto t1 = std::chrono::steady_clock::now();
         vt.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         if (out_timings) {

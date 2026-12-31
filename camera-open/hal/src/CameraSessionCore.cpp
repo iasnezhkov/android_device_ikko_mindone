@@ -467,6 +467,7 @@ Status executeStillIspCore(const DeferredStillTask& task, RgbImageF32* out_linea
         dst->packed_is_mtk_raw10 = false;
         dst->packed_raw10.clear();
         dst->releaseBorrowed();
+        RawImage::ScopedCpuReadSync cpu_sync(&src);
         return unpackMtkRaw10(src.packedData(), src.packedSize(), src.width,
                               src.height, src.packed_stride_bytes, &dst->pixels);
     };
@@ -805,6 +806,9 @@ Status CameraSessionCore::open() {
     three_a_.reset(profile_);
     zsl_.clear();
     cached_video_stats_ = {};
+    gpu_prev_stats_ = {};
+    gpu_prev_stats_valid_ = false;
+    gpu_prev_stats_has_sharpness_ = false;
     last_3a_converged_ = false;
     video_stats_skip_ctr_ = 0U;
     c5_has_cached_ = false;
@@ -953,6 +957,22 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
         (void)v4l2->setFlipOrientation(hw_flip_180, hw_flip_180);
     }
 
+    if (auto v4l2 = std::dynamic_pointer_cast<V4l2CaptureBackend>(backend_)) {
+        bool has_still_stream = false;
+        for (const auto& s : streams) {
+            if (s.format == StreamFormat::Blob || s.format == StreamFormat::JpegR ||
+                s.format == StreamFormat::Raw16) {
+                has_still_stream = true;
+                break;
+            }
+        }
+        const bool pure_video_gpu =
+            next_has_video && !has_still_stream && vk_isp_ &&
+            !vk_isp_->deviceInfo().using_cpu_fallback;
+        v4l2->setVideoOnlyBuffers(next_has_video && !has_still_stream);
+        v4l2->setSkipCpuCacheInvalidate(pure_video_gpu);
+    }
+
     Status st = backend_->configureMode(*chosen);
     if (!st.ok()) {
         return st;
@@ -984,18 +1004,16 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
         eis_.reset(ecfg);
     }
     has_external_imu_.store(false, std::memory_order_release);
-    eis_active_ = next_has_video;
-
-    if (next_has_video) {
-        startOisPollingLocked();
-        startImuPollingLocked();
-    }
+    eis_active_ = false;
 
     has_video_stream_ = next_has_video;
     active_mode_ = *chosen;
     streams_ = std::move(next_streams);
     zsl_.clear();
     cached_video_stats_ = {};
+    gpu_prev_stats_ = {};
+    gpu_prev_stats_valid_ = false;
+    gpu_prev_stats_has_sharpness_ = false;
     last_3a_converged_ = false;
     video_stats_skip_ctr_ = 0U;
     if (frame_pool_) {
@@ -1192,18 +1210,6 @@ Status CameraSessionCore::processCaptureRequestInternal(
         if (!st.ok()) {
             return st;
         }
-        if (has_video_stream_) {
-            if (!eis_active_) {
-                resetEisStateLocked();
-                eis_active_ = true;
-            }
-            if (!ois_polling_owned_) {
-                startOisPollingLocked();
-            }
-            if (!imu_polling_owned_) {
-                startImuPollingLocked();
-            }
-        }
         state_ = SessionState::Streaming;
     }
 
@@ -1273,6 +1279,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
             raw->packed_stride_bytes >= min_stride ? raw->packed_stride_bytes : min_stride;
         const size_t need_bytes = stride * static_cast<size_t>(raw->height);
         if (raw->borrowed_dmabuf_size >= need_bytes && need_bytes > 0U) {
+            RawImage::ScopedCpuReadSync cpu_sync(raw);
             if (raw->packed_raw10.size() != need_bytes) {
                 raw->packed_raw10.resize(need_bytes);
             }
@@ -1357,10 +1364,26 @@ Status CameraSessionCore::processCaptureRequestInternal(
     in_3a.pdaf_result = pdaf_res;
     const bool need_sharpness =
         request.af_mode != AfMode::Off && (!pdaf_res.valid || pdaf_res.confidence < 0.35f);
+    bool has_still_blob_early = request.is_still_capture;
+    if (!has_still_blob_early) {
+        for (int32_t sid : request.output_stream_ids) {
+            const StreamConfig& sc = streams_[sid];
+            if (sc.format == StreamFormat::Blob || sc.format == StreamFormat::JpegR) {
+                has_still_blob_early = true;
+                break;
+            }
+        }
+    }
+    const bool can_use_gpu_prev_stats =
+        gpu_prev_stats_valid_ && gpu_prev_stats_.valid() &&
+        (!need_sharpness || gpu_prev_stats_has_sharpness_) && !request.ae_precapture_start &&
+        !request.af_trigger && !has_still_blob_early;
     const bool can_reuse_video_stats =
         is_video_req && !need_sharpness && last_3a_converged_ && cached_video_stats_.valid() &&
         !request.ae_precapture_start && !request.af_trigger && ((video_stats_skip_ctr_ & 1U) == 1U);
-    if (can_reuse_video_stats) {
+    if (can_use_gpu_prev_stats) {
+        in_3a.stats = gpu_prev_stats_;
+    } else if (can_reuse_video_stats) {
         in_3a.stats = cached_video_stats_;
         ++video_stats_skip_ctr_;
     } else {
@@ -1491,7 +1514,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
         if (!ois_polling_owned_) {
             startOisPollingLocked();
         }
-    } else if (!stabilizing_video && !still_only_request) {
+    } else if (!still_only_request) {
         if (imu_polling_owned_) {
             stopImuPollingLocked();
         }
@@ -2148,6 +2171,9 @@ Status CameraSessionCore::processCaptureRequestInternal(
         }
     }
 
+    bool captured_gpu_3a_stats = false;
+    StatsGrid next_gpu_3a_stats{};
+    const bool want_next_gpu_3a_sharpness = (request.af_mode != AfMode::Off);
     bool has_dual_pair = false;
     bool dual_primary_only_done = false;
     OutputFrame dual_primary_out;
@@ -2275,12 +2301,16 @@ Status CameraSessionCore::processCaptureRequestInternal(
 
             gpu::VideoGpuTimings vtimings{};
             const bool allow_mhc = !is_video_req;
+            StatsGrid* gpu_3a_ptr = captured_gpu_3a_stats ? nullptr : &next_gpu_3a_stats;
             Status vst = vk_isp_->processVideoFrame(
                 frame.raw, profile_, isp_cfg, mesh, psc.width, psc.height, &dual_primary_out.nv12,
                 &vtimings, YuvColorStandard::Bt709, YuvRange::Limited, frame_raw_token, p_sink,
-                allow_mhc, p_zc_ptr, sec_spec_ptr);
+                allow_mhc, p_zc_ptr, sec_spec_ptr, gpu_3a_ptr, want_next_gpu_3a_sharpness);
             if (!vst.ok()) {
                 return vst;
+            }
+            if (gpu_3a_ptr && next_gpu_3a_stats.valid()) {
+                captured_gpu_3a_stats = true;
             }
             if (vtimings.zero_copy_out_dmabuf) {
                 dual_primary_out.written_direct = true;
@@ -2336,9 +2366,13 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 out_f.raw_copy.is_quad_bayer = frame.raw.is_quad_bayer;
                 out_f.raw_copy.black_level = frame.raw.black_level;
                 out_f.raw_copy.white_level = frame.raw.white_level;
-                Status ust = unpackMtkRaw10(
-                    frame.raw.packedData(), frame.raw.packedSize(), frame.raw.width,
-                    frame.raw.height, frame.raw.packed_stride_bytes, &out_f.raw_copy.pixels);
+                Status ust;
+                {
+                    RawImage::ScopedCpuReadSync cpu_sync(&frame.raw);
+                    ust = unpackMtkRaw10(
+                        frame.raw.packedData(), frame.raw.packedSize(), frame.raw.width,
+                        frame.raw.height, frame.raw.packed_stride_bytes, &out_f.raw_copy.pixels);
+                }
                 if (!ust.ok()) {
                     return ust;
                 }
@@ -2411,11 +2445,16 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 };
             }
             const bool allow_mhc = !is_video_req;
+            StatsGrid* gpu_3a_ptr = captured_gpu_3a_stats ? nullptr : &next_gpu_3a_stats;
             Status vst = vk_isp_->processVideoFrame(
                 frame.raw, profile_, isp_cfg, mesh, sc.width, sc.height, &out_f.nv12, &vtimings,
-                yuv_std, yuv_range, frame_raw_token, direct_sink, allow_mhc, zc_out_ptr);
+                yuv_std, yuv_range, frame_raw_token, direct_sink, allow_mhc, zc_out_ptr, nullptr,
+                gpu_3a_ptr, want_next_gpu_3a_sharpness);
             if (!vst.ok()) {
                 return vst;
+            }
+            if (gpu_3a_ptr && next_gpu_3a_stats.valid()) {
+                captured_gpu_3a_stats = true;
             }
             if (vtimings.zero_copy_out_dmabuf) {
                 out_f.written_direct = true;
@@ -2511,6 +2550,12 @@ Status CameraSessionCore::processCaptureRequestInternal(
         }
     }
 
+    if (!temp_switched_to_max_res && captured_gpu_3a_stats && next_gpu_3a_stats.valid()) {
+        gpu_prev_stats_ = std::move(next_gpu_3a_stats);
+        gpu_prev_stats_valid_ = true;
+        gpu_prev_stats_has_sharpness_ = want_next_gpu_3a_sharpness;
+    }
+
     out_result->applied_video_stabilization_mode =
         out_result->used_video_eis ? eff_stab_mode : 0U;
     return Status::Ok();
@@ -2525,6 +2570,9 @@ Status CameraSessionCore::flush() {
     std::lock_guard<std::mutex> lock(mu_);
     zsl_.clear();
     cached_video_stats_ = {};
+    gpu_prev_stats_ = {};
+    gpu_prev_stats_valid_ = false;
+    gpu_prev_stats_has_sharpness_ = false;
     last_3a_converged_ = false;
     video_stats_skip_ctr_ = 0U;
     if (vk_isp_) {
@@ -2564,6 +2612,9 @@ void CameraSessionCore::close() {
     }
     zsl_.clear();
     cached_video_stats_ = {};
+    gpu_prev_stats_ = {};
+    gpu_prev_stats_valid_ = false;
+    gpu_prev_stats_has_sharpness_ = false;
     last_3a_converged_ = false;
     video_stats_skip_ctr_ = 0U;
     if (vk_isp_) {
@@ -2634,6 +2685,8 @@ std::shared_ptr<CapturedFrame> CameraSessionCore::acquireFrame() {
                 if (pool->free_list.size() < pool->max_pooled) {
                     p->raw.pixels.clear();
                     p->raw.pixels.shrink_to_fit();
+                    p->raw.packed_raw10.clear();
+                    p->raw.packed_raw10.shrink_to_fit();
                     p->pdaf = {};
                     pool->free_list.emplace_back(p);
                     return;
@@ -2664,6 +2717,9 @@ void CameraSessionCore::closeWarm() {
     }
     zsl_.clear();
     cached_video_stats_ = {};
+    gpu_prev_stats_ = {};
+    gpu_prev_stats_valid_ = false;
+    gpu_prev_stats_has_sharpness_ = false;
     last_3a_converged_ = false;
     video_stats_skip_ctr_ = 0U;
     if (vk_isp_) {

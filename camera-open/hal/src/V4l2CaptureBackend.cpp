@@ -393,9 +393,18 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 return sst;
             }
         }
+        const uint32_t expected_mode_cap =
+            (mode.width >= 8192U || mode.height >= 6144U)
+                ? 5U
+                : ((mode.width >= 4096U && mode.height >= 3072U)
+                       ? (video_only_buffers_ ? 4U : 7U)
+                       : (video_only_buffers_ ? 4U : paths_.buffer_count));
+        const uint32_t expected_mmap_bufs =
+            std::max<uint32_t>(std::min<uint32_t>(paths_.buffer_count, expected_mode_cap), 3U);
         const bool can_reuse_mmap =
             was_warm_resume && buffers_allocated_ && active_memory_type_ == V4L2_MEMORY_MMAP &&
-            paths_.memory_mode == V4l2MemoryMode::Mmap && !mapped_bufs_.empty() &&
+            paths_.memory_mode == V4l2MemoryMode::Mmap &&
+            mapped_bufs_.size() >= expected_mmap_bufs &&
             active_mode_.id == mode.id && active_mode_.width == mode.width &&
             active_mode_.height == mode.height &&
             active_mode_.is_quad_bayer == mode.is_quad_bayer &&
@@ -628,7 +637,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 b.length = static_cast<uint32_t>(dmabuf_slots_[b.index].length);
             } else if (active_memory_type_ == V4L2_MEMORY_MMAP) {
 #ifdef V4L2_BUF_FLAG_NO_CACHE_CLEAN
-                b.flags = V4L2_BUF_FLAG_NO_CACHE_CLEAN;
+                b.flags |= V4L2_BUF_FLAG_NO_CACHE_CLEAN;
 #endif
             }
             (void)ioctlRetry(active_fd_, VIDIOC_QBUF, &b);
@@ -811,17 +820,31 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             src_cap = mapped_bufs_[buf.index].len;
         }
 
+        const bool mmap_skipped_inval = false;
+        const bool can_borrow_zero_copy =
+            paths_.defer_raw10_unpack && uses_mtk_raw10_packing_ &&
+            negotiated_.width >= 4U && negotiated_.height >= 4U &&
+            (negotiated_.width % 4U) == 0U &&
+            active_memory_type_ == V4L2_MEMORY_MMAP && buf.index < mapped_bufs_.size() &&
+            mapped_bufs_[buf.index].expbuf_fd >= 0 && lease_guard_ != nullptr;
+
+        const size_t min_stride = static_cast<size_t>(negotiated_.width / 4U) * 5U;
+        const size_t stride =
+            negotiated_.bytes_per_line >= min_stride ? negotiated_.bytes_per_line : min_stride;
+        const size_t need_bytes = stride * static_cast<size_t>(negotiated_.height);
+        size_t payload = buf.bytesused > 0U ? std::min<size_t>(buf.bytesused, src_cap) : src_cap;
+        const bool will_borrow_zero_copy =
+            can_borrow_zero_copy && (stride & 3U) == 0U && payload >= need_bytes;
+
+        if (sync_dmabuf_fd < 0 && mmap_skipped_inval && !will_borrow_zero_copy) {
+            sync_dmabuf_fd = mapped_bufs_[buf.index].expbuf_fd;
+        }
         if (sync_dmabuf_fd >= 0) {
             struct dma_buf_sync sync_start{};
             sync_start.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
             (void)fd_ops_->ioctl(sync_dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_start);
         }
-        size_t payload = buf.bytesused > 0U ? std::min<size_t>(buf.bytesused, src_cap) : src_cap;
         Status ust = Status::Ok();
-        const size_t min_stride = static_cast<size_t>(negotiated_.width / 4U) * 5U;
-        const size_t stride =
-            negotiated_.bytes_per_line >= min_stride ? negotiated_.bytes_per_line : min_stride;
-        const size_t need_bytes = stride * static_cast<size_t>(negotiated_.height);
         bool borrowed_zero_copy = false;
         if (paths_.defer_raw10_unpack && uses_mtk_raw10_packing_ &&
             negotiated_.width >= 4U && negotiated_.height >= 4U &&
@@ -829,18 +852,29 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             out_frame->raw.pixels.clear();
             out_frame->raw.packed_stride_bytes = static_cast<uint32_t>(stride);
             out_frame->raw.packed_is_mtk_raw10 = true;
-            if (active_memory_type_ == V4L2_MEMORY_MMAP && buf.index < mapped_bufs_.size() &&
-                mapped_bufs_[buf.index].expbuf_fd >= 0 && lease_guard_) {
+            if (will_borrow_zero_copy) {
                 out_frame->raw.packed_raw10.clear();
                 out_frame->raw.borrowed_dmabuf_fd = mapped_bufs_[buf.index].expbuf_fd;
                 out_frame->raw.borrowed_dmabuf_key =
                     (buffer_gen_ << 32U) | static_cast<uint64_t>(buf.index);
                 out_frame->raw.borrowed_dmabuf_size = src_cap;
                 out_frame->raw.borrowed_mapped_ptr = src_ptr;
+                out_frame->raw.borrowed_needs_cpu_sync = mmap_skipped_inval;
+                if (mmap_skipped_inval) {
+                    auto ops = fd_ops_;
+                    out_frame->raw.borrowed_cpu_sync_fn = [ops](int fd, bool start) {
+                        struct dma_buf_sync s{};
+                        s.flags = (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END) |
+                                  DMA_BUF_SYNC_READ;
+                        (void)ops->ioctl(fd, DMA_BUF_IOCTL_SYNC, &s);
+                    };
+                } else {
+                    out_frame->raw.borrowed_cpu_sync_fn = nullptr;
+                }
                 struct v4l2_buffer qbuf = buf;
                 qbuf.flags = 0;
 #ifdef V4L2_BUF_FLAG_NO_CACHE_CLEAN
-                qbuf.flags = V4L2_BUF_FLAG_NO_CACHE_CLEAN;
+                qbuf.flags |= V4L2_BUF_FLAG_NO_CACHE_CLEAN;
 #endif
                 out_frame->raw.borrowed_lease =
                     std::make_shared<V4l2BufLease>(lease_guard_, fd_ops_, active_fd_, qbuf);
@@ -1597,12 +1631,13 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             return Status::Ok();
         }
 
-        const uint32_t target_bufs =
+        const uint32_t mode_cap =
             (active_mode_.width >= 8192U || active_mode_.height >= 6144U)
-                ? std::min<uint32_t>(paths_.buffer_count, 5U)
+                ? 5U
                 : ((active_mode_.width >= 4096U && active_mode_.height >= 3072U)
-                       ? std::min<uint32_t>(paths_.buffer_count, 7U)
-                       : paths_.buffer_count);
+                       ? (video_only_buffers_ ? 4U : 7U)
+                       : (video_only_buffers_ ? 4U : paths_.buffer_count));
+        const uint32_t target_bufs = std::min<uint32_t>(paths_.buffer_count, mode_cap);
         struct v4l2_requestbuffers req{};
         req.count = std::max<uint32_t>(target_bufs, 3U);
         req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -1647,6 +1682,10 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 exp_fd = expbuf.fd;
             }
             mapped_bufs_[i] = {ptr, qbuf.length, exp_fd};
+            qbuf.flags = 0;
+#ifdef V4L2_BUF_FLAG_NO_CACHE_CLEAN
+            qbuf.flags |= V4L2_BUF_FLAG_NO_CACHE_CLEAN;
+#endif
             if (ioctlRetry(active_fd_, VIDIOC_QBUF, &qbuf) < 0) {
                 releaseVideoBuffers();
                 return Status::Error(ErrorCode::HardwareError, "initial VIDIOC_QBUF failed");
@@ -1807,6 +1846,12 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
     uint32_t pdaf_buffersize_ = 0;
     uint32_t last_frame_sync_seq_ = 0;
     uint32_t active_mbus_code_ = 0;
+    void setVideoOnlyBuffers(bool video_only) override { video_only_buffers_ = video_only; }
+    void setSkipCpuCacheInvalidate(bool skip_inval) override {
+        (void)skip_inval;
+        skip_cpu_cache_inval_ = false;
+    }
+
     bool buffers_allocated_ = false;
     bool buffers_queued_ = false;
     bool pdaf_buffers_queued_ = false;
@@ -1816,6 +1861,8 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
     bool warm_standby_ = false;
     bool resumed_from_warm_standby_ = false;
     bool uses_mtk_raw10_packing_ = false;
+    bool video_only_buffers_ = false;
+    bool skip_cpu_cache_inval_ = false;
     bool has_last_exposure_ = false;
     int32_t last_vblank_ = 0;
     uint32_t last_shutter_ = 0U;
@@ -2280,6 +2327,28 @@ void V4l2CaptureBackend::setPdafRoi(const std::array<float, 4>& roi_norm) {
     }
     if (tr) {
         tr->setPdafRoi(roi_norm);
+    }
+}
+
+void V4l2CaptureBackend::setVideoOnlyBuffers(bool video_only) {
+    std::shared_ptr<IV4l2Transport> tr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        tr = transport_;
+    }
+    if (tr) {
+        tr->setVideoOnlyBuffers(video_only);
+    }
+}
+
+void V4l2CaptureBackend::setSkipCpuCacheInvalidate(bool skip_inval) {
+    std::shared_ptr<IV4l2Transport> tr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        tr = transport_;
+    }
+    if (tr) {
+        tr->setSkipCpuCacheInvalidate(skip_inval);
     }
 }
 

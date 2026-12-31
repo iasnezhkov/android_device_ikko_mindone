@@ -1,16 +1,15 @@
-From d16c6d3e46129945189269eff8d3af320a8a6a3c Mon Sep 17 00:00:00 2001
+From 16a7e47f36b8a9a57aa513dc86bdffbfbf745cc0 Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
-Date: Thu, 31 Dec 2026 01:01:06 +0700
+Date: Thu, 31 Dec 2026 10:31:50 +0700
 Subject: [PATCH] mesa/panfrost: add Valhall const-only direct draw fastpath
- with static sysval FAU caching and LUT fsincos
+ with static sysval FAU caching
 
 ---
- src/gallium/drivers/panfrost/pan_cmdstream.c  | 247 ++++++++++++++++--
- src/gallium/drivers/panfrost/pan_context.h    |  16 ++
- src/gallium/drivers/panfrost/pan_helpers.c    |  81 ++++--
- src/gallium/drivers/panfrost/pan_job.h        |   6 +
- .../compiler/bifrost/bifrost_compile.c        |  14 +-
- 5 files changed, 327 insertions(+), 37 deletions(-)
+ src/gallium/drivers/panfrost/pan_cmdstream.c | 247 +++++++++++++++++--
+ src/gallium/drivers/panfrost/pan_context.h   |  16 ++
+ src/gallium/drivers/panfrost/pan_helpers.c   |  81 ++++--
+ src/gallium/drivers/panfrost/pan_job.h       |   6 +
+ 4 files changed, 316 insertions(+), 34 deletions(-)
 
 diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
 index c9764e8..3f2b0c7 100644
@@ -526,37 +525,6 @@ index dab6025..d16c8dc 100644
     } mvj_cache;
  
     /* Job frontend specific fields. */
-diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
-index 55e6e2d..1d4dcbf 100644
---- a/src/panfrost/compiler/bifrost/bifrost_compile.c
-+++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
-@@ -2551,15 +2551,23 @@ bi_fpow_32(bi_builder *b, bi_index dst, bi_index base, bi_index exp)
- #define MPI_OVER_TWO bi_imm_f32(-3.14159f / 2.0)
- #define SINCOS_BIAS  bi_imm_u32(0x49400000)
- 
-+#define ONE_OVER_PI_V9 bi_imm_u32(0x3EA2F983)
-+#define MINUS_PI_V9    bi_imm_u32(0xC0490FDB)
-+#define SINCOS_BIAS_V9 bi_imm_u32(0x48C00000)
-+
- static void
- bi_lower_fsincos_32(bi_builder *b, bi_index dst, bi_index s0, bool cos)
- {
-+   bi_index scale = b->shader->arch >= 9 ? ONE_OVER_PI_V9 : TWO_OVER_PI;
-+   bi_index neg_period = b->shader->arch >= 9 ? MINUS_PI_V9 : MPI_OVER_TWO;
-+   bi_index bias = b->shader->arch >= 9 ? SINCOS_BIAS_V9 : SINCOS_BIAS;
-+
-    /* bottom 6-bits of result times pi/32 approximately s0 mod 2pi */
--   bi_index x_u6 = bi_fma_f32(b, s0, TWO_OVER_PI, SINCOS_BIAS);
-+   bi_index x_u6 = bi_fma_f32(b, s0, scale, bias);
- 
-    /* Approximate domain error (small) */
--   bi_index e = bi_fma_f32(b, bi_fadd_f32(b, x_u6, bi_neg(SINCOS_BIAS)),
--                           MPI_OVER_TWO, s0);
-+   bi_index e = bi_fma_f32(b, bi_fadd_f32(b, x_u6, bi_neg(bias)),
-+                           neg_period, s0);
- 
-    bi_index sinx = bi_fsin_table_u6(b, x_u6, false);
-    bi_index cosx = bi_fcos_table_u6(b, x_u6, false);
 -- 
 2.54.0 (Apple Git-157)
 

@@ -250,7 +250,9 @@ class MockMindOneKernelDriver : public V4l2FdOps {
     int ioctl(int fd, unsigned long request, void* arg) override {
         std::lock_guard<std::mutex> lock(mu_);
         last_errno_ = 0;
-        if (request == DMA_BUF_IOCTL_SYNC && dmabuf_backing_.find(fd) != dmabuf_backing_.end()) {
+        if (request == DMA_BUF_IOCTL_SYNC &&
+            (dmabuf_backing_.find(fd) != dmabuf_backing_.end() ||
+             exported_dmabuf_fds_.find(fd) != exported_dmabuf_fds_.end())) {
             auto* sync = static_cast<struct dma_buf_sync*>(arg);
             if (!sync) {
                 last_errno_ = EINVAL;
@@ -2431,8 +2433,30 @@ void testHfImuPollerAndHybridVideoEis() {
         {2, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, false},
     };
     CHECK(sess->configureStreams(video_streams).ok());
+    CHECK(!imu->isPolling());
+    CHECK(!ois->isPolling());
+
+    CaptureRequest no_eis_req;
+    no_eis_req.frame_number = 0;
+    no_eis_req.enable_video_eis = false;
+    no_eis_req.android_video_stabilization_mode = 0;
+    no_eis_req.output_stream_ids = {1, 2};
+    CaptureResult no_eis_res;
+    CHECK(sess->processCaptureRequest(no_eis_req, &no_eis_res).ok());
+    CHECK(!no_eis_res.used_video_eis);
+    CHECK(!imu->isPolling());
+    CHECK(!ois->isPolling());
+
+    CaptureRequest req;
+    req.frame_number = 1;
+    req.enable_video_eis = true;
+    req.output_stream_ids = {1, 2};
+    CaptureResult res;
+    CHECK(sess->processCaptureRequest(req, &res).ok());
     CHECK(imu->isPolling());
     CHECK(ois->isPolling());
+    CHECK(res.used_video_eis);
+    CHECK(res.applied_video_stabilization_mode == 1U);
 
     for (int k = 0; k < 4; ++k) {
         HfManagerEvent ev{};
@@ -2448,15 +2472,6 @@ void testHfImuPollerAndHybridVideoEis() {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     CHECK(imu->deliveredSamples() >= 5U);
-
-    CaptureRequest req;
-    req.frame_number = 1;
-    req.enable_video_eis = true;
-    req.output_stream_ids = {1, 2};
-    CaptureResult res;
-    CHECK(sess->processCaptureRequest(req, &res).ok());
-    CHECK(res.used_video_eis);
-    CHECK(res.applied_video_stabilization_mode == 1U);
 
     CHECK(sess->flush().ok());
     CHECK(!imu->isPolling());
@@ -2539,8 +2554,18 @@ void testHfImuPollerAndHybridVideoEis() {
     std::shared_ptr<CameraSessionCore> sess1;
     CHECK(core->openSession("1", &sess1).ok());
     CHECK(sess1->configureStreams(video_streams).ok());
+    CHECK(!imu->isPolling());
+    CHECK(!ois->isPolling());
+
+    CaptureRequest sess1_eis_req;
+    sess1_eis_req.frame_number = 1;
+    sess1_eis_req.android_video_stabilization_mode = 2;
+    sess1_eis_req.output_stream_ids = {1};
+    CaptureResult sess1_eis_res;
+    CHECK(sess1->processCaptureRequest(sess1_eis_req, &sess1_eis_res).ok());
     CHECK(imu->isPolling());
     CHECK(ois->isPolling());
+    CHECK(sess1_eis_res.used_video_eis);
 
     sess.reset();
     CHECK(imu->isPolling());
@@ -2970,6 +2995,47 @@ void testV4l2ExpbufZeroCopyLeaseAndLifetime() {
         CHECK(mock->qbuf_after_streamoff_calls_ == 0U);
     }
 
+    {
+        auto mock_sync = std::make_shared<MockMindOneKernelDriver>();
+        mock_sync->enable_expbuf_ = true;
+        V4l2CaptureBackend backend(paths, mock_sync);
+        backend.setSkipCpuCacheInvalidate(true);
+        CHECK(backend.open(small_prof).ok());
+        CHECK(backend.configureMode(small_prof.modes[0]).ok());
+        CHECK(backend.startStreaming().ok());
+
+        CapturedFrame f1{};
+        CHECK(backend.dequeueFrame(&f1).ok());
+        CHECK(f1.raw.hasBorrowedDmabuf());
+        CHECK(!f1.raw.borrowed_needs_cpu_sync);
+        CHECK(mock_sync->dmabuf_sync_log_.empty());
+
+        f1.raw.borrowed_needs_cpu_sync = true;
+        f1.raw.borrowed_cpu_sync_fn = [mock_sync](int fd, bool start) {
+            struct dma_buf_sync s{};
+            s.flags = (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END) | DMA_BUF_SYNC_READ;
+            (void)mock_sync->ioctl(fd, DMA_BUF_IOCTL_SYNC, &s);
+        };
+
+        StatsGrid sg = extractStatsGridFromRaw(f1.raw, 8, 6, &small_prof.default_lsc, true);
+        CHECK(sg.valid());
+        CHECK(mock_sync->dmabuf_sync_log_.size() == 2U);
+        CHECK(mock_sync->dmabuf_sync_log_[0].first == f1.raw.borrowed_dmabuf_fd);
+        CHECK(mock_sync->dmabuf_sync_log_[0].second == (DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ));
+        CHECK(mock_sync->dmabuf_sync_log_[1].first == f1.raw.borrowed_dmabuf_fd);
+        CHECK(mock_sync->dmabuf_sync_log_[1].second == (DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ));
+
+        CHECK(ensureUnpackedRaw16(&f1.raw).ok());
+        CHECK(mock_sync->dmabuf_sync_log_.size() == 4U);
+        CHECK(mock_sync->dmabuf_sync_log_[2].second == (DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ));
+        CHECK(mock_sync->dmabuf_sync_log_[3].second == (DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ));
+
+        f1.raw.releaseBorrowed();
+        CHECK(!f1.raw.borrowed_needs_cpu_sync);
+        CHECK(backend.stopStreaming().ok());
+        backend.close();
+    }
+
     auto mock_sess = std::make_shared<MockMindOneKernelDriver>();
     mock_sess->enable_expbuf_ = true;
     SensorRegistry reg;
@@ -3184,6 +3250,62 @@ void testV4l2ExpbufZeroCopyLeaseAndLifetime() {
     core_snap->closeSession("0");
 }
 
+void testVideoOnlyBufferBudgetCacheHintAndShaders() {
+    SensorProfile profile = createImx766MindOneProfile();
+    auto mock_drv = std::make_shared<MockMindOneKernelDriver>();
+    V4l2DevicePaths paths;
+    paths.subscribe_frame_sync = false;
+    auto backend = std::make_shared<V4l2CaptureBackend>(paths, mock_drv);
+    CHECK(backend->open(profile).ok());
+
+    SensorMode m12 = profile.modes[0];
+    m12.width = 4096;
+    m12.height = 3072;
+    m12.is_quad_bayer = false;
+    m12.has_pdaf = false;
+
+    backend->setVideoOnlyBuffers(false);
+    CHECK(backend->configureMode(m12).ok());
+    CHECK(backend->negotiatedFormat().buffer_count == 7U);
+
+    backend->setVideoOnlyBuffers(true);
+    CHECK(backend->configureMode(m12).ok());
+    CHECK(backend->negotiatedFormat().buffer_count == 4U);
+
+    backend->setSkipCpuCacheInvalidate(true);
+    CHECK(backend->startStreaming().ok());
+    CapturedFrame f;
+    CHECK(backend->dequeueFrame(&f).ok());
+    f.raw.releaseBorrowed();
+    CHECK(backend->stopStreaming().ok());
+
+    backend->setSkipCpuCacheInvalidate(false);
+    backend->setVideoOnlyBuffers(false);
+    backend->close();
+
+    gpu::VulkanIspConfig vcfg;
+    vcfg.force_cpu_fallback = true;
+    vcfg.shader_search_dirs = {MINDONE_TEST_SHADER_DIR};
+    vcfg.require_all_shaders = true;
+    gpu::VulkanIspPipeline vk_pipe(vcfg);
+    CHECK(vk_pipe.initialize().ok());
+    const auto shaders = vk_pipe.loadedShaders();
+    CHECK(shaders.size() == 8U);
+    bool found_vid = false;
+    bool found_scale = false;
+    for (const auto& sh : shaders) {
+        CHECK(sh.valid());
+        if (sh.name == "video_isp_eis") {
+            found_vid = true;
+        }
+        if (sh.name == "nv12_scale_convert") {
+            found_scale = true;
+        }
+    }
+    CHECK(found_vid && found_scale);
+    vk_pipe.shutdown();
+}
+
 }
 
 int main() {
@@ -3204,6 +3326,7 @@ int main() {
     testWarmStandbyDestructorAndTorchFlush();
     testDeferredPackedRaw10AndSquareVideoMode();
     testV4l2ExpbufZeroCopyLeaseAndLifetime();
+    testVideoOnlyBufferBudgetCacheHintAndShaders();
     std::cout << "test_v4l2_and_provider: ALL PASSED (" << g_checks << " checks)\n";
     return 0;
 }

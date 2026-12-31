@@ -7,6 +7,7 @@
 
 #include "mindone/cam/BurstAlignMerge.h"
 #include "mindone/cam/IspPipeline.h"
+#include "mindone/cam/ThreeAEngine.h"
 #include "mindone/cam/VideoEisPipeline.h"
 #include "mindone/cam/WronskiMfsr.h"
 #include "mindone/cam/YuvEncoder.h"
@@ -142,7 +143,9 @@ class VulkanIspPipeline : public IIspPipeline {
                              const DirectYuvWriteFn& direct_sink = nullptr,
                              bool allow_full_res_mhc = true,
                              const DirectNv12DmabufTarget* direct_out_dmabuf = nullptr,
-                             const DualVideoOutputSpec* secondary_out = nullptr);
+                             const DualVideoOutputSpec* secondary_out = nullptr,
+                             StatsGrid* out_gpu_3a_stats = nullptr,
+                             bool gpu_3a_need_sharpness = false);
 
     Status processVideoFrameAhb(AHardwareBuffer* raw_ahb, uint32_t raw_width, uint32_t raw_height,
                                 CfaPattern bayer, uint16_t white_level,
@@ -212,7 +215,9 @@ class VulkanIspPipeline : public IIspPipeline {
                               const DirectYuvWriteFn& direct_sink = nullptr,
                               bool allow_full_res_mhc = true,
                               const DirectNv12DmabufTarget* direct_out_dmabuf = nullptr,
-                              const DualVideoOutputSpec* secondary_out = nullptr);
+                              const DualVideoOutputSpec* secondary_out = nullptr,
+                              StatsGrid* out_gpu_3a_stats = nullptr,
+                              bool gpu_3a_need_sharpness = false);
     Status processVideoFrameCpu(const RawImage& raw, const SensorProfile& profile,
                                 const LinearIspConfig& cfg, const RollingShutterMesh& eis_mesh,
                                 uint32_t out_w, uint32_t out_h, YuvColorStandard standard,

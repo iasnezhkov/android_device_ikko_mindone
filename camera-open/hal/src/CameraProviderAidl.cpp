@@ -2165,7 +2165,15 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                 static_cast<uint64_t>(agc::BufferUsage::CAMERA_OUTPUT) |
                 static_cast<uint64_t>(agc::BufferUsage::CPU_WRITE_OFTEN));
             hs.consumerUsage = static_cast<agc::BufferUsage>(0);
-            hs.maxBuffers = 8;
+            if (sc.format == StreamFormat::Blob || sc.format == StreamFormat::JpegR) {
+                hs.maxBuffers = 2;
+            } else if (sc.format == StreamFormat::Raw16) {
+                hs.maxBuffers = 3;
+            } else if (sc.use_case == StreamUseCase::VideoRecord) {
+                hs.maxBuffers = 5;
+            } else {
+                hs.maxBuffers = 4;
+            }
             if (static_cast<int32_t>(s.dataSpace) == 0 &&
                 (sc.format == StreamFormat::Ycbcr420888 ||
                  sc.format == StreamFormat::ImplementationDefined)) {
@@ -3246,7 +3254,14 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
              res.applied_tonemap_curve_b.size()) *
             sizeof(float);
         const size_t data_cap = 2048U + res.lens_shading_map.size() * sizeof(float) + curve_bytes;
-        camera_metadata_t* rmeta = allocate_camera_metadata(96, data_cap);
+        const size_t meta_bytes = calculate_camera_metadata_size(96, data_cap);
+        const size_t meta_words = (meta_bytes + sizeof(uint64_t) - 1U) / sizeof(uint64_t);
+        thread_local std::vector<uint64_t> tls_meta_buf;
+        if (tls_meta_buf.size() < meta_words) {
+            tls_meta_buf.resize(meta_words);
+        }
+        camera_metadata_t* rmeta = place_camera_metadata(
+            tls_meta_buf.data(), tls_meta_buf.size() * sizeof(uint64_t), 96, data_cap);
         if (!rmeta) {
             return;
         }
@@ -3390,7 +3405,6 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
             aidl_res->result.metadata.resize(rbytes);
             std::memcpy(aidl_res->result.metadata.data(), rmeta, rbytes);
         }
-        free_camera_metadata(rmeta);
     }
 
     bool acquireOutputBufferLocked(const ad::StreamBuffer& ob, const StreamMeta& sm,

@@ -7,6 +7,7 @@ layout(local_size_x_id = 1, local_size_y_id = 2, local_size_z = 1) in;
 layout(constant_id = 0) const uint kMode = 0u;
 layout(constant_id = 3) const uint kPackedMtk = 0u;
 layout(constant_id = 4) const uint kQuadBayer = 0u;
+layout(constant_id = 5) const uint kDualWrite = 0u;
 
 layout(std430, set = 0, binding = 0) readonly buffer RawPackedIn {
     uint raw_packed[];
@@ -48,14 +49,31 @@ layout(std140, set = 0, binding = 5) uniform VideoParams {
     vec4 v_coeff_hi;
     vec4 ae_params;
     uvec4 ae_grid;
+    vec4 sec_y_coeff_hi;
+    vec4 sec_u_coeff_lo;
+    vec4 sec_v_coeff_hi;
+    vec4 sec_precomp;
 } u;
 
 layout(std430, set = 0, binding = 6) buffer VideoAeBuf {
     uint ae_data[];
 };
 
+layout(std430, set = 0, binding = 7) writeonly buffer SecNv12YOut {
+    uint sec_y_packed[];
+};
+
+layout(std430, set = 0, binding = 8) writeonly buffer SecNv12UvOut {
+    uint sec_uv_packed[];
+};
+
+layout(std430, set = 0, binding = 9) writeonly buffer Stats3aOut {
+    float stats_3a[];
+};
+
 shared uint s_hist[512];
 shared uint s_uv[256];
+shared uint s_uv2[256];
 shared uint s_blk[16];
 shared vec4 s_lsc[4];
 shared vec2 s_sp[4];
@@ -138,6 +156,44 @@ uint loadMtkRaw10Pair(uint y, uint x_even) {
         v |= raw_packed[w_idx + 1u] << (32u - bit_off);
     }
     return (v & 0x3FFu) | (((v >> 10u) & 0x3FFu) << 16u);
+}
+
+uvec2 loadMtkRaw10QuadRow(uint y, uint x_align4) {
+    uint row_u32 = y * (u.ae_grid.w >> 1u);
+    uint bit_in_row = (x_align4 >> 2u) * 40u;
+    uint w_idx = row_u32 + (bit_in_row >> 5u);
+    uint bit_off = bit_in_row & 31u;
+    uint lo = raw_packed[w_idx];
+    uint hi = raw_packed[w_idx + 1u];
+    uint g_lo = (bit_off == 0u) ? lo : ((lo >> bit_off) | (hi << (32u - bit_off)));
+    uint g_hi = hi >> bit_off;
+    uint p0 = g_lo & 0x3FFu;
+    uint p1 = (g_lo >> 10u) & 0x3FFu;
+    uint p2 = (g_lo >> 20u) & 0x3FFu;
+    uint p3 = ((g_lo >> 30u) | (g_hi << 2u)) & 0x3FFu;
+    return uvec2(p0 | (p1 << 16u), p2 | (p3 << 16u));
+}
+
+mediump vec4 decodeQuadWordsScale(uint w0, uint w1, mediump vec4 sc) {
+    uint cfa = u.meta.y;
+    if ((cfa & 2u) != 0u) {
+        uint tmp = w0;
+        w0 = w1;
+        w1 = tmp;
+    }
+    if ((cfa & 1u) != 0u) {
+        w0 = (w0 >> 16u) | (w0 << 16u);
+        w1 = (w1 >> 16u) | (w1 << 16u);
+    }
+    float r_raw = float(w0 & 0xFFFFu);
+    float g0_raw = float(w0 >> 16u);
+    float g1_raw = float(w1 & 0xFFFFu);
+    float b_raw = float(w1 >> 16u);
+    float max_q = max(max(r_raw, g0_raw), max(g1_raw, b_raw));
+    mediump float r = (r_raw - u.black_level.x) * sc.x;
+    mediump float g = (g0_raw - u.black_level.y) * sc.y + (g1_raw - u.black_level.z) * sc.z;
+    mediump float b = (b_raw - u.black_level.w) * sc.w;
+    return vec4(r, g, b, max_q);
 }
 
 mediump vec4 loadQuadRaw(uint qx, uint qy) {
@@ -492,6 +548,13 @@ uint rgbToYByte(mediump vec3 rgb255) {
     return uint(yv + 0.5);
 }
 
+uint rgbToSecYByte(mediump vec3 rgb255) {
+    mediump float yv =
+        clamp(dot(rgb255, u.sec_y_coeff_hi.rgb) + u.sec_precomp.x, u.sec_precomp.y,
+              u.sec_y_coeff_hi.w);
+    return uint(yv + 0.5);
+}
+
 uvec2 rgbToUvBytes(mediump vec3 rgb255) {
     mediump float uv = clamp(dot(rgb255, u.u_coeff_lo.rgb) + 128.0, u.u_coeff_lo.w, u.v_coeff_hi.w);
     mediump float vv = clamp(dot(rgb255, u.v_coeff_hi.rgb) + 128.0, u.u_coeff_lo.w, u.v_coeff_hi.w);
@@ -499,8 +562,119 @@ uvec2 rgbToUvBytes(mediump vec3 rgb255) {
 }
 
 void main() {
+    if (kMode == 5u) {
+        uint cx = gl_GlobalInvocationID.x;
+        uint cy = gl_GlobalInvocationID.y;
+        uint in_w = u.dims.x;
+        uint in_h = u.dims.y;
+        uint cell = (kQuadBayer != 0u) ? 4u : 2u;
+        uint cols = min(32u, in_w / cell);
+        uint rows = min(24u, in_h / cell);
+        if (cx >= cols || cy >= rows) {
+            return;
+        }
+        uint align_mask = ~(cell - 1u);
+        uint step_x = max(cell, in_w / cols);
+        uint step_y = max(cell, in_h / rows);
+        uint sub_n = (step_x >= cell * 2u && step_y >= cell * 2u) ? 2u : 1u;
+        uint sub_sx = max(cell, (step_x / sub_n) & align_mask);
+        uint sub_sy = max(cell, (step_y / sub_n) & align_mask);
+        uint x = min(cx * step_x, in_w - cell) & align_mask;
+        uint y = min(cy * step_y, in_h - cell) & align_mask;
+        uint qshift = (kQuadBayer != 0u) ? 2u : 1u;
+        uint cfa = u.meta.y;
+
+        vec4 ch_sum = vec4(0.0);
+        for (uint sy_i = 0u; sy_i < sub_n; ++sy_i) {
+            uint qy = min(y + sy_i * sub_sy, in_h - cell) & align_mask;
+            for (uint sx_i = 0u; sx_i < sub_n; ++sx_i) {
+                uint qx = min(x + sx_i * sub_sx, in_w - cell) & align_mask;
+                vec4 pv = loadQuadRaw(qx >> qshift, qy >> qshift);
+                vec4 ch =
+                    (cfa == 1u) ? pv.yxwz : ((cfa == 2u) ? pv.zwxy : ((cfa == 3u) ? pv.wzyx : pv));
+                ch_sum += (ch - u.black_level) * u.inv_bl_span;
+            }
+        }
+        float inv_q = 1.0 / float(sub_n * sub_n);
+        vec4 c_lin = max(vec4(0.0), ch_sum * inv_q);
+        float clipped = (c_lin.x >= 0.98 || c_lin.y >= 0.98 || c_lin.z >= 0.98 || c_lin.w >= 0.98)
+                            ? 1.0
+                            : 0.0;
+        if (u.flags.x != 0u && u.meta.z >= 2u && u.meta.w >= 2u) {
+            float nx = clamp(float(u.crop_full.z + x + (step_x >> 1u)) * u.precomp1.x, 0.0, 1.0);
+            float ny = clamp(float(u.crop_full.w + y + (step_y >> 1u)) * u.precomp1.y, 0.0, 1.0);
+            vec4 lg = sampleLscQuad(nx, ny);
+            c_lin = min(c_lin * lg, vec4(1.0));
+        }
+        float gr = 0.5 * (c_lin.y + c_lin.z);
+        float sharp = abs(c_lin.y - c_lin.z);
+        if ((u.flags.w & 32u) != 0u && x >= cell && x + cell + cell <= in_w && y >= cell &&
+            y + cell + cell <= in_h) {
+            uint half_c = cell >> 1u;
+            uint g_off_x = (cfa == 1u || cfa == 2u) ? 0u : half_c;
+            float bl_g = 0.5 * (u.black_level.y + u.black_level.z);
+            float inv_g = 1.0 / max(u.lsc_white.x - bl_g, 1.0);
+            int ps = int(cell);
+            int bx = int(x + g_off_x);
+            int by = int(y);
+            int oy_min = 2;
+            int oy_max = -2;
+            for (int oy = -1; oy <= 1; ++oy) {
+                int sy = by + oy * ps;
+                if (sy >= ps && sy + ps < int(in_h)) {
+                    oy_min = min(oy_min, oy);
+                    oy_max = max(oy_max, oy);
+                }
+            }
+            int ox_min = 2;
+            int ox_max = -2;
+            for (int ox = -1; ox <= 1; ++ox) {
+                int sx = bx + ox * ps;
+                if (sx >= ps && sx + ps < int(in_w)) {
+                    ox_min = min(ox_min, ox);
+                    ox_max = max(ox_max, ox);
+                }
+            }
+            if (oy_min <= oy_max && ox_min <= ox_max) {
+                float patch_g[25];
+                for (int py_i = oy_min + 1; py_i <= oy_max + 3; ++py_i) {
+                    uint sy_u = uint(by + (py_i - 2) * ps);
+                    for (int px_i = ox_min + 1; px_i <= ox_max + 3; ++px_i) {
+                        int sx_i = bx + (px_i - 2) * ps;
+                        patch_g[py_i * 5 + px_i] = max(loadRawU16(sy_u, sx_i) - bl_g, 0.0) * inv_g;
+                    }
+                }
+                float grad_acc = 0.0;
+                float luma_acc = 0.0;
+                uint gcnt = 0u;
+                for (int oy = oy_min; oy <= oy_max; ++oy) {
+                    int ry = oy + 2;
+                    for (int ox = ox_min; ox <= ox_max; ++ox) {
+                        int rx = ox + 2;
+                        float gx_d = patch_g[ry * 5 + (rx + 1)] - patch_g[ry * 5 + (rx - 1)];
+                        float gy_d = patch_g[(ry + 1) * 5 + rx] - patch_g[(ry - 1) * 5 + rx];
+                        grad_acc += gx_d * gx_d + gy_d * gy_d;
+                        luma_acc += patch_g[ry * 5 + rx];
+                        ++gcnt;
+                    }
+                }
+                if (gcnt > 0u) {
+                    float mean_g = max(luma_acc / float(gcnt), 0.02);
+                    sharp = sqrt(grad_acc / float(gcnt)) / mean_g;
+                }
+            }
+        }
+        uint idx = cy * cols + cx;
+        stats_3a[idx * 4u + 0u] = c_lin.x;
+        stats_3a[idx * 4u + 1u] = gr;
+        stats_3a[idx * 4u + 2u] = c_lin.w;
+        stats_3a[idx * 4u + 3u] = sharp;
+        stats_3a[3072u + idx] = clipped;
+        return;
+    }
+
     if (kMode == 1u) {
-        uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+        uint tid = gl_LocalInvocationID.y * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
         s_hist[tid] = 0u;
         s_hist[tid + 256u] = 0u;
         barrier();
@@ -974,22 +1148,53 @@ void main() {
         mediump float ty = qfy - float(qy0);
         mediump float wx0 = 1.0 - tx;
         mediump float wy0 = 1.0 - ty;
-        for (uint k = 0u; k < 4u; ++k) {
-            uint sx = ((k & 2u) != 0u) ? qx1 : qx0;
-            uint sy = ((k & 1u) != 0u) ? qy1 : qy0;
-            mediump vec4 c = sampleQuadRgbScale(sx, sy, lsc_scale);
-            mediump float w = (((k & 2u) != 0u) ? tx : wx0) *
-                              (((k & 1u) != 0u) ? ty : wy0);
-            mediump vec3 tap = c.rgb;
-            if (c.a > sat_lo_raw) {
-                tap = clamp(tap, vec3(-0.25), vec3(3.0));
-                mediump float tap_sm = smoothstep(u.ae_params.x, u.ae_params.y, c.a * inv_wl);
-                mediump float y_c = dot(tap, vec3(0.2126, 0.7152, 0.0722));
-                mediump float neu = max(y_c, max(tap.g, min(tap.r, tap.b)));
-                tap = mix(tap, vec3(neu), tap_sm);
-                sm_raw += tap_sm * w;
+        if (kPackedMtk != 0u && kQuadBayer == 0u && (qx0 & 1u) == 0u && qx1 == qx0 + 1u &&
+            (qx0 * 2u + 4u) <= u.dims.x) {
+            uint bx0 = qx0 * 2u;
+            uint by0 = min(qy0 * 2u, (u.dims.y - 2u) & ~1u);
+            uint by1 = min(qy1 * 2u, (u.dims.y - 2u) & ~1u);
+            uvec2 r0a = loadMtkRaw10QuadRow(by0, bx0);
+            uvec2 r0b = loadMtkRaw10QuadRow(by0 + 1u, bx0);
+            uvec2 r1a = (by1 == by0) ? r0a : loadMtkRaw10QuadRow(by1, bx0);
+            uvec2 r1b = (by1 == by0) ? r0b : loadMtkRaw10QuadRow(by1 + 1u, bx0);
+            mediump vec4 c00 = decodeQuadWordsScale(r0a.x, r0b.x, lsc_scale);
+            mediump vec4 c01 = decodeQuadWordsScale(r1a.x, r1b.x, lsc_scale);
+            mediump vec4 c10 = decodeQuadWordsScale(r0a.y, r0b.y, lsc_scale);
+            mediump vec4 c11 = decodeQuadWordsScale(r1a.y, r1b.y, lsc_scale);
+            mediump vec4 taps[4] = vec4[4](c00, c01, c10, c11);
+            mediump float ws[4] = float[4](wx0 * wy0, wx0 * ty, tx * wy0, tx * ty);
+            for (uint k = 0u; k < 4u; ++k) {
+                mediump vec4 c = taps[k];
+                mediump float w = ws[k];
+                mediump vec3 tap = c.rgb;
+                if (c.a > sat_lo_raw) {
+                    tap = clamp(tap, vec3(-0.25), vec3(3.0));
+                    mediump float tap_sm = smoothstep(u.ae_params.x, u.ae_params.y, c.a * inv_wl);
+                    mediump float y_c = dot(tap, vec3(0.2126, 0.7152, 0.0722));
+                    mediump float neu = max(y_c, max(tap.g, min(tap.r, tap.b)));
+                    tap = mix(tap, vec3(neu), tap_sm);
+                    sm_raw += tap_sm * w;
+                }
+                cam += tap * w;
             }
-            cam += tap * w;
+        } else {
+            for (uint k = 0u; k < 4u; ++k) {
+                uint sx = ((k & 2u) != 0u) ? qx1 : qx0;
+                uint sy = ((k & 1u) != 0u) ? qy1 : qy0;
+                mediump vec4 c = sampleQuadRgbScale(sx, sy, lsc_scale);
+                mediump float w = (((k & 2u) != 0u) ? tx : wx0) *
+                                  (((k & 1u) != 0u) ? ty : wy0);
+                mediump vec3 tap = c.rgb;
+                if (c.a > sat_lo_raw) {
+                    tap = clamp(tap, vec3(-0.25), vec3(3.0));
+                    mediump float tap_sm = smoothstep(u.ae_params.x, u.ae_params.y, c.a * inv_wl);
+                    mediump float y_c = dot(tap, vec3(0.2126, 0.7152, 0.0722));
+                    mediump float neu = max(y_c, max(tap.g, min(tap.r, tap.b)));
+                    tap = mix(tap, vec3(neu), tap_sm);
+                    sm_raw += tap_sm * w;
+                }
+                cam += tap * w;
+            }
         }
         cam = clamp(cam, vec3(-0.25), vec3(3.0));
     }
@@ -1003,20 +1208,39 @@ void main() {
     uint slot = ly * 16u + lx;
     s_hist[slot] = rgbToYByte(rgb);
     s_uv[slot] = packHalf2x16(vec2(dot(rgb, u.u_coeff_lo.rgb), dot(rgb, u.v_coeff_hi.rgb)));
+    uint sec_flags = floatBitsToUint(u.sec_precomp.w);
+    if (kDualWrite != 0u && (sec_flags & 1u) == 0u) {
+        s_hist[256u + slot] = rgbToSecYByte(rgb);
+        s_uv2[slot] =
+            packHalf2x16(vec2(dot(rgb, u.sec_u_coeff_lo.rgb), dot(rgb, u.sec_v_coeff_hi.rgb)));
+    }
     barrier();
 
     uint stride_u32 = u.flags.z;
     uint out_cols_u32 = (u.dims.z + 3u) >> 2u;
     if (lx < 4u) {
         uint col = gl_WorkGroupID.x * 4u + lx;
-        if (col < out_cols_u32 && col < stride_u32) {
+        if (col < out_cols_u32) {
             uint out_h_end = u.dims.w;
             uint oy = gl_WorkGroupID.y * 16u + ly;
+            uint sec_stride_u32 = floatBitsToUint(u.sec_precomp.z);
             if (oy < out_h_end) {
                 uint r0 = ly * 16u + lx * 4u;
-                y_packed[oy * stride_u32 + col] = s_hist[r0] | (s_hist[r0 + 1u] << 8u) |
-                                                  (s_hist[r0 + 2u] << 16u) |
-                                                  (s_hist[r0 + 3u] << 24u);
+                uint yw = s_hist[r0] | (s_hist[r0 + 1u] << 8u) | (s_hist[r0 + 2u] << 16u) |
+                          (s_hist[r0 + 3u] << 24u);
+                if (col < stride_u32) {
+                    y_packed[oy * stride_u32 + col] = yw;
+                }
+                if (kDualWrite != 0u && col < sec_stride_u32) {
+                    if ((sec_flags & 1u) != 0u) {
+                        sec_y_packed[oy * sec_stride_u32 + col] = yw;
+                    } else {
+                        uint sr0 = 256u + r0;
+                        sec_y_packed[oy * sec_stride_u32 + col] =
+                            s_hist[sr0] | (s_hist[sr0 + 1u] << 8u) | (s_hist[sr0 + 2u] << 16u) |
+                            (s_hist[sr0 + 3u] << 24u);
+                    }
+                }
             }
             uint uvy = gl_WorkGroupID.y * 8u + ly;
             if (ly < 8u && uvy < (out_h_end >> 1u)) {
@@ -1032,8 +1256,28 @@ void main() {
                     128.0;
                 uvec2 b0 = uvec2(clamp(uv0, u.u_coeff_lo.w, u.v_coeff_hi.w) + 0.5);
                 uvec2 b1 = uvec2(clamp(uv1, u.u_coeff_lo.w, u.v_coeff_hi.w) + 0.5);
-                uv_packed[uvy * stride_u32 + col] =
-                    b0.x | (b0.y << 8u) | (b1.x << 16u) | (b1.y << 24u);
+                uint uvw = b0.x | (b0.y << 8u) | (b1.x << 16u) | (b1.y << 24u);
+                if (col < stride_u32) {
+                    uv_packed[uvy * stride_u32 + col] = uvw;
+                }
+                if (kDualWrite != 0u && col < sec_stride_u32) {
+                    if ((sec_flags & 1u) != 0u) {
+                        sec_uv_packed[uvy * sec_stride_u32 + col] = uvw;
+                    } else {
+                        mediump vec2 suv0 =
+                            0.25 * (unpackHalf2x16(s_uv2[r0]) + unpackHalf2x16(s_uv2[r0 + 1u]) +
+                                    unpackHalf2x16(s_uv2[r1]) + unpackHalf2x16(s_uv2[r1 + 1u])) +
+                            128.0;
+                        mediump vec2 suv1 =
+                            0.25 * (unpackHalf2x16(s_uv2[r0 + 2u]) + unpackHalf2x16(s_uv2[r0 + 3u]) +
+                                    unpackHalf2x16(s_uv2[r1 + 2u]) + unpackHalf2x16(s_uv2[r1 + 3u])) +
+                            128.0;
+                        uvec2 sb0 = uvec2(clamp(suv0, u.sec_u_coeff_lo.w, u.sec_v_coeff_hi.w) + 0.5);
+                        uvec2 sb1 = uvec2(clamp(suv1, u.sec_u_coeff_lo.w, u.sec_v_coeff_hi.w) + 0.5);
+                        sec_uv_packed[uvy * sec_stride_u32 + col] =
+                            sb0.x | (sb0.y << 8u) | (sb1.x << 16u) | (sb1.y << 24u);
+                    }
+                }
             }
         }
     }

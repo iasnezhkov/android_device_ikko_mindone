@@ -90,8 +90,19 @@ $(error MINDONE_OPEN_GPU_VULKAN=panvk requires MINDONE_OPEN_GPU=panfrost)
 endif
 endif
 ifeq ($(MINDONE_OPEN_GPU),panfrost)
+ifeq ($(MINDONE_OPEN_GPU_VULKAN),panvk)
+ifneq ($(wildcard vendor/ikko/mindone/open-cl/open-cl.mk),)
+PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)/configs/public.libraries-open-gpu-vulkan.txt:$(TARGET_COPY_OUT_VENDOR)/etc/public.libraries.txt
+$(call inherit-product, vendor/ikko/mindone/open-cl/open-cl.mk)
+else
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/configs/public.libraries-open-gpu.txt:$(TARGET_COPY_OUT_VENDOR)/etc/public.libraries.txt
+endif
+else
+PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)/configs/public.libraries-open-gpu.txt:$(TARGET_COPY_OUT_VENDOR)/etc/public.libraries.txt
+endif
 else
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/configs/public.libraries.txt:$(TARGET_COPY_OUT_VENDOR)/etc/public.libraries.txt
@@ -568,7 +579,8 @@ PRODUCT_PACKAGES += mindone_gauged
 ifeq ($(MINDONE_OPEN_GPU),panfrost)
 PRODUCT_PACKAGES += \
     mesa3d \
-    init.mindone-open-gpu.rc
+    init.mindone-open-gpu.rc \
+    init.mindone-open-gpu-system-ext.rc
 endif
 
 ifeq ($(MINDONE_OPEN_GRALLOC),vendor)
@@ -645,6 +657,3 @@ PRODUCT_PACKAGES += \
     mindone_strongswan_open_conf \
     mindone_swanctl_open_conf
 endif
-
-PRODUCT_DEXPREOPT_SPEED_APPS += \
-    Aperture

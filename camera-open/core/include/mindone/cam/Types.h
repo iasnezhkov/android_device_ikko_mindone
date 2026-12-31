@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -104,6 +105,27 @@ struct RawImage {
     size_t borrowed_dmabuf_size = 0U;
     const uint8_t* borrowed_mapped_ptr = nullptr;
     std::shared_ptr<void> borrowed_lease;
+    bool borrowed_needs_cpu_sync = false;
+    std::function<void(int, bool)> borrowed_cpu_sync_fn;
+
+    struct ScopedCpuReadSync {
+        const RawImage* raw = nullptr;
+        bool active = false;
+        explicit ScopedCpuReadSync(const RawImage* r) : raw(r) {
+            if (raw && raw->borrowed_needs_cpu_sync && raw->hasBorrowedDmabuf() &&
+                raw->borrowed_cpu_sync_fn) {
+                raw->borrowed_cpu_sync_fn(raw->borrowed_dmabuf_fd, true);
+                active = true;
+            }
+        }
+        ~ScopedCpuReadSync() {
+            if (active && raw && raw->borrowed_cpu_sync_fn) {
+                raw->borrowed_cpu_sync_fn(raw->borrowed_dmabuf_fd, false);
+            }
+        }
+        ScopedCpuReadSync(const ScopedCpuReadSync&) = delete;
+        ScopedCpuReadSync& operator=(const ScopedCpuReadSync&) = delete;
+    };
 
     const uint8_t* packedData() const {
         return borrowed_mapped_ptr ? borrowed_mapped_ptr : packed_raw10.data();
@@ -124,6 +146,8 @@ struct RawImage {
         borrowed_dmabuf_size = 0U;
         borrowed_mapped_ptr = nullptr;
         borrowed_lease.reset();
+        borrowed_needs_cpu_sync = false;
+        borrowed_cpu_sync_fn = nullptr;
     }
 
     bool hasPackedMtkRaw10() const {

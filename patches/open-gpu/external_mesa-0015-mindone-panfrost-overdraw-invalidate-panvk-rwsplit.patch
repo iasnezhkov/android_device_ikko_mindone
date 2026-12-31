@@ -1,0 +1,847 @@
+From dee75c55d77e8841c477cb18cf7b97c52e2e78a9 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Thu, 31 Dec 2026 10:31:50 +0700
+Subject: [PATCH] mesa/panfrost: fix overdraw_alpha and resource invalidation,
+ stage-filter JM BOs, cap BO cache, and enable PanVK overdraw_alpha,
+ no_reverse_issue_order, and RW-split
+
+---
+ src/gallium/drivers/panfrost/pan_bo.c        |  35 +++-
+ src/gallium/drivers/panfrost/pan_cmdstream.c |  65 ++++++-
+ src/gallium/drivers/panfrost/pan_device.h    |   1 +
+ src/gallium/drivers/panfrost/pan_jm.c        |  47 +++--
+ src/gallium/drivers/panfrost/pan_job.h       |   2 +
+ src/gallium/drivers/panfrost/pan_resource.c  |  39 +++-
+ src/panfrost/lib/pan_blend.c                 |  16 ++
+ src/panfrost/lib/pan_fb.c                    |   4 +
+ src/panfrost/lib/pan_fb.h                    |   1 +
+ src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c |  15 ++
+ src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c   |   2 +
+ src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c  | 179 ++++++++++++-------
+ src/panfrost/vulkan/panvk_blend.h            |   2 +
+ src/panfrost/vulkan/panvk_cmd_draw.h         |   1 +
+ src/panfrost/vulkan/panvk_vX_blend.c         |  10 ++
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c      |   2 +
+ 16 files changed, 333 insertions(+), 88 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index c1e9e85..b702f36 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -105,7 +105,8 @@ err_alloc:
+ }
+ 
+ #define PAN_BO_CACHE_MAX_MAPPED_SIZE  (1024 * 1024)
+-#define PAN_BO_CACHE_MAX_MAPPED_BYTES (8 * 1024 * 1024)
++#define PAN_BO_CACHE_MAX_MAPPED_BYTES (16 * 1024 * 1024)
++#define PAN_BO_CACHE_MAX_BYTES        (32 * 1024 * 1024)
+ 
+ static void panfrost_bo_munmap(struct panfrost_bo *bo);
+ 
+@@ -225,6 +226,8 @@ panfrost_bo_cache_fetch(struct panfrost_device *dev, size_t size,
+       /* This one works, splice it out of the cache */
+       list_del(&entry->bucket_link);
+       list_del(&entry->lru_link);
++      assert(dev->bo_cache.total_bytes >= panfrost_bo_size(entry));
++      dev->bo_cache.total_bytes -= panfrost_bo_size(entry);
+ 
+       if (entry->ptr.cpu) {
+          assert(dev->bo_cache.mapped_bytes >= panfrost_bo_size(entry));
+@@ -263,6 +266,8 @@ panfrost_bo_cache_evict_stale_bos(struct panfrost_device *dev)
+ 
+       list_del(&entry->bucket_link);
+       list_del(&entry->lru_link);
++      assert(dev->bo_cache.total_bytes >= panfrost_bo_size(entry));
++      dev->bo_cache.total_bytes -= panfrost_bo_size(entry);
+       if (entry->ptr.cpu) {
+          assert(dev->bo_cache.mapped_bytes >= panfrost_bo_size(entry));
+          dev->bo_cache.mapped_bytes -= panfrost_bo_size(entry);
+@@ -271,6 +276,27 @@ panfrost_bo_cache_evict_stale_bos(struct panfrost_device *dev)
+    }
+ }
+ 
++static void
++panfrost_bo_cache_trim_bytes(struct panfrost_device *dev, size_t max_bytes)
++{
++   list_for_each_entry_safe(struct panfrost_bo, entry, &dev->bo_cache.lru,
++                            lru_link) {
++      if (dev->bo_cache.total_bytes <= max_bytes)
++         break;
++
++      size_t sz = panfrost_bo_size(entry);
++      list_del(&entry->bucket_link);
++      list_del(&entry->lru_link);
++      assert(dev->bo_cache.total_bytes >= sz);
++      dev->bo_cache.total_bytes -= sz;
++      if (entry->ptr.cpu) {
++         assert(dev->bo_cache.mapped_bytes >= sz);
++         dev->bo_cache.mapped_bytes -= sz;
++      }
++      panfrost_bo_free(entry);
++   }
++}
++
+ /* Tries to add a BO to the cache. Returns if it was
+  * successful */
+ 
+@@ -288,6 +314,11 @@ panfrost_bo_cache_put(struct panfrost_bo *bo)
+    panfrost_bo_cache_evict_stale_bos(dev);
+ 
+    size_t bo_size = panfrost_bo_size(bo);
++   if (bo_size > PAN_BO_CACHE_MAX_BYTES) {
++      pthread_mutex_unlock(&dev->bo_cache.lock);
++      return false;
++   }
++   panfrost_bo_cache_trim_bytes(dev, PAN_BO_CACHE_MAX_BYTES - bo_size);
+    struct list_head *bucket = pan_bucket(dev, MAX2(bo_size, 4096));
+    struct timespec time;
+ 
+@@ -307,6 +338,7 @@ panfrost_bo_cache_put(struct panfrost_bo *bo)
+ 
+    /* Add us to the LRU list and update the last_used field. */
+    list_addtail(&bo->lru_link, &dev->bo_cache.lru);
++   dev->bo_cache.total_bytes += bo_size;
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    bo->last_used = time.tv_sec;
+ 
+@@ -341,6 +373,7 @@ panfrost_bo_cache_evict_all(struct panfrost_device *dev)
+       }
+    }
+    dev->bo_cache.mapped_bytes = 0;
++   dev->bo_cache.total_bytes = 0;
+    pthread_mutex_unlock(&dev->bo_cache.lock);
+ }
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 3f2b0c7..6ec3ba6 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -14,6 +14,7 @@
+ #include "util/macros.h"
+ #include "util/u_draw.h"
+ #include "util/u_helpers.h"
++#include "util/u_inlines.h"
+ #include "util/u_memory.h"
+ #include "util/u_prim.h"
+ #include "util/u_sample_positions.h"
+@@ -3032,6 +3033,31 @@ panfrost_initialize_surface(struct panfrost_batch *batch,
+    }
+ }
+ 
++static void
++panfrost_invalidate_surface_level(struct pipe_surface *surf, bool clear_depth,
++                                  bool clear_stencil)
++{
++   if (!surf->texture)
++      return;
++
++   if (surf->first_layer != 0 ||
++       surf->last_layer != util_max_layer(surf->texture, surf->level))
++      return;
++
++   struct panfrost_resource *rsrc = pan_resource(surf->texture);
++   if (clear_depth) {
++      BITSET_CLEAR(rsrc->valid.data, surf->level);
++      if (rsrc->shadow_image)
++         BITSET_CLEAR(rsrc->shadow_image->valid.data, surf->level);
++   }
++   if (clear_stencil) {
++      if (rsrc->separate_stencil)
++         BITSET_CLEAR(rsrc->separate_stencil->valid.data, surf->level);
++      else
++         BITSET_CLEAR(rsrc->valid.data, surf->level);
++   }
++}
++
+ /* Generate a fragment job. This should be called once per frame. (Usually,
+  * this corresponds to eglSwapBuffers or one of glFlush, glFinish)
+  */
+@@ -3043,10 +3069,37 @@ emit_fragment_job(struct panfrost_batch *batch, const struct pan_fb_info *pfb)
+ 
+    struct pipe_framebuffer_state *fb = &batch->key;
+ 
+-   for (unsigned i = 0; i < fb->nr_cbufs; ++i)
+-      panfrost_initialize_surface(batch, &fb->cbufs[i]);
++   for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
++      unsigned mask = PIPE_CLEAR_COLOR0 << i;
++      if (batch->resolve & mask)
++         panfrost_initialize_surface(batch, &fb->cbufs[i]);
++      else if (batch->invalidated & mask)
++         panfrost_invalidate_surface_level(&fb->cbufs[i], true, false);
++   }
+ 
+-   panfrost_initialize_surface(batch, &fb->zsbuf);
++   if (fb->zsbuf.texture) {
++      struct panfrost_resource *rsrc = pan_resource(fb->zsbuf.texture);
++      if (batch->resolve & PIPE_CLEAR_DEPTH) {
++         BITSET_SET(rsrc->valid.data, fb->zsbuf.level);
++         if (rsrc->shadow_image)
++            BITSET_SET(rsrc->shadow_image->valid.data, fb->zsbuf.level);
++      }
++      if (batch->resolve & PIPE_CLEAR_STENCIL) {
++         if (rsrc->separate_stencil)
++            BITSET_SET(rsrc->separate_stencil->valid.data, fb->zsbuf.level);
++         else
++            BITSET_SET(rsrc->valid.data, fb->zsbuf.level);
++      }
++      if ((batch->invalidated & PIPE_CLEAR_DEPTHSTENCIL) &&
++          !(batch->resolve & PIPE_CLEAR_DEPTHSTENCIL)) {
++         panfrost_invalidate_surface_level(&fb->zsbuf, true, true);
++      } else if ((batch->invalidated & PIPE_CLEAR_DEPTHSTENCIL) &&
++                 rsrc->separate_stencil) {
++         panfrost_invalidate_surface_level(
++            &fb->zsbuf, !(batch->resolve & PIPE_CLEAR_DEPTH),
++            !(batch->resolve & PIPE_CLEAR_STENCIL));
++      }
++   }
+ 
+    /* The passed tile coords can be out of range in some cases, so we need
+     * to clamp them to the framebuffer size to avoid a TILE_RANGE_FAULT.
+@@ -4617,8 +4670,10 @@ panfrost_create_blend_state(struct pipe_context *pipe,
+             pan_blend_can_fixed_function(PAN_ARCH, float_equation, supports_2src) &&
+             (!constant_mask || pan_blend_supports_constant(PAN_ARCH, c)),
+ 
+-         .alpha_zero_nop = pan_blend_alpha_zero_nop(equation),
+-         .alpha_one_store = pan_blend_alpha_one_store(equation),
++         .alpha_zero_nop = !blend->logicop_enable && !blend->alpha_to_one &&
++                           pan_blend_alpha_zero_nop(equation),
++         .alpha_one_store = !blend->logicop_enable && !blend->alpha_to_one &&
++                            pan_blend_alpha_one_store(equation),
+       };
+ 
+       so->pan.rts[c].equation = equation;
+diff --git a/src/gallium/drivers/panfrost/pan_device.h b/src/gallium/drivers/panfrost/pan_device.h
+index 35d55ef..ce21c26 100644
+--- a/src/gallium/drivers/panfrost/pan_device.h
++++ b/src/gallium/drivers/panfrost/pan_device.h
+@@ -132,6 +132,7 @@ struct panfrost_device {
+ 
+       struct list_head buckets[NR_BO_CACHE_BUCKETS];
+       size_t mapped_bytes;
++      size_t total_bytes;
+    } bo_cache;
+ 
+    struct pan_fb_preload_cache fb_preload_cache;
+diff --git a/src/gallium/drivers/panfrost/pan_jm.c b/src/gallium/drivers/panfrost/pan_jm.c
+index 88f10f1..4fba8b3 100644
+--- a/src/gallium/drivers/panfrost/pan_jm.c
++++ b/src/gallium/drivers/panfrost/pan_jm.c
+@@ -65,7 +65,7 @@ GENX(jm_init_batch)(struct panfrost_batch *batch)
+ 
+ static int
+ jm_submit_jc(struct panfrost_batch *batch, uint64_t first_job_desc,
+-             uint32_t reqs, uint32_t out_sync)
++             uint32_t reqs, uint32_t out_sync, bool has_frag)
+ {
+    struct panfrost_context *ctx = batch->ctx;
+    struct pipe_context *gallium = (struct pipe_context *)ctx;
+@@ -111,33 +111,54 @@ jm_submit_jc(struct panfrost_batch *batch, uint64_t first_job_desc,
+    pan_bo_access *flags = util_dynarray_begin(&batch->bos);
+    unsigned end_bo = util_dynarray_num_elements(&batch->bos, pan_bo_access);
+    bool rw_split = dev->kmod.dev->props.supports_rw_split;
++   bool is_frag = (reqs & PANFROST_JD_REQ_FS) != 0;
++   bool filter_vtc_only = !is_frag && has_frag;
+ 
+    if (rw_split) {
+       for (int i = 0; i < end_bo; ++i) {
+          if (!(flags[i] & PAN_BO_ACCESS_WRITE))
+             continue;
++         if (filter_vtc_only && !(flags[i] & PAN_BO_ACCESS_VERTEX_TILER))
++            continue;
+ 
+          bo_handles[submit.bo_handle_count++] = i;
+          struct panfrost_bo *bo = pan_lookup_bo(dev, i);
+          bo->gpu_access |= flags[i] & (PAN_BO_ACCESS_RW);
+       }
+ 
+-      panfrost_pool_get_bo_handles(&batch->pool,
+-                                   bo_handles + submit.bo_handle_count);
+-      submit.bo_handle_count += panfrost_pool_num_bos(&batch->pool);
+-      panfrost_pool_get_bo_handles(&batch->invisible_pool,
+-                                   bo_handles + submit.bo_handle_count);
+-      submit.bo_handle_count += panfrost_pool_num_bos(&batch->invisible_pool);
+-
+-      if (batch->jm.jobs.vtc_jc.first_tiler)
+-         bo_handles[submit.bo_handle_count++] =
+-            panfrost_bo_handle(dev->tiler_heap);
++      if (!is_frag) {
++         panfrost_pool_get_bo_handles(&batch->pool,
++                                      bo_handles + submit.bo_handle_count);
++         submit.bo_handle_count += panfrost_pool_num_bos(&batch->pool);
++         panfrost_pool_get_bo_handles(&batch->invisible_pool,
++                                      bo_handles + submit.bo_handle_count);
++         submit.bo_handle_count += panfrost_pool_num_bos(&batch->invisible_pool);
++
++         if (batch->jm.jobs.vtc_jc.first_tiler)
++            bo_handles[submit.bo_handle_count++] =
++               panfrost_bo_handle(dev->tiler_heap);
++      }
+ 
+       uint32_t write_bo_count = submit.bo_handle_count;
+ 
++      if (is_frag) {
++         panfrost_pool_get_bo_handles(&batch->pool,
++                                      bo_handles + submit.bo_handle_count);
++         submit.bo_handle_count += panfrost_pool_num_bos(&batch->pool);
++         panfrost_pool_get_bo_handles(&batch->invisible_pool,
++                                      bo_handles + submit.bo_handle_count);
++         submit.bo_handle_count += panfrost_pool_num_bos(&batch->invisible_pool);
++
++         if (batch->jm.jobs.vtc_jc.first_tiler)
++            bo_handles[submit.bo_handle_count++] =
++               panfrost_bo_handle(dev->tiler_heap);
++      }
++
+       for (int i = 0; i < end_bo; ++i) {
+          if (!flags[i] || (flags[i] & PAN_BO_ACCESS_WRITE))
+             continue;
++         if (filter_vtc_only && !(flags[i] & PAN_BO_ACCESS_VERTEX_TILER))
++            continue;
+ 
+          bo_handles[submit.bo_handle_count++] = i;
+          struct panfrost_bo *bo = pan_lookup_bo(dev, i);
+@@ -239,7 +260,7 @@ GENX(jm_submit_batch)(struct panfrost_batch *batch)
+ 
+    if (has_draws) {
+       ret = jm_submit_jc(batch, batch->jm.jobs.vtc_jc.first_job, reqs,
+-                         has_frag ? 0 : out_sync);
++                         has_frag ? 0 : out_sync, has_frag);
+ 
+       if (ret)
+          goto done;
+@@ -247,7 +268,7 @@ GENX(jm_submit_batch)(struct panfrost_batch *batch)
+ 
+    if (has_frag) {
+       ret = jm_submit_jc(batch, batch->jm.jobs.frag, reqs | PANFROST_JD_REQ_FS,
+-                         out_sync);
++                         out_sync, has_frag);
+       if (ret)
+          goto done;
+    }
+diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
+index d16c8dc..4bad280 100644
+--- a/src/gallium/drivers/panfrost/pan_job.h
++++ b/src/gallium/drivers/panfrost/pan_job.h
+@@ -40,6 +40,8 @@ struct panfrost_batch {
+    /* Buffers needing resolve to memory */
+    unsigned resolve;
+ 
++   unsigned invalidated;
++
+    /* Packed clear values, indexed by both render target as well as word.
+     * Essentially, a single pixel is packed, with some padding to bring it
+     * up to a 32-bit interval; that pixel is then duplicated over to fill
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index a2dfcd8..e0c9c9a 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -18,6 +18,7 @@
+ #include "util/u_debug_image.h"
+ #include "util/u_drm.h"
+ #include "util/u_gen_mipmap.h"
++#include "util/u_inlines.h"
+ #include "util/u_memory.h"
+ #include "util/u_resource.h"
+ #include "util/u_surface.h"
+@@ -2493,6 +2494,9 @@ static void
+ panfrost_invalidate_resource(struct pipe_context *pctx,
+                              struct pipe_resource *prsrc)
+ {
++   if (prsrc->target == PIPE_BUFFER)
++      return;
++
+    struct panfrost_context *ctx = pan_context(pctx);
+    struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+    struct panfrost_resource *rsrc = pan_resource(prsrc);
+@@ -2505,14 +2509,41 @@ panfrost_invalidate_resource(struct pipe_context *pctx,
+    rsrc->constant_stencil = true;
+ 
+    /* Handle the glInvalidateFramebuffer case */
+-   if (batch->key.zsbuf.texture == prsrc)
++   if (batch->key.zsbuf.texture == prsrc) {
++      struct pipe_surface *surf = &batch->key.zsbuf;
++      bool whole_level =
++         surf->first_layer == 0 &&
++         surf->last_layer == util_max_layer(prsrc, surf->level);
++
+       batch->resolve &= ~PIPE_CLEAR_DEPTHSTENCIL;
++      batch->invalidated |= PIPE_CLEAR_DEPTHSTENCIL;
++      if (whole_level && !(batch->draws & PIPE_CLEAR_DEPTHSTENCIL) &&
++          !(batch->read & PIPE_CLEAR_DEPTHSTENCIL)) {
++         batch->clear &= ~PIPE_CLEAR_DEPTHSTENCIL;
++         BITSET_CLEAR(rsrc->valid.data, surf->level);
++         if (rsrc->separate_stencil)
++            BITSET_CLEAR(rsrc->separate_stencil->valid.data, surf->level);
++         if (rsrc->shadow_image)
++            BITSET_CLEAR(rsrc->shadow_image->valid.data, surf->level);
++      }
++   }
+ 
+    for (unsigned i = 0; i < batch->key.nr_cbufs; ++i) {
+       struct pipe_surface *surf = &batch->key.cbufs[i];
+-
+-      if (surf->texture == prsrc)
+-         batch->resolve &= ~(PIPE_CLEAR_COLOR0 << i);
++      unsigned mask = PIPE_CLEAR_COLOR0 << i;
++
++      if (surf->texture == prsrc) {
++         bool whole_level =
++            surf->first_layer == 0 &&
++            surf->last_layer == util_max_layer(prsrc, surf->level);
++
++         batch->resolve &= ~mask;
++         batch->invalidated |= mask;
++         if (whole_level && !(batch->draws & mask) && !(batch->read & mask)) {
++            batch->clear &= ~mask;
++            BITSET_CLEAR(rsrc->valid.data, surf->level);
++         }
++      }
+    }
+ }
+ 
+diff --git a/src/panfrost/lib/pan_blend.c b/src/panfrost/lib/pan_blend.c
+index d618d0b..6ba0d8c 100644
+--- a/src/panfrost/lib/pan_blend.c
++++ b/src/panfrost/lib/pan_blend.c
+@@ -506,11 +506,21 @@ is_factor_01(enum pipe_blendfactor factor, unsigned val, unsigned srca)
+ bool
+ pan_blend_alpha_zero_nop(const struct pan_blend_equation eq)
+ {
++   if (eq.color_mask == 0)
++      return true;
++
++   if (!eq.blend_enable)
++      return false;
++
+    if (eq.rgb_func != PIPE_BLEND_ADD &&
+        eq.rgb_func != PIPE_BLEND_REVERSE_SUBTRACT)
+       return false;
+ 
+    if (eq.color_mask & 0x8) {
++      if (eq.alpha_func != PIPE_BLEND_ADD &&
++          eq.alpha_func != PIPE_BLEND_REVERSE_SUBTRACT)
++         return false;
++
+       if (!is_factor_01(eq.alpha_dst_factor, 1, 0))
+          return false;
+    }
+@@ -544,9 +554,15 @@ pan_blend_alpha_zero_nop(const struct pan_blend_equation eq)
+ bool
+ pan_blend_alpha_one_store(const struct pan_blend_equation eq)
+ {
++   if (!eq.blend_enable)
++      return eq.color_mask == 0xf;
++
+    if (eq.rgb_func != PIPE_BLEND_ADD && eq.rgb_func != PIPE_BLEND_SUBTRACT)
+       return false;
+ 
++   if (eq.alpha_func != PIPE_BLEND_ADD && eq.alpha_func != PIPE_BLEND_SUBTRACT)
++      return false;
++
+    if (eq.color_mask != 0xf)
+       return false;
+ 
+diff --git a/src/panfrost/lib/pan_fb.c b/src/panfrost/lib/pan_fb.c
+index cb8e17b..bb7f2e1 100644
+--- a/src/panfrost/lib/pan_fb.c
++++ b/src/panfrost/lib/pan_fb.c
+@@ -330,6 +330,8 @@ GENX(pan_fill_fb_info)(const struct pan_fb_desc_info *info,
+                   info->load->rts[rt].in_bounds_load == PAN_FB_LOAD_CLEAR,
+          .preload = info->load->rts[rt].in_bounds_load == PAN_FB_LOAD_IMAGE,
+          .discard = !info->store->rts[rt].store,
++         .no_reverse_issue_order =
++            !!(info->no_reverse_issue_order_mask & BITFIELD_BIT(rt)),
+       };
+ 
+       if (fbinfo->rts[rt].clear) {
+@@ -614,6 +616,8 @@ emit_rgb_rt_desc(const struct pan_fb_desc_info *info,
+          .iview = iview,
+          .layer_or_z_slice = iview->first_layer_or_z_slice + info->layer,
+          .fb_tile_size_px = fb->tile_size_px,
++         .no_reverse_issue_order =
++            !!(info->no_reverse_issue_order_mask & BITFIELD_BIT(rt)),
+       };
+ 
+       mod_handler->emit_color_attachment(&att, &desc);
+diff --git a/src/panfrost/lib/pan_fb.h b/src/panfrost/lib/pan_fb.h
+index e807798..b654730 100644
+--- a/src/panfrost/lib/pan_fb.h
++++ b/src/panfrost/lib/pan_fb.h
+@@ -472,6 +472,7 @@ struct pan_fb_desc_info {
+    bool allow_hsr_prepass;
+ 
+    uint16_t layer;
++   uint8_t no_reverse_issue_order_mask;
+ 
+    const struct pan_tls_info *tls;
+    const struct pan_tiler_context *tiler_ctx;
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+index ec0174d..6d463c2 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+@@ -192,6 +192,21 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
+             .tiler_ctx = &batch->tiler.ctx,
+          };
+ 
++#if PAN_ARCH <= 9
++         if (fbd_info.load && fbd_info.store &&
++             !pan_fb_has_partial_tiles(&fb_layout) &&
++             !(render->flags &
++               VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) {
++            for (unsigned rt = 0; rt < fb_layout.rt_count; rt++) {
++               if (fbd_info.store->rts[rt].store &&
++                   fbd_info.load->rts[rt].in_bounds_load == PAN_FB_LOAD_CLEAR &&
++                   (render->color_attachments.no_feedback_mask &
++                    BITFIELD_BIT(rt)))
++                  fbd_info.no_reverse_issue_order_mask |= BITFIELD_BIT(rt);
++            }
++         }
++#endif
++
+          struct pan_fb_frame_shaders fs;
+          VkResult result = panvk_per_arch(cmd_get_frame_shaders)(
+             cmdbuf, &fb_layout, fbd_info.load,
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index 12118b5..92b756a 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -2592,6 +2592,8 @@ v9_prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
+             cfg.flags_0.shader_modifies_coverage =
+                fs->info.fs.writes_coverage || fs->info.fs.can_discard ||
+                alpha_to_coverage;
++            cfg.flags_0.overdraw_alpha0 = cmdbuf->state.gfx.cb.info.alpha_zero_nop;
++            cfg.flags_0.overdraw_alpha1 = cmdbuf->state.gfx.cb.info.alpha_one_store;
+             cfg.flags_1.render_target_mask = rt_written | rt_read;
+ 
+             cfg.blend = cmdbuf->state.gfx.v9_reuse.blend.gpu;
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+index bc270d7..aeb70a7 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -33,13 +33,35 @@
+ 
+ #include "drm-uapi/panfrost_drm.h"
+ 
++static inline void
++panvk_append_unique_bo(uint32_t *bos, unsigned *count, uint32_t handle)
++{
++   for (unsigned i = 0; i < *count; i++) {
++      if (bos[i] == handle)
++         return;
++   }
++   bos[(*count)++] = handle;
++}
++
++static void
++panvk_append_pool_bos(struct panvk_pool *pool, uint32_t *bos, unsigned *count)
++{
++   list_for_each_entry(struct panvk_priv_bo, bo, &pool->bos, node)
++      panvk_append_unique_bo(bos, count, pan_kmod_bo_handle(bo->bo));
++
++   list_for_each_entry(struct panvk_priv_bo, bo, &pool->big_bos, node)
++      panvk_append_unique_bo(bos, count, pan_kmod_bo_handle(bo->bo));
++}
++
+ static VkResult
+ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+                          struct panvk_cmd_buffer *cmdbuf,
+-                         struct panvk_batch *batch, uint32_t *bos,
+-                         unsigned nr_vtc_bos, unsigned nr_frag_bos,
+-                         uint32_t *vtc_in_fences, unsigned nr_vtc_in_fences,
+-                         uint32_t *frag_in_fences, unsigned nr_frag_in_fences)
++                         struct panvk_batch *batch, uint32_t *vtc_bos,
++                         unsigned nr_vtc_bos, unsigned nr_vtc_write_bos,
++                         uint32_t *frag_bos, unsigned nr_frag_bos,
++                         unsigned nr_frag_write_bos, uint32_t *vtc_in_fences,
++                         unsigned nr_vtc_in_fences, uint32_t *frag_in_fences,
++                         unsigned nr_frag_in_fences)
+ {
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    struct panvk_physical_device *phys_dev =
+@@ -76,7 +98,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+ 
+    if (batch->vtc_jc.first_job) {
+       struct drm_panfrost_submit submit = {
+-         .bo_handles = (uintptr_t)bos,
++         .bo_handles = (uintptr_t)vtc_bos,
+          .bo_handle_count = nr_vtc_bos,
+          .in_syncs = (uintptr_t)vtc_in_fences,
+          .in_sync_count = nr_vtc_in_fences,
+@@ -84,6 +106,10 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+          .jc = batch->vtc_jc.first_job,
+          .jm_ctx_handle = queue->jm_ctx_handle,
+       };
++      if (phys_dev->kmod.dev->props.supports_rw_split) {
++         submit.requirements |= (1u << 2);
++         submit.pad = nr_vtc_write_bos;
++      }
+       if (batch->need_cycle_count &&
+           phys_dev->kmod.dev->props.gpu_can_query_timestamp)
+          submit.requirements |= PANFROST_JD_REQ_CYCLE_COUNT;
+@@ -117,7 +143,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+ 
+    if (batch->frag_jc.first_job) {
+       struct drm_panfrost_submit submit = {
+-         .bo_handles = (uintptr_t)bos,
++         .bo_handles = (uintptr_t)frag_bos,
+          .bo_handle_count = nr_frag_bos,
+          .in_syncs = (uintptr_t)frag_in_fences,
+          .in_sync_count = nr_frag_in_fences,
+@@ -126,6 +152,10 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+          .requirements = PANFROST_JD_REQ_FS,
+          .jm_ctx_handle = queue->jm_ctx_handle,
+       };
++      if (phys_dev->kmod.dev->props.supports_rw_split) {
++         submit.requirements |= (1u << 2);
++         submit.pad = nr_frag_write_bos;
++      }
+       if (batch->need_cycle_count &&
+           phys_dev->kmod.dev->props.gpu_can_query_timestamp)
+          submit.requirements |= PANFROST_JD_REQ_CYCLE_COUNT;
+@@ -360,66 +390,78 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+          const bool has_frag = batch->frag_jc.first_job != 0;
+          const bool uses_tiler =
+             batch->vtc_jc.first_tiler != NULL || batch->tiler.ctx_descs.gpu != 0;
+-         unsigned max_bos = panvk_pool_num_bos(&cmdbuf->desc_pool) +
+-                            panvk_pool_num_bos(&cmdbuf->varying_pool) +
+-                            panvk_pool_num_bos(&cmdbuf->tls_pool) +
+-                            (batch->blit.src ? 1 : 0) +
+-                            (batch->blit.dst ? 1 : 0) +
+-                            (uses_tiler ? 1 : 0) +
+-                            (has_frag ? (batch->fb.bo_count + 1) : 0);
+-         uint32_t stack_bos[64];
+-         uint32_t *bos = stack_bos;
+-         if (max_bos > ARRAY_SIZE(stack_bos)) {
+-            bos = malloc(max_bos * sizeof(*bos));
+-            if (!bos) {
++         unsigned max_vtc_bos = panvk_pool_num_bos(&cmdbuf->desc_pool) +
++                                panvk_pool_num_bos(&cmdbuf->varying_pool) +
++                                panvk_pool_num_bos(&cmdbuf->tls_pool) +
++                                (batch->blit.src ? 1 : 0) +
++                                (batch->blit.dst ? 1 : 0) +
++                                (uses_tiler ? 1 : 0);
++         unsigned max_frag_bos =
++            has_frag ? (max_vtc_bos + batch->fb.bo_count + 1) : 0;
++         uint32_t stack_vtc_bos[64];
++         uint32_t stack_frag_bos[64];
++         uint32_t *vtc_bos = stack_vtc_bos;
++         uint32_t *frag_bos = stack_frag_bos;
++         if (max_vtc_bos > ARRAY_SIZE(stack_vtc_bos)) {
++            vtc_bos = malloc(max_vtc_bos * sizeof(*vtc_bos));
++            if (!vtc_bos) {
+                result = panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+                goto out_free_sems;
+             }
+          }
+-
+-         unsigned bo_idx = 0;
+-         panvk_pool_get_bo_handles(&cmdbuf->desc_pool, &bos[bo_idx]);
+-         bo_idx += panvk_pool_num_bos(&cmdbuf->desc_pool);
+-
+-         panvk_pool_get_bo_handles(&cmdbuf->varying_pool, &bos[bo_idx]);
+-         bo_idx += panvk_pool_num_bos(&cmdbuf->varying_pool);
+-
+-         panvk_pool_get_bo_handles(&cmdbuf->tls_pool, &bos[bo_idx]);
+-         bo_idx += panvk_pool_num_bos(&cmdbuf->tls_pool);
+-
+-         if (batch->blit.src)
+-            bos[bo_idx++] = pan_kmod_bo_handle(batch->blit.src);
+-
+-         if (batch->blit.dst)
+-            bos[bo_idx++] = pan_kmod_bo_handle(batch->blit.dst);
+-
+-         if (uses_tiler)
+-            bos[bo_idx++] = pan_kmod_bo_handle(dev->tiler_heap->bo);
+-
+-         unsigned nr_vtc_bos = bo_idx;
+-         for (unsigned x = 0; x < nr_vtc_bos; x++) {
+-            for (unsigned y = x + 1; y < nr_vtc_bos;) {
+-               if (bos[x] == bos[y])
+-                  bos[y] = bos[--nr_vtc_bos];
+-               else
+-                  y++;
++         if (max_frag_bos > ARRAY_SIZE(stack_frag_bos)) {
++            frag_bos = malloc(max_frag_bos * sizeof(*frag_bos));
++            if (!frag_bos) {
++               if (vtc_bos != stack_vtc_bos)
++                  free(vtc_bos);
++               result = panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++               goto out_free_sems;
+             }
+          }
+ 
+-         unsigned nr_frag_bos = nr_vtc_bos;
++         unsigned nr_vtc_bos = 0;
++         unsigned nr_vtc_write_bos = 0;
++         if (has_vtc) {
++            if (batch->blit.dst)
++               panvk_append_unique_bo(vtc_bos, &nr_vtc_bos,
++                                      pan_kmod_bo_handle(batch->blit.dst));
++            if (uses_tiler)
++               panvk_append_unique_bo(vtc_bos, &nr_vtc_bos,
++                                      pan_kmod_bo_handle(dev->tiler_heap->bo));
++            panvk_append_pool_bos(&cmdbuf->desc_pool, vtc_bos, &nr_vtc_bos);
++            panvk_append_pool_bos(&cmdbuf->varying_pool, vtc_bos, &nr_vtc_bos);
++            panvk_append_pool_bos(&cmdbuf->tls_pool, vtc_bos, &nr_vtc_bos);
++            nr_vtc_write_bos = nr_vtc_bos;
++
++            if (batch->blit.src)
++               panvk_append_unique_bo(vtc_bos, &nr_vtc_bos,
++                                      pan_kmod_bo_handle(batch->blit.src));
++         }
++
++         unsigned nr_frag_bos = 0;
++         unsigned nr_frag_write_bos = 0;
+          if (has_frag) {
+             for (unsigned i = 0; i < batch->fb.bo_count; i++)
+-               bos[nr_frag_bos++] = pan_kmod_bo_handle(batch->fb.bos[i]);
+-            bos[nr_frag_bos++] = pan_kmod_bo_handle(dev->sample_positions->bo);
+-            for (unsigned x = 0; x < nr_frag_bos; x++) {
+-               unsigned y = x + 1 > nr_vtc_bos ? x + 1 : nr_vtc_bos;
+-               while (y < nr_frag_bos) {
+-                  if (bos[x] == bos[y])
+-                     bos[y] = bos[--nr_frag_bos];
+-                  else
+-                     y++;
+-               }
+-            }
++               panvk_append_unique_bo(frag_bos, &nr_frag_bos,
++                                      pan_kmod_bo_handle(batch->fb.bos[i]));
++            if (batch->blit.dst)
++               panvk_append_unique_bo(frag_bos, &nr_frag_bos,
++                                      pan_kmod_bo_handle(batch->blit.dst));
++            panvk_append_pool_bos(&cmdbuf->desc_pool, frag_bos, &nr_frag_bos);
++            panvk_append_pool_bos(&cmdbuf->tls_pool, frag_bos, &nr_frag_bos);
++            nr_frag_write_bos = nr_frag_bos;
++
++            panvk_append_pool_bos(&cmdbuf->varying_pool, frag_bos,
++                                  &nr_frag_bos);
++            if (uses_tiler)
++               panvk_append_unique_bo(frag_bos, &nr_frag_bos,
++                                      pan_kmod_bo_handle(dev->tiler_heap->bo));
++            if (batch->blit.src)
++               panvk_append_unique_bo(frag_bos, &nr_frag_bos,
++                                      pan_kmod_bo_handle(batch->blit.src));
++            panvk_append_unique_bo(
++               frag_bos, &nr_frag_bos,
++               pan_kmod_bo_handle(dev->sample_positions->bo));
+          }
+ 
+          unsigned max_wait_event_syncobjs = util_dynarray_num_elements(
+@@ -440,8 +482,10 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+          if (max_vtc_fences > ARRAY_SIZE(stack_vtc_fences)) {
+             vtc_fences = malloc(max_vtc_fences * sizeof(*vtc_fences));
+             if (!vtc_fences) {
+-               if (bos != stack_bos)
+-                  free(bos);
++               if (frag_bos != stack_frag_bos)
++                  free(frag_bos);
++               if (vtc_bos != stack_vtc_bos)
++                  free(vtc_bos);
+                result = panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+                goto out_free_sems;
+             }
+@@ -451,8 +495,10 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+             if (!frag_fences) {
+                if (vtc_fences != stack_vtc_fences)
+                   free(vtc_fences);
+-               if (bos != stack_bos)
+-                  free(bos);
++               if (frag_bos != stack_frag_bos)
++                  free(frag_bos);
++               if (vtc_bos != stack_vtc_bos)
++                  free(vtc_bos);
+                result = panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+                goto out_free_sems;
+             }
+@@ -482,14 +528,17 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+          }
+ 
+          result = panvk_queue_submit_batch(
+-            queue, cmdbuf, batch, bos, nr_vtc_bos, nr_frag_bos,
+-            vtc_fences, nr_vtc_fences, frag_fences, nr_frag_fences);
++            queue, cmdbuf, batch, vtc_bos, nr_vtc_bos, nr_vtc_write_bos,
++            frag_bos, nr_frag_bos, nr_frag_write_bos, vtc_fences, nr_vtc_fences,
++            frag_fences, nr_frag_fences);
+          if (frag_fences != stack_frag_fences)
+             free(frag_fences);
+          if (vtc_fences != stack_vtc_fences)
+             free(vtc_fences);
+-         if (bos != stack_bos)
+-            free(bos);
++         if (frag_bos != stack_frag_bos)
++            free(frag_bos);
++         if (vtc_bos != stack_vtc_bos)
++            free(vtc_bos);
+          if (result != VK_SUCCESS)
+             goto out_free_sems;
+ 
+diff --git a/src/panfrost/vulkan/panvk_blend.h b/src/panfrost/vulkan/panvk_blend.h
+index d7cadaa..f0760f4 100644
+--- a/src/panfrost/vulkan/panvk_blend.h
++++ b/src/panfrost/vulkan/panvk_blend.h
+@@ -28,6 +28,8 @@ struct panvk_blend_info {
+    bool any_dest_read;
+    bool needs_shader;
+    bool shader_loads_blend_const;
++   bool alpha_zero_nop;
++   bool alpha_one_store;
+ };
+ 
+ VkResult panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index 590d15c..d3c4f1e 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -64,6 +64,7 @@ struct panvk_rendering_state {
+       struct panvk_image_view *preload_iviews[MAX_RTS];
+       VkFormat fmts[MAX_RTS];
+       uint8_t samples[MAX_RTS];
++      uint8_t no_feedback_mask;
+       struct panvk_resolve_attachment resolve[MAX_RTS];
+    } color_attachments;
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_blend.c b/src/panfrost/vulkan/panvk_vX_blend.c
+index c5518a7..b5422e3 100644
+--- a/src/panfrost/vulkan/panvk_vX_blend.c
++++ b/src/panfrost/vulkan/panvk_vX_blend.c
+@@ -305,6 +305,8 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
+    memset(rt_loc, MESA_VK_ATTACHMENT_UNUSED, sizeof(rt_loc));
+ 
+    memset(blend_info, 0, sizeof(*blend_info));
++   blend_info->alpha_zero_nop = true;
++   blend_info->alpha_one_store = true;
+    for (uint8_t i = 0; i < bs.rt_count; i++) {
+       struct pan_blend_rt_state *rt = &bs.rts[i];
+ 
+@@ -363,6 +365,14 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
+       blend_info->any_dest_read |=
+          bs.logicop_enable || pan_blend_reads_dest(rt->equation);
+ 
++      if (bs.logicop_enable || bs.alpha_to_one) {
++         blend_info->alpha_zero_nop = false;
++         blend_info->alpha_one_store = false;
++      } else {
++         blend_info->alpha_zero_nop &= pan_blend_alpha_zero_nop(rt->equation);
++         blend_info->alpha_one_store &= pan_blend_alpha_one_store(rt->equation);
++      }
++
+       if (blend_needs_shader(&bs, i, &ff_blend_constant)) {
+          nir_alu_type src0_type = fs_info->bifrost.blend[loc].type;
+          nir_alu_type src1_type = fs_info->bifrost.blend_src1_type;
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 23d63e3..601e5ac 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -180,6 +180,8 @@ render_state_set_color_attachment(struct panvk_cmd_buffer *cmdbuf,
+       ms2ss ? iview_ss : NULL;
+    render->color_attachments.fmts[index] = iview->vk.format;
+    render->color_attachments.samples[index] = img->vk.samples;
++   if (att->imageLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
++      render->color_attachments.no_feedback_mask |= BITFIELD_BIT(index);
+ 
+ #if PAN_ARCH < 10
+    render_fb_add_color_iview_bos(render, iview);
+-- 
+2.54.0 (Apple Git-157)
+

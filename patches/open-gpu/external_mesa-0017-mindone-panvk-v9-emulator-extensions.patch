@@ -1,0 +1,70 @@
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Subject: [PATCH] panvk/v9: expose robustness2 nullDescriptor and rasterization_order_attachment_access
+
+Valhall v9 (Mali-G57) already implements NULL_DESCRIPTOR in genxml v9.xml,
+descriptor_set write_nulldesc, and JM vertex-buffer packing, and jm draw
+emission already disables forward pixel kill for roa_color and forces late
+early-ZS updates for roa_zs with dcd_roa cache tracking. Note that v9 HW
+MALI_INDEXED_DRAW lacks an index-buffer-size field, so VK_KHR_maintenance6
+null index buffers safely drop draws in jm/panvk_vX_cmd_draw.c rather than
+reading index 0; all descriptor-set, sampler, imageView, buffer, bufferView,
+dynamic-buffer, and vertex-buffer null paths work natively. Expose both
+extension families on PAN_ARCH >= 9 for emulators and DXVK/Zink workloads.
+
+---
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 79302e3..14499b0 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -96,7 +96,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .KHR_pipeline_library = true,
+       .KHR_push_descriptor = true,
+       .KHR_relaxed_block_layout = true,
+-      .KHR_robustness2 = PAN_ARCH >= 10,
++      .KHR_robustness2 = PAN_ARCH >= 9,
+       .KHR_sampler_mirror_clamp_to_edge = true,
+       .KHR_sampler_ycbcr_conversion = true,
+       .KHR_separate_depth_stencil_layouts = true,
+@@ -202,9 +202,9 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_primitive_topology_list_restart = true,
+       .EXT_provoking_vertex = true,
+       .EXT_queue_family_foreign = true,
+-      .EXT_rasterization_order_attachment_access = PAN_ARCH >= 10,
++      .EXT_rasterization_order_attachment_access = PAN_ARCH >= 9,
+       .EXT_rgba10x6_formats = PAN_ARCH >= 11,
+-      .EXT_robustness2 = PAN_ARCH >= 10,
++      .EXT_robustness2 = PAN_ARCH >= 9,
+       .EXT_sampler_filter_minmax = PAN_ARCH >= 10,
+       .EXT_scalar_block_layout = true,
+       .EXT_separate_stencil_usage = true,
+@@ -246,7 +246,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .ARM_shader_core_builtins = PAN_ARCH >= 9,
+       .ARM_shader_core_properties = has_vk1_1,
+       .ARM_scheduling_controls = PAN_ARCH >= 10,
+-      .ARM_rasterization_order_attachment_access = PAN_ARCH >= 10,
++      .ARM_rasterization_order_attachment_access = PAN_ARCH >= 9,
+    };
+ }
+ 
+@@ -616,7 +616,7 @@ panvk_per_arch(get_physical_device_features)(
+       /* VK_KHR_robustness2 */
+       .robustBufferAccess2 = PAN_ARCH >= 11,
+       .robustImageAccess2 = false,
+-      .nullDescriptor = PAN_ARCH >= 10,
++      .nullDescriptor = PAN_ARCH >= 9,
+ 
+       /* VK_EXT_shader_tile_image */
+       .shaderTileImageColorReadAccess = PAN_ARCH >= 9,
+@@ -761,9 +761,9 @@ panvk_per_arch(get_physical_device_features)(
+ #endif
+ 
+       /* VK_EXT_rasterization_order_attachment_access */
+-      .rasterizationOrderColorAttachmentAccess = PAN_ARCH >= 10,
+-      .rasterizationOrderDepthAttachmentAccess = PAN_ARCH >= 10,
+-      .rasterizationOrderStencilAttachmentAccess = PAN_ARCH >= 10,
++      .rasterizationOrderColorAttachmentAccess = PAN_ARCH >= 9,
++      .rasterizationOrderDepthAttachmentAccess = PAN_ARCH >= 9,
++      .rasterizationOrderStencilAttachmentAccess = PAN_ARCH >= 9,
+    };
+ }
+ 

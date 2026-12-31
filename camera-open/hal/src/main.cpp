@@ -58,16 +58,6 @@ int main() {
 #if defined(MINDONE_ANDROID_SOONG_BUILD)
     std::thread([core]() {
         core->prewarmEeprom();
-        auto ai = std::make_shared<mindone::cam::AiPhotoEngine>();
-        mindone::cam::AiPhotoConfig aicfg;
-        const std::string btype = ::android::base::GetProperty("ro.build.type", "");
-        if (::android::base::GetBoolProperty("ro.debuggable", false) ||
-            btype == "userdebug" || btype == "eng") {
-            (void)mindone::cam::AiPhotoConfig::loadJsonOverride(
-                "/data/vendor/camera/mindone/ai_override.json", &aicfg);
-        }
-        (void)ai->initialize(aicfg);
-        core->setAiEngine(std::move(ai));
     }).detach();
 #endif
 

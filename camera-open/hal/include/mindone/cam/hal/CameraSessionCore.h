@@ -227,6 +227,9 @@ class CameraSessionCore {
     bool eeprom_loaded_ = false;
     uint64_t upload_token_counter_ = 0ULL;
     StatsGrid cached_video_stats_;
+    StatsGrid gpu_prev_stats_;
+    bool gpu_prev_stats_valid_ = false;
+    bool gpu_prev_stats_has_sharpness_ = false;
     bool last_3a_converged_ = false;
     uint32_t video_stats_skip_ctr_ = 0U;
     uint64_t c5_last_seq_ = 0;

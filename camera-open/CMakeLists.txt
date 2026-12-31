@@ -171,6 +171,9 @@ if(MINDONE_CAMERA_OPEN_BUILD_TESTS)
     add_executable(test_v4l2_and_provider tests/test_v4l2_and_provider.cpp)
     target_link_libraries(test_v4l2_and_provider PRIVATE mindone_open_camera_hal mindone_isp_gpu mindone_isp_core)
     target_compile_options(test_v4l2_and_provider PRIVATE ${MINDONE_WARN_FLAGS})
+    target_compile_definitions(test_v4l2_and_provider PRIVATE
+        MINDONE_TEST_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders"
+    )
     add_test(NAME test_v4l2_and_provider COMMAND test_v4l2_and_provider)
 
     add_library(mindone_test_mnn_bridge SHARED tests/mock_mnn_bridge.cpp)

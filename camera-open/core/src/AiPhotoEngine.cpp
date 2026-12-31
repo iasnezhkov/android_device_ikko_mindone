@@ -935,6 +935,7 @@ void AiPhotoEngine::buildC5LogUvHistogram(const RawImage& raw,
     constexpr float kScale = static_cast<float>(kDim - 1U) / (2.0f * kBound);
     float* h_raw = out_hist_2ch_64x64->data();
     float* h_edge = h_raw + kBins;
+    RawImage::ScopedCpuReadSync cpu_sync(raw.pixels.empty() ? &raw : nullptr);
 
     auto sampleRgb = [&](uint32_t qx, uint32_t qy, float* r, float* g, float* b) -> bool {
         const uint32_t x = qx * pitch;
@@ -1184,6 +1185,7 @@ void AiPhotoEngine::buildFastThumbnail256FromRaw(const RawImage& raw, const Sens
     };
 
     std::vector<float> lin(256U * 256U * 3U, 0.0f);
+    RawImage::ScopedCpuReadSync cpu_sync(raw.pixels.empty() ? &raw : nullptr);
     double log_sum = 0.0;
     size_t log_cnt = 0;
     for (uint32_t dy = 0; dy < 256U; ++dy) {

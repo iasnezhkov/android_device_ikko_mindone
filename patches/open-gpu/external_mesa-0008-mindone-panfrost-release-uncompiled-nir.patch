@@ -1,6 +1,6 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 72878edf8ca953b5d79ef93c776e67bd65d27b61 Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
-Date: Wed, 30 Dec 2026 19:14:54 +0700
+Date: Thu, 31 Dec 2026 10:31:49 +0700
 Subject: [PATCH] mesa/panfrost: release uncompiled NIR after first variant and
  deserialize on demand
 
@@ -42,7 +42,7 @@ index d232b63..e68fc4c 100644
  
     struct cs_index drawid = cs_reg32(b, 67);
 diff --git a/src/gallium/drivers/panfrost/pan_shader.c b/src/gallium/drivers/panfrost/pan_shader.c
-index 5b44ff2..59ea215 100644
+index 5b44ff2..64ddbb4 100644
 --- a/src/gallium/drivers/panfrost/pan_shader.c
 +++ b/src/gallium/drivers/panfrost/pan_shader.c
 @@ -13,6 +13,7 @@
@@ -280,7 +280,7 @@ index 5b44ff2..59ea215 100644
 +
 +      struct blob xfb_blob;
 +      blob_init(&xfb_blob);
-+      nir_serialize(&xfb_blob, nir, true);
++      nir_serialize(&xfb_blob, nir, false);
 +      if (!xfb_blob.out_of_memory)
 +         panfrost_store_serialized_nir(so, xfb_blob.data, xfb_blob.size, true);
 +      else

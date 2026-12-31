@@ -28,9 +28,12 @@ OPEN_GPU_VULKAN_PROP = DEVICE_DIR / 'vendor-open-gpu-vulkan.prop'
 OPEN_HWC_PROP = DEVICE_DIR / 'vendor-open-hwc.prop'
 PUB_LIBS_DEFAULT = DEVICE_DIR / 'configs/public.libraries.txt'
 PUB_LIBS_OPEN_GPU = DEVICE_DIR / 'configs/public.libraries-open-gpu.txt'
+PUB_LIBS_OPEN_GPU_VULKAN = DEVICE_DIR / 'configs/public.libraries-open-gpu-vulkan.txt'
+SETTINGS_OVERLAY_CONFIG = DEVICE_DIR / 'rro_overlays/SettingsOverlay/res/values/config.xml'
 POWERHINT_DEFAULT = DEVICE_DIR / 'configs/perf/powerhint.json'
 POWERHINT_OPEN_GPU = DEVICE_DIR / 'configs/perf/powerhint-open-gpu.json'
 INIT_OPEN_GPU_RC = DEVICE_DIR / 'rootdir/etc/init.mindone-open-gpu.rc'
+INIT_OPEN_GPU_SYS_EXT_RC = DEVICE_DIR / 'rootdir/etc/init.mindone-open-gpu-system-ext.rc'
 ROOTDIR_BP = DEVICE_DIR / 'rootdir/Android.bp'
 OPEN_GPU_SEPOLICY = DEVICE_DIR / 'sepolicy/open-gpu'
 OPEN_GPU_SYSTEM_EXT_SEPOLICY = DEVICE_DIR / 'sepolicy/open-gpu-system-ext/private'
@@ -100,7 +103,6 @@ SHIPPING_GPU_PROPS = {
 }
 
 REQUIRED_OPEN_GPU_PROPS = {
-    'debug.renderengine.backend': 'skiaglthreaded',
     'ro.hardware.egl': 'mesa',
     'ro.opengles.version': '196609',
     'ro.vendor.mindone.ged_kpi': 'false',
@@ -108,10 +110,12 @@ REQUIRED_OPEN_GPU_PROPS = {
 
 REQUIRED_OPEN_GPU_GLES_PROPS = {
     'debug.hwui.renderer': 'skiagl',
+    'debug.renderengine.backend': 'skiaglthreaded',
 }
 
 REQUIRED_OPEN_GPU_VULKAN_PROPS = {
     'debug.hwui.renderer': 'skiavk',
+    'debug.renderengine.backend': 'skiavkthreaded',
     'ro.hardware.vulkan': 'panfrost',
 }
 
@@ -299,8 +303,9 @@ def check_files(errors):
         UEVENTD_RC, DONOR_GRAPHICS, STOCK_LIST, VENDOR_PROP, MALI_DDK_PROP,
         MTK_HWC_PROP, OPEN_GPU_PROP, OPEN_GPU_GLES_PROP, OPEN_GPU_VULKAN_PROP, OPEN_HWC_PROP,
         PUB_LIBS_DEFAULT,
-        PUB_LIBS_OPEN_GPU, POWERHINT_DEFAULT, POWERHINT_OPEN_GPU,
-        INIT_OPEN_GPU_RC, ROOTDIR_BP, CI_RUNNER_TOOLS, CI_RUNNER_DEVICE,
+        PUB_LIBS_OPEN_GPU, PUB_LIBS_OPEN_GPU_VULKAN, SETTINGS_OVERLAY_CONFIG,
+        POWERHINT_DEFAULT, POWERHINT_OPEN_GPU,
+        INIT_OPEN_GPU_RC, INIT_OPEN_GPU_SYS_EXT_RC, ROOTDIR_BP, CI_RUNNER_TOOLS, CI_RUNNER_DEVICE,
         CI_PRUNE_TOOLS, CI_PRUNE_DEVICE, CI_WORKFLOW,
     ):
         if not path.is_file():
@@ -452,11 +457,19 @@ def check_makefiles(errors):
 
     if '$(error MINDONE_OPEN_GPU_VULKAN=panvk requires MINDONE_OPEN_GPU=panfrost)' not in d_bad:
         errors.append('device.mk does not reject MINDONE_OPEN_GPU_VULKAN=panvk without MINDONE_OPEN_GPU=panfrost')
-    for marker in ('mesa3d', 'public.libraries-open-gpu.txt', 'powerhint-open-gpu.json', 'init.mindone-open-gpu.rc'):
+    for marker in ('mesa3d', 'powerhint-open-gpu.json', 'init.mindone-open-gpu.rc', 'init.mindone-open-gpu-system-ext.rc'):
         if marker not in d_p1 or marker not in d_p2:
             errors.append(f'device.mk missing {marker} inside MINDONE_OPEN_GPU=panfrost')
         if marker in d_mali:
             errors.append(f'device.mk leaks {marker} into shipping mode')
+    if 'public.libraries-open-gpu.txt' not in d_p1:
+        errors.append('device.mk missing public.libraries-open-gpu.txt in panfrost+none mode')
+    if 'public.libraries-open-gpu-vulkan.txt' not in d_p2 or 'vendor/ikko/mindone/open-cl/open-cl.mk' not in d_p2:
+        errors.append('device.mk missing public.libraries-open-gpu-vulkan.txt or open-cl.mk in panfrost+panvk mode')
+    if 'public.libraries-open-gpu.txt' in d_mali or 'public.libraries-open-gpu-vulkan.txt' in d_mali or 'open-cl.mk' in d_mali:
+        errors.append('device.mk leaks open-gpu public.libraries or open-cl.mk into shipping mode')
+    if 'public.libraries-open-gpu-vulkan.txt' in d_p1 or 'open-cl.mk' in d_p1:
+        errors.append('device.mk leaks OpenCL vulkan public.libraries into panfrost+none mode')
     if 'configs/perf/powerhint.json:' not in d_mali:
         errors.append('device.mk missing shipping powerhint.json on shipping branch')
     if 'configs/perf/powerhint.json:' in d_p1 or 'configs/perf/powerhint.json:' in d_p2:
@@ -520,6 +533,10 @@ def check_makefiles(errors):
         errors.append('configs/public.libraries.txt no longer keeps libOpenCL.so for shipping')
     if 'libOpenCL.so' in PUB_LIBS_OPEN_GPU.read_text(encoding='utf-8'):
         errors.append('configs/public.libraries-open-gpu.txt must omit libOpenCL.so')
+    if 'libOpenCL.so' not in PUB_LIBS_OPEN_GPU_VULKAN.read_text(encoding='utf-8'):
+        errors.append('configs/public.libraries-open-gpu-vulkan.txt must expose libOpenCL.so for clvk')
+    if '<bool name="config_show_smooth_display">true</bool>' not in SETTINGS_OVERLAY_CONFIG.read_text(encoding='utf-8'):
+        errors.append('SettingsOverlay/res/values/config.xml missing config_show_smooth_display=true')
 
     uev = UEVENTD_RC.read_text(encoding='utf-8')
     if not re.search(r'^/dev/dri/renderD128\s+0666\s+system\s+graphics\s*$', uev, re.M):
@@ -528,6 +545,8 @@ def check_makefiles(errors):
     bp = ROOTDIR_BP.read_text(encoding='utf-8')
     if 'name: "init.mindone-open-gpu.rc"' not in bp:
         errors.append('rootdir/Android.bp missing prebuilt_etc init.mindone-open-gpu.rc')
+    if 'name: "init.mindone-open-gpu-system-ext.rc"' not in bp:
+        errors.append('rootdir/Android.bp missing prebuilt_etc init.mindone-open-gpu-system-ext.rc')
 
     rc = INIT_OPEN_GPU_RC.read_text(encoding='utf-8')
     for line in (
@@ -540,6 +559,10 @@ def check_makefiles(errors):
     ):
         if line not in rc:
             errors.append(f'init.mindone-open-gpu.rc missing {line}')
+    sys_rc = INIT_OPEN_GPU_SYS_EXT_RC.read_text(encoding='utf-8')
+    for line in ('on post-fs-data', 'mkdir /data/misc/surfaceflinger 0700 system system'):
+        if line not in sys_rc:
+            errors.append(f'init.mindone-open-gpu-system-ext.rc missing {line}')
 
     ph_base = json.loads(POWERHINT_DEFAULT.read_text(encoding='utf-8'))
     ph_open = json.loads(POWERHINT_OPEN_GPU.read_text(encoding='utf-8'))
@@ -622,6 +645,8 @@ def check_sepolicy(errors):
             errors.append(f'sepolicy/open-gpu/file_contexts missing {needle}')
     if 'libdrm\\.so' in fc:
         errors.append('sepolicy/open-gpu/file_contexts duplicates libdrm.so from sepolicy_vndr')
+    if 'libOpenCL\\.so' in fc:
+        errors.append('sepolicy/open-gpu/file_contexts duplicates libOpenCL.so from sepolicy_vndr')
     if 'allocator-V2-ndk' in fc:
         errors.append('sepolicy/open-gpu/file_contexts duplicates allocator-V2-ndk from system/sepolicy')
     for needle in (
@@ -658,8 +683,8 @@ def check_sepolicy(errors):
 def check_patches_and_ci(errors):
     minigbm_patches = sorted(OPEN_GPU_PATCHES.glob('external_minigbm-upstream-*.patch'))
     mesa_patches = sorted(OPEN_GPU_PATCHES.glob('external_mesa-*.patch'))
-    if len(minigbm_patches) != 2:
-        errors.append(f'expected 2 minigbm-upstream patches in patches/open-gpu/, got {len(minigbm_patches)}')
+    if len(minigbm_patches) != 3:
+        errors.append(f'expected 3 minigbm-upstream patches in patches/open-gpu/, got {len(minigbm_patches)}')
     else:
         txt = minigbm_patches[0].read_text(encoding='utf-8')
         for marker in ('-DMTK_MT6789', 'MTK_MT6789_AFBC_MOD', 'SYSTEM_DMA_HEAP_PATH',
@@ -675,6 +700,11 @@ def check_patches_and_ci(errors):
                        'mtk_mt6789_compute_afbc_16x16_metadata'):
             if marker not in txt2:
                 errors.append(f'{minigbm_patches[1].name} missing {marker}')
+        txt3 = minigbm_patches[2].read_text(encoding='utf-8')
+        for marker in ('MTK_MT6789_AFBC_16X16_TILED_MOD', 'AFBC_FORMAT_MOD_TILED',
+                       'AFBC_FORMAT_MOD_SC', 'mtk_mt6789_compute_afbc_16x16_tiled_metadata'):
+            if marker not in txt3:
+                errors.append(f'{minigbm_patches[2].name} missing {marker}')
     expected_mesa = {
         'external_mesa-0001-': ('AFBC_FORMAT_MOD_BLOCK_SIZE_32x8', 'align < 1024u ? 1024u : align'),
         'external_mesa-0002-': ('VA_MEMORY_ACCESS_FORCE', 'panlib_v9_draw_indirect_patch', 'index_max_count', 'bi_emit_shift64'),
@@ -687,9 +717,12 @@ def check_patches_and_ci(errors):
         'external_mesa-0009-': ('AFBC_PARTIAL_CONVERT_THRESHOLD 2', 'afbc_partial_updates', 'PIPE_CONTEXT_REALTIME_PRIORITY', 'job_staging', '-mtune=cortex-a76'),
         'external_mesa-0010-': ('panfrost_pool_alloc_aligned_fast', 'batch_pool_slab_size', 'fau_contiguous_cb0', 'mvj_cache'),
         'external_mesa-0011-': ('panfrost_pool_flush_maps', 'fcvt %h0, %s1', 'active_prim_queries', 'util_range_remap_slow'),
-        'external_mesa-0012-': ('panfrost_v9_draw_const_only_fast', 'fast_const_only', 'fau_cb0_runs', 'need_sysval_ubo', 'ONE_OVER_PI_V9'),
+        'external_mesa-0012-': ('panfrost_v9_draw_const_only_fast', 'fast_const_only', 'fau_cb0_runs', 'need_sysval_ubo'),
         'external_mesa-0013-': ('transient_offset', 'can_reuse', 'PAN_BO_CACHE_MAX_MAPPED_BYTES (8 * 1024 * 1024)'),
-        'external_mesa-0014-': ('no_reverse_issue_order', 'supports_rw_split', 'M_PURGE', '_mesa_is_gles'),
+        'external_mesa-0014-': ('no_reverse_issue_order', 'supports_rw_split', 'M_PURGE', '_mesa_is_gles', 'bool alpha_one'),
+        'external_mesa-0015-': ('panfrost_invalidate_surface_level', 'filter_vtc_only', 'PAN_BO_CACHE_MAX_BYTES', 'no_reverse_issue_order_mask', 'nr_vtc_write_bos', 'alpha_one_store'),
+        'external_mesa-0016-': ('disk_cache_enabled_for_gpu', 'disk_cache_is_active', '/data/misc/surfaceflinger', 'panvk_v9_can_keep_compute_barrier', 'dispatch_copy_buffer_chunks', 'ssbo_writable_mask', 'compute_barrier_dep', 'zero_tls_gpu'),
+        'external_mesa-0017-': ('.KHR_robustness2 = PAN_ARCH >= 9,', '.EXT_robustness2 = PAN_ARCH >= 9,', '.EXT_rasterization_order_attachment_access = PAN_ARCH >= 9,', '.ARM_rasterization_order_attachment_access = PAN_ARCH >= 9,', '.nullDescriptor = PAN_ARCH >= 9,', '.rasterizationOrderColorAttachmentAccess = PAN_ARCH >= 9,'),
     }
     if len(mesa_patches) != len(expected_mesa):
         errors.append(f'expected {len(expected_mesa)} mesa patches in patches/open-gpu/, got {len(mesa_patches)}')
@@ -702,6 +735,8 @@ def check_patches_and_ci(errors):
         for marker in markers:
             if marker not in txt:
                 errors.append(f'{matched[0].name} missing {marker}')
+        if 'SINCOS_BIAS_V9' in txt:
+            errors.append(f'{matched[0].name} must not override Valhall SINCOS_BIAS with SINCOS_BIAS_V9 (0x48C00000 breaks FSIN_TABLE.u6)')
         if prefix in ('external_mesa-0002-', 'external_mesa-0003-') and 'no_tiler_chain' in txt:
             errors.append(f'{matched[0].name} must not disable JM tiler chaining via no_tiler_chain')
 
@@ -741,6 +776,8 @@ def check_patches_and_ci(errors):
         'experimental rom_only requires kernel_release_tag',
         'fdtoverlay',
         '/__symbols__',
+        'OPEN_CL_TARBALL',
+        'vendor/ikko/mindone/open-cl',
         'ninja-build pkg-config python3-mako python3-packaging python3-yaml',
     ):
         if marker not in runner_tools:

@@ -58,36 +58,46 @@ void main() {
 
     uint src_w = max(u.src_dims.x, 2u);
     uint src_h = max(u.src_dims.y, 2u);
-    float max_x = float(src_w - 1u);
-    float max_y = float(src_h - 1u);
-    float fx = clamp(u.crop_scale.x + (float(ox) + 0.5) * u.crop_scale.z - 0.5, 0.0, max_x);
-    float fy = clamp(u.crop_scale.y + (float(oy) + 0.5) * u.crop_scale.w - 0.5, 0.0, max_y);
+    bool exact_1to1 = (dst_w == src_w && dst_h == src_h && abs(u.crop_scale.x) < 1e-3 &&
+                       abs(u.crop_scale.y) < 1e-3 && abs(u.crop_scale.z - 1.0) < 1e-4 &&
+                       abs(u.crop_scale.w - 1.0) < 1e-4);
+    mediump float ys;
+    mediump vec2 uvs;
+    if (exact_1to1) {
+        ys = loadSrcY(ox, oy);
+        uvs = loadSrcUv(ox >> 1u, oy >> 1u);
+    } else {
+        float max_x = float(src_w - 1u);
+        float max_y = float(src_h - 1u);
+        float fx = clamp(u.crop_scale.x + (float(ox) + 0.5) * u.crop_scale.z - 0.5, 0.0, max_x);
+        float fy = clamp(u.crop_scale.y + (float(oy) + 0.5) * u.crop_scale.w - 0.5, 0.0, max_y);
 
-    uint x0 = uint(fx);
-    uint y0 = uint(fy);
-    uint x1 = min(x0 + 1u, src_w - 1u);
-    uint y1 = min(y0 + 1u, src_h - 1u);
-    mediump float tx = fx - float(x0);
-    mediump float ty = fy - float(y0);
+        uint x0 = uint(fx);
+        uint y0 = uint(fy);
+        uint x1 = min(x0 + 1u, src_w - 1u);
+        uint y1 = min(y0 + 1u, src_h - 1u);
+        mediump float tx = fx - float(x0);
+        mediump float ty = fy - float(y0);
 
-    mediump float ys0 = mix(loadSrcY(x0, y0), loadSrcY(x1, y0), tx);
-    mediump float ys1 = mix(loadSrcY(x0, y1), loadSrcY(x1, y1), tx);
-    mediump float ys = mix(ys0, ys1, ty);
+        mediump float ys0 = mix(loadSrcY(x0, y0), loadSrcY(x1, y0), tx);
+        mediump float ys1 = mix(loadSrcY(x0, y1), loadSrcY(x1, y1), tx);
+        ys = mix(ys0, ys1, ty);
 
-    uint src_cw = max(src_w >> 1u, 1u);
-    uint src_ch = max(src_h >> 1u, 1u);
-    float cfx = clamp(0.5 * (fx + 0.5) - 0.5, 0.0, float(src_cw - 1u));
-    float cfy = clamp(0.5 * (fy + 0.5) - 0.5, 0.0, float(src_ch - 1u));
-    uint cx0 = uint(cfx);
-    uint cy0 = uint(cfy);
-    uint cx1 = min(cx0 + 1u, src_cw - 1u);
-    uint cy1 = min(cy0 + 1u, src_ch - 1u);
-    mediump float ctx = cfx - float(cx0);
-    mediump float cty = cfy - float(cy0);
+        uint src_cw = max(src_w >> 1u, 1u);
+        uint src_ch = max(src_h >> 1u, 1u);
+        float cfx = clamp(0.5 * (fx + 0.5) - 0.5, 0.0, float(src_cw - 1u));
+        float cfy = clamp(0.5 * (fy + 0.5) - 0.5, 0.0, float(src_ch - 1u));
+        uint cx0 = uint(cfx);
+        uint cy0 = uint(cfy);
+        uint cx1 = min(cx0 + 1u, src_cw - 1u);
+        uint cy1 = min(cy0 + 1u, src_ch - 1u);
+        mediump float ctx = cfx - float(cx0);
+        mediump float cty = cfy - float(cy0);
 
-    mediump vec2 uv0 = mix(loadSrcUv(cx0, cy0), loadSrcUv(cx1, cy0), ctx);
-    mediump vec2 uv1 = mix(loadSrcUv(cx0, cy1), loadSrcUv(cx1, cy1), ctx);
-    mediump vec2 uvs = mix(uv0, uv1, cty);
+        mediump vec2 uv0 = mix(loadSrcUv(cx0, cy0), loadSrcUv(cx1, cy0), ctx);
+        mediump vec2 uv1 = mix(loadSrcUv(cx0, cy1), loadSrcUv(cx1, cy1), ctx);
+        uvs = mix(uv0, uv1, cty);
+    }
 
     mediump vec3 yuv_s = vec3(ys, uvs.x, uvs.y);
     mediump float yd = dot(yuv_s, u.y_conv.xyz) + u.y_conv.w;

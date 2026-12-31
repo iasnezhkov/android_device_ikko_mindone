@@ -1,19 +1,19 @@
-From 71d66703e003457de91e12adc4a2458bc62da277 Mon Sep 17 00:00:00 2001
+From 71ad18ebd446812003fffb4c54dec3ceca24c6ae Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
-Date: Mon, 21 Dec 2026 06:22:15 +1000
+Date: Thu, 31 Dec 2026 10:31:48 +0700
 Subject: [PATCH] panfrost: Valhall v9 compiler and libpan indirect/query fixes
 
 ---
- .../compiler/bifrost/bi_pressure_schedule.c   | 54 +++++++++++-
+ .../compiler/bifrost/bi_pressure_schedule.c   | 64 ++++++++++++-
  src/panfrost/compiler/bifrost/bi_ra.c         | 11 ++-
- .../compiler/bifrost/bifrost_compile.c        | 69 +++++++++++++++
- src/panfrost/libpan/draw_helper.cl            | 83 +++++++++++++++++++
- src/panfrost/libpan/indirect_dispatch.cl      | 10 ++-
+ .../compiler/bifrost/bifrost_compile.c        | 69 ++++++++++++++
+ src/panfrost/libpan/draw_helper.cl            | 93 +++++++++++++++++++
+ src/panfrost/libpan/indirect_dispatch.cl      | 10 +-
  src/panfrost/libpan/query_pool.cl             |  3 +
- 6 files changed, 218 insertions(+), 12 deletions(-)
+ 6 files changed, 237 insertions(+), 13 deletions(-)
 
 diff --git a/src/panfrost/compiler/bifrost/bi_pressure_schedule.c b/src/panfrost/compiler/bifrost/bi_pressure_schedule.c
-index 9ed37e6..76833c8 100644
+index 9ed37e6..3eb8888 100644
 --- a/src/panfrost/compiler/bifrost/bi_pressure_schedule.c
 +++ b/src/panfrost/compiler/bifrost/bi_pressure_schedule.c
 @@ -14,6 +14,8 @@ struct sched_ctx {
@@ -25,7 +25,31 @@ index 9ed37e6..76833c8 100644
  };
  
  struct sched_node {
-@@ -201,31 +203,73 @@ calculate_pressure_delta(bi_instr *I, BITSET_WORD *live)
+@@ -90,7 +92,8 @@ create_dag(bi_context *ctx, bi_block *block, void *memctx)
+           * writeable attributes are images.
+           */
+          if ((I->op == BI_OPCODE_LD_TEX) || (I->op == BI_OPCODE_LD_TEX_IMM) ||
+-             (I->op == BI_OPCODE_LD_ATTR_TEX)) {
++             (I->op == BI_OPCODE_LD_ATTR_TEX) ||
++             (I->op == BI_OPCODE_LD_GCLK_U64)) {
+             add_dep(node, memory_store);
+             add_dep(node, memory_load);
+             memory_load = node;
+@@ -98,6 +101,13 @@ create_dag(bi_context *ctx, bi_block *block, void *memctx)
+ 
+          break;
+ 
++      case BIFROST_MESSAGE_TEX:
++      case BIFROST_MESSAGE_VARTEX:
++         add_dep(node, memory_store);
++         add_dep(node, memory_load);
++         memory_load = node;
++         break;
++
+       case BIFROST_MESSAGE_STORE:
+          assert(I->seg != BI_SEG_UBO);
+          add_dep(node, memory_load);
+@@ -201,31 +211,73 @@ calculate_pressure_delta(bi_instr *I, BITSET_WORD *live)
     return delta;
  }
  
@@ -100,7 +124,7 @@ index 9ed37e6..76833c8 100644
     /* off by a constant, that's ok */
     signed pressure = 0;
     signed orig_max_pressure = 0;
-@@ -250,7 +294,8 @@ pressure_schedule_block(bi_context *ctx, bi_block *block, struct sched_ctx *s)
+@@ -250,7 +302,8 @@ pressure_schedule_block(bi_context *ctx, bi_block *block, struct sched_ctx *s)
     nr_ins = 0;
  
     while (!list_is_empty(&s->dag->heads)) {
@@ -110,7 +134,7 @@ index 9ed37e6..76833c8 100644
        pressure += calculate_pressure_delta(node->instr, s->live);
        max_pressure = MAX2(pressure, max_pressure);
        dag_prune_head(s->dag, &node->dag);
-@@ -259,8 +304,9 @@ pressure_schedule_block(bi_context *ctx, bi_block *block, struct sched_ctx *s)
+@@ -259,8 +312,9 @@ pressure_schedule_block(bi_context *ctx, bi_block *block, struct sched_ctx *s)
        bi_liveness_ins_update_ssa(s->live, node->instr);
     }
  

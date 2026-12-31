@@ -1,0 +1,886 @@
+From fdd8fa094170445bdd90c9674dadc50d054873c8 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Thu, 31 Dec 2026 12:05:01 +0700
+Subject: [PATCH] mesa/panfrost: enable Android PanVK shader disk cache,
+ optimize Vulkan meta/compute dispatch, and enable multi-core coalesced GLES
+ compute
+
+---
+ src/gallium/drivers/panfrost/pan_cmdstream.c  | 79 +++++++++++++---
+ src/gallium/drivers/panfrost/pan_context.c    | 33 ++++++-
+ src/gallium/drivers/panfrost/pan_context.h    |  1 +
+ src/gallium/drivers/panfrost/pan_jm.c         | 49 ++++++++--
+ src/gallium/drivers/panfrost/pan_jm.h         |  1 +
+ src/gallium/drivers/panfrost/pan_job.h        |  2 +
+ src/mesa/state_tracker/st_glsl_to_nir.cpp     |  2 +-
+ src/panfrost/vulkan/jm/panvk_cmd_buffer.h     |  1 +
+ src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c  | 56 ++++++++++++
+ .../vulkan/jm/panvk_vX_cmd_dispatch.c         | 44 ++++++---
+ .../vulkan/panvk_vX_physical_device.c         |  4 +-
+ src/util/disk_cache.c                         | 21 ++++-
+ src/util/disk_cache.h                         |  9 ++
+ src/util/disk_cache_os.c                      | 91 +++++++++++++++++--
+ src/util/disk_cache_os.h                      |  3 +
+ src/vulkan/runtime/vk_meta_copy_fill_update.c | 79 +++++++++++-----
+ 16 files changed, 402 insertions(+), 73 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 6ec3ba6..a923b17 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -1191,10 +1191,13 @@ panfrost_upload_ssbo_sysval(struct panfrost_batch *batch,
+    struct panfrost_resource *rsrc = pan_resource(sb.buffer);
+    struct panfrost_bo *bo = rsrc->bo;
+ 
+-   panfrost_batch_write_rsrc(batch, rsrc, st);
+-
+-   util_range_add(&rsrc->base, &rsrc->valid_buffer_range, sb.buffer_offset,
+-                  sb.buffer_size);
++   if (ctx->ssbo_writable_mask[st] & BITFIELD_BIT(ssbo_id)) {
++      panfrost_batch_write_rsrc(batch, rsrc, st);
++      util_range_add(&rsrc->base, &rsrc->valid_buffer_range, sb.buffer_offset,
++                     sb.buffer_size);
++   } else {
++      panfrost_batch_read_rsrc(batch, rsrc, st);
++   }
+ 
+    /* Upload address and size as sysval */
+    uniform->du[0] = bo->ptr.gpu + sb.buffer_offset;
+@@ -1480,10 +1483,13 @@ panfrost_emit_ssbos(struct panfrost_batch *batch, mesa_shader_stage st)
+       struct panfrost_resource *rsrc = pan_resource(sb.buffer);
+       struct panfrost_bo *bo = rsrc->bo;
+ 
+-      panfrost_batch_write_rsrc(batch, rsrc, st);
+-
+-      util_range_add(&rsrc->base, &rsrc->valid_buffer_range, sb.buffer_offset,
+-                     sb.buffer_size);
++      if (ctx->ssbo_writable_mask[st] & BITFIELD_BIT(ssbo_id)) {
++         panfrost_batch_write_rsrc(batch, rsrc, st);
++         util_range_add(&rsrc->base, &rsrc->valid_buffer_range,
++                        sb.buffer_offset, sb.buffer_size);
++      } else {
++         panfrost_batch_read_rsrc(batch, rsrc, st);
++      }
+       pan_pack(&bufs[ssbo_id], BUFFER, cfg) {
+          cfg.size = sb.buffer_size;
+          cfg.address = bo->ptr.gpu + sb.buffer_offset;
+@@ -1688,6 +1694,20 @@ panfrost_emit_shared_memory(struct panfrost_batch *batch,
+    struct panfrost_context *ctx = batch->ctx;
+    struct panfrost_device *dev = pan_device(ctx->base.screen);
+    struct panfrost_compiled_shader *ss = ctx->prog[MESA_SHADER_COMPUTE];
++
++   if (!ss->info.tls_size && !ss->info.wls_size && !grid->variable_shared_mem) {
++      if (batch->zero_tls_gpu)
++         return batch->zero_tls_gpu;
++      struct pan_ptr t = pan_pool_alloc_desc(&batch->pool.base, LOCAL_STORAGE);
++      if (!t.cpu)
++         return 0;
++      struct pan_tls_info info = {0};
++      GENX(pan_emit_tls)(&info, t.cpu);
++      batch->zero_tls_gpu = t.gpu;
++      return t.gpu;
++   }
++
++   batch->has_compute_tls_wls = true;
+    struct pan_ptr t = pan_pool_alloc_desc(&batch->pool.base, LOCAL_STORAGE);
+ 
+    struct pan_compute_dim local_size = {grid->block[0], grid->block[1],
+@@ -3623,6 +3643,12 @@ prepare_draw(struct pipe_context *pipe, const struct pipe_draw_info *info)
+    if (!batch)
+       return NULL;
+ 
++   if (unlikely(batch->compute_count > 0)) {
++      batch = panfrost_get_fresh_batch_for_fbo(ctx, "Compute before draw");
++      if (!batch)
++         return NULL;
++   }
++
+    /* Don't add too many jobs to a single batch. Job manager hardware has a
+     * hard limit of 65536 jobs per job chain. Given a draw issues a maximum
+     * of 3 jobs (a vertex, a tiler and a compute job is XFB is enabled), we
+@@ -4056,15 +4082,44 @@ panfrost_launch_grid(struct pipe_context *pipe,
+                      const struct pipe_grid_info *info)
+ {
+    struct panfrost_context *ctx = pan_context(pipe);
++   struct panfrost_compiled_shader *cs = ctx->prog[MESA_SHADER_COMPUTE];
++   bool uses_tls_wls = (cs && (cs->info.tls_size || cs->info.wls_size)) ||
++                       info->variable_shared_mem != 0;
++   bool can_coalesce =
++#if PAN_ARCH == 9
++      !info->indirect && !uses_tls_wls && !ctx->streamout.num_targets;
++#else
++      false;
++#endif
++
++   if (!can_coalesce) {
++      panfrost_flush_all_batches(ctx, "Launch grid pre-barrier");
++      struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
++      if (!batch)
++         return;
++      panfrost_launch_grid_on_batch(pipe, batch, info);
++      panfrost_flush_all_batches(ctx, "Launch grid post-barrier");
++      return;
++   }
+ 
+-   /* XXX - shouldn't be necessary with working memory barriers. Affected
+-    * test: KHR-GLES31.core.compute_shader.pipeline-post-xfb */
+-   panfrost_flush_all_batches(ctx, "Launch grid pre-barrier");
++   bool reuse_ok = ctx->batch && !ctx->batch->draw_count &&
++                   !ctx->batch->clear && !ctx->batch->read &&
++                   !ctx->batch->has_time_query &&
++                   !ctx->batch->has_compute_tls_wls &&
++                   ctx->batch->compute_count < 64 &&
++                   BITSET_COUNT(ctx->batches.active) == 1;
++
++   if (!reuse_ok && !BITSET_IS_EMPTY(ctx->batches.active))
++      panfrost_flush_all_batches(ctx, "Launch grid pre-barrier");
+ 
+    struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
++   if (!batch)
++      return;
++
+    panfrost_launch_grid_on_batch(pipe, batch, info);
+ 
+-   panfrost_flush_all_batches(ctx, "Launch grid post-barrier");
++   if (batch->has_compute_tls_wls || batch->compute_count >= 64)
++      panfrost_flush_all_batches(ctx, "Launch grid post-barrier");
+ }
+ 
+ #define AFBC_BLOCK_ALIGN 16
+diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+index bdcdedc..6771017 100644
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -61,6 +61,11 @@ panfrost_clear(struct pipe_context *pipe, unsigned buffers,
+    struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+    if (!batch)
+       return;
++   if (batch->compute_count > 0) {
++      batch = panfrost_get_fresh_batch_for_fbo(ctx, "Compute before clear");
++      if (!batch)
++         return;
++   }
+ 
+    /* At the start of the batch, we can clear for free */
+    if (batch->draw_count == 0) {
+@@ -447,6 +452,14 @@ panfrost_set_shader_buffers(struct pipe_context *pctx,
+    util_set_shader_buffers_mask(ctx->ssbo[shader], &ctx->ssbo_mask[shader],
+                                 buffers, start, count);
+ 
++   for (unsigned i = 0; i < count; i++) {
++      unsigned slot = start + i;
++      if (buffers && buffers[i].buffer && (writable_bitmask & (1u << i)))
++         ctx->ssbo_writable_mask[shader] |= BITFIELD_BIT(slot);
++      else
++         ctx->ssbo_writable_mask[shader] &= ~BITFIELD_BIT(slot);
++   }
++
+    ctx->dirty_shader[shader] |= PAN_DIRTY_STAGE_SSBO;
+ }
+ 
+@@ -1074,9 +1087,23 @@ panfrost_set_global_binding(struct pipe_context *pctx, unsigned first,
+ static void
+ panfrost_memory_barrier(struct pipe_context *pctx, unsigned flags)
+ {
+-   /* TODO: Be smart and only flush the minimum needed, maybe emitting a
+-    * cache flush job if that would help */
+-   panfrost_flush_all_batches(pan_context(pctx), "Memory barrier");
++   struct panfrost_context *ctx = pan_context(pctx);
++   struct panfrost_device *dev = pan_device(pctx->screen);
++
++   if (dev->arch == 9 && flags != 0 &&
++       (flags & ~PIPE_BARRIER_SHADER_BUFFER) == 0 &&
++       ctx->batch && ctx->batch->compute_count > 0 &&
++       ctx->batch->compute_count < 64 &&
++       !ctx->batch->draw_count && !ctx->batch->clear &&
++       !ctx->batch->read && !ctx->batch->has_time_query &&
++       !ctx->batch->has_compute_tls_wls &&
++       BITSET_COUNT(ctx->batches.active) == 1) {
++      ctx->batch->jm.compute_barrier_dep =
++         ctx->batch->jm.jobs.vtc_jc.job_index;
++      return;
++   }
++
++   panfrost_flush_all_batches(ctx, "Memory barrier");
+ }
+ 
+ static void
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+index 6e75b26..ee76a9c 100644
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -190,6 +190,7 @@ struct panfrost_context {
+ 
+    struct pipe_shader_buffer ssbo[MESA_SHADER_STAGES][PIPE_MAX_SHADER_BUFFERS];
+    uint32_t ssbo_mask[MESA_SHADER_STAGES];
++   uint32_t ssbo_writable_mask[MESA_SHADER_STAGES];
+ 
+    struct pipe_image_view images[MESA_SHADER_STAGES][PIPE_MAX_SHADER_IMAGES];
+    uint32_t image_mask[MESA_SHADER_STAGES];
+diff --git a/src/gallium/drivers/panfrost/pan_jm.c b/src/gallium/drivers/panfrost/pan_jm.c
+index 4fba8b3..089d2a6 100644
+--- a/src/gallium/drivers/panfrost/pan_jm.c
++++ b/src/gallium/drivers/panfrost/pan_jm.c
+@@ -15,6 +15,7 @@
+ #include "pan_jm.h"
+ #include "pan_job.h"
+ #include "pan_precomp.h"
++#include "pan_props.h"
+ #include "pan_trace.h"
+ 
+ #if PAN_ARCH >= 10
+@@ -405,7 +406,38 @@ GENX(jm_launch_grid)(struct panfrost_batch *batch,
+ #endif
+ #else
+    struct panfrost_context *ctx = batch->ctx;
++   struct panfrost_device *dev = pan_device(ctx->base.screen);
+    struct panfrost_compiled_shader *cs = ctx->prog[MESA_SHADER_COMPUTE];
++   const struct pan_kmod_dev_props *props = &dev->kmod.dev->props;
++   unsigned max_thread_cnt =
++      pan_compute_max_thread_count(props, cs->info.work_reg_count);
++   unsigned threads_per_wg = info->block[0] * info->block[1] * info->block[2];
++   unsigned threads_per_task =
++      DIV_ROUND_UP(max_thread_cnt, props->max_tasks_per_core);
++   unsigned task_axis = MALI_TASK_AXIS_X;
++   unsigned task_increment = 1;
++
++   if (threads_per_wg) {
++      if (info->indirect) {
++         task_increment = MAX2(threads_per_task / threads_per_wg, 1u);
++      } else {
++         uint64_t total_wgs =
++            (uint64_t)num_wg[0] * (uint64_t)num_wg[1] * (uint64_t)num_wg[2];
++         unsigned total_cores = MAX2(util_bitcount64(props->shader_present), 1u);
++         uint64_t wgs_per_core = DIV_ROUND_UP(total_wgs, total_cores);
++         unsigned wgs_per_task = threads_per_task / threads_per_wg;
++         task_increment =
++            (unsigned)CLAMP((uint64_t)wgs_per_task, 1ull, MAX2(wgs_per_core, 1ull));
++         for (unsigned i = 0; i < 2; i++) {
++            if (!num_wg[i] || task_increment <= num_wg[i])
++               break;
++            task_axis++;
++            task_increment /= num_wg[i];
++         }
++         if (!task_increment)
++            task_increment = 1;
++      }
++   }
+ 
+    pan_section_pack(t.cpu, COMPUTE_JOB, PAYLOAD, cfg) {
+       cfg.workgroup_size_x = info->block[0];
+@@ -419,17 +451,11 @@ GENX(jm_launch_grid)(struct panfrost_batch *batch,
+       jm_emit_shader_env(batch, &cfg.compute, MESA_SHADER_COMPUTE,
+                          batch->rsd[MESA_SHADER_COMPUTE]);
+ 
+-      /* Workgroups may be merged if the shader does not use barriers
+-       * or shared memory. This condition is checked against the
+-       * static shared_size at compile-time. We need to check the
+-       * variable shared size at launch_grid time, because the
+-       * compiler doesn't know about that.
+-       */
+       cfg.allow_merging_workgroups = cs->info.cs.allow_merging_workgroups &&
+                                      (info->variable_shared_mem == 0);
+ 
+-      cfg.task_increment = 1;
+-      cfg.task_axis = MALI_TASK_AXIS_Z;
++      cfg.task_increment = task_increment;
++      cfg.task_axis = task_axis;
+    }
+ #endif
+ 
+@@ -451,9 +477,14 @@ GENX(jm_launch_grid)(struct panfrost_batch *batch,
+    }
+ #endif
+ 
++   unsigned dep = indirect_dep;
++#if PAN_ARCH == 9
++   if (!dep)
++      dep = batch->jm.compute_barrier_dep;
++#endif
+    pan_jc_add_job(&batch->jm.jobs.vtc_jc,
+                   info->indirect ? MALI_JOB_TYPE_NOT_STARTED : MALI_JOB_TYPE_COMPUTE,
+-                  true, false, indirect_dep, 0, &t, false);
++                  true, false, dep, 0, &t, false);
+ }
+ 
+ #if PAN_ARCH >= 6
+diff --git a/src/gallium/drivers/panfrost/pan_jm.h b/src/gallium/drivers/panfrost/pan_jm.h
+index 46b833a..787bf14 100644
+--- a/src/gallium/drivers/panfrost/pan_jm.h
++++ b/src/gallium/drivers/panfrost/pan_jm.h
+@@ -21,6 +21,7 @@ struct panfrost_jm_batch {
+       /* Fragment job, only one per batch. */
+       uint64_t frag;
+    } jobs;
++   unsigned compute_barrier_dep;
+ };
+ 
+ #if defined(PAN_ARCH) && PAN_ARCH < 10
+diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
+index 4bad280..95babd1 100644
+--- a/src/gallium/drivers/panfrost/pan_job.h
++++ b/src/gallium/drivers/panfrost/pan_job.h
+@@ -171,6 +171,8 @@ struct panfrost_batch {
+ 
+    /* The batch contains a time query. */
+    bool has_time_query;
++   bool has_compute_tls_wls;
++   uint64_t zero_tls_gpu;
+ 
+    struct {
+       uint32_t job[96];
+diff --git a/src/mesa/state_tracker/st_glsl_to_nir.cpp b/src/mesa/state_tracker/st_glsl_to_nir.cpp
+index 0585049..536e479 100644
+--- a/src/mesa/state_tracker/st_glsl_to_nir.cpp
++++ b/src/mesa/state_tracker/st_glsl_to_nir.cpp
+@@ -98,7 +98,7 @@ st_nir_lookup_parameter_index(struct gl_program *prog, nir_variable *var)
+     *
+     * Note for arrays you could end up w/ color[n].f, for example.
+     */
+-   if (!prog->sh.data->spirv) {
++   if (!prog->sh.data->spirv && var->name) {
+       int namelen = strlen(var->name);
+       for (unsigned i = 0; i < params->NumParameters; i++) {
+          struct gl_program_parameter *p = &params->Parameters[i];
+diff --git a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+index fb5d4aa..df9dc10 100644
+--- a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+@@ -41,6 +41,7 @@ struct panvk_batch {
+ #if PAN_ARCH == 9
+    struct util_dynarray malloc_vertex_jobs;
+    uint64_t tiler_vertex_bytes;
++   unsigned compute_barrier_dep;
+ #endif
+    struct util_dynarray event_ops;
+    struct pan_jc vtc_jc;
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+index 6d463c2..e92334a 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+@@ -426,6 +426,55 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
+    return vk_command_buffer_end(&cmdbuf->vk);
+ }
+ 
++#if PAN_ARCH == 9
++static bool
++panvk_v9_can_keep_compute_barrier(struct panvk_cmd_buffer *cmdbuf,
++                                  struct panvk_batch *batch,
++                                  const VkDependencyInfo *dep)
++{
++   if (!dep || dep->imageMemoryBarrierCount != 0 ||
++       dep->memoryBarrierCount != 0 || dep->bufferMemoryBarrierCount == 0)
++      return false;
++
++   if (batch->fb.desc.gpu || batch->vtc_jc.first_tiler ||
++       batch->tiler.ctx_descs.gpu || batch->frag_jc.first_job ||
++       batch->blit.src || batch->blit.dst ||
++       batch->tlsinfo.tls.size || batch->tlsinfo.wls.size ||
++       batch->vtc_jc.job_index == 0 || batch->vtc_jc.job_index >= 64 ||
++       (cmdbuf->state.gfx.render.flags & VK_RENDERING_SUSPENDING_BIT) ||
++       util_dynarray_num_elements(&batch->event_ops,
++                                  struct panvk_cmd_event_op) != 0)
++      return false;
++
++   const VkPipelineStageFlags2 allowed_stages =
++      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
++      VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
++      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++   const VkAccessFlags2 allowed_src_access =
++      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
++      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
++      VK_ACCESS_2_SHADER_WRITE_BIT |
++      VK_ACCESS_2_SHADER_READ_BIT |
++      VK_ACCESS_2_MEMORY_WRITE_BIT |
++      VK_ACCESS_2_MEMORY_READ_BIT;
++   const VkAccessFlags2 allowed_dst_access =
++      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
++      VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
++
++   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
++      const VkBufferMemoryBarrier2 *bb = &dep->pBufferMemoryBarriers[i];
++      if ((bb->srcStageMask & ~allowed_stages) ||
++          (bb->dstStageMask & ~allowed_stages) ||
++          (bb->srcAccessMask & ~allowed_src_access) ||
++          (bb->dstAccessMask & ~allowed_dst_access) ||
++          bb->srcQueueFamilyIndex != bb->dstQueueFamilyIndex)
++         return false;
++   }
++
++   return true;
++}
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+                                     const VkDependencyInfo *pDependencyInfo)
+@@ -442,6 +491,13 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+                                   struct panvk_cmd_event_op) == 0)
+       return;
+ 
++#if PAN_ARCH == 9
++   if (panvk_v9_can_keep_compute_barrier(cmdbuf, batch, pDependencyInfo)) {
++      batch->compute_barrier_dep = batch->vtc_jc.job_index;
++      return;
++   }
++#endif
++
+    panvk_per_arch(cmd_close_batch)(cmdbuf);
+    panvk_per_arch(cmd_open_batch)(cmdbuf);
+ }
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c
+index e8adb5f..6de3f55 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c
+@@ -203,12 +203,16 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+ 
+    panvk_per_arch(cmd_prepare_dispatch_sysvals)(cmdbuf, info);
+ 
+-   struct pan_ptr push_uniforms;
+-   result = panvk_per_arch(cmd_prepare_compute_push_uniforms)(
+-      cmdbuf, cs, &push_uniforms);
+-   if (result != VK_SUCCESS)
+-      return;
+-   cmdbuf->state.compute.push_uniforms = push_uniforms.gpu;
++   if (indirect || compute_state_dirty(cmdbuf, PUSH_UNIFORMS) ||
++       compute_state_dirty(cmdbuf, CS) ||
++       (cs->fau.total_count && !cmdbuf->state.compute.push_uniforms)) {
++      struct pan_ptr push_uniforms;
++      result = panvk_per_arch(cmd_prepare_compute_push_uniforms)(
++         cmdbuf, cs, &push_uniforms);
++      if (result != VK_SUCCESS)
++         return;
++      cmdbuf->state.compute.push_uniforms = push_uniforms.gpu;
++   }
+ 
+    struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, COMPUTE_JOB);
+    if (!job.gpu)
+@@ -220,11 +224,20 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+    struct panvk_physical_device *phys_dev =
+       to_panvk_physical_device(cmdbuf->vk.base.device->physical);
+    unsigned task_axis = MALI_TASK_AXIS_X;
+-   unsigned task_increment = pan_calc_workgroups_per_task(
+-      &cs->cs.local_size, &phys_dev->kmod.dev->props);
++   unsigned task_increment = 1;
+    if (!indirect) {
+       panvk_per_arch(calculate_task_axis_and_increment)(
+          cs, phys_dev, &wg_count, &task_axis, &task_increment);
++   } else {
++      const struct pan_kmod_dev_props *props = &phys_dev->kmod.dev->props;
++      unsigned max_thread_cnt =
++         pan_compute_max_thread_count(props, cs->info.work_reg_count);
++      unsigned threads_per_wg = cs->cs.local_size.x * cs->cs.local_size.y *
++                                cs->cs.local_size.z;
++      unsigned threads_per_task =
++         DIV_ROUND_UP(max_thread_cnt, props->max_tasks_per_core);
++      task_increment =
++         threads_per_wg ? MAX2(threads_per_task / threads_per_wg, 1u) : 1u;
+    }
+ 
+    pan_section_pack(job.cpu, COMPUTE_JOB, PAYLOAD, cfg) {
+@@ -302,8 +315,9 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+ 
+       struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+       enum panlib_barrier precomp_barrier =
+-         copy_desc_job.gpu == 0 ? PANLIB_BARRIER_JM_SUPPRESS_PREFETCH
+-                                : PANLIB_BARRIER_NONE;
++         copy_desc_job.gpu == 0
++            ? (PANLIB_BARRIER_JM_BARRIER | PANLIB_BARRIER_JM_SUPPRESS_PREFETCH)
++            : PANLIB_BARRIER_JM_BARRIER;
+ 
+       unsigned prev_job_index = batch->vtc_jc.job_index;
+       panlib_indirect_dispatch(
+@@ -327,9 +341,17 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+                           indirect, 0, indirect_dep, &copy_desc_job, false)
+          : indirect_dep;
+ 
++   unsigned local_dep = 0;
++   bool job_barrier = indirect;
++#if PAN_ARCH == 9
++   if (!copy_desc_dep && batch->compute_barrier_dep) {
++      local_dep = batch->compute_barrier_dep;
++      job_barrier = true;
++   }
++#endif
+    pan_jc_add_job(&batch->vtc_jc,
+                   indirect ? MALI_JOB_TYPE_NOT_STARTED : MALI_JOB_TYPE_COMPUTE,
+-                  false, false, 0, copy_desc_dep, &job, false);
++                  job_barrier, false, local_dep, copy_desc_dep, &job, false);
+ 
+ #if PAN_ARCH >= 9
+    if (indirect || cs->info.tls_size || cs->info.wls_size ||
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 939c0d5..79302e3 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -25,6 +25,8 @@
+ #include "panvk_physical_device.h"
+ #include "panvk_wsi.h"
+ 
++#include "util/disk_cache.h"
++
+ #include "pan_format.h"
+ #include "pan_props.h"
+ 
+@@ -803,7 +805,7 @@ panvk_per_arch(get_physical_device_properties)(
+    uint64_t os_page_size = 4096;
+    os_get_page_size(&os_page_size);
+ 
+-   const bool has_disk_cache = device->vk.disk_cache != NULL;
++   const bool has_disk_cache = disk_cache_is_active(device->vk.disk_cache);
+ 
+    /* Ensure that the max threads count per workgroup is valid for Bifrost */
+    assert(PAN_ARCH > 8 || device->kmod.dev->props.max_threads_per_wg <= 1024);
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 1f43388..786171d 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -120,7 +120,7 @@ disk_cache_type_create(const char *gpu_name,
+    cache->path_init_failed = true;
+    cache->type = DISK_CACHE_NONE;
+ 
+-   if (!disk_cache_enabled())
++   if (!disk_cache_enabled_for_gpu(gpu_name))
+       goto path_fail;
+ 
+    const char *path =
+@@ -230,8 +230,9 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
+       /* Since switching the default cache to <mesa_shader_cache_db>, remove the
+        * old cache folder if it hasn't been modified for more than 7 days.
+        */
+-      if (!os_get_option("MESA_SHADER_CACHE_DIR") && !os_get_option("MESA_GLSL_CACHE_DIR") &&
+-          disk_cache_enabled())
++      if (!os_get_option_secure("MESA_SHADER_CACHE_DIR") &&
++          !os_get_option_secure("MESA_GLSL_CACHE_DIR") &&
++          disk_cache_enabled_for_gpu(gpu_name))
+          disk_cache_delete_old_cache();
+    } else if (debug_get_bool_option("MESA_DISK_CACHE_MULTI_FILE", true)) {
+       cache_type = DISK_CACHE_MULTI_FILE;
+@@ -282,7 +283,11 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
+ 
+    /* Default to 1GB for maximum cache size. */
+    if (max_size == 0) {
+-      max_size = 1024*1024*1024;
++#if DETECT_OS_ANDROID
++      max_size = 128 * 1024 * 1024;
++#else
++      max_size = 1024 * 1024 * 1024;
++#endif
+    }
+ 
+    /* Create main writable cache. */
+@@ -702,4 +707,12 @@ disk_cache_set_callbacks(struct disk_cache *cache, disk_cache_put_cb put,
+    disk_cache_init_queue(cache);
+ }
+ 
++bool
++disk_cache_is_active(const struct disk_cache *cache)
++{
++   return cache &&
++          (!cache->path_init_failed ||
++           (cache->blob_put_cb && cache->blob_get_cb));
++}
++
+ #endif /* ENABLE_SHADER_CACHE */
+diff --git a/src/util/disk_cache.h b/src/util/disk_cache.h
+index 94681b7..f86ae92 100644
+--- a/src/util/disk_cache.h
++++ b/src/util/disk_cache.h
+@@ -270,6 +270,9 @@ void
+ disk_cache_set_callbacks(struct disk_cache *cache, disk_cache_put_cb put,
+                          disk_cache_get_cb get);
+ 
++bool
++disk_cache_is_active(const struct disk_cache *cache);
++
+ #else
+ 
+ static inline struct disk_cache *
+@@ -292,6 +295,12 @@ disk_cache_destroy(struct disk_cache *cache)
+ {
+ }
+ 
++static inline bool
++disk_cache_is_active(const struct disk_cache *cache)
++{
++   return false;
++}
++
+ static inline void
+ disk_cache_put(struct disk_cache *cache, const cache_key key,
+                const void *data, size_t size,
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 66a3f5b..185c14c 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -23,6 +23,7 @@
+ 
+ 
+ #include <assert.h>
++#include <ctype.h>
+ #include <inttypes.h>
+ #include <stdbool.h>
+ #include <stddef.h>
+@@ -937,6 +938,68 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+       }
+    }
+ 
++#if DETECT_OS_ANDROID
++   if (!path) {
++      uid_t uid = getuid();
++      unsigned app_id = uid % 100000u;
++      if ((app_id >= 10000u && app_id <= 19999u) || uid == 1000u) {
++         int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
++         if (fd >= 0) {
++            char cmdline[256];
++            ssize_t n = read(fd, cmdline, sizeof(cmdline) - 1);
++            close(fd);
++            if (n > 0) {
++               cmdline[n] = '\0';
++               char *colon = strchr(cmdline, ':');
++               if (colon)
++                  *colon = '\0';
++               size_t len = strlen(cmdline);
++               while (len > 0 && isspace((unsigned char)cmdline[len - 1]))
++                  cmdline[--len] = '\0';
++               const char *base = NULL;
++               if (uid == 1000u) {
++                  const char *proc = strrchr(cmdline, '/');
++                  proc = proc ? proc + 1 : cmdline;
++                  if (strcmp(proc, "surfaceflinger") == 0)
++                     base = "/data/misc/surfaceflinger";
++                  else if (strcmp(proc, "system_server") == 0)
++                     base = "/data/system";
++               }
++               if (!base) {
++                  bool valid = len > 0 && len < 200;
++                  bool has_dot = false;
++                  for (size_t i = 0; valid && i < len; i++) {
++                     unsigned char c = (unsigned char)cmdline[i];
++                     if (c == '.') {
++                        has_dot = true;
++                        if (i == 0 || i + 1 == len || cmdline[i + 1] == '.')
++                           valid = false;
++                     } else if (!isalnum(c) && c != '_' && c != '-') {
++                        valid = false;
++                     }
++                  }
++                  if (valid && has_dot) {
++                     base = ralloc_asprintf(
++                        mem_ctx, "/data/user/%u/%s/cache",
++                        uid / 100000u, cmdline);
++                  }
++               }
++               if (base) {
++                  struct stat st;
++                  if (stat(base, &st) == 0 && S_ISDIR(st.st_mode) &&
++                      access(base, W_OK | X_OK) == 0) {
++                     path = concatenate_and_mkdir(mem_ctx, base, cache_dir_name,
++                                                  mkdir);
++                     if (!path)
++                        return NULL;
++                  }
++               }
++            }
++         }
++      }
++   }
++#endif
++
+    if (!path) {
+       const char *home = os_get_option("HOME");
+ 
+@@ -951,6 +1014,7 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+       }
+    }
+ 
++#if !DETECT_OS_ANDROID
+    if (!path) {
+       char *buf;
+       size_t buf_size;
+@@ -985,6 +1049,10 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+       if (!path)
+          return NULL;
+    }
++#endif
++
++   if (!path)
++      return NULL;
+ 
+    if (cache_type == DISK_CACHE_SINGLE_FILE) {
+       path = concatenate_and_mkdir(mem_ctx, path, driver_id, mkdir);
+@@ -1000,22 +1068,19 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+ }
+ 
+ bool
+-disk_cache_enabled()
++disk_cache_enabled_for_gpu(const char *gpu_name)
+ {
+    /* If running as a users other than the real user disable cache */
+    if (!__normal_user())
+       return false;
+ 
+-   /* At user request, disable shader cache entirely.
+-    * Disk cache is not enabled by default for android, for most
+-    * applications the EGL layer uses EGL_ANDROID_blob_cache to manage
+-    * the cache itself, however those that wish to use the cache directly
+-    * can set `mesa.shader.cache.disable=false` property.
+-    * Don't forget to also set the shader cache path to something readable
+-    * and writable by the application via `mesa.shader.cache.dir`.
+-    */
+-#if defined(SHADER_CACHE_DISABLE_BY_DEFAULT) || DETECT_OS_ANDROID
++#if defined(SHADER_CACHE_DISABLE_BY_DEFAULT)
+    bool disable_by_default = true;
++#elif DETECT_OS_ANDROID
++   bool disable_by_default = true;
++   if (os_get_option_secure("MESA_SHADER_CACHE_DIR") != NULL ||
++       (gpu_name && strncmp(gpu_name, "panvk_", 6) == 0))
++      disable_by_default = false;
+ #else
+    bool disable_by_default = false;
+ #endif
+@@ -1039,6 +1104,12 @@ disk_cache_enabled()
+    return true;
+ }
+ 
++bool
++disk_cache_enabled()
++{
++   return disk_cache_enabled_for_gpu(NULL);
++}
++
+ void *
+ disk_cache_load_item_foz(struct disk_cache *cache, const cache_key key,
+                          size_t *size)
+diff --git a/src/util/disk_cache_os.h b/src/util/disk_cache_os.h
+index 8950839..4a46708 100644
+--- a/src/util/disk_cache_os.h
++++ b/src/util/disk_cache_os.h
+@@ -161,6 +161,9 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+ bool
+ disk_cache_enabled(void);
+ 
++bool
++disk_cache_enabled_for_gpu(const char *gpu_name);
++
+ bool
+ disk_cache_load_cache_index_foz(void *mem_ctx, struct disk_cache *cache);
+ 
+diff --git a/src/vulkan/runtime/vk_meta_copy_fill_update.c b/src/vulkan/runtime/vk_meta_copy_fill_update.c
+index c324903..b41acd1 100644
+--- a/src/vulkan/runtime/vk_meta_copy_fill_update.c
++++ b/src/vulkan/runtime/vk_meta_copy_fill_update.c
+@@ -986,8 +986,21 @@ build_image_to_buffer_shader(const struct vk_meta_device *meta,
+     * that's fine because we pass a write_mask to store_global.
+     */
+    assert(texel->num_components >= comp_count);
+-   nir_store_global(b, texel, copy_img_buf_addr(b, buf_pfmt, copy_id),
+-                    .write_mask = nir_component_mask(comp_count));
++   nir_def *addr = copy_img_buf_addr(b, buf_pfmt, copy_id);
++   unsigned align_mul = 1u << (ffs(blk_sz) - 1);
++   if (blk_sz > (comp_sz / 8) &&
++       (blk_sz == 2 || blk_sz == 4 || blk_sz == 8 || blk_sz == 16)) {
++      texel = nir_trim_vector(b, texel, comp_count);
++      unsigned bit_sz = blk_sz == 2 ? 16 : 32;
++      texel = nir_bitcast_vector(b, texel, bit_sz);
++      nir_store_global(b, texel, addr,
++                       .write_mask = nir_component_mask(texel->num_components),
++                       .align_mul = align_mul);
++   } else {
++      nir_store_global(b, texel, addr,
++                       .write_mask = nir_component_mask(comp_count),
++                       .align_mul = align_mul);
++   }
+ 
+    nir_pop_if(b, NULL);
+ 
+@@ -2394,37 +2407,24 @@ get_copy_buffer_pipeline(struct vk_device *device, struct vk_meta_device *meta,
+ }
+ 
+ static void
+-copy_buffer_region(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
+-                   VkBuffer src, VkBuffer dst, const VkBufferCopy2 *region)
++dispatch_copy_buffer_chunks(struct vk_command_buffer *cmd,
++                            struct vk_meta_device *meta,
++                            VkDeviceAddress src_addr,
++                            VkDeviceAddress dst_addr, VkDeviceSize size,
++                            uint32_t chunk_size)
+ {
+    struct vk_device *dev = cmd->base.device;
+    const struct vk_physical_device *pdev = dev->physical;
+    const struct vk_device_dispatch_table *disp = &dev->dispatch_table;
+-   VkResult result;
+ 
+    struct vk_meta_copy_buffer_key key = {
+       .key_type = VK_META_OBJECT_KEY_COPY_BUFFER,
++      .chunk_size = chunk_size,
+    };
+ 
+-   VkDeviceSize size = region->size;
+-   VkDeviceAddress src_addr =
+-      vk_meta_buffer_address(dev, src, region->srcOffset, size);
+-   VkDeviceAddress dst_addr =
+-      vk_meta_buffer_address(dev, dst, region->dstOffset, size);
+-
+-   /* Combine the size and src/dst address to extract the alignment. */
+-   uint64_t align = src_addr | dst_addr | size;
+-
+-   assert(align != 0);
+-
+-   /* Pick the first power-of-two of the combined src/dst address and size as
+-    * our alignment. We limit the chunk size to 16 bytes (a uvec4) for now.
+-    */
+-   key.chunk_size = MIN2(16, 1 << (ffs(align) - 1));
+-
+    VkPipelineLayout pipeline_layout;
+    VkPipeline pipeline;
+-   result =
++   VkResult result =
+       get_copy_buffer_pipeline(dev, meta, &key, &pipeline_layout, &pipeline);
+    if (unlikely(result != VK_SUCCESS)) {
+       vk_command_buffer_set_error(cmd, result);
+@@ -2462,6 +2462,41 @@ copy_buffer_region(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
+    }
+ }
+ 
++static void
++copy_buffer_region(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
++                   VkBuffer src, VkBuffer dst, const VkBufferCopy2 *region)
++{
++   struct vk_device *dev = cmd->base.device;
++
++   VkDeviceSize size = region->size;
++   if (!size)
++      return;
++
++   VkDeviceAddress src_addr =
++      vk_meta_buffer_address(dev, src, region->srcOffset, size);
++   VkDeviceAddress dst_addr =
++      vk_meta_buffer_address(dev, dst, region->dstOffset, size);
++
++   uint32_t addr_chunk =
++      1u << (ffs(((uint32_t)(src_addr | dst_addr)) | 16u) - 1);
++   VkDeviceSize bulk_size = size & ~(VkDeviceSize)(addr_chunk - 1);
++   VkDeviceSize tail_size = size - bulk_size;
++
++   if (bulk_size) {
++      dispatch_copy_buffer_chunks(cmd, meta, src_addr, dst_addr, bulk_size,
++                                  addr_chunk);
++      src_addr += bulk_size;
++      dst_addr += bulk_size;
++   }
++
++   if (tail_size) {
++      uint32_t tail_chunk =
++         1u << (ffs(((uint32_t)(src_addr | dst_addr | tail_size)) | 16u) - 1);
++      dispatch_copy_buffer_chunks(cmd, meta, src_addr, dst_addr, tail_size,
++                                  tail_chunk);
++   }
++}
++
+ void
+ vk_meta_copy_buffer(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
+                     const VkCopyBufferInfo2 *info)
+-- 
+2.54.0 (Apple Git-157)
+
