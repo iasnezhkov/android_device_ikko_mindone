@@ -4,6 +4,7 @@
  */
 
 #include "DirectMnlBackend.h"
+#include "GnssSanitize.h"
 #include "MnlCodec.h"
 #include "MnlTransport.h"
 
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -45,6 +47,23 @@ int32_t readHeaderOpcode(std::span<const uint8_t> pkt) {
     CHECK(op.has_value());
     return *op;
 }
+
+std::string readConfigLine(std::span<const uint8_t> pkt) {
+    MnlReader r(pkt);
+    auto ver = r.getInt();
+    auto op = r.getInt();
+    CHECK(ver.has_value() && *ver == kMnlProtocolVersion);
+    CHECK(op.has_value() && *op == static_cast<int32_t>(Hal2MnlOpcode::UpdateGnssConfig));
+    auto len = r.getInt();
+    auto line = r.getString();
+    CHECK(len.has_value() && line.has_value() && line->has_value());
+    CHECK(*len == static_cast<int32_t>(line->value().size()));
+    return line->value();
+}
+
+double quietNan() { return std::numeric_limits<double>::quiet_NaN(); }
+
+double positiveInf() { return std::numeric_limits<double>::infinity(); }
 
 class MockTransport final : public IMnlTransport {
   public:
@@ -1130,6 +1149,41 @@ void testMnldRebootResyncMeasurementsPowerAndDebug() {
     CHECK(dbg.satellites.size() == 1 && dbg.satellites[0].svid == 7 &&
           dbg.satellites[0].hasEphemeris);
 
+    for (double bad : {quietNan(), positiveInf(), -positiveInf(), 90.0001, -90.0001}) {
+        MnlLocation poison;
+        poison.flags = 1;
+        poison.latitudeDegrees = bad;
+        poison.longitudeDegrees = 139.6917;
+        transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::Location, poison});
+        auto poisoned = backend.getDebugSnapshot();
+        CHECK(!poisoned.position.valid);
+        CHECK(std::isfinite(poisoned.position.latitudeDegrees));
+        CHECK(std::isfinite(poisoned.position.longitudeDegrees));
+    }
+
+    MnlLocation degraded;
+    degraded.flags = 0x00ff;
+    degraded.latitudeDegrees = 35.0;
+    degraded.longitudeDegrees = 139.0;
+    degraded.altitudeMeters = positiveInf();
+    degraded.horizontalAccuracyMeters = -5.0f;
+    degraded.verticalAccuracyMeters = static_cast<float>(quietNan());
+    degraded.bearingDegrees = 450.0f;
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::Location, degraded});
+    auto cleaned = backend.getDebugSnapshot();
+    CHECK(cleaned.position.valid);
+    CHECK(cleaned.position.altitudeMeters == 0.0);
+    CHECK(cleaned.position.horizontalAccuracyMeters == 0.0);
+    CHECK(cleaned.position.verticalAccuracyMeters == 0.0);
+    CHECK(approx(static_cast<double>(cleaned.position.bearingDegrees), 90.0));
+
+    MnlLocation noFix;
+    noFix.flags = 0;
+    noFix.latitudeDegrees = 35.0;
+    noFix.longitudeDegrees = 139.0;
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::Location, noFix});
+    CHECK(!backend.getDebugSnapshot().position.valid);
+
     const uint8_t garbage[10] = {9, 9, 9, 9, 9, 9, 9, 9, 9, 9};
     transport->inject(garbage);
     CHECK(backend.malformedPacketCount() == 1);
@@ -1437,6 +1491,664 @@ void testFullTrackingSuppressesDutyCycleAndCachesPowerCaps() {
     backend.stop();
 }
 
+MnlLocation goodLocation() {
+    MnlLocation loc;
+    loc.flags = 0xff;
+    loc.latitudeDegrees = 35.6895;
+    loc.longitudeDegrees = 139.6917;
+    loc.altitudeMeters = 42.25;
+    loc.speedMetersPerSec = 3.5f;
+    loc.bearingDegrees = 90.0f;
+    loc.horizontalAccuracyMeters = 4.2f;
+    loc.verticalAccuracyMeters = 6.3f;
+    loc.speedAccuracyMetersPerSecond = 0.4f;
+    loc.bearingAccuracyDegrees = 2.5f;
+    loc.timestampMs = 1765800000000LL;
+    return loc;
+}
+
+void testLocationTrustBoundarySanitization() {
+    {
+        auto clean = sanitize::location(goodLocation());
+        CHECK(clean.valid && clean.flags == 0xff);
+        CHECK(approx(clean.latitudeDegrees, 35.6895) && approx(clean.longitudeDegrees, 139.6917));
+        CHECK(approx(clean.altitudeMeters, 42.25) && clean.speedMetersPerSec == 3.5f);
+        CHECK(clean.bearingDegrees == 90.0f && clean.horizontalAccuracyMeters == 4.2f);
+        CHECK(clean.verticalAccuracyMeters == 6.3f);
+        CHECK(clean.speedAccuracyMetersPerSecond == 0.4f);
+        CHECK(clean.bearingAccuracyDegrees == 2.5f);
+    }
+    {
+        MnlLocation loc = goodLocation();
+        loc.flags = 0xffff;
+        CHECK(sanitize::location(loc).flags == 0x00ff);
+    }
+    {
+        MnlLocation loc = goodLocation();
+        loc.latitudeDegrees = -90.0;
+        loc.longitudeDegrees = 180.0;
+        CHECK(sanitize::location(loc).valid);
+        loc.latitudeDegrees = 90.0;
+        loc.longitudeDegrees = -180.0;
+        CHECK(sanitize::location(loc).valid);
+    }
+    for (double bad : {quietNan(), positiveInf(), -positiveInf(), 90.0001, -90.0001, 1.0e30}) {
+        MnlLocation loc = goodLocation();
+        loc.latitudeDegrees = bad;
+        CHECK(!sanitize::location(loc).valid);
+    }
+    for (double bad : {quietNan(), positiveInf(), -positiveInf(), 180.0001, -180.0001}) {
+        MnlLocation loc = goodLocation();
+        loc.longitudeDegrees = bad;
+        CHECK(!sanitize::location(loc).valid);
+    }
+    for (double bad : {quietNan(), positiveInf(), -positiveInf()}) {
+        MnlLocation loc = goodLocation();
+        loc.altitudeMeters = bad;
+        auto clean = sanitize::location(loc);
+        CHECK(clean.valid && (clean.flags & sanitize::kLocHasAltitude) == 0);
+        CHECK(clean.altitudeMeters == 0.0);
+        CHECK((clean.flags & sanitize::kLocHasLatLong) != 0);
+    }
+    for (float bad : {static_cast<float>(quietNan()), static_cast<float>(positiveInf()), -0.5f}) {
+        MnlLocation loc = goodLocation();
+        loc.speedMetersPerSec = bad;
+        auto clean = sanitize::location(loc);
+        CHECK(clean.valid && (clean.flags & sanitize::kLocHasSpeed) == 0);
+        CHECK(clean.speedMetersPerSec == 0.0f);
+    }
+    for (float bad : {static_cast<float>(quietNan()), static_cast<float>(positiveInf()), -1.0f}) {
+        MnlLocation loc = goodLocation();
+        loc.horizontalAccuracyMeters = bad;
+        auto clean = sanitize::location(loc);
+        CHECK(clean.valid && (clean.flags & sanitize::kLocHasHorizontalAccuracy) == 0);
+        CHECK(clean.horizontalAccuracyMeters == 0.0f);
+    }
+    for (float bad : {static_cast<float>(quietNan()), -1.0f}) {
+        MnlLocation loc = goodLocation();
+        loc.verticalAccuracyMeters = bad;
+        auto clean = sanitize::location(loc);
+        CHECK(clean.valid && (clean.flags & sanitize::kLocHasVerticalAccuracy) == 0);
+        loc = goodLocation();
+        loc.speedAccuracyMetersPerSecond = bad;
+        clean = sanitize::location(loc);
+        CHECK(clean.valid && (clean.flags & sanitize::kLocHasSpeedAccuracy) == 0);
+        loc = goodLocation();
+        loc.bearingAccuracyDegrees = bad;
+        clean = sanitize::location(loc);
+        CHECK(clean.valid && (clean.flags & sanitize::kLocHasBearingAccuracy) == 0);
+    }
+    {
+        MnlLocation loc = goodLocation();
+        loc.bearingDegrees = static_cast<float>(quietNan());
+        auto clean = sanitize::location(loc);
+        CHECK(clean.valid && (clean.flags & sanitize::kLocHasBearing) == 0);
+        CHECK(clean.bearingDegrees == 0.0f);
+    }
+    {
+        const std::pair<float, float> cases[] = {
+                {450.0f, 90.0f}, {-90.0f, 270.0f},  {360.0f, 0.0f},
+                {0.0f, 0.0f},    {359.5f, 359.5f}, {-720.0f, 0.0f},
+        };
+        for (const auto& [input, expected] : cases) {
+            MnlLocation loc = goodLocation();
+            loc.bearingDegrees = input;
+            auto clean = sanitize::location(loc);
+            CHECK(clean.valid && (clean.flags & sanitize::kLocHasBearing) != 0);
+            CHECK(clean.bearingDegrees == expected);
+            CHECK(clean.bearingDegrees >= 0.0f && clean.bearingDegrees < 360.0f);
+        }
+    }
+}
+
+void testSvListSanitization() {
+    const MnlSvInfo base{14, 1, 38.5f, 45.0f, 120.0f, 0x0f, 1575420000.0f, 34.25};
+    {
+        auto clean = sanitize::svInfo(base);
+        CHECK(clean.svFlag == 0x0f);
+        CHECK(clean.cN0Dbhz == 38.5f && clean.basebandCN0DbHz == 34.25f);
+        CHECK(clean.elevationDegrees == 45.0f && clean.azimuthDegrees == 120.0f);
+        CHECK(clean.carrierFrequencyHz ==
+              static_cast<int64_t>(static_cast<double>(base.carrierFrequencyHz)));
+        CHECK(clean.carrierFrequencyHz > 1575000000LL && clean.carrierFrequencyHz < 1576000000LL);
+    }
+    {
+        MnlSvInfo sv = base;
+        sv.flags = 0xff;
+        CHECK(sanitize::svInfo(sv).svFlag == 0x0f);
+    }
+    for (float bad : {0.0f, -1.0f, -1575420000.0f, static_cast<float>(quietNan()),
+                      static_cast<float>(positiveInf())}) {
+        MnlSvInfo sv = base;
+        sv.carrierFrequencyHz = bad;
+        auto clean = sanitize::svInfo(sv);
+        CHECK(clean.carrierFrequencyHz == 0);
+        CHECK((clean.svFlag & sanitize::kSvHasCarrierFrequency) == 0);
+        CHECK((clean.svFlag & sanitize::kSvUsedInFix) != 0);
+    }
+    {
+        MnlSvInfo sv = base;
+        sv.carrierFrequencyHz = 1.0f;
+        auto clean = sanitize::svInfo(sv);
+        CHECK(clean.carrierFrequencyHz == 1);
+        CHECK((clean.svFlag & sanitize::kSvHasCarrierFrequency) != 0);
+    }
+    for (double bad : {0.0, -5.0, quietNan(), positiveInf()}) {
+        MnlSvInfo sv = base;
+        sv.basebandCN0DbHz = bad;
+        auto clean = sanitize::svInfo(sv);
+        CHECK(clean.basebandCN0DbHz == 0.0f);
+        CHECK((clean.svFlag & ~sanitize::kSvFlagMask) == 0);
+    }
+    {
+        MnlSvInfo sv = base;
+        sv.flags = 0x1f;
+        sv.basebandCN0DbHz = 1000.0;
+        auto clean = sanitize::svInfo(sv);
+        CHECK(clean.basebandCN0DbHz == static_cast<float>(sanitize::kMaxCn0DbHz));
+        CHECK(clean.svFlag == 0x0f);
+    }
+    {
+        const std::pair<float, float> cn0Cases[] = {
+                {-5.0f, 0.0f},
+                {0.0f, 0.0f},
+                {63.0f, 63.0f},
+                {1.0e9f, static_cast<float>(sanitize::kMaxCn0DbHz)},
+                {static_cast<float>(quietNan()), 0.0f},
+                {static_cast<float>(-positiveInf()), 0.0f},
+        };
+        for (const auto& [input, expected] : cn0Cases) {
+            MnlSvInfo sv = base;
+            sv.cN0Dbhz = input;
+            CHECK(sanitize::svInfo(sv).cN0Dbhz == expected);
+        }
+    }
+    {
+        const std::pair<float, float> elevationCases[] = {
+                {90.0f, 90.0f},   {-90.0f, -90.0f},
+                {120.0f, 90.0f},  {-120.0f, -90.0f},
+                {static_cast<float>(quietNan()), 0.0f},
+                {static_cast<float>(positiveInf()), 0.0f},
+        };
+        for (const auto& [input, expected] : elevationCases) {
+            MnlSvInfo sv = base;
+            sv.elevationDegrees = input;
+            auto clean = sanitize::svInfo(sv);
+            CHECK(clean.elevationDegrees == expected);
+            CHECK(clean.elevationDegrees >= -90.0f && clean.elevationDegrees <= 90.0f);
+        }
+    }
+    {
+        const std::pair<float, float> azimuthCases[] = {
+                {0.0f, 0.0f},     {359.0f, 359.0f},
+                {360.0f, 0.0f},   {400.0f, 40.0f},
+                {-10.0f, 350.0f}, {static_cast<float>(quietNan()), 0.0f},
+        };
+        for (const auto& [input, expected] : azimuthCases) {
+            MnlSvInfo sv = base;
+            sv.azimuthDegrees = input;
+            auto clean = sanitize::svInfo(sv);
+            CHECK(clean.azimuthDegrees == expected);
+            CHECK(clean.azimuthDegrees >= 0.0f && clean.azimuthDegrees < 360.0f);
+        }
+    }
+}
+
+void testClockAndMeasurementSanitization() {
+    MnlClock baseClock;
+    baseClock.flags = 0x7f;
+    baseClock.leapSecond = 18;
+    baseClock.timeNs = 900000000000LL;
+    baseClock.timeUncertaintyNs = 125.0;
+    baseClock.biasNs = 0.5;
+    baseClock.biasUncertaintyNs = 15.0;
+    baseClock.driftNsps = 2.3;
+    baseClock.driftUncertaintyNsps = 12.5;
+    baseClock.refCarrierFrequencyHz = 1575420000.0;
+    {
+        auto clean = sanitize::clock(baseClock);
+        CHECK(clean.flags == 0x7f);
+        CHECK(approx(clean.timeUncertaintyNs, 125.0) && approx(clean.biasNs, 0.5));
+        CHECK(approx(clean.biasUncertaintyNs, 15.0) && approx(clean.driftNsps, 2.3));
+        CHECK(approx(clean.driftUncertaintyNsps, 12.5));
+        CHECK(approx(clean.refCarrierFrequencyHz, 1575420000.0));
+    }
+    {
+        MnlClock clk = baseClock;
+        clk.flags = 0xffff;
+        CHECK(sanitize::clock(clk).flags == 0x007f);
+    }
+    for (double bad : {quietNan(), positiveInf(), -1.0}) {
+        MnlClock clk = baseClock;
+        clk.timeUncertaintyNs = bad;
+        auto clean = sanitize::clock(clk);
+        CHECK((clean.flags & sanitize::kClockHasTimeUncertainty) == 0);
+        CHECK(clean.timeUncertaintyNs == 0.0);
+        CHECK((clean.flags & sanitize::kClockHasLeapSecond) != 0);
+
+        clk = baseClock;
+        clk.biasUncertaintyNs = bad;
+        clean = sanitize::clock(clk);
+        CHECK((clean.flags & sanitize::kClockHasBiasUncertainty) == 0);
+        CHECK(clean.biasUncertaintyNs == 0.0);
+
+        clk = baseClock;
+        clk.driftUncertaintyNsps = bad;
+        clean = sanitize::clock(clk);
+        CHECK((clean.flags & sanitize::kClockHasDriftUncertainty) == 0);
+        CHECK(clean.driftUncertaintyNsps == 0.0);
+    }
+    for (double bad : {quietNan(), positiveInf(), -positiveInf()}) {
+        MnlClock clk = baseClock;
+        clk.biasNs = bad;
+        auto clean = sanitize::clock(clk);
+        CHECK((clean.flags & sanitize::kClockHasBias) == 0 && clean.biasNs == 0.0);
+
+        clk = baseClock;
+        clk.driftNsps = bad;
+        clean = sanitize::clock(clk);
+        CHECK((clean.flags & sanitize::kClockHasDrift) == 0 && clean.driftNsps == 0.0);
+
+        clk = baseClock;
+        clk.refCarrierFrequencyHz = bad;
+        CHECK(sanitize::clock(clk).refCarrierFrequencyHz == 0.0);
+    }
+    {
+        MnlClock clk = baseClock;
+        clk.driftNsps = -5.0;
+        auto clean = sanitize::clock(clk);
+        CHECK((clean.flags & sanitize::kClockHasDrift) != 0 && approx(clean.driftNsps, -5.0));
+    }
+
+    MnlMeasurement baseMeas;
+    baseMeas.flags = sanitize::kMeasFlagMask;
+    baseMeas.svid = 21;
+    baseMeas.receivedSvTimeUncertaintyInNs = 42;
+    baseMeas.cN0DbHz = 41.25;
+    baseMeas.basebandCN0DbHz = 36.75;
+    baseMeas.snrDb = 39.0;
+    baseMeas.agcLevelDb = -12.5;
+    baseMeas.carrierFrequencyHz = 1575420000.0f;
+    baseMeas.carrierPhase = 0.25;
+    baseMeas.carrierPhaseUncertainty = 0.002;
+    baseMeas.fullInterSignalBiasNs = 1.25;
+    baseMeas.fullInterSignalBiasUncertaintyNs = 0.15;
+    baseMeas.satelliteInterSignalBiasNs = 0.5;
+    baseMeas.satelliteInterSignalBiasUncertaintyNs = 0.05;
+    {
+        auto clean = sanitize::measurement(baseMeas);
+        CHECK(clean.keep && clean.flags == sanitize::kMeasFlagMask);
+        CHECK(approx(clean.antennaCN0DbHz, 41.25) && approx(clean.basebandCN0DbHz, 36.75));
+        CHECK(approx(clean.snrDb, 39.0) && approx(clean.agcLevelDb, -12.5));
+        CHECK(clean.carrierFrequencyHz == static_cast<double>(baseMeas.carrierFrequencyHz));
+        CHECK(approx(clean.carrierPhase, 0.25) && approx(clean.carrierPhaseUncertainty, 0.002));
+    }
+    {
+        MnlMeasurement meas = baseMeas;
+        meas.flags = 0xffffffffu;
+        CHECK(sanitize::measurement(meas).flags == sanitize::kMeasFlagMask);
+    }
+    for (int64_t bad : {int64_t{-1}, std::numeric_limits<int64_t>::min()}) {
+        MnlMeasurement meas = baseMeas;
+        meas.receivedSvTimeUncertaintyInNs = bad;
+        CHECK(!sanitize::measurement(meas).keep);
+    }
+    {
+        MnlMeasurement meas = baseMeas;
+        meas.receivedSvTimeUncertaintyInNs = 0;
+        CHECK(sanitize::measurement(meas).keep);
+    }
+    for (double bad : {quietNan(), positiveInf()}) {
+        MnlMeasurement meas = baseMeas;
+        meas.snrDb = bad;
+        auto clean = sanitize::measurement(meas);
+        CHECK(clean.keep && (clean.flags & sanitize::kMeasHasSnr) == 0 && clean.snrDb == 0.0);
+
+        meas = baseMeas;
+        meas.agcLevelDb = bad;
+        clean = sanitize::measurement(meas);
+        CHECK((clean.flags & sanitize::kMeasHasAutomaticGainControl) == 0);
+        CHECK(clean.agcLevelDb == 0.0);
+
+        meas = baseMeas;
+        meas.carrierPhase = bad;
+        clean = sanitize::measurement(meas);
+        CHECK((clean.flags & sanitize::kMeasHasCarrierPhase) == 0 && clean.carrierPhase == 0.0);
+
+        meas = baseMeas;
+        meas.fullInterSignalBiasNs = bad;
+        clean = sanitize::measurement(meas);
+        CHECK((clean.flags & sanitize::kMeasHasFullIsb) == 0);
+
+        meas = baseMeas;
+        meas.satelliteInterSignalBiasNs = bad;
+        clean = sanitize::measurement(meas);
+        CHECK((clean.flags & sanitize::kMeasHasSatelliteIsb) == 0);
+    }
+    for (double bad : {quietNan(), -0.5}) {
+        MnlMeasurement meas = baseMeas;
+        meas.carrierPhaseUncertainty = bad;
+        auto clean = sanitize::measurement(meas);
+        CHECK((clean.flags & sanitize::kMeasHasCarrierPhaseUncertainty) == 0);
+        CHECK(clean.carrierPhaseUncertainty == 0.0);
+
+        meas = baseMeas;
+        meas.fullInterSignalBiasUncertaintyNs = bad;
+        clean = sanitize::measurement(meas);
+        CHECK((clean.flags & sanitize::kMeasHasFullIsbUncertainty) == 0);
+
+        meas = baseMeas;
+        meas.satelliteInterSignalBiasUncertaintyNs = bad;
+        clean = sanitize::measurement(meas);
+        CHECK((clean.flags & sanitize::kMeasHasSatelliteIsbUncertainty) == 0);
+    }
+    for (float bad : {0.0f, -1.0f, static_cast<float>(quietNan())}) {
+        MnlMeasurement meas = baseMeas;
+        meas.carrierFrequencyHz = bad;
+        auto clean = sanitize::measurement(meas);
+        CHECK((clean.flags & sanitize::kMeasHasCarrierFrequency) == 0);
+        CHECK(clean.carrierFrequencyHz == 0.0);
+    }
+    {
+        MnlMeasurement meas = baseMeas;
+        meas.cN0DbHz = -3.0;
+        meas.basebandCN0DbHz = quietNan();
+        auto clean = sanitize::measurement(meas);
+        CHECK(clean.antennaCN0DbHz == 0.0 && clean.basebandCN0DbHz == 0.0);
+        meas.cN0DbHz = 1.0e9;
+        meas.basebandCN0DbHz = 1.0e9;
+        clean = sanitize::measurement(meas);
+        CHECK(clean.antennaCN0DbHz == sanitize::kMaxCn0DbHz);
+        CHECK(clean.basebandCN0DbHz == sanitize::kMaxCn0DbHz);
+    }
+
+    CHECK(sanitize::pvtEntriesPairable(1, 1));
+    CHECK(sanitize::pvtEntriesPairable(8, 8));
+    CHECK(!sanitize::pvtEntriesPairable(0, 0));
+    CHECK(!sanitize::pvtEntriesPairable(1, 2));
+    CHECK(!sanitize::pvtEntriesPairable(2, 1));
+    CHECK(!sanitize::pvtEntriesPairable(0, 3));
+    CHECK(!sanitize::pvtEntriesPairable(3, 0));
+}
+
+void testRefLocationLteMappingAndNrRejection() {
+    sanitize::RefLocationInput gsm;
+    gsm.type = sanitize::kRefLocationGsmCellId;
+    gsm.cellType = sanitize::kRefLocationGsmCellId;
+    gsm.mcc = 440;
+    gsm.mnc = 10;
+    gsm.lac = 1234;
+    gsm.cid = 56789;
+    {
+        auto wire = sanitize::refLocation(gsm);
+        CHECK(wire.status == sanitize::RefLocationStatus::Ok);
+        CHECK(wire.type == 1 && wire.mcc == 440 && wire.mnc == 10);
+        CHECK(wire.lac == 1234 && wire.cid == 56789);
+    }
+    {
+        auto umts = gsm;
+        umts.type = sanitize::kRefLocationUmtsCellId;
+        umts.cellType = sanitize::kRefLocationUmtsCellId;
+        auto wire = sanitize::refLocation(umts);
+        CHECK(wire.status == sanitize::RefLocationStatus::Ok && wire.type == 2);
+        CHECK(wire.lac == 1234 && wire.cid == 56789);
+    }
+
+    sanitize::RefLocationInput lte;
+    lte.type = sanitize::kRefLocationLteCellId;
+    lte.cellType = sanitize::kRefLocationLteCellId;
+    lte.mcc = 440;
+    lte.mnc = 10;
+    lte.tac = 4321;
+    lte.pcid = 300;
+    lte.cid = 164230145;
+    {
+        auto wire = sanitize::refLocation(lte);
+        CHECK(wire.status == sanitize::RefLocationStatus::Ok);
+        CHECK(wire.type == 4 && wire.mcc == 440 && wire.mnc == 10);
+        CHECK(wire.lac == 4321 && wire.cid == 164230145);
+    }
+    {
+        auto withStaleLac = lte;
+        withStaleLac.lac = 9;
+        auto wire = sanitize::refLocation(withStaleLac);
+        CHECK(wire.status == sanitize::RefLocationStatus::Ok && wire.lac == 4321);
+    }
+    {
+        auto zeroTac = lte;
+        zeroTac.tac = 0;
+        auto wire = sanitize::refLocation(zeroTac);
+        CHECK(wire.status == sanitize::RefLocationStatus::Ok && wire.lac == 0);
+    }
+    {
+        auto maxCid = lte;
+        maxCid.cid = 4294967295LL;
+        auto wire = sanitize::refLocation(maxCid);
+        CHECK(wire.status == sanitize::RefLocationStatus::Ok);
+        CHECK(static_cast<uint32_t>(wire.cid) == 4294967295u);
+    }
+    {
+        sanitize::RefLocationInput nr;
+        nr.type = sanitize::kRefLocationNrCellId;
+        nr.cellType = sanitize::kRefLocationNrCellId;
+        nr.mcc = 440;
+        nr.mnc = 10;
+        nr.tac = 4321;
+        nr.cid = 164230145;
+        CHECK(sanitize::refLocation(nr).status == sanitize::RefLocationStatus::Unsupported);
+        nr.cid = -7;
+        CHECK(sanitize::refLocation(nr).status == sanitize::RefLocationStatus::Unsupported);
+    }
+    {
+        auto mismatched = lte;
+        mismatched.cellType = sanitize::kRefLocationGsmCellId;
+        CHECK(sanitize::refLocation(mismatched).status ==
+              sanitize::RefLocationStatus::InvalidArgument);
+    }
+    for (int32_t badType : {0, 3, 5, 7, 16, -1}) {
+        auto odd = lte;
+        odd.type = badType;
+        odd.cellType = badType;
+        CHECK(sanitize::refLocation(odd).status == sanitize::RefLocationStatus::InvalidArgument);
+    }
+    for (int32_t bad : {65536, -1}) {
+        auto badTac = lte;
+        badTac.tac = bad;
+        CHECK(sanitize::refLocation(badTac).status ==
+              sanitize::RefLocationStatus::InvalidArgument);
+
+        auto badPcid = lte;
+        badPcid.pcid = bad;
+        CHECK(sanitize::refLocation(badPcid).status ==
+              sanitize::RefLocationStatus::InvalidArgument);
+
+        auto badMcc = lte;
+        badMcc.mcc = bad;
+        CHECK(sanitize::refLocation(badMcc).status ==
+              sanitize::RefLocationStatus::InvalidArgument);
+
+        auto badMnc = lte;
+        badMnc.mnc = bad;
+        CHECK(sanitize::refLocation(badMnc).status ==
+              sanitize::RefLocationStatus::InvalidArgument);
+    }
+    for (int64_t bad : {int64_t{-1}, int64_t{4294967296LL}}) {
+        auto badCid = lte;
+        badCid.cid = bad;
+        CHECK(sanitize::refLocation(badCid).status ==
+              sanitize::RefLocationStatus::InvalidArgument);
+    }
+
+    auto transport = std::make_shared<MockTransport>();
+    DirectMnlBackend backend(transport);
+    CHECK(backend.start());
+    transport->takeSent();
+
+    auto lteWire = sanitize::refLocation(lte);
+    CHECK(backend.setRefLocation(lteWire.type, lteWire.mcc, lteWire.mnc, lteWire.lac,
+                                 lteWire.cid));
+    auto packets = transport->takeSent();
+    CHECK(packets.size() == 1);
+    MnlReader r(packets[0]);
+    CHECK(r.getInt() == 1 && r.getInt() == 0x12e);
+    CHECK(r.getInt() == 4 && r.getInt() == 440 && r.getInt() == 10 && r.getInt() == 4321 &&
+          r.getInt() == 164230145);
+    backend.stop();
+}
+
+void testConfigUpdateLinesAreNewlineTerminated() {
+    auto transport = std::make_shared<MockTransport>();
+    DirectMnlBackend backend(transport);
+    CHECK(backend.start());
+    transport->takeSent();
+
+    CHECK(backend.setEsExtensionSec(120));
+    auto packets = transport->takeSent();
+    CHECK(packets.size() == 1);
+    CHECK(readConfigLine(packets[0]) == "emergencyExtensionSeconds=120\n");
+
+    CHECK(backend.setEsExtensionSec(0));
+    packets = transport->takeSent();
+    CHECK(packets.size() == 1);
+    CHECK(readConfigLine(packets[0]) == "emergencyExtensionSeconds=0\n");
+
+    CHECK(backend.setSuplVersion(0x20000));
+    CHECK(backend.setSuplMode(1));
+    CHECK(backend.setLppProfile(3));
+    CHECK(backend.setGlonassPositioningProtocol(5));
+    CHECK(backend.setEmergencySuplPdn(true));
+    CHECK(backend.setEmergencySuplPdn(false));
+    CHECK(backend.setEsExtensionSec(30));
+    packets = transport->takeSent();
+    CHECK(packets.size() == 7);
+    for (const auto& packet : packets) {
+        auto line = readConfigLine(packet);
+        CHECK(!line.empty() && line.back() == '\n');
+        CHECK(line.find('=') != std::string::npos);
+        CHECK(line.find('\n') == line.size() - 1);
+    }
+
+    auto listener = std::make_shared<GnssEventListener>();
+    CHECK(backend.openSession(listener));
+    transport->takeSent();
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::MnldReboot, MnlEmptyPayload{}});
+    bool sawEsExtension = false;
+    for (const auto& packet : transport->takeSent()) {
+        if (readHeaderOpcode(packet) != static_cast<int32_t>(Hal2MnlOpcode::UpdateGnssConfig)) {
+            continue;
+        }
+        auto line = readConfigLine(packet);
+        CHECK(!line.empty() && line.back() == '\n');
+        if (line == "emergencyExtensionSeconds=30\n") {
+            sawEsExtension = true;
+        }
+    }
+    CHECK(sawEsExtension);
+
+    CHECK(backend.closeSession());
+    backend.stop();
+}
+
+void testWakelockBalancedOnMnldRebootAndClose() {
+    auto transport = std::make_shared<MockTransport>();
+    DirectMnlBackend backend(transport);
+    CHECK(backend.start());
+    transport->takeSent();
+
+    std::atomic<int> acquired{0};
+    std::atomic<int> released{0};
+    auto listener = std::make_shared<GnssEventListener>();
+    listener->onAcquireWakelock = [&]() { acquired.fetch_add(1); };
+    listener->onReleaseWakelock = [&]() { released.fetch_add(1); };
+    CHECK(backend.openSession(listener));
+    transport->takeSent();
+
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::RequestWakelock, MnlEmptyPayload{}});
+    CHECK(acquired.load() == 1 && released.load() == 0);
+
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::MnldReboot, MnlEmptyPayload{}});
+    CHECK(acquired.load() == 1 && released.load() == 1);
+    CHECK(backend.mnldRebootCount() == 1);
+    transport->takeSent();
+
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::MnldReboot, MnlEmptyPayload{}});
+    CHECK(acquired.load() == 1 && released.load() == 1);
+    transport->takeSent();
+
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::RequestWakelock, MnlEmptyPayload{}});
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::ReleaseWakelock, MnlEmptyPayload{}});
+    CHECK(acquired.load() == 2 && released.load() == 2);
+
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::MnldReboot, MnlEmptyPayload{}});
+    CHECK(acquired.load() == 2 && released.load() == 2);
+    transport->takeSent();
+
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::RequestWakelock, MnlEmptyPayload{}});
+    CHECK(acquired.load() == 3 && released.load() == 2);
+    CHECK(backend.closeSession());
+    CHECK(acquired.load() == 3 && released.load() == 3);
+
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::RequestWakelock, MnlEmptyPayload{}});
+    CHECK(acquired.load() == 3 && released.load() == 3);
+
+    auto second = std::make_shared<GnssEventListener>();
+    std::atomic<int> secondAcquired{0};
+    std::atomic<int> secondReleased{0};
+    second->onAcquireWakelock = [&]() { secondAcquired.fetch_add(1); };
+    second->onReleaseWakelock = [&]() { secondReleased.fetch_add(1); };
+    CHECK(backend.openSession(second));
+    transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::RequestWakelock, MnlEmptyPayload{}});
+    CHECK(secondAcquired.load() == 1 && secondReleased.load() == 0);
+    backend.stop();
+    CHECK(secondAcquired.load() == 1 && secondReleased.load() == 1);
+    backend.stop();
+    CHECK(secondReleased.load() == 1);
+
+    CHECK(released.load() == 3 && acquired.load() == 3);
+}
+
+void testFixDecimationRoundsUpSubSecondIntervals() {
+    auto transport = std::make_shared<MockTransport>();
+    DirectMnlBackend backend(transport);
+    CHECK(backend.start());
+    transport->takeSent();
+
+    std::atomic<int> fixes{0};
+    auto listener = std::make_shared<GnssEventListener>();
+    listener->onLocation = [&](const MnlLocation&) { fixes.fetch_add(1); };
+    CHECK(backend.openSession(listener));
+    transport->takeSent();
+    CHECK(backend.startLocation());
+    transport->takeSent();
+
+    MnlLocation loc;
+    loc.flags = 1;
+    loc.latitudeDegrees = 35.68;
+    loc.longitudeDegrees = 139.76;
+    auto pump = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            transport->injectMessage(Mnl2HalMessage{Mnl2HalOpcode::Location, loc});
+        }
+        transport->takeSent();
+    };
+
+    const std::pair<int32_t, int> cases[] = {
+            {1000, 6}, {1001, 3}, {1500, 3}, {1999, 3}, {2000, 3},
+            {2001, 2}, {2500, 2}, {3000, 2}, {500, 6},  {0, 6},
+    };
+    for (const auto& [intervalMs, expected] : cases) {
+        CHECK(backend.setPositionMode(0, 0, intervalMs, 0, 0, false));
+        transport->takeSent();
+        fixes.store(0);
+        pump(6);
+        CHECK(fixes.load() == expected);
+    }
+
+    CHECK(backend.stopLocation());
+    CHECK(backend.closeSession());
+    backend.stop();
+}
+
 }
 
 int main() {
@@ -1453,6 +2165,13 @@ int main() {
     testStartLifecycleRollbackAndInitialDispatch();
     testEarlyBootDeferredGpsInitReplayOnMnldReboot();
     testFullTrackingSuppressesDutyCycleAndCachesPowerCaps();
+    testLocationTrustBoundarySanitization();
+    testSvListSanitization();
+    testClockAndMeasurementSanitization();
+    testRefLocationLteMappingAndNrRejection();
+    testConfigUpdateLinesAreNewlineTerminated();
+    testWakelockBalancedOnMnldRebootAndClose();
+    testFixDecimationRoundsUpSubSecondIntervals();
     std::printf("ALL mnl_direct_test CHECKS PASSED\n");
     return 0;
 }

@@ -9,9 +9,13 @@ display (454.7x522.1 dp at 380 dpi):
   collides with the system clock or camera privacy indicator.
 - Anchor zoomLevel and exposureLevel above secondaryBottomBarLayout so they are
   not hidden behind the full-screen viewfinder bottom bars.
-- Narrow SecondaryTopBarButton from 96dp to 84dp and trim edge spaces to 8dp so
-  all five Photo quick-settings buttons (4:3, 50MP, TIMER, GRID, SETTINGS) fit
-  within 1080px without clipping SETTINGS mid-word.
+- Narrow SecondaryTopBarButton from 96dp to 72dp and trim edge spaces to 8dp so
+  all six Photo quick-settings buttons (4:3, 50MP, EFFECT, TIMER, GRID,
+  SETTINGS) fit within 1080px without clipping SETTINGS mid-word. 6 * 72dp +
+  2 * 8dp = 448dp against the 454.7dp the panel reports at 380dpi, leaving
+  6.7dp of slack; the widest reachable Photo label ("TIMER OFF" / "TIMER 10s"
+  at 9 monospace glyphs) measures 9 * 0.6 * 12sp = 64.8dp and still clears
+  72dp by 7.2dp without wrapping at font scale 1.0.
 - Compact secondaryBottomBarLayout, primaryBarLayout, shutter/side buttons, and
   cameraModeSelectorLayout vertical padding to reclaim ~126px of viewfinder
   height while keeping interactive targets >= 48dp.
@@ -200,12 +204,12 @@ diff --git a/app/src/main/res/values/themes.xml b/app/src/main/res/values/themes
 index 7d061a2..8a96f00 100644
 --- a/app/src/main/res/values/themes.xml
 +++ b/app/src/main/res/values/themes.xml
-@@ -33,7 +33,7 @@
+@@ -39,7 +39,7 @@
  
      <!-- Secondary top bar icons theme -->
      <style name="Theme.Aperture.Camera.SecondaryTopBarButton" parent="Theme.Aperture.Camera.SecondaryBarButton">
 -        <item name="android:layout_width">96dp</item>
-+        <item name="android:layout_width">84dp</item>
++        <item name="android:layout_width">72dp</item>
          <item name="android:layout_height">wrap_content</item>
          <item name="android:hyphenationFrequency">normal</item>
          <item name="android:maxLines">3</item>

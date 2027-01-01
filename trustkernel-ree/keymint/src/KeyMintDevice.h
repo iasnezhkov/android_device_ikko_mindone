@@ -13,6 +13,7 @@
 #include <optional>
 #include <vector>
 
+#include "KeyMintOperationState.h"
 #include "KeyMintTaClient.h"
 
 namespace mindone::keymint {
@@ -53,7 +54,7 @@ class MindOneKeyMintOperation
   private:
     std::mutex op_mutex_;
     std::shared_ptr<KeyMintTaClient> client_;
-    uint64_t op_handle_ = 0;
+    KeyMintOperationState op_;
 };
 
 class MindOneKeyMintDevice : public ::aidl::android::hardware::security::keymint::BnKeyMintDevice {

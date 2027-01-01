@@ -109,33 +109,37 @@ fn write_origin(origin: *mut u32, val: u32) {
     }
 }
 
-fn c_str_bytes(ptr: *const u8) -> Option<&'static [u8]> {
+unsafe fn read_c_str_bytes(ptr: *const u8) -> Option<([u8; TEEC_DEVNAME_LEN], usize)> {
     if ptr.is_null() {
         return None;
     }
+    let mut out = [0u8; TEEC_DEVNAME_LEN];
     let mut len = 0usize;
     unsafe {
-        while len < TEEC_DEVNAME_LEN && *ptr.add(len) != 0 {
+        while len < TEEC_DEVNAME_LEN {
+            let b = *ptr.add(len);
+            out[len] = b;
+            if b == 0 {
+                return Some((out, len + 1));
+            }
             len += 1;
         }
-        if len >= TEEC_DEVNAME_LEN {
-            return None;
-        }
-        Some(core::slice::from_raw_parts(ptr, len + 1))
     }
+    None
 }
 
-fn build_device_path(name: *const u8) -> Result<[u8; TEEC_DEVNAME_LEN], TeecResult> {
+unsafe fn build_device_path(name: *const u8) -> Result<[u8; TEEC_DEVNAME_LEN], TeecResult> {
     let mut dev = [0u8; TEEC_DEVNAME_LEN];
     if name.is_null() {
         dev[..TEEC_DEFAULT_DEVICE.len()].copy_from_slice(TEEC_DEFAULT_DEVICE);
         return Ok(dev);
     }
-    let raw = match c_str_bytes(name) {
-        Some(s) => s,
+    let (raw_buf, raw_len) = match unsafe { read_c_str_bytes(name) } {
+        Some(pair) => pair,
         None => return Err(TEEC_ERROR_BAD_PARAMETERS),
     };
-    let name_no_nul = &raw[..raw.len() - 1];
+    let raw = &raw_buf[..raw_len];
+    let name_no_nul = &raw[..raw_len - 1];
     if name_no_nul.is_empty() {
         dev[..TEEC_DEFAULT_DEVICE.len()].copy_from_slice(TEEC_DEFAULT_DEVICE);
         return Ok(dev);
@@ -167,7 +171,7 @@ pub unsafe fn initialize_context<T: TeecTransport>(
     unsafe {
         (*context).handle.fd = -1;
     }
-    let dev = match build_device_path(name) {
+    let dev = match unsafe { build_device_path(name) } {
         Ok(d) => d,
         Err(e) => return e,
     };

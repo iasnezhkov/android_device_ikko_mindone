@@ -155,7 +155,7 @@ fn valid_hex_string(value: &str, max_len: usize) -> bool {
 
 fn allowed_oem_hook_command(command: &str) -> bool {
     if !command.starts_with("AT+") || command.len() > 256
-        || command.bytes().any(|b| !(0x20..=0x7e).contains(&b))
+        || command.bytes().any(|b| !(0x20..=0x7e).contains(&b) || b == b';')
     {
         return false;
     }

@@ -158,6 +158,13 @@ void vdec_fill_supported_formats(uint32_t enabled_mask,
          idx < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
         out[idx++] = frame_fmts[i];
     }
+
+    if (idx < MTK_MAX_DEC_CODECS_SUPPORT) {
+        out[idx].fourcc = 0U;
+        out[idx].type = 0U;
+        out[idx].num_planes = 1U;
+        out[idx].reserved = 0U;
+    }
 }
 
 void vdec_fill_supported_framesizes(uint32_t enabled_mask,

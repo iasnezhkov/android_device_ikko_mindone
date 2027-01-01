@@ -42,5 +42,15 @@ int main() {
     assert(mat.offset[0] == 0 && mat.offset[1] == 0 && mat.offset[2] == 0);
     assert(mat.FinalBacklight == 0 && mat.silky_bright_flag == 0);
 
+    assert(isTransientEventError(ENOBUFS));
+    assert(isTransientEventError(EINTR));
+    assert(isTransientEventError(EAGAIN));
+    assert(isTransientEventError(EWOULDBLOCK));
+    assert(isTransientEventError(ENOMEM));
+    assert(!isTransientEventError(EBADF));
+    assert(!isTransientEventError(ENOTCONN));
+    assert(!isTransientEventError(EINVAL));
+    assert(!isTransientEventError(0));
+
     return 0;
 }

@@ -172,8 +172,22 @@ fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
+pub fn is_valid_epdg_ifname(ifname: &str) -> bool {
+    if ifname.len() < 5 || ifname.len() >= 16 {
+        return false;
+    }
+    let Some(rest) = ifname.strip_prefix("epdg") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    bytes[0].is_ascii_digit()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
 fn validate_ifname(ifname: &str) -> Result<(), NetlinkError> {
-    if ifname.is_empty() || ifname.len() >= 16 || ifname.bytes().any(|b| b == 0) {
+    if !is_valid_epdg_ifname(ifname) {
         return Err(NetlinkError::InvalidInterfaceName);
     }
     Ok(())

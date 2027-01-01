@@ -272,23 +272,40 @@ bool HfManagerClient::requestTempReports(uint8_t sensorType, bool enable) {
                             "REQUEST_TEMP_DATA");
 }
 
-bool HfManagerClient::waitAndReadEvents(int timeoutMs, std::vector<hf_manager_event>* out) {
+bool HfManagerClient::waitAndReadEvents(int timeoutMs, std::vector<hf_manager_event>* out,
+                                        int wakeFd) {
     out->clear();
-    struct pollfd pfd{};
-    pfd.fd = fd_;
-    pfd.events = POLLIN;
-    int r = ::poll(&pfd, 1, timeoutMs);
+    struct pollfd pfds[2]{};
+    pfds[0].fd = fd_;
+    pfds[0].events = POLLIN;
+    nfds_t nfds = 1;
+    if (wakeFd >= 0) {
+        pfds[1].fd = wakeFd;
+        pfds[1].events = POLLIN;
+        nfds = 2;
+    }
+    int r = ::poll(pfds, nfds, timeoutMs);
     if (r < 0) {
         if (errno == EINTR) return true;
         ALOGE("poll(hf_manager) failed: %s", strerror(errno));
         return false;
     }
     if (r == 0) return true;
-    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-        ALOGE("poll(hf_manager) returned error revents=0x%x", pfd.revents);
+    if (nfds == 2) {
+        if (pfds[1].revents & POLLIN) {
+            uint8_t drain[64];
+            while (::read(wakeFd, drain, sizeof(drain)) > 0) {
+            }
+        } else if (pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            ALOGE("poll(hf_manager wake) returned error revents=0x%x", pfds[1].revents);
+            return false;
+        }
+    }
+    if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        ALOGE("poll(hf_manager) returned error revents=0x%x", pfds[0].revents);
         return false;
     }
-    if (!(pfd.revents & POLLIN)) return true;
+    if (!(pfds[0].revents & POLLIN)) return true;
 
     constexpr size_t kBatch = 64;
     constexpr size_t kMaxEvents = 128;

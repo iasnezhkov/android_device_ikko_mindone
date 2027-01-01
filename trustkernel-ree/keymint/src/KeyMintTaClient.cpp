@@ -260,11 +260,11 @@ TaInvokeOutcome KeyMintTaClient::invokeLocked(
 }
 
 int32_t KeyMintTaClient::configure(const std::vector<KmParam>& params) {
+    if (!validateParamSet(params)) {
+        return kKmErrorInvalidArgument;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<uint8_t> wire = encodeParamSet(params);
-    saved_config_wire_ = wire;
-    has_saved_config_ = true;
-    configured_ = false;
     TaInvokeOutcome res = invokeLocked(
         kCmdConfigure,
         0u,
@@ -274,10 +274,13 @@ int32_t KeyMintTaClient::configure(const std::vector<KmParam>& params) {
         nullptr,
         0u);
     if (!res.transport_ok) {
+        configured_ = false;
         return kKmErrorSecureHwCommunicationFailed;
     }
     const int32_t err = static_cast<int32_t>(res.ret_a);
     if (err == kKmErrorOk) {
+        saved_config_wire_ = std::move(wire);
+        has_saved_config_ = true;
         configured_ = true;
     }
     return err;
@@ -298,7 +301,8 @@ int32_t KeyMintTaClient::getKeyCharacteristicsLocked(
     if (out == nullptr) {
         return kKmErrorOutputParameterNull;
     }
-    if (key_blob.empty()) {
+    if (key_blob.empty() || !validateWireBlob(key_blob) || !validateWireBlob(client_id) ||
+        !validateWireBlob(app_data)) {
         return kKmErrorInvalidArgument;
     }
     const std::vector<uint8_t> req = encodeGetKeyCharacteristicsReq(key_blob, client_id, app_data);
@@ -340,6 +344,9 @@ int32_t KeyMintTaClient::generateKey(
     if (out == nullptr) {
         return kKmErrorOutputParameterNull;
     }
+    if (!validateParamSet(key_params) || !validateAttestationKey(attestation_key)) {
+        return kKmErrorInvalidArgument;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     const std::vector<uint8_t> req = encodeGenerateKeyReq(key_params, attestation_key);
     std::vector<uint8_t> resp(kOutBufLarge);
@@ -375,7 +382,8 @@ int32_t KeyMintTaClient::importKey(
     if (out == nullptr) {
         return kKmErrorOutputParameterNull;
     }
-    if (key_params.empty() || key_data.empty()) {
+    if (key_params.empty() || key_data.empty() || !validateParamSet(key_params) ||
+        !validateWireBlob(key_data) || !validateAttestationKey(attestation_key)) {
         return kKmErrorInvalidArgument;
     }
     uint32_t alg = 0;
@@ -425,6 +433,7 @@ int32_t KeyMintTaClient::importKey(
 
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<uint8_t> resp(kOutBufLarge);
+    ScopedVectorCleanse resp_guard(resp);
     TaInvokeOutcome res = invokeLocked(
         kCmdImportKey,
         0u,
@@ -457,7 +466,9 @@ int32_t KeyMintTaClient::importWrappedKey(
     if (out == nullptr) {
         return kKmErrorOutputParameterNull;
     }
-    if (wrapped_key.empty() || wrapping_key.empty() || masking_key.empty()) {
+    if (wrapped_key.empty() || wrapping_key.empty() || masking_key.empty() ||
+        !validateWireBlob(wrapped_key) || !validateWireBlob(wrapping_key) ||
+        !validateWireBlob(masking_key) || !validateParamSet(unwrapping_params)) {
         return kKmErrorInvalidArgument;
     }
     std::lock_guard<std::mutex> lock(mutex_);
@@ -470,6 +481,7 @@ int32_t KeyMintTaClient::importWrappedKey(
         biometric_sid);
     ScopedVectorCleanse req_guard(req);
     std::vector<uint8_t> resp(kOutBufLarge);
+    ScopedVectorCleanse resp_guard(resp);
     TaInvokeOutcome res = invokeLocked(
         kCmdImportWrappedKey,
         0u,
@@ -498,7 +510,7 @@ int32_t KeyMintTaClient::upgradeKey(
     if (upgraded_blob == nullptr) {
         return kKmErrorOutputParameterNull;
     }
-    if (key_blob.empty()) {
+    if (key_blob.empty() || !validateWireBlob(key_blob) || !validateParamSet(upgrade_params)) {
         return kKmErrorInvalidArgument;
     }
     std::lock_guard<std::mutex> lock(mutex_);
@@ -560,10 +572,16 @@ int32_t KeyMintTaClient::begin(
     if (out == nullptr) {
         return kKmErrorOutputParameterNull;
     }
+    if (!validateWireBlob(key_blob) || !validateParamSet(in_params)) {
+        return kKmErrorInvalidArgument;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
-    const std::vector<uint8_t> tok = encodeHwAuthToken(auth_token);
-    const std::vector<uint8_t> req = encodeBeginReq(key_blob, in_params, tok);
+    std::vector<uint8_t> tok = encodeHwAuthToken(auth_token);
+    ScopedVectorCleanse tok_guard(tok);
+    std::vector<uint8_t> req = encodeBeginReq(key_blob, in_params, tok);
+    ScopedVectorCleanse req_guard(req);
     std::vector<uint8_t> resp(kOutBufMedium);
+    ScopedVectorCleanse resp_guard(resp);
     TaInvokeOutcome res = invokeLocked(
         kCmdBegin,
         purpose,
@@ -598,9 +616,14 @@ int32_t KeyMintTaClient::updateLocked(
     if (input.size() > kMaxUpdateInputBytes) {
         return kKmErrorInvalidInputLength;
     }
-    const std::vector<uint8_t> req = encodeUpdateReq(input, in_params, encoded_auth_token);
+    if (!validateParamSet(in_params) || !validateWireBlob(encoded_auth_token)) {
+        return kKmErrorInvalidArgument;
+    }
+    std::vector<uint8_t> req = encodeUpdateReq(input, in_params, encoded_auth_token);
+    ScopedVectorCleanse req_guard(req);
     const size_t out_cap = std::max<size_t>(kOutBufMedium, input.size() + 16u);
     std::vector<uint8_t> resp(out_cap);
+    ScopedVectorCleanse resp_guard(resp);
     TaInvokeOutcome res = invokeLocked(
         kCmdUpdate,
         static_cast<uint32_t>(op_handle),
@@ -628,7 +651,8 @@ int32_t KeyMintTaClient::update(
     const std::optional<KmHwAuthToken>& auth_token,
     KmUpdateResult* out) {
     std::lock_guard<std::mutex> lock(mutex_);
-    const std::vector<uint8_t> tok = encodeHwAuthToken(auth_token);
+    std::vector<uint8_t> tok = encodeHwAuthToken(auth_token);
+    ScopedVectorCleanse tok_guard(tok);
     return updateLocked(op_handle, in_params, input, tok, out);
 }
 
@@ -642,9 +666,14 @@ int32_t KeyMintTaClient::finish(
     if (out == nullptr) {
         return kKmErrorOutputParameterNull;
     }
+    if (!validateParamSet(in_params) || !validateWireBlob(signature)) {
+        return kKmErrorInvalidArgument;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
-    const std::vector<uint8_t> tok = encodeHwAuthToken(auth_token);
+    std::vector<uint8_t> tok = encodeHwAuthToken(auth_token);
+    ScopedVectorCleanse tok_guard(tok);
     std::vector<uint8_t> update_out;
+    ScopedVectorCleanse update_guard(update_out);
     if (!input.empty()) {
         KmUpdateResult upd{};
         const int32_t upd_err = updateLocked(op_handle, {}, input, tok, &upd);
@@ -658,8 +687,10 @@ int32_t KeyMintTaClient::finish(
         update_out = std::move(upd.output);
     }
 
-    const std::vector<uint8_t> req = encodeFinishReq(signature, in_params, tok);
+    std::vector<uint8_t> req = encodeFinishReq(signature, in_params, tok);
+    ScopedVectorCleanse req_guard(req);
     std::vector<uint8_t> resp(kOutBufMedium);
+    ScopedVectorCleanse resp_guard(resp);
     TaInvokeOutcome res = invokeLocked(
         kCmdFinish,
         static_cast<uint32_t>(op_handle),
@@ -679,6 +710,7 @@ int32_t KeyMintTaClient::finish(
     if (!decodeFinishResp(resp.data(), res.out_len, &fin)) {
         return kKmErrorUnknownError;
     }
+    ScopedVectorCleanse fin_guard(fin.output);
     out->output = std::move(update_out);
     out->output.insert(out->output.end(), fin.output.begin(), fin.output.end());
     out->out_params = std::move(fin.out_params);
@@ -738,6 +770,9 @@ int32_t KeyMintTaClient::computeSharedHmac(
     if (sharing_check == nullptr) {
         return kKmErrorOutputParameterNull;
     }
+    if (!validateHmacSharingParams(params)) {
+        return kKmErrorInvalidArgument;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     const std::vector<uint8_t> req = encodeComputeSharedHmacReq(params);
     uint8_t resp[kSharedHmacCheckBytes] = {};
@@ -774,9 +809,14 @@ int32_t KeyMintTaClient::verifyAuthorization(
     if (out == nullptr) {
         return kKmErrorOutputParameterNull;
     }
+    if (!validateParamSet(params)) {
+        return kKmErrorInvalidArgument;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
-    const std::vector<uint8_t> tok = encodeHwAuthToken(auth_token);
-    const std::vector<uint8_t> req = encodeVerifyAuthorizationReq(challenge, params, tok);
+    std::vector<uint8_t> tok = encodeHwAuthToken(auth_token);
+    ScopedVectorCleanse tok_guard(tok);
+    std::vector<uint8_t> req = encodeVerifyAuthorizationReq(challenge, params, tok);
+    ScopedVectorCleanse req_guard(req);
     if (req.size() > std::numeric_limits<size_t>::max() - 100u) {
         return kKmErrorInvalidInputLength;
     }
@@ -913,6 +953,9 @@ int32_t KeyMintTaClient::rkpGenerateCertificateRequest(
     KmRkpCsrResult* out) {
     if (out == nullptr) {
         return kKmErrorOutputParameterNull;
+    }
+    if (!validateRkpCsrInputs(keys_to_sign, eek_chain, challenge)) {
+        return kKmErrorInvalidArgument;
     }
     std::lock_guard<std::mutex> lock(mutex_);
     const std::vector<uint8_t> req = encodeRkpCsrReq(keys_to_sign, eek_chain, challenge);

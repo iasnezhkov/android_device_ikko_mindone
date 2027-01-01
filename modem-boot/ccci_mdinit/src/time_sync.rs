@@ -14,6 +14,9 @@ pub trait TimeSyncPort {
     fn update_timezone(&mut self, tz_minutes_west: i32) -> Result<(), TimeSyncError>;
     fn update_time(&mut self, tz_minutes_west: i32) -> Result<(), TimeSyncError>;
     fn wait_time_update(&mut self) -> Result<(), TimeSyncError>;
+    fn last_tz(&self) -> Option<i32> {
+        None
+    }
 }
 
 pub trait TimezoneProvider {
@@ -27,6 +30,7 @@ pub struct TimeSyncStats {
     pub initial_time_sent: bool,
     pub updates_sent: usize,
     pub transient_errors: usize,
+    pub tz_updates_suppressed: usize,
 }
 
 pub fn run_time_sync_loop<P, T, F>(
@@ -76,7 +80,11 @@ where
             Ok(()) => {
                 consecutive_errors = 0;
                 let tz = tz_provider.current_tz_minutes_west();
-                let _ = port.update_timezone(tz);
+                if port.last_tz() == Some(tz) {
+                    stats.tz_updates_suppressed += 1;
+                } else {
+                    let _ = port.update_timezone(tz);
+                }
                 if port.update_time(tz).is_ok() {
                     stats.updates_sent += 1;
                 } else {

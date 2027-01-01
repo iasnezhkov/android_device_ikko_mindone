@@ -43,14 +43,24 @@ namespace km = ::aidl::android::hardware::keymaster;
 using ::aidl::android::hardware::keymaster::HardwareAuthToken;
 using Callback = mindone::LockoutTracker::Callback;
 
+class SileadBackend {
+  public:
+    bool isStoreNormal() const { return storeNormal_; }
+    uint64_t getEnrolledUserSecureId() { return enrolledSecId_; }
+    bool storeNormal_ = true;
+    uint64_t enrolledSecId_ = 0u;
+};
+
 class SessionBridge {
   public:
+    std::shared_ptr<SileadBackend> backend_;
     std::shared_ptr<mindone::LockoutTracker> lockout_ =
             std::make_shared<mindone::LockoutTracker>(0, std::getenv("MINDONE_FP_TEST_DATA"));
     std::unique_ptr<mindone::TkKeyMintHatVerifier> hatVerifier_;
     std::mutex hatVerifierLock_;
     std::mutex authLock_;
     bool lockedOut_ = false;
+    std::atomic<bool> active_{true};
     std::atomic<bool> dead_{false};
     std::shared_ptr<Callback> cb_ = std::make_shared<Callback>();
     ndk::ScopedAStatus resetLockout(const HardwareAuthToken& hat);
@@ -67,6 +77,8 @@ using mindone::SessionBridge;
 
 static int cases;
 static void testToken(int64_t now, const HardwareAuthToken& token, bool dead, bool expected) {
+    const std::string hatTsPath = std::string(std::getenv("MINDONE_FP_TEST_DATA")) + "/0.hat_ts";
+    ::unlink(hatTsPath.c_str());
     fakeNow = now;
     SessionBridge session;
     session.dead_ = dead;
@@ -143,6 +155,124 @@ int main() {
         validStruct.timestamp.milliSeconds = 100000;
         testToken(100000, validStruct, false, false);
         android::base::gFakeTeeHatVerifyProp = false;
+
+        const std::string hatTsPath = std::string(std::getenv("MINDONE_FP_TEST_DATA")) + "/0.hat_ts";
+        ::unlink(hatTsPath.c_str());
+        fakeNow = 100000;
+        SessionBridge replaySession;
+        HardwareAuthToken replayTok;
+        replayTok.timestamp.milliSeconds = 95000;
+        replaySession.resetLockout(replayTok);
+        if (replaySession.cb_->cleared != 1 || replaySession.cb_->errors != 0) {
+            std::cerr << "FAIL initial HAT reset rejected\n";
+            std::exit(1);
+        }
+        replaySession.resetLockout(replayTok);
+        if (replaySession.cb_->cleared != 1 || replaySession.cb_->errors != 1) {
+            std::cerr << "FAIL replayed HAT was not rejected\n";
+            std::exit(1);
+        }
+        ++cases;
+
+        ::unlink(hatTsPath.c_str());
+        const std::string secIdPath = std::string(std::getenv("MINDONE_FP_TEST_DATA")) + "/0.secid";
+        ::unlink(secIdPath.c_str());
+        {
+            SessionBridge boundSession;
+            boundSession.lockout_->bindSecureUserId(0x1111222233334444ull);
+            HardwareAuthToken wrongUser;
+            wrongUser.timestamp.milliSeconds = 96000;
+            wrongUser.userId = 0x5555666677778888ll;
+            boundSession.resetLockout(wrongUser);
+            if (boundSession.cb_->cleared != 0 || boundSession.cb_->errors != 1) {
+                std::cerr << "FAIL cross-user HAT was not rejected\n";
+                std::exit(1);
+            }
+            HardwareAuthToken rightUser;
+            rightUser.timestamp.milliSeconds = 96000;
+            rightUser.userId = 0x1111222233334444ll;
+            boundSession.resetLockout(rightUser);
+            if (boundSession.cb_->cleared != 1 || boundSession.cb_->errors != 1) {
+                std::cerr << "FAIL matching user HAT rejected\n";
+                std::exit(1);
+            }
+            ++cases;
+        }
+        ::unlink(secIdPath.c_str());
+        ::unlink(hatTsPath.c_str());
+        {
+            fakeNow = 100000;
+            SessionBridge enrolledSession;
+            enrolledSession.backend_ = std::make_shared<mindone::SileadBackend>();
+            enrolledSession.backend_->enrolledSecId_ = 0x1111222233334444ull;
+            enrolledSession.lockout_->bindSecureUserId(0x1111222233334444ull);
+            HardwareAuthToken wrongUser;
+            wrongUser.timestamp.milliSeconds = 96200;
+            wrongUser.userId = 0x5555666677778888ll;
+            enrolledSession.resetLockout(wrongUser);
+            if (enrolledSession.cb_->cleared != 0 || enrolledSession.cb_->errors != 1) {
+                std::cerr << "FAIL cross-user HAT accepted while a template is enrolled\n";
+                std::exit(1);
+            }
+            HardwareAuthToken rightUser;
+            rightUser.timestamp.milliSeconds = 96300;
+            rightUser.userId = 0x1111222233334444ll;
+            enrolledSession.resetLockout(rightUser);
+            if (enrolledSession.cb_->cleared != 1 || enrolledSession.cb_->errors != 1) {
+                std::cerr << "FAIL enrolled-user HAT rejected\n";
+                std::exit(1);
+            }
+            ++cases;
+        }
+        ::unlink(secIdPath.c_str());
+        ::unlink(hatTsPath.c_str());
+        {
+            fakeNow = 100000;
+            SessionBridge staleSession;
+            staleSession.backend_ = std::make_shared<mindone::SileadBackend>();
+            staleSession.lockout_->bindSecureUserId(0x1111222233334444ull);
+            HardwareAuthToken newSid;
+            newSid.timestamp.milliSeconds = 97200;
+            newSid.userId = 0x99990000aaaabbbbll;
+            staleSession.resetLockout(newSid);
+            if (staleSession.cb_->cleared != 0 || staleSession.cb_->errors != 1) {
+                std::cerr << "FAIL stale bound SID accepted a new-SID HAT\n";
+                std::exit(1);
+            }
+            staleSession.lockout_->clearSecureUserIdBinding();
+            if (staleSession.lockout_->boundSecureUserId() != 0u) {
+                std::cerr << "FAIL clearSecureUserIdBinding left a bound SID\n";
+                std::exit(1);
+            }
+            HardwareAuthToken rebound;
+            rebound.timestamp.milliSeconds = 97300;
+            rebound.userId = 0x99990000aaaabbbbll;
+            staleSession.resetLockout(rebound);
+            if (staleSession.cb_->cleared != 1 || staleSession.cb_->errors != 1) {
+                std::cerr << "FAIL new-SID HAT rejected after all templates were removed\n";
+                std::exit(1);
+            }
+            staleSession.lockout_->bindSecureUserId(0x99990000aaaabbbbull);
+            if (staleSession.lockout_->boundSecureUserId() != 0x99990000aaaabbbbull) {
+                std::cerr << "FAIL re-enrollment did not bind the new SID\n";
+                std::exit(1);
+            }
+            ++cases;
+        }
+        ::unlink(secIdPath.c_str());
+        ::unlink(hatTsPath.c_str());
+        {
+            SessionBridge inactiveSession;
+            inactiveSession.active_.store(false);
+            HardwareAuthToken validTok;
+            validTok.timestamp.milliSeconds = 97000;
+            inactiveSession.resetLockout(validTok);
+            if (inactiveSession.cb_->cleared != 0 || inactiveSession.cb_->errors != 1) {
+                std::cerr << "FAIL inactive session accepted resetLockout\n";
+                std::exit(1);
+            }
+            ++cases;
+        }
     }
     std::cout << "PASS cases=" << cases << '\n';
     return 0;

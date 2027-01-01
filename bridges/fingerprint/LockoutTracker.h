@@ -40,6 +40,16 @@ class LockoutTracker {
             failClosed();
             persist();
         }
+        int64_t savedResetTs = -1;
+        if (store_.loadLastResetHatTs(savedResetTs)) {
+            lastResetHatTsMs_ = savedResetTs;
+        } else {
+            lastResetHatTsMs_ = bootNowMs();
+        }
+        uint64_t savedSecId = 0u;
+        if (store_.loadBoundSecId(savedSecId)) {
+            boundSecId_ = savedSecId;
+        }
         worker_ = std::thread([this] { run(); });
     }
     ~LockoutTracker() {
@@ -94,6 +104,39 @@ class LockoutTracker {
         return timed_ || failed_ >= 20;
     }
 
+    bool acceptResetHatTimestamp(int64_t hatTsMs) {
+        std::lock_guard<std::mutex> guard(lock_);
+        if (hatTsMs < 0) return false;
+        if (lastResetHatTsMs_ >= 0 && hatTsMs <= lastResetHatTsMs_) {
+            return false;
+        }
+        if (!store_.saveLastResetHatTs(hatTsMs)) {
+            return false;
+        }
+        lastResetHatTsMs_ = hatTsMs;
+        return true;
+    }
+
+    uint64_t boundSecureUserId() {
+        std::lock_guard<std::mutex> guard(lock_);
+        return boundSecId_;
+    }
+
+    void bindSecureUserId(uint64_t secId) {
+        if (secId == 0u) return;
+        std::lock_guard<std::mutex> guard(lock_);
+        if (boundSecId_ == secId) return;
+        boundSecId_ = secId;
+        (void)store_.saveBoundSecId(secId);
+    }
+
+    void clearSecureUserIdBinding() {
+        std::lock_guard<std::mutex> guard(lock_);
+        if (boundSecId_ == 0u) return;
+        boundSecId_ = 0u;
+        (void)store_.clearBoundSecId();
+    }
+
     void reset(const std::shared_ptr<Callback>& cb = nullptr) {
         std::lock_guard<std::mutex> guard(lock_);
         const int32_t previousFailed = failed_;
@@ -122,6 +165,19 @@ class LockoutTracker {
         timespec now{};
         if (clock_gettime(CLOCK_REALTIME, &now) != 0) return 0;
         return int64_t(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
+    }
+
+    static int64_t bootNowMs() {
+        timespec now{};
+#ifdef CLOCK_BOOTTIME
+        if (clock_gettime(CLOCK_BOOTTIME, &now) == 0) {
+            return int64_t(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
+        }
+#endif
+        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+            return int64_t(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
+        }
+        return 0;
     }
 
     bool persist() {
@@ -180,6 +236,8 @@ class LockoutTracker {
 
     LockoutStore store_;
     int64_t deadlineMs_ = 0;
+    int64_t lastResetHatTsMs_ = -1;
+    uint64_t boundSecId_ = 0u;
     std::mutex lock_;
     std::condition_variable changed_;
     std::weak_ptr<Callback> cb_;

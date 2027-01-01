@@ -6,6 +6,7 @@
 #include "mindone/cam/BurstAlignMerge.h"
 #include "mindone/cam/Imx766Eeprom.h"
 #include "mindone/cam/Imx766Profile.h"
+#include "mindone/cam/RawUnpacker.h"
 #include "mindone/cam/ThreeAEngine.h"
 #include "mindone/cam/gpu/VulkanIspPipeline.h"
 #include "mindone/cam/hal/CameraProviderAidl.h"
@@ -261,7 +262,7 @@ void testV4l2BackendAndSessionLifecycle() {
         {2, 1920, 1080, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, false, 30},
     };
     CHECK(session.configureStreams(streams_1080p30).ok());
-    CHECK(transport->last_mode_id == 2);
+    CHECK(transport->last_mode_id == 1);
 
     session.setPreferNv12Preview(true);
     {
@@ -272,7 +273,7 @@ void testV4l2BackendAndSessionLifecycle() {
         session.close();
         CHECK(nv12_sess->open().ok());
         CHECK(nv12_sess->configureStreams(streams_1080p30).ok());
-        CHECK(transport->last_mode_id == 2);
+        CHECK(transport->last_mode_id == 1);
         CaptureRequest dreq;
         dreq.frame_number = 1;
         dreq.output_stream_ids = {1, 2};
@@ -3273,6 +3274,149 @@ void testDailyUsabilityFlickerAfAndHighSpeed() {
     std::cout << "Daily usability F1/F2/F4/AF1/AF2/AF3/V1 regressions: PASS\n";
 }
 
+void testDailyDriverCameraAuditFixes() {
+    RawImage qb;
+    qb.width = 16U;
+    qb.height = 16U;
+    qb.sensor_full_width = 16U;
+    qb.sensor_full_height = 16U;
+    qb.bit_depth = 10U;
+    qb.cfa = CfaPattern::Rggb;
+    qb.is_quad_bayer = true;
+    qb.black_level = {64.0f, 64.0f, 64.0f, 64.0f};
+    qb.white_level = 1023.0f;
+    qb.pixels.resize(16U * 16U);
+    constexpr uint16_t kColor[4] = {800U, 500U, 480U, 260U};
+    for (uint32_t y = 0; y < 16U; ++y) {
+        for (uint32_t x = 0; x < 16U; ++x) {
+            const uint32_t spx = (x >> 1U) & 1U;
+            const uint32_t spy = (y >> 1U) & 1U;
+            qb.pixels[y * 16U + x] = kColor[spy * 2U + spx];
+        }
+    }
+    CHECK(remosaicQuadBayerRaw16(&qb).ok());
+    CHECK(!qb.is_quad_bayer);
+    for (uint32_t y = 0; y < 16U; ++y) {
+        for (uint32_t x = 0; x < 16U; ++x) {
+            const uint32_t expected = kColor[(y & 1U) * 2U + (x & 1U)];
+            CHECK(qb.pixels[y * 16U + x] == expected);
+        }
+    }
+
+    auto profile = createImx766MindOneProfile();
+    OpenThreeAEngine threea(profile);
+    ThreeAInput in;
+    in.af_mode = AfMode::ContinuousPicture;
+    in.ae_mode = 1;
+    in.current_vcm_code = 400;
+    in.has_pdaf_result = true;
+    in.pdaf_result.valid = true;
+    in.pdaf_result.confidence = 0.9f;
+    in.pdaf_result.phase_shift_px = 0.0f;
+    in.pdaf_result.delta_vcm_code = 0.0f;
+    in.stats.cols = 8U;
+    in.stats.rows = 6U;
+    in.stats.linear_rgb.assign(48U, Vec3f{0.18f, 0.18f, 0.18f});
+    in.stats.sharpness.assign(48U, 120.0f);
+    in.accel_mps2 = {0.0f, 9.81f, 0.0f};
+    in.sof_boottime_ns = 100000000ULL;
+    ThreeAOutput out;
+    for (uint64_t i = 0; i < 12; ++i) {
+        in.frame_number = i + 1;
+        in.sof_boottime_ns += 33000000ULL;
+        in.accel_mps2 = {(i & 1) ? 0.08f : -0.08f, 9.81f, (i & 1) ? -0.07f : 0.07f};
+        out = threea.process(in);
+        in.current_vcm_code = out.target_vcm_code;
+        in.current_exposure_ns = out.target_exposure_ns;
+        in.current_analog_gain = out.target_analog_gain;
+    }
+    const uint16_t settled_vcm = out.target_vcm_code;
+    for (uint64_t i = 12; i < 22; ++i) {
+        in.frame_number = i + 1;
+        in.sof_boottime_ns += 33000000ULL;
+        in.accel_mps2 = {(i & 1) ? 0.12f : -0.12f, 9.81f, (i & 1) ? -0.11f : 0.11f};
+        out = threea.process(in);
+        CHECK(std::abs(static_cast<int>(out.target_vcm_code) - static_cast<int>(settled_vcm)) <= 2);
+        in.current_vcm_code = out.target_vcm_code;
+    }
+
+    in.ae_mode = 3;
+    in.ae_precapture_start = true;
+    in.frame_number = 23;
+    in.sof_boottime_ns += 33000000ULL;
+    ThreeAOutput pre1 = threea.process(in);
+    CHECK(pre1.ae_state == AeState::Precapture);
+    in.ae_precapture_start = false;
+    in.frame_number = 24;
+    in.sof_boottime_ns += 33000000ULL;
+    ThreeAOutput pre2 = threea.process(in);
+    CHECK(pre2.ae_state == AeState::Converged || pre2.ae_state == AeState::FlashRequired);
+
+    std::cout << "Daily driver camera audit fixes (H1/H3/H4): PASS\n";
+}
+
+void testVideoEisSessionParamsAndOversampledModeSelect() {
+    bool has_fps_key = false;
+    bool has_stabilization_key = false;
+    for (SessionParamKey key : OpenCameraProviderService::availableSessionParamKeys()) {
+        if (key == SessionParamKey::AeTargetFpsRange) {
+            has_fps_key = true;
+        }
+        if (key == SessionParamKey::VideoStabilizationMode) {
+            has_stabilization_key = true;
+        }
+    }
+    CHECK(has_fps_key);
+    CHECK(has_stabilization_key);
+
+    auto profile = createImx766MindOneProfile();
+    auto transport = std::make_shared<FakeV4l2Transport>();
+    auto backend = std::make_shared<V4l2CaptureBackend>(V4l2DevicePaths{}, transport);
+    LogicalCameraInfo rear{"0", profile.sensor_id, false, 90, true};
+    CameraSessionCore session(profile, rear, backend, nullptr, nullptr, 4);
+    CHECK(session.open().ok());
+
+    std::vector<StreamConfig> eis_1080p30 = {
+        {1, 1440, 1080, StreamFormat::ImplementationDefined, StreamUseCase::Preview, false, false,
+         30, true},
+        {2, 1920, 1080, StreamFormat::Ycbcr420888, StreamUseCase::VideoRecord, false, false, 30,
+         true},
+    };
+    CHECK(session.configureStreams(eis_1080p30).ok());
+    CHECK(session.activeMode().id == 1U);
+    CHECK(session.activeMode().width == 4096U && session.activeMode().height == 2304U);
+    CHECK(session.activeMode().max_fps <= 30.0f);
+    CHECK(transport->last_mode_id == 1U);
+
+    std::vector<StreamConfig> eis_1080p60 = eis_1080p30;
+    eis_1080p60[0].target_max_fps = 60;
+    eis_1080p60[1].target_max_fps = 60;
+    CHECK(session.configureStreams(eis_1080p60).ok());
+    CHECK(session.activeMode().id == 2U);
+    CHECK(session.activeMode().width == 2048U && session.activeMode().height == 1152U);
+    CHECK(session.activeMode().max_fps > 30.0f);
+    CHECK(transport->last_mode_id == 2U);
+
+    std::vector<StreamConfig> aperture_1080p30 = eis_1080p30;
+    aperture_1080p30[0].video_stabilization = false;
+    aperture_1080p30[1].video_stabilization = false;
+    CHECK(session.configureStreams(aperture_1080p30).ok());
+    CHECK(session.activeMode().id == 1U);
+    CHECK(session.activeMode().width == 4096U && session.activeMode().height == 2304U);
+
+    std::vector<StreamConfig> unspecified_1080p = aperture_1080p30;
+    unspecified_1080p[0].target_max_fps = 0;
+    unspecified_1080p[1].target_max_fps = 0;
+    CHECK(session.configureStreams(unspecified_1080p).ok());
+    CHECK(session.activeMode().id == 2U);
+    CHECK(session.activeMode().width == 2048U && session.activeMode().height == 1152U);
+
+    session.flush();
+    session.close();
+
+    std::cout << "Video EIS session params and oversampled 1080p30 mode select: PASS\n";
+}
+
 }
 
 int main() {
@@ -3292,6 +3436,8 @@ int main() {
     testPortraitModeAndSuperResZoomSessionIntegration();
     testCdafEarlyPeakStopAndFallbackSweep();
     testDailyUsabilityFlickerAfAndHighSpeed();
+    testDailyDriverCameraAuditFixes();
+    testVideoEisSessionParamsAndOversampledModeSelect();
     std::cout << "test_hal_and_3a: ALL PASSED\n";
     return 0;
 }

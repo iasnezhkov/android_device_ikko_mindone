@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Thu, 1 Jan 2027 09:50:00 +0700
+Subject: [PATCH] mindone: observe camera flip via Settings.System and drop platform cert
+
+Aperture only requested certificate: "platform" and
+org.mindone.permission.RECEIVE_CAMERA_FLIP_STATE to receive the live
+camera-flip broadcast from org.mindone.keyhandler.CameraFlipKeyHandler,
+which already updates Settings.System mindone_camera_flipped on every
+hall-switch event. Observe that Settings.System URI with a
+ContentObserver instead so Aperture does not need platform signing.
+---
+ app/Android.bp                                |  6 --
+ app/src/main/AndroidManifest.xml              |  5 --
+ .../org/lineageos/aperture/CameraActivity.kt  | 16 ++--
+ .../lineageos/aperture/MindOneCameraFlip.kt   | 72 +++++++-------------
+ 4 files changed, 32 insertions(+), 67 deletions(-)
+
+diff --git a/app/Android.bp b/app/Android.bp
+--- a/app/Android.bp
++++ b/app/Android.bp
+@@ -17,12 +17,6 @@ android_app {
+     sdk_version: "37",
+     product_specific: true,
+ 
+-    // mindone: must match org.mindone.keyhandler.MindOneKeyHandler's certificate so
+-    // the "signature" permission gating the camera-flip broadcast is granted to Aperture (it was
+-    // otherwise unsigned/testkey by default here, which does not match "platform", and
+-    // signatureOrSystem is avoided for a non-system app).
+-    certificate: "platform",
+-
+     overrides: ["Camera2"],
+ 
+     use_embedded_native_libs: true,
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -26,11 +26,6 @@
+         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+         android:maxSdkVersion="28" />
+ 
+-    <!-- mindone: required to receive the flip-module position broadcast sent by
+-         org.mindone.keyhandler.CameraFlipKeyHandler, gated by a signature-level
+-         permission. -->
+-    <uses-permission android:name="org.mindone.permission.RECEIVE_CAMERA_FLIP_STATE" />
+-
+     <queries>
+         <package android:name="com.google.android.apps.googlecamera.fishfood" />
+         <package android:name="com.google.android.googlequicksearchbox" />
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -176,9 +176,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+     // View models
+     private val viewModel by viewModels<CameraViewModel>()
+ 
+-    // mindone: switches the active camera when the flip-camera module's hall
+-    // switch fires while the app is running.
+-    private val cameraFlipReceiver = MindOneCameraFlip.Receiver {
++    private val cameraFlipObserver = MindOneCameraFlip.Observer(this) {
+         if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+             && assistantIntent?.useFrontCamera == null
+             && intent.action != ShortcutsUtils.SHORTCUT_ID_SELFIE
+@@ -501,13 +499,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         MindOneCameraFlip.currentPosition(this)?.let {
+             viewModel.initialCameraFacing = it
+         }
+-        registerReceiver(
+-            cameraFlipReceiver,
+-            MindOneCameraFlip.intentFilter(),
+-            MindOneCameraFlip.PERMISSION_RECEIVE,
+-            null,
+-            Context.RECEIVER_EXPORTED,
+-        )
++        MindOneCameraFlip.registerObserver(this, cameraFlipObserver)
+         if (this !is SecureCameraActivity) {
+             ContextCompat.registerReceiver(
+                 this,
+@@ -1019,7 +1011,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+     override fun onDestroy() {
+         clearKeepScreenOn()
+         // mindone
+-        unregisterReceiver(cameraFlipReceiver)
++        MindOneCameraFlip.unregisterObserver(this, cameraFlipObserver)
+         if (this !is SecureCameraActivity) {
+             unregisterReceiver(userPresentReceiver)
+         } else {
+diff --git a/app/src/main/java/org/lineageos/aperture/MindOneCameraFlip.kt b/app/src/main/java/org/lineageos/aperture/MindOneCameraFlip.kt
+--- a/app/src/main/java/org/lineageos/aperture/MindOneCameraFlip.kt
++++ b/app/src/main/java/org/lineageos/aperture/MindOneCameraFlip.kt
+@@ -5,71 +5,47 @@
+ 
+ package org.lineageos.aperture
+ 
+-import android.content.BroadcastReceiver
+ import android.content.Context
+-import android.content.Intent
+-import android.content.IntentFilter
++import android.database.ContentObserver
++import android.os.Handler
++import android.os.Looper
+ import android.provider.Settings
+ import org.lineageos.aperture.models.CameraFacing
+ 
+-/**
+- * Bridge to org.mindone.keyhandler.CameraFlipKeyHandler (device tree): the phone
+- * has a single physical camera module that the user flips by hand between a "back" and a
+- * "front" position, tracked by a hall switch. The key handler turns the two kernel key events
+- * from that switch into:
+- *  - a Settings.System integer, [SETTING_CAMERA_FLIPPED], holding the last known position; and
+- *  - a broadcast, [ACTION_CAMERA_FLIPPED], sent every time the position changes.
+- *
+- * The constants below are a literal copy of the contract defined in
+- * device/ikko/mindone/keyhandler/java/org/mindone/keyhandler/CameraFlipContract.java, not a
+- * shared library - Aperture cannot depend on a device-tree-local system component at build
+- * time, and the alternative (a separate small AOSP-wide library module just for five string/int
+- * constants) was judged not worth the extra build surface for a single device. Keep the two
+- * files in sync.
+- */
+ object MindOneCameraFlip {
+     private const val SETTING_CAMERA_FLIPPED = "mindone_camera_flipped"
+     private const val POSITION_BACK = 0
+     private const val POSITION_FRONT = 1
+     private const val POSITION_UNKNOWN = -1
+ 
+-    const val ACTION_CAMERA_FLIPPED = "org.mindone.intent.action.CAMERA_FLIPPED"
+-    const val EXTRA_POSITION = "org.mindone.intent.extra.POSITION"
+-    const val PERMISSION_RECEIVE = "org.mindone.permission.RECEIVE_CAMERA_FLIP_STATE"
+-
+-    fun intentFilter() = IntentFilter(ACTION_CAMERA_FLIPPED)
+-
+-    /**
+-     * The position recorded by the key handler as of the last flip, or null if unknown (the
+-     * module has not been flipped since this boot and the kernel does not expose the boot-time
+-     * hall level yet). Falls back to
+-     * whatever was last written before the current boot, which may be stale if the module was
+-     * flipped while the phone was off.
+-     */
+     fun currentPosition(context: Context): CameraFacing? = toCameraFacing(
+         Settings.System.getInt(context.contentResolver, SETTING_CAMERA_FLIPPED, POSITION_UNKNOWN)
+     )
+ 
+-    private fun positionFromIntent(intent: Intent): CameraFacing? =
+-        toCameraFacing(intent.getIntExtra(EXTRA_POSITION, POSITION_UNKNOWN))
+-
+     private fun toCameraFacing(position: Int) = when (position) {
+         POSITION_BACK -> CameraFacing.BACK
+         POSITION_FRONT -> CameraFacing.FRONT
+         else -> null
+     }
+ 
+-    /**
+-     * Calls [onPositionChanged] with the new facing every time [ACTION_CAMERA_FLIPPED] is
+-     * received. Register with [intentFilter] and [PERMISSION_RECEIVE] (the sender is a
+-     * different, platform-signed process, so the receiver must be exported) while the activity
+-     * is alive, and unregister in onDestroy.
+-     */
+-    class Receiver(
++    fun registerObserver(context: Context, observer: ContentObserver) {
++        context.contentResolver.registerContentObserver(
++            Settings.System.getUriFor(SETTING_CAMERA_FLIPPED),
++            false,
++            observer,
++        )
++    }
++
++    fun unregisterObserver(context: Context, observer: ContentObserver) {
++        context.contentResolver.unregisterContentObserver(observer)
++    }
++
++    class Observer(
++        private val context: Context,
+         private val onPositionChanged: (CameraFacing) -> Unit,
+-    ) : BroadcastReceiver() {
+-        override fun onReceive(context: Context, intent: Intent) {
+-            positionFromIntent(intent)?.let(onPositionChanged)
++    ) : ContentObserver(Handler(Looper.getMainLooper())) {
++        override fun onChange(selfChange: Boolean) {
++            currentPosition(context)?.let(onPositionChanged)
+         }
+     }
+ }

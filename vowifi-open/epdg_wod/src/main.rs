@@ -28,6 +28,7 @@ use mindone_epdg_wod_core::xfrm_netlink::NetlinkXfrmManager;
 const OPEN_RETRY_MS: u64 = 500;
 const HANDSHAKE_POLL_WAIT_MS: libc::c_int = 250;
 const IDLE_POLL_WAIT_MS: libc::c_int = 1000;
+const POLL_WAIT_FOREVER: libc::c_int = -1;
 const HANDSHAKE_POLL_INTERVAL_SECS: u64 = 1;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -632,7 +633,12 @@ fn wait_for_events(
         push_fd(fd);
     }
     if pfds.is_empty() {
-        std::thread::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
+        let sleep_ms = if timeout_ms < 0 {
+            IDLE_POLL_WAIT_MS
+        } else {
+            timeout_ms.max(1)
+        };
+        std::thread::sleep(Duration::from_millis(sleep_ms as u64));
         return;
     }
     let _ = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
@@ -819,10 +825,16 @@ fn main() {
         }
 
         if !did_work {
+            let deadline_ms = engine.next_deadline_secs().map(|deadline| {
+                let remaining = deadline.saturating_sub(now_secs);
+                remaining.saturating_mul(1000).min(i32::MAX as u64) as libc::c_int
+            });
             let timeout_ms = if engine.is_md_synced() {
-                IDLE_POLL_WAIT_MS
+                deadline_ms.map_or(POLL_WAIT_FOREVER, |ms| ms.max(1))
             } else {
-                HANDSHAKE_POLL_WAIT_MS
+                deadline_ms.map_or(HANDSHAKE_POLL_WAIT_MS, |ms| {
+                    ms.clamp(1, HANDSHAKE_POLL_WAIT_MS)
+                })
             };
             let vici_fd = engine.vici_mut().raw_fd();
             wait_for_events(

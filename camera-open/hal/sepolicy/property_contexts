@@ -3,3 +3,4 @@
 
 persist.vendor.camera.stack u:object_r:vendor_mindone_open_camera_prop:s0 exact string
 persist.vendor.camera.look u:object_r:vendor_mindone_open_camera_prop:s0 exact string
+persist.vendor.camera.antibanding_hz u:object_r:vendor_mindone_open_camera_prop:s0 exact string

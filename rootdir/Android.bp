@@ -109,13 +109,6 @@ prebuilt_etc {
 }
 
 prebuilt_etc {
-    name: "init.gauge_learned.rc",
-    src: "etc/init.gauge_learned.rc",
-    sub_dir: "init",
-    vendor: true,
-}
-
-prebuilt_etc {
     name: "init.fuelgauged_charger.rc",
     src: "etc/init.fuelgauged_charger.rc",
     sub_dir: "init",
@@ -148,12 +141,6 @@ prebuilt_etc {
     src: "etc/init.mindone-system_ext.rc",
     sub_dir: "init",
     system_ext_specific: true,
-}
-
-sh_binary {
-    name: "gauge-learned.sh",
-    src: "bin/gauge-learned.sh",
-    vendor: true,
 }
 
 sh_binary {

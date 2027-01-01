@@ -61,6 +61,11 @@ Sensors::Sensors()
         proxWakePipe_[1] = -1;
         ALOGE("pipe2 for touch proximity wake failed: %s", strerror(errno));
     }
+    if (::pipe2(readerWakePipe_, O_CLOEXEC | O_NONBLOCK) != 0) {
+        readerWakePipe_[0] = -1;
+        readerWakePipe_[1] = -1;
+        ALOGE("pipe2 for hf_manager reader wake failed: %s", strerror(errno));
+    }
     if (!hf_.open()) {
         ALOGE("could not open /dev/hf_manager - sensors will report an empty list");
     }
@@ -77,6 +82,8 @@ Sensors::~Sensors() {
     deactivateAllSensorsLocked();
     if (proxWakePipe_[0] >= 0) ::close(proxWakePipe_[0]);
     if (proxWakePipe_[1] >= 0) ::close(proxWakePipe_[1]);
+    if (readerWakePipe_[0] >= 0) ::close(readerWakePipe_[0]);
+    if (readerWakePipe_[1] >= 0) ::close(readerWakePipe_[1]);
 }
 
 void Sensors::onCallbackBinderDied(void* cookie) {
@@ -263,6 +270,13 @@ void Sensors::signalProxWake() {
     (void)n;
 }
 
+void Sensors::signalReaderWake() {
+    if (readerWakePipe_[1] < 0) return;
+    const uint8_t byte = 1;
+    ssize_t n = ::write(readerWakePipe_[1], &byte, sizeof(byte));
+    (void)n;
+}
+
 void Sensors::startReaderLocked() {
     stopReader_.store(false);
     if (!readerThread_.joinable()) {
@@ -276,6 +290,7 @@ void Sensors::startReaderLocked() {
 void Sensors::stopReaderLocked() {
     stopReader_.store(true);
     signalProxWake();
+    signalReaderWake();
     if (eventQueueFlag_) eventQueueFlag_->wake(kEventQueueFlagBitsEventsRead);
     if (readerThread_.joinable()) readerThread_.join();
     if (proxThread_.joinable()) proxThread_.join();
@@ -517,8 +532,10 @@ void Sensors::readerLoop() {
     std::vector<Event> aidlEvents;
     aidlEvents.reserve(128);
     unsigned int consecutiveFailures = 0;
+    const int wakeFd = readerWakePipe_[0];
+    const int readerTimeoutMs = wakeFd >= 0 ? -1 : 5000;
     while (!stopReader_.load()) {
-        if (!hf_.waitAndReadEvents(5000, &kevents)) {
+        if (!hf_.waitAndReadEvents(readerTimeoutMs, &kevents, wakeFd)) {
             if (stopReader_.load()) return;
             ++consecutiveFailures;
             ALOGE("hf_manager event read failed (%u consecutive)", consecutiveFailures);

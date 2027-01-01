@@ -9,6 +9,7 @@
 #include <unistd.h>
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <grp.h>
 #include <sys/prctl.h>
 #include <sys/system_properties.h>
 #endif
@@ -26,15 +27,19 @@ int mindone_mux_initialize(void)
     const int ignored[] = { SIGPIPE, SIGHUP, SIGUSR1, SIGUSR2 };
     for (unsigned i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++)
         if (sigaction(ignored[i], &action, NULL)) return -errno;
-    umask(0);
+    umask(0077);
     return 0;
 }
 int mindone_mux_drop_root(void)
 {
 #ifdef __ANDROID__
-    if (getuid() == 0) {
-        prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0);
+    if (getuid() == 0 || geteuid() == 0) {
+        if (prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0)) return -errno;
+        if (setgroups(0, NULL)) return -errno;
+        if (setgid(1001)) return -errno;
         if (setuid(1001)) return -errno;
+        if (getuid() != 1001 || geteuid() != 1001 || getgid() != 1001 || getegid() != 1001)
+            return -EPERM;
     }
 #endif
     return 0;

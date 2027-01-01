@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "CallbackSlot.h"
+#include "GnssSanitize.h"
 #include "MeasurementInterval.h"
 
 #include <atomic>
@@ -29,6 +30,24 @@ struct DummyCallback {
     std::atomic<int> calls{0};
     void invoke() { calls.fetch_add(1); }
 };
+
+struct DebugPos {
+    bool valid;
+    double latitudeDegrees;
+    double longitudeDegrees;
+    double altitudeMeters;
+    float speedMetersPerSec;
+    float bearingDegrees;
+    double horizontalAccuracyMeters;
+    double verticalAccuracyMeters;
+    double speedAccuracyMetersPerSecond;
+    double bearingAccuracyDegrees;
+    float ageSeconds;
+};
+
+static DebugPos goodDebugPosition() {
+    return DebugPos{true, 35.6895, 139.6917, 42.25, 3.5f, 90.0f, 4.2, 6.3, 0.4, 2.5, 1.5f};
+}
 
 int main() {
     assert(extensionError().isOk() == false);
@@ -132,6 +151,86 @@ int main() {
         check(ok);
         ok = t1000.shouldDispatch(std::numeric_limits<int64_t>::max(), false, 1000);
         check(ok);
+    }
+
+    {
+        namespace sanitize = mindone::gnss::sanitize;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+
+        check(sanitize::debugPositionUsable(goodDebugPosition()));
+
+        {
+            DebugPos pos = goodDebugPosition();
+            pos.valid = false;
+            check(!sanitize::debugPositionUsable(pos));
+        }
+        for (double bad : {nan, inf, -inf, 90.0001, -90.0001, 1.0e30}) {
+            DebugPos pos = goodDebugPosition();
+            pos.latitudeDegrees = bad;
+            check(!sanitize::debugPositionUsable(pos));
+        }
+        for (double bad : {nan, inf, -inf, 180.0001, -180.0001, 1.0e30}) {
+            DebugPos pos = goodDebugPosition();
+            pos.longitudeDegrees = bad;
+            check(!sanitize::debugPositionUsable(pos));
+        }
+        for (double bad : {nan, inf, -inf, -1000.0001, 20000.0001, 1.0e30}) {
+            DebugPos pos = goodDebugPosition();
+            pos.altitudeMeters = bad;
+            check(!sanitize::debugPositionUsable(pos));
+        }
+        for (double bad : {nan, inf, -inf, -0.5}) {
+            DebugPos pos = goodDebugPosition();
+            pos.speedMetersPerSec = static_cast<float>(bad);
+            check(!sanitize::debugPositionUsable(pos));
+        }
+        for (double bad : {nan, inf, -inf, -0.5, 360.5}) {
+            DebugPos pos = goodDebugPosition();
+            pos.bearingDegrees = static_cast<float>(bad);
+            check(!sanitize::debugPositionUsable(pos));
+        }
+        for (double bad : {nan, inf, -inf, -1.0}) {
+            DebugPos horizontal = goodDebugPosition();
+            horizontal.horizontalAccuracyMeters = bad;
+            check(!sanitize::debugPositionUsable(horizontal));
+
+            DebugPos vertical = goodDebugPosition();
+            vertical.verticalAccuracyMeters = bad;
+            check(!sanitize::debugPositionUsable(vertical));
+
+            DebugPos speed = goodDebugPosition();
+            speed.speedAccuracyMetersPerSecond = bad;
+            check(!sanitize::debugPositionUsable(speed));
+
+            DebugPos bearing = goodDebugPosition();
+            bearing.bearingAccuracyDegrees = bad;
+            check(!sanitize::debugPositionUsable(bearing));
+        }
+        for (double bad : {nan, inf, -inf, -0.5}) {
+            DebugPos pos = goodDebugPosition();
+            pos.ageSeconds = static_cast<float>(bad);
+            check(!sanitize::debugPositionUsable(pos));
+        }
+        {
+            DebugPos pos = goodDebugPosition();
+            pos.latitudeDegrees = 90.0;
+            pos.longitudeDegrees = -180.0;
+            pos.altitudeMeters = -1000.0;
+            pos.speedMetersPerSec = 0.0f;
+            pos.bearingDegrees = 0.0f;
+            pos.horizontalAccuracyMeters = 0.0;
+            pos.verticalAccuracyMeters = 0.0;
+            pos.speedAccuracyMetersPerSecond = 0.0;
+            pos.bearingAccuracyDegrees = 0.0;
+            pos.ageSeconds = 0.0f;
+            check(sanitize::debugPositionUsable(pos));
+            pos.latitudeDegrees = -90.0;
+            pos.longitudeDegrees = 180.0;
+            pos.altitudeMeters = 20000.0;
+            pos.bearingDegrees = 360.0f;
+            check(sanitize::debugPositionUsable(pos));
+        }
     }
 
     return 0;

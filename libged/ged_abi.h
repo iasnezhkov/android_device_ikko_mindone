@@ -46,6 +46,7 @@ extern "C" {
 #define GED_MAX_BRIDGE_BUFFER 16384
 #define GED_DMABUF_NAME_LEN 48
 #define GED_GE_QUERY_UNIQUE_ID 0
+#define GE_ALLOC_STRUCT_NUM 22
 
 struct GED_BRIDGE_PACKAGE {
     uint32_t ui32FunctionID;
@@ -156,7 +157,7 @@ GED_EXPORT int ged_ge_set(int ge_fd, int region_id, int uint32_offset,
                           int uint32_size, uint32_t *input_data);
 GED_EXPORT int ged_ge_query(int ge_fd, int query_type, void *out);
 GED_EXPORT int ged_dmabuf_set_name(int32_t share_fd, const char *name);
-GED_EXPORT void ged_log_disconnect(void *handle);
+GED_EXPORT void ged_log_disconnect(void *hLogBuf);
 GED_EXPORT void ged_fr_swd_mark_frame(int from, int pid, void *queue,
                                       void *frame);
 GED_EXPORT void ged_fr_swd_frame_destroy(void);

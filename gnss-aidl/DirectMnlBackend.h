@@ -244,6 +244,7 @@ class DirectMnlBackend {
 
     bool sendEncoded(const std::optional<std::vector<uint8_t>>& packet);
     bool sendConfigUpdate(const std::string& key, const std::string& formattedLine);
+    void releaseWakelockIfHeld();
 
     void startTimerThread();
     void stopTimerThread();
@@ -271,11 +272,13 @@ class DirectMnlBackend {
     bool svStatusEnabled_ = false;
     bool nmeaEnabled_ = false;
     bool dutyCyclePaused_ = false;
+    bool wakelockHeld_ = false;
     uint64_t sessionGen_ = 0;
 
     float reportIntervalSec_ = 1.0f;
     int32_t positionIntervalMs_ = 1000;
     int32_t fixDecimationCounter_ = 0;
+    int32_t fixDecimationModulus_ = 1;
     std::optional<PositionModeState> cachedPositionMode_;
 
     bool measActive_ = false;

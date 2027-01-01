@@ -166,7 +166,7 @@ impl Default for LauncherConfig {
             stpwmt_dev: DEV_STP_WMT.to_string(),
             wmt_cfg_name: DEFAULT_WMT_CFG_NAME.to_string(),
             ready_poll_interval_ms: 200,
-            max_ready_polls: None,
+            max_ready_polls: Some(150),
             max_open_retries: 100,
             open_retry_delay_ms: 200,
             poll_timeout_ms: -1,

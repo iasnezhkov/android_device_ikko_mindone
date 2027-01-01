@@ -30,6 +30,16 @@ struct private_eap_simaka_wod_plugin_t {
 	private_eap_simaka_wod_card_t *card;
 };
 
+static void wipe_bytes(void *ptr, size_t len)
+{
+	volatile uint8_t *p = (volatile uint8_t *)ptr;
+
+	while (len--)
+	{
+		*p++ = 0;
+	}
+}
+
 static bool id_to_imsi(identification_t *id, char *imsi, size_t cap)
 {
 	char nai[256];
@@ -65,11 +75,14 @@ METHOD(simaka_card_t, get_triplet, bool,
 									   (const uint8_t *)rand, NULL);
 	if (req_len <= 0)
 	{
+		wipe_bytes(req, sizeof(req));
 		return FALSE;
 	}
 	if (!wod_sim_exchange(this->socket_path, req, (size_t)req_len,
 						  reply, sizeof(reply), this->timeout_ms))
 	{
+		wipe_bytes(req, sizeof(req));
+		wipe_bytes(reply, sizeof(reply));
 		DBG1(DBG_IKE, "eap-simaka-wod: socket exchange failed on %s",
 			 this->socket_path);
 		return FALSE;
@@ -77,9 +90,13 @@ METHOD(simaka_card_t, get_triplet, bool,
 	if (wod_sim_parse_sim_response(reply, (uint8_t *)sres, (uint8_t *)kc) !=
 		WOD_SIM_OK)
 	{
+		wipe_bytes(req, sizeof(req));
+		wipe_bytes(reply, sizeof(reply));
 		DBG1(DBG_IKE, "eap-simaka-wod: invalid SIM auth response");
 		return FALSE;
 	}
+	wipe_bytes(req, sizeof(req));
+	wipe_bytes(reply, sizeof(reply));
 	return TRUE;
 }
 
@@ -91,7 +108,7 @@ METHOD(simaka_card_t, get_quintuplet, status_t,
 	char imsi[32];
 	char req[256];
 	char reply[512];
-	uint8_t auts[WOD_SIM_AUTS_LEN];
+	uint8_t auts[WOD_SIM_AUTS_LEN] = {0};
 	int req_len;
 	wod_sim_result_t r;
 
@@ -105,19 +122,25 @@ METHOD(simaka_card_t, get_quintuplet, status_t,
 									   (const uint8_t *)autn);
 	if (req_len <= 0)
 	{
+		wipe_bytes(req, sizeof(req));
 		return FAILED;
 	}
 	if (!wod_sim_exchange(this->socket_path, req, (size_t)req_len,
 						  reply, sizeof(reply), this->timeout_ms))
 	{
+		wipe_bytes(req, sizeof(req));
+		wipe_bytes(reply, sizeof(reply));
 		DBG1(DBG_IKE, "eap-simaka-wod: socket exchange failed on %s",
 			 this->socket_path);
 		return FAILED;
 	}
 	r = wod_sim_parse_aka_response(reply, (uint8_t *)ck, (uint8_t *)ik,
 								   (uint8_t *)res, res_len, auts);
+	wipe_bytes(req, sizeof(req));
+	wipe_bytes(reply, sizeof(reply));
 	if (r == WOD_SIM_OK)
 	{
+		wipe_bytes(auts, sizeof(auts));
 		return SUCCESS;
 	}
 	if (r == WOD_SIM_RESYNC)
@@ -127,8 +150,10 @@ METHOD(simaka_card_t, get_quintuplet, status_t,
 		memcpy(this->last_auts, auts, WOD_SIM_AUTS_LEN);
 		this->has_auts = true;
 		pthread_mutex_unlock(&this->lock);
+		wipe_bytes(auts, sizeof(auts));
 		return INVALID_STATE;
 	}
+	wipe_bytes(auts, sizeof(auts));
 	DBG1(DBG_IKE, "eap-simaka-wod: USIM AKA auth failed");
 	return FAILED;
 }
@@ -144,7 +169,8 @@ METHOD(simaka_card_t, resync, bool,
 	if (this->has_auts && memcmp(this->last_rand, rand, WOD_SIM_RAND_LEN) == 0)
 	{
 		memcpy(auts, this->last_auts, WOD_SIM_AUTS_LEN);
-		memset(this->last_auts, 0, sizeof(this->last_auts));
+		wipe_bytes(this->last_auts, sizeof(this->last_auts));
+		wipe_bytes(this->last_rand, sizeof(this->last_rand));
 		this->has_auts = false;
 		ok = TRUE;
 	}
@@ -186,6 +212,8 @@ METHOD(plugin_t, destroy, void,
 {
 	if (this->card)
 	{
+		wipe_bytes(this->card->last_auts, sizeof(this->card->last_auts));
+		wipe_bytes(this->card->last_rand, sizeof(this->card->last_rand));
 		pthread_mutex_destroy(&this->card->lock);
 		free(this->card);
 	}

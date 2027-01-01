@@ -349,6 +349,7 @@ struct vdec_vp8_ctx {
     uint32_t cfg_pic_h;
     uint32_t cfg_buf_w;
     uint32_t cfg_buf_h;
+    uint8_t cfg_color_space;
 
     uint8_t seg_enabled;
     uint8_t seg_update_map;
@@ -631,6 +632,18 @@ static void vp8_populate_vsi(struct vdec_vp8_ctx *h, struct vdec_vsi *vsi,
     vsi->crop.top = 0;
     vsi->crop.width = pic_w;
     vsi->crop.height = pic_h;
+
+    memset(&vsi->color_desc, 0, sizeof(vsi->color_desc));
+    vsi->color_desc.full_range = 0U;
+    if (h->cfg_color_space == 0U) {
+        vsi->color_desc.color_primaries = 6U;
+        vsi->color_desc.transform_character = 6U;
+        vsi->color_desc.matrix_coeffs = 6U;
+    } else {
+        vsi->color_desc.color_primaries = 2U;
+        vsi->color_desc.transform_character = 2U;
+        vsi->color_desc.matrix_coeffs = 2U;
+    }
 
     vsi->dec.dpb_sz = 4U;
     vsi->dec.fb_num_planes = num_planes;
@@ -1163,7 +1176,9 @@ static int vp8_hw_parse_frame_header(struct vdec_vp8_ctx *h,
         hdr_len = 3U;
     }
 
-    if (fi->width == 0U || fi->height == 0U || hdr_len + fi->first_part_size > frame_size) {
+    if (fi->width < 64U || fi->height < 64U || fi->width > 1920U || fi->height > 1088U ||
+        fi->width != h->cfg_pic_w || fi->height != h->cfg_pic_h ||
+        hdr_len + fi->first_part_size > frame_size) {
         return -EINVAL;
     }
 
@@ -1185,6 +1200,7 @@ static int vp8_hw_parse_frame_header(struct vdec_vp8_ctx *h,
     if (fi->frame_type == 0U) {
         fi->color_space = (uint8_t)vp8_hw_vld_read_lit(ops, 1U);
         fi->clamping_type = (uint8_t)vp8_hw_vld_read_lit(ops, 1U);
+        h->cfg_color_space = fi->color_space;
         vp8_reset_probs(&h->probs);
         h->seg_enabled = 0U;
         h->seg_update_map = 0U;
@@ -1681,7 +1697,7 @@ static int vp8_start(void *priv, struct vdec_vsi *vsi, const uint32_t data[6]) {
         vp8_return_unused_bufs(vsi, bs_va, fb_va);
         return -EINVAL;
     }
-    if (bs_size > UINT32_MAX - 4096U) {
+    if (bs_size > UINT32_MAX - VP8_BS_TAIL_PAD) {
         vp8_return_unused_bufs(vsi, bs_va, fb_va);
         return -EINVAL;
     }
@@ -1692,33 +1708,23 @@ static int vp8_start(void *priv, struct vdec_vsi *vsi, const uint32_t data[6]) {
         return -EIO;
     }
 
-    {
+    if (!h->header_parsed || fb_va == 0ULL) {
         uint8_t hdr10[10];
         uint32_t probe_len = (bs_size < (uint32_t)sizeof(hdr10)) ? bs_size : (uint32_t)sizeof(hdr10);
         memset(hdr10, 0, sizeof(hdr10));
         memcpy(hdr10, bs_cpu, probe_len);
+        h->hw.unmap_iova(h->hw.ctx, (void *)(uintptr_t)bs_cpu, bs_size);
+        bs_cpu = NULL;
         rc = vp8_probe_uncompressed(hdr10, bs_size, &probe_ft, NULL, NULL, NULL,
                                     &probe_w, &probe_h);
-    }
-    if (rc != 0) {
-        vsi->dec.vdec_changed_info = VDEC_NEED_SEQ_HEADER;
-        if (bs_va != 0ULL) {
-            (void)vdec_ring_push_bs(&vsi->list_free_bs, bs_va);
-        }
-        if (fb_va != 0ULL) {
-            (void)vdec_ring_push_fb(&vsi->list_free, fb_va, 0ULL, 0U, 0U, 0U);
-        }
-        h->hw.unmap_iova(h->hw.ctx, (void *)(uintptr_t)bs_cpu, bs_size);
-        return 0;
-    }
-
-    if (!h->header_parsed || fb_va == 0ULL) {
-        if (probe_ft != 0U || probe_w == 0U || probe_h == 0U) {
+        if (rc != 0 || probe_ft != 0U || probe_w == 0U || probe_h == 0U) {
             vsi->dec.vdec_changed_info = VDEC_NEED_SEQ_HEADER;
             if (bs_va != 0ULL) {
                 (void)vdec_ring_push_bs(&vsi->list_free_bs, bs_va);
             }
-            h->hw.unmap_iova(h->hw.ctx, (void *)(uintptr_t)bs_cpu, bs_size);
+            if (fb_va != 0ULL) {
+                (void)vdec_ring_push_fb(&vsi->list_free, fb_va, 0ULL, 0U, 0U, 0U);
+            }
             return 0;
         }
         if (probe_w < 64U || probe_h < 64U || probe_w > 1920U || probe_h > 1088U) {
@@ -1726,72 +1732,20 @@ static int vp8_start(void *priv, struct vdec_vsi *vsi, const uint32_t data[6]) {
             if (bs_va != 0ULL) {
                 (void)vdec_ring_push_bs(&vsi->list_free_bs, bs_va);
             }
-            h->hw.unmap_iova(h->hw.ctx, (void *)(uintptr_t)bs_cpu, bs_size);
+            if (fb_va != 0ULL) {
+                (void)vdec_ring_push_fb(&vsi->list_free, fb_va, 0ULL, 0U, 0U, 0U);
+            }
             return 0;
         }
         vp8_populate_vsi(h, vsi, probe_w, probe_h);
         h->header_parsed = true;
         vsi->dec.vdec_changed_info = VDEC_RES_CHANGE;
-        h->hw.unmap_iova(h->hw.ctx, (void *)(uintptr_t)bs_cpu, bs_size);
-        return 0;
-    }
-
-    if (probe_ft == 0U && (probe_w != h->cfg_pic_w || probe_h != h->cfg_pic_h)) {
-        if (probe_w < 64U || probe_h < 64U || probe_w > 1920U || probe_h > 1088U) {
-            vsi->dec.vdec_changed_info = VDEC_HW_NOT_SUPPORT;
-            if (bs_va != 0ULL) {
-                (void)vdec_ring_push_bs(&vsi->list_free_bs, bs_va);
-            }
+        if (fb_va != 0ULL) {
             (void)vdec_ring_push_fb(&vsi->list_free, fb_va, 0ULL, 0U, 0U, 0U);
-            h->hw.unmap_iova(h->hw.ctx, (void *)(uintptr_t)bs_cpu, bs_size);
-            return 0;
         }
-        vp8_release_dpb(h, vsi);
-        vp8_reset_codec_state(h);
-        vp8_populate_vsi(h, vsi, probe_w, probe_h);
-        vsi->dec.vdec_changed_info = VDEC_RES_CHANGE;
-        (void)vdec_ring_push_fb(&vsi->list_free, fb_va, 0ULL, 0U, 0U, 0U);
-        h->hw.unmap_iova(h->hw.ctx, (void *)(uintptr_t)bs_cpu, bs_size);
         return 0;
     }
 
-    if (h->wait_key_frame && !h->got_key_frame && probe_ft != 0U) {
-        if (bs_va != 0ULL) {
-            (void)vdec_ring_push_bs(&vsi->list_free_bs, bs_va);
-        }
-        (void)vdec_ring_push_fb(&vsi->list_free, fb_va, 0ULL, 0U, 0U, 0U);
-        vsi->dec.vdec_changed_info = VDEC_OUTPUT_NOT_GENERATED;
-        h->hw.unmap_iova(h->hw.ctx, (void *)(uintptr_t)bs_cpu, bs_size);
-        return 0;
-    }
-    if (probe_ft == 0U) {
-        h->got_key_frame = true;
-    }
-
-    y_dma = vsi->dec.fb_dma[0];
-    num_planes = vsi->dec.fb_num_planes ? vsi->dec.fb_num_planes : h->capture_num_planes;
-    if (y_dma == 0ULL) {
-        h->hw.unmap_iova(h->hw.ctx, (void *)(uintptr_t)bs_cpu, bs_size);
-        vp8_return_unused_bufs(vsi, bs_va, fb_va);
-        return -EINVAL;
-    }
-    if (num_planes >= 2U && vsi->dec.fb_dma[1] != 0ULL) {
-        c_dma = vsi->dec.fb_dma[1];
-    } else {
-        c_dma = y_dma + (uint64_t)h->cfg_buf_w * (uint64_t)h->cfg_buf_h;
-    }
-
-    rc = vp8_ensure_working_buffers(h);
-    if (rc != 0) {
-        h->hw.unmap_iova(h->hw.ctx, (void *)(uintptr_t)bs_cpu, bs_size);
-        vp8_return_unused_bufs(vsi, bs_va, fb_va);
-        return rc;
-    }
-    if (bs_size > UINT32_MAX - VP8_BS_TAIL_PAD) {
-        h->hw.unmap_iova(h->hw.ctx, (void *)(uintptr_t)bs_cpu, bs_size);
-        vp8_return_unused_bufs(vsi, bs_va, fb_va);
-        return -EINVAL;
-    }
     rc = vp8_ensure_bs_stage(h, bs_size + VP8_BS_TAIL_PAD);
     if (rc != 0) {
         h->hw.unmap_iova(h->hw.ctx, (void *)(uintptr_t)bs_cpu, bs_size);
@@ -1807,6 +1761,73 @@ static int vp8_start(void *priv, struct vdec_vsi *vsi, const uint32_t data[6]) {
     }
     h->hw.unmap_iova(h->hw.ctx, (void *)(uintptr_t)bs_cpu, bs_size);
     bs_cpu = NULL;
+
+    {
+        const uint8_t *staged = (const uint8_t *)h->bs_stage.cpu_va;
+        uint8_t hdr10[10];
+        uint32_t probe_len = (bs_size < (uint32_t)sizeof(hdr10)) ? bs_size : (uint32_t)sizeof(hdr10);
+        memset(hdr10, 0, sizeof(hdr10));
+        memcpy(hdr10, staged, probe_len);
+        rc = vp8_probe_uncompressed(hdr10, bs_size, &probe_ft, NULL, NULL, NULL,
+                                    &probe_w, &probe_h);
+    }
+    if (rc != 0) {
+        vsi->dec.vdec_changed_info = VDEC_NEED_SEQ_HEADER;
+        if (bs_va != 0ULL) {
+            (void)vdec_ring_push_bs(&vsi->list_free_bs, bs_va);
+        }
+        if (fb_va != 0ULL) {
+            (void)vdec_ring_push_fb(&vsi->list_free, fb_va, 0ULL, 0U, 0U, 0U);
+        }
+        return 0;
+    }
+
+    if (probe_ft == 0U && (probe_w != h->cfg_pic_w || probe_h != h->cfg_pic_h)) {
+        if (probe_w < 64U || probe_h < 64U || probe_w > 1920U || probe_h > 1088U) {
+            vsi->dec.vdec_changed_info = VDEC_HW_NOT_SUPPORT;
+            if (bs_va != 0ULL) {
+                (void)vdec_ring_push_bs(&vsi->list_free_bs, bs_va);
+            }
+            (void)vdec_ring_push_fb(&vsi->list_free, fb_va, 0ULL, 0U, 0U, 0U);
+            return 0;
+        }
+        vp8_release_dpb(h, vsi);
+        vp8_reset_codec_state(h);
+        vp8_populate_vsi(h, vsi, probe_w, probe_h);
+        vsi->dec.vdec_changed_info = VDEC_RES_CHANGE;
+        (void)vdec_ring_push_fb(&vsi->list_free, fb_va, 0ULL, 0U, 0U, 0U);
+        return 0;
+    }
+
+    if (h->wait_key_frame && !h->got_key_frame && probe_ft != 0U) {
+        if (bs_va != 0ULL) {
+            (void)vdec_ring_push_bs(&vsi->list_free_bs, bs_va);
+        }
+        (void)vdec_ring_push_fb(&vsi->list_free, fb_va, 0ULL, 0U, 0U, 0U);
+        vsi->dec.vdec_changed_info = VDEC_OUTPUT_NOT_GENERATED;
+        return 0;
+    }
+    if (probe_ft == 0U) {
+        h->got_key_frame = true;
+    }
+
+    y_dma = vsi->dec.fb_dma[0];
+    num_planes = vsi->dec.fb_num_planes ? vsi->dec.fb_num_planes : h->capture_num_planes;
+    if (y_dma == 0ULL) {
+        vp8_return_unused_bufs(vsi, bs_va, fb_va);
+        return -EINVAL;
+    }
+    if (num_planes >= 2U && vsi->dec.fb_dma[1] != 0ULL) {
+        c_dma = vsi->dec.fb_dma[1];
+    } else {
+        c_dma = y_dma + (uint64_t)h->cfg_buf_w * (uint64_t)h->cfg_buf_h;
+    }
+
+    rc = vp8_ensure_working_buffers(h);
+    if (rc != 0) {
+        vp8_return_unused_bufs(vsi, bs_va, fb_va);
+        return rc;
+    }
 
     slot_idx = vp8_alloc_slot(h);
     if (slot_idx < 0) {

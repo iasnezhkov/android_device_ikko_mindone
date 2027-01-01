@@ -25,6 +25,8 @@ Status unpackMtkRaw10(const uint8_t* src, size_t src_bytes, uint32_t width, uint
 
 Status ensureUnpackedRaw16(RawImage* raw);
 
+Status remosaicQuadBayerRaw16(RawImage* raw);
+
 Status packMipiRaw10(const uint16_t* src, uint32_t width, uint32_t height,
                      std::vector<uint8_t>* out_packed);
 

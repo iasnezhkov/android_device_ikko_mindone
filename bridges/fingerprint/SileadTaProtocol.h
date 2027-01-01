@@ -241,6 +241,9 @@ class SileadTplStore {
     uint64_t loadDbId();
     uint64_t rotateDbId();
     uint64_t getSecId(uint32_t fid);
+    uint64_t getPrimarySecId();
+    size_t countTemplates();
+    static bool isSafeTemplateFilename(const char (&raw)[64]);
     static bool writeFileAtomic(const std::string& path, const uint8_t* data, size_t len);
     static bool ensureDirectory(const std::string& dir);
 

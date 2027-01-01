@@ -61,6 +61,14 @@ size_t GetMaxOutputBufferSize(const ui::Size& size) {
 #define V4L2_CID_MPEG_MTK_ENCODE_ENABLE_HIGHQUALITY (V4L2_CTRL_CLASS_MPEG | 0x202D)
 #endif
 
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_RC_MAX_QP
+#define V4L2_CID_MPEG_MTK_ENCODE_RC_MAX_QP (V4L2_CTRL_CLASS_MPEG | 0x2024)
+#endif
+
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_RC_MIN_QP
+#define V4L2_CID_MPEG_MTK_ENCODE_RC_MIN_QP (V4L2_CTRL_CLASS_MPEG | 0x2025)
+#endif
+
 void fillDefaultMtkColorDesc(const ui::Size& visibleSize, MtkColorDesc* desc) {
     memset(desc, 0, sizeof(*desc));
 
@@ -764,7 +772,35 @@ bool V4L2Encoder::configureHEVC(C2Config::profile_t outputProfile,
         ALOGW("Failed setting HEVC level/tier/B-frames controls");
     }
 
+    applyQpBounds(V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP);
+
     return true;
+}
+
+void V4L2Encoder::applyQpBounds(uint32_t stdMinQpCtrlId, uint32_t stdMaxQpCtrlId) {
+    std::vector<V4L2ExtCtrl> qpCtrls;
+
+    if (mDevice->isCtrlExposed(V4L2_CID_MPEG_MTK_ENCODE_RC_MIN_QP)) {
+        qpCtrls.emplace_back(V4L2_CID_MPEG_MTK_ENCODE_RC_MIN_QP, kEncoderDefaultMinQp);
+    } else if (mDevice->isCtrlExposed(stdMinQpCtrlId)) {
+        qpCtrls.emplace_back(stdMinQpCtrlId, kEncoderDefaultMinQp);
+    }
+
+    if (mDevice->isCtrlExposed(V4L2_CID_MPEG_MTK_ENCODE_RC_MAX_QP)) {
+        qpCtrls.emplace_back(V4L2_CID_MPEG_MTK_ENCODE_RC_MAX_QP, kEncoderDefaultMaxQp);
+    } else if (mDevice->isCtrlExposed(stdMaxQpCtrlId)) {
+        qpCtrls.emplace_back(stdMaxQpCtrlId, kEncoderDefaultMaxQp);
+    }
+
+    if (qpCtrls.empty()) {
+        ALOGV("Device exposes no rate-control QP bound controls, leaving driver defaults");
+        return;
+    }
+
+    if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG, std::move(qpCtrls))) {
+        ALOGW("Failed setting rate-control QP bounds to [%" PRId32 ", %" PRId32 "]",
+              kEncoderDefaultMinQp, kEncoderDefaultMaxQp);
+    }
 }
 
 bool V4L2Encoder::configureH264(C2Config::profile_t outputProfile,
@@ -798,13 +834,15 @@ bool V4L2Encoder::configureH264(C2Config::profile_t outputProfile,
 
     h264Ctrls.emplace_back(V4L2_CID_MPEG_VIDEO_B_FRAMES, 0);
 
-    h264Ctrls.emplace_back(V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 51);
-
-    int32_t h264Level =
+    const int32_t h264Level =
             static_cast<int32_t>(outputH264Level.value_or(V4L2_MPEG_VIDEO_H264_LEVEL_4_0));
     h264Ctrls.emplace_back(V4L2_CID_MPEG_VIDEO_H264_LEVEL, h264Level);
 
-    mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG, std::move(h264Ctrls));
+    if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG, std::move(h264Ctrls))) {
+        ALOGW("Failed setting H.264 level/B-frames controls");
+    }
+
+    applyQpBounds(V4L2_CID_MPEG_VIDEO_H264_MIN_QP, V4L2_CID_MPEG_VIDEO_H264_MAX_QP);
 
     return true;
 }
@@ -1087,7 +1125,15 @@ bool V4L2Encoder::dequeueOutputBuffer() {
         return false;
     }
 
-    size_t encodedDataSize = buffer->getPlaneBytesUsed(0) - buffer->getPlaneDataOffset(0);
+    const size_t planeBytesUsed = buffer->getPlaneBytesUsed(0);
+    const size_t planeDataOffset = buffer->getPlaneDataOffset(0);
+    if (planeBytesUsed < planeDataOffset) {
+        ALOGE("Invalid V4L2 output plane offsets: bytesused=%zu data_offset=%zu",
+              planeBytesUsed, planeDataOffset);
+        onError();
+        return false;
+    }
+    size_t encodedDataSize = planeBytesUsed - planeDataOffset;
     ::base::TimeDelta timestamp = ::base::TimeDelta::FromMicroseconds(
             buffer->getTimeStamp().tv_usec +
             buffer->getTimeStamp().tv_sec * ::base::Time::kMicrosecondsPerSecond);
@@ -1096,7 +1142,7 @@ bool V4L2Encoder::dequeueOutputBuffer() {
           ", bufferId: %zu, data size: %zu, EOS: %d)",
           timestamp.InMicroseconds(), buffer->bufferId(), encodedDataSize, buffer->isLast());
 
-    if (!mOutputBuffers[buffer->bufferId()]) {
+    if (buffer->bufferId() >= mOutputBuffers.size() || !mOutputBuffers[buffer->bufferId()]) {
         ALOGE("Failed to find output block associated with output buffer");
         onError();
         return false;
@@ -1114,7 +1160,9 @@ bool V4L2Encoder::dequeueOutputBuffer() {
             C2ConstLinearBlock constBlock = bitstreamBuffer->dmabuf->share(
                     bitstreamBuffer->dmabuf->offset(), encodedDataSize, C2Fence());
             C2ReadView readView = constBlock.map().get();
-            extractSPSPPS(readView.data(), encodedDataSize, &mCachedSPS, &mCachedPPS);
+            if (readView.error() == C2_OK && readView.capacity() >= encodedDataSize) {
+                extractSPSPPS(readView.data(), encodedDataSize, &mCachedSPS, &mCachedPPS);
+            }
             mOutputBufferDoneCb.Run(encodedDataSize, timestamp.InMicroseconds(),
                                     buffer->isKeyframe(), std::move(bitstreamBuffer));
         } else {
@@ -1122,6 +1170,11 @@ bool V4L2Encoder::dequeueOutputBuffer() {
             C2ConstLinearBlock constBlock = bitstreamBuffer->dmabuf->share(
                     bitstreamBuffer->dmabuf->offset(), encodedDataSize, C2Fence());
             C2ReadView readView = constBlock.map().get();
+            if (readView.error() != C2_OK || readView.capacity() < encodedDataSize) {
+                ALOGE("Failed to map output read view for IDR prepend");
+                onError();
+                return false;
+            }
 
             std::unique_ptr<BitstreamBuffer> prependedBitstreamBuffer;
             mFetchOutputBufferCb.Run(mOutputBufferSize, &prependedBitstreamBuffer);
@@ -1131,6 +1184,11 @@ bool V4L2Encoder::dequeueOutputBuffer() {
                 return false;
             }
             C2WriteView writeView = prependedBitstreamBuffer->dmabuf->map().get();
+            if (writeView.error() != C2_OK) {
+                ALOGE("Failed to map output write view for IDR prepend");
+                onError();
+                return false;
+            }
 
             size_t newSize = prependSPSPPSToIDR(readView.data(), encodedDataSize, writeView.data(),
                                                 writeView.size(), &mCachedSPS, &mCachedPPS);

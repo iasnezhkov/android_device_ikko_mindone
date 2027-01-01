@@ -1,19 +1,41 @@
-From d5132d43bf94a5dd07f358336163f2cad7c1af80 Mon Sep 17 00:00:00 2001
+From 86831fbabf9c0ea689f8e84b01df096a92469795 Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Fri, 1 Jan 2027 05:23:31 +0700
-Subject: [PATCH] mesa/panfrost: enable Valhall RAR load MLP, unaligned
- vectorization, parallel load scheduling, and PanVK desc/push dedup
+Subject: [PATCH] mesa/panfrost: enable Valhall RAR load MLP, parallel load
+ scheduling, and PanVK desc/push dedup
 
+Split the Bifrost scoreboard's memory dependency tracking into separate
+read and write halves so Valhall read-after-read loads no longer
+serialise on one slot, and let bi_pressure_schedule() carry a pending
+load set so independent loads issue back to back.
+
+mem_vectorize_cb() keeps the early bail at the LOAD.i128 limit and now
+receives a bi_vectorize_ctx, so the arch and the robustness modes are
+available to the callback. The vectorizer in bi_optimize_late() runs
+after pan_postprocess_nir() has already run
+nir_lower_mem_access_bit_sizes(), so nothing splits an under-aligned
+access afterwards and whatever the callback accepts reaches the packer
+as is. The rule the backend assumes is the one mem_access_size_align_cb()
+documents - an access of N bytes needs util_next_power_of_two(N) byte
+alignment - and for any size up to 16 bytes that is exactly the
+condition for never straddling a 16-byte line. Require it on v9+: a
+naturally aligned vec4 still vectorizes into one 128-bit load or store,
+while a 16-byte (or 12-byte) access at 4-byte alignment, which would
+cross a 16-byte line on Mali-G57, is rejected.
+
+On the PanVK side, compare each dynamic buffer offset against the value
+already held in the descriptor state and only flag the state dirty when
+one really changes, and do the same for the pushed constant range.
 ---
  .../compiler/bifrost/bi_pressure_schedule.c   | 51 +++++++++---------
- src/panfrost/compiler/bifrost/bifrost_nir.c   | 33 +++++++++++-
+ src/panfrost/compiler/bifrost/bifrost_nir.c   | 27 +++++++++-
  src/panfrost/compiler/bifrost/compiler.h      |  3 +-
  .../compiler/bifrost/valhall/va_insert_flow.c | 54 +++++++++++++------
  src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c |  3 ++
  src/panfrost/vulkan/panvk_cmd_push_constant.h |  3 ++
- src/panfrost/vulkan/panvk_vX_cmd_desc_state.c | 47 +++++++++-------
+ src/panfrost/vulkan/panvk_vX_cmd_desc_state.c | 45 +++++++++-------
  .../vulkan/panvk_vX_cmd_push_constant.c       | 45 ++++++++++++----
- 8 files changed, 168 insertions(+), 71 deletions(-)
+ 8 files changed, 160 insertions(+), 71 deletions(-)
 
 diff --git a/src/panfrost/compiler/bifrost/bi_pressure_schedule.c b/src/panfrost/compiler/bifrost/bi_pressure_schedule.c
 index 3eb8888..f5fe1ed 100644
@@ -141,7 +163,7 @@ index 3eb8888..f5fe1ed 100644
  
     return dag;
 diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
-index 85ebf2a..e0f44ef 100644
+index 85ebf2a..75c3d07 100644
 --- a/src/panfrost/compiler/bifrost/bifrost_nir.c
 +++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
 @@ -178,6 +178,11 @@ bi_vectorize_filter(const nir_instr *instr, const void *data)
@@ -156,7 +178,7 @@ index 85ebf2a..e0f44ef 100644
  static bool
  mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
                   unsigned num_components, int64_t hole_size,
-@@ -194,8 +199,29 @@ mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
+@@ -194,8 +199,23 @@ mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
     const unsigned bytes = num_components * (bit_size / 8);
     const unsigned max_bytes = 128u / 8u; /* LOAD.i128 */
  
@@ -173,21 +195,15 @@ index 85ebf2a..e0f44ef 100644
 +         (low->intrinsic == nir_intrinsic_load_global ||
 +          low->intrinsic == nir_intrinsic_load_global_constant ||
 +          low->intrinsic == nir_intrinsic_store_global);
-+      if (!is_robust_global) {
-+         if (bytes <= 4)
-+            return true;
-+         if (bytes <= 8)
-+            return combined_align >= 2;
-+         if (bytes <= 12)
-+            return combined_align >= 4;
-+      }
++      if (!is_robust_global)
++         return combined_align >= util_next_power_of_two(bytes);
 +   }
 +
 +   return bytes <= combined_align;
  }
  
  static void
-@@ -295,12 +321,17 @@ bi_optimize_late(nir_shader *nir, uint64_t gpu_id,
+@@ -295,12 +315,17 @@ bi_optimize_late(nir_shader *nir, uint64_t gpu_id,
      * test case: dEQP-VK.subgroups.ballot_broadcast.compute.subgroupbroadcast_u8vec3
      * TODO: Fix RA and re-enable temp vectorization.
      */
@@ -370,10 +386,10 @@ index a8088b4..731c57e 100644
  
  VkResult panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
 diff --git a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
-index 6beab5f..30c6e0f 100644
+index 6beab5f..373269d 100644
 --- a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
 +++ b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
-@@ -25,32 +25,44 @@
+@@ -25,32 +25,42 @@
  #include "vk_command_buffer.h"
  #include "vk_command_pool.h"
  
@@ -403,8 +419,6 @@ index 6beab5f..30c6e0f 100644
 +      }
  
        if (set) {
-+         if (set->layout->dyn_buf_count > 0)
-+            changed = true;
           for (unsigned b = 0; b < set->layout->dyn_buf_count; b++) {
 -            desc_state->dyn_buf_offsets[set_idx][b] =
 -               info->pDynamicOffsets[dynoffset_idx++];
@@ -427,7 +441,7 @@ index 6beab5f..30c6e0f 100644
  }
  
  static struct panvk_descriptor_set *
-@@ -349,19 +361,18 @@ panvk_per_arch(CmdBindDescriptorSets2KHR)(
+@@ -349,19 +359,18 @@ panvk_per_arch(CmdBindDescriptorSets2KHR)(
  {
     VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
  

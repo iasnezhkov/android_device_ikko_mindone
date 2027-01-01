@@ -463,6 +463,16 @@ pub struct TlsSessionMeta {
     pub client_random: Vec<u8>,
 }
 
+impl Drop for TlsSessionMeta {
+    fn drop(&mut self) {
+        for b in &mut self.master_key {
+            unsafe {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XcapHttpResponse {
     pub http_status_code: u32,

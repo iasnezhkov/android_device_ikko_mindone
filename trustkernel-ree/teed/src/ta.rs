@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::abi::{
     TeecUuid, TEE_ERROR_BAD_PARAMETERS, TEE_ERROR_GENERIC, TEE_ERROR_ITEM_NOT_FOUND,
@@ -13,6 +14,31 @@ use crate::abi::{
 
 pub const TEE_ERROR_BAD_FORMAT: u32 = 0xFFFF_0005;
 const JSON_MAX_DEPTH: usize = 20;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+const TA_OPEN_FLAGS: i32 = 0x0100 | 0x0100_0000;
+#[cfg(all(
+    not(target_os = "macos"),
+    any(target_arch = "aarch64", target_arch = "arm")
+))]
+const TA_OPEN_FLAGS: i32 = 0o010_0000 | 0o200_0000;
+#[cfg(all(
+    not(target_os = "macos"),
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const TA_OPEN_FLAGS: i32 = 0o040_0000 | 0o200_0000;
+
+fn read_regular_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(TA_OPEN_FLAGS)
+        .open(path)?;
+    let mut out = Vec::new();
+    file.read_to_end(&mut out)?;
+    Ok(out)
+}
 
 #[derive(Clone, Debug)]
 pub struct TaStore {
@@ -40,12 +66,12 @@ impl TaStore {
         let filename = uuid.ta_filename();
         if let Some(sp) = &self.sptapath {
             let candidate = sp.join(&filename);
-            if let Ok(bytes) = fs::read(&candidate) {
+            if let Ok(bytes) = read_regular_nofollow(&candidate) {
                 return Ok(bytes);
             }
         }
         let sys_candidate = self.systapath.join(&filename);
-        fs::read(&sys_candidate).map_err(|_| TEE_ERROR_ITEM_NOT_FOUND)
+        read_regular_nofollow(&sys_candidate).map_err(|_| TEE_ERROR_ITEM_NOT_FOUND)
     }
 
     pub fn delete_ta(&self, raw_uuid: &[u8]) -> u32 {
@@ -89,6 +115,7 @@ impl TaStore {
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(TA_OPEN_FLAGS)
             .open(&path)
         {
             Ok(f) => f,
@@ -161,15 +188,16 @@ impl TaStore {
             }
         };
         let path = sp.join(&filename);
-        let _ = fs::remove_file(&path);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = sp.join(format!(".{filename}.tmp.{}.{seq}", std::process::id()));
         let ta_bin_off = 12 + resp_msg_len;
         let ta_bin = &out_buf[ta_bin_off..ta_bin_off + ta_bin_len];
         let mut file = match OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o664)
-            .open(&path)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(TA_OPEN_FLAGS)
+            .open(&tmp_path)
         {
             Ok(f) => f,
             Err(_) => {
@@ -179,7 +207,13 @@ impl TaStore {
         };
         if file.write_all(ta_bin).is_err() || file.sync_all().is_err() {
             drop(file);
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(&tmp_path);
+            write_u32_le(out_buf, TEE_ERROR_GENERIC);
+            return TEE_ERROR_GENERIC;
+        }
+        drop(file);
+        if fs::rename(&tmp_path, &path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
             write_u32_le(out_buf, TEE_ERROR_GENERIC);
             return TEE_ERROR_GENERIC;
         }

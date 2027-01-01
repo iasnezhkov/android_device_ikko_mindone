@@ -85,7 +85,8 @@ class TkKeyMintHatVerifier {
     TkKeyMintHatVerifier& operator=(const TkKeyMintHatVerifier&) = delete;
 
     HatValidationResult verify(const std::array<uint8_t, kHwAuthTokenSize>& hatBytes,
-                               int32_t* outKmError = nullptr, uint64_t challenge = 0u);
+                               int32_t* outKmError = nullptr, uint64_t challenge = 0u,
+                               uint64_t expectedUserId = 0u);
 
   private:
     struct CachedKey {

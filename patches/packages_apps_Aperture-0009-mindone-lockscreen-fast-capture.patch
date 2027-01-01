@@ -30,7 +30,7 @@ diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
 index aed4ebd..660e218 100644
 --- a/app/src/main/AndroidManifest.xml
 +++ b/app/src/main/AndroidManifest.xml
-@@ -138,8 +138,11 @@
+@@ -151,8 +151,11 @@
              android:excludeFromRecents="true"
              android:exported="true"
              android:launchMode="singleTask"
@@ -517,7 +517,7 @@ diff --git a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel
 index b32d937..de4dd68 100644
 --- a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
 +++ b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
-@@ -674,15 +674,24 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -675,15 +675,24 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
              )
          } ?: 0
  
@@ -547,7 +547,7 @@ index b32d937..de4dd68 100644
          .stateIn(
              scope = viewModelScope,
              started = SharingStarted.Eagerly,
-@@ -694,7 +703,6 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -695,7 +704,6 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
          .mapLatest { cameraConfiguration ->
              (cameraConfiguration as? CameraConfiguration.Photo)?.camera?.maxResolutionPhotoSize
          }
@@ -555,7 +555,7 @@ index b32d937..de4dd68 100644
          .stateIn(
              scope = viewModelScope,
              started = SharingStarted.Eagerly,
-@@ -702,12 +710,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -703,12 +711,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
          )
  
      val photoMaxResolution = combine(

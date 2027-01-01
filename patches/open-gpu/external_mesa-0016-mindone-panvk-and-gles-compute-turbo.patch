@@ -1,4 +1,4 @@
-From 6ed9538c87716bf7bec86996731917e6f236dda7 Mon Sep 17 00:00:00 2001
+From b6f70e59696df80f5c02c3c628d6db0735cfa9b3 Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Thu, 31 Dec 2026 12:05:01 +0700
 Subject: [PATCH] mesa/panfrost: enable Android PanVK shader disk cache,
@@ -6,7 +6,7 @@ Subject: [PATCH] mesa/panfrost: enable Android PanVK shader disk cache,
  compute
 
 ---
- src/gallium/drivers/panfrost/pan_cmdstream.c  |  79 +++++++++--
+ src/gallium/drivers/panfrost/pan_cmdstream.c  |  79 ++++++++--
  src/gallium/drivers/panfrost/pan_context.c    |  35 ++++-
  src/gallium/drivers/panfrost/pan_context.h    |   1 +
  src/gallium/drivers/panfrost/pan_jm.c         |  49 +++++--
@@ -14,15 +14,15 @@ Subject: [PATCH] mesa/panfrost: enable Android PanVK shader disk cache,
  src/gallium/drivers/panfrost/pan_job.h        |   2 +
  src/mesa/state_tracker/st_glsl_to_nir.cpp     |   2 +-
  src/panfrost/vulkan/jm/panvk_cmd_buffer.h     |   1 +
- src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c  |  56 ++++++++
+ src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c  |  56 +++++++
  .../vulkan/jm/panvk_vX_cmd_dispatch.c         |  44 ++++--
  .../vulkan/panvk_vX_physical_device.c         |   4 +-
  src/util/disk_cache.c                         |  21 ++-
  src/util/disk_cache.h                         |   9 ++
- src/util/disk_cache_os.c                      | 127 ++++++++++++++++--
+ src/util/disk_cache_os.c                      | 137 ++++++++++++++++--
  src/util/disk_cache_os.h                      |   3 +
- src/vulkan/runtime/vk_meta_copy_fill_update.c |  79 ++++++++---
- 16 files changed, 439 insertions(+), 74 deletions(-)
+ src/vulkan/runtime/vk_meta_copy_fill_update.c |  79 +++++++---
+ 16 files changed, 449 insertions(+), 74 deletions(-)
 
 diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
 index 2b898af..b1d1720 100644
@@ -612,7 +612,7 @@ index 94681b7..f86ae92 100644
  disk_cache_put(struct disk_cache *cache, const cache_key key,
                 const void *data, size_t size,
 diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
-index 66a3f5b..906e55d 100644
+index 66a3f5b..b305bcb 100644
 --- a/src/util/disk_cache_os.c
 +++ b/src/util/disk_cache_os.c
 @@ -23,6 +23,7 @@
@@ -623,7 +623,7 @@ index 66a3f5b..906e55d 100644
  #include <inttypes.h>
  #include <stdbool.h>
  #include <stddef.h>
-@@ -937,10 +938,72 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+@@ -937,10 +938,82 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
        }
     }
  
@@ -668,9 +668,19 @@ index 66a3f5b..906e55d 100644
 +                     }
 +                  }
 +                  if (valid && has_dot) {
-+                     base = ralloc_asprintf(
-+                        mem_ctx, "/data/user/%u/%s/cache",
++                     char *de_base = ralloc_asprintf(
++                        mem_ctx, "/data/user_de/%u/%s/cache",
 +                        uid / 100000u, cmdline);
++                     struct stat de_st;
++                     if (de_base && stat(de_base, &de_st) == 0 &&
++                         S_ISDIR(de_st.st_mode) &&
++                         access(de_base, W_OK | X_OK) == 0) {
++                        base = de_base;
++                     } else {
++                        base = ralloc_asprintf(
++                           mem_ctx, "/data/user/%u/%s/cache",
++                           uid / 100000u, cmdline);
++                     }
 +                  }
 +               }
 +               if (base) {
@@ -697,7 +707,7 @@ index 66a3f5b..906e55d 100644
           path = concatenate_and_mkdir(mem_ctx, home, ".cache", mkdir);
           if (!path)
              return NULL;
-@@ -951,6 +1014,41 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+@@ -951,6 +1024,41 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
        }
     }
  
@@ -739,7 +749,7 @@ index 66a3f5b..906e55d 100644
     if (!path) {
        char *buf;
        size_t buf_size;
-@@ -985,6 +1083,10 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+@@ -985,6 +1093,10 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
        if (!path)
           return NULL;
     }
@@ -750,7 +760,7 @@ index 66a3f5b..906e55d 100644
  
     if (cache_type == DISK_CACHE_SINGLE_FILE) {
        path = concatenate_and_mkdir(mem_ctx, path, driver_id, mkdir);
-@@ -1000,22 +1102,19 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+@@ -1000,22 +1112,19 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
  }
  
  bool
@@ -780,7 +790,7 @@ index 66a3f5b..906e55d 100644
  #else
     bool disable_by_default = false;
  #endif
-@@ -1039,6 +1138,12 @@ disk_cache_enabled()
+@@ -1039,6 +1148,12 @@ disk_cache_enabled()
     return true;
  }
  

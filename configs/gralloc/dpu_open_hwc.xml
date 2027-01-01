@@ -6,7 +6,7 @@
     <ip_capabilities ip="DPU">
         <feature name="FORMAT_R10G10B10A2" permission="RW" />
         <feature name="FORMAT_R16G16B16A16_FLOAT" permission="NO" />
-        <feature name="AFBC_16X16" permission="RW" />
+        <feature name="AFBC_16X16" permission="NO" />
         <feature name="AFBC_32X8" permission="RW" />
         <feature name="AFBC_YUV" permission="NO" />
         <feature name="AFBC_BLOCK_SPLIT" permission="RW" />

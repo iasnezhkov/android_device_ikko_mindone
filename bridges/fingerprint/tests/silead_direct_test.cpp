@@ -658,7 +658,7 @@ void testTkTeecClientAbiAndWire() {
     TkIoOps ops;
     ops.openFn = [&](const char* path, int flags) -> int {
         expect(std::strcmp(path, "/dev/tkcoredrv") == 0, "tk devPath");
-        expect((flags & O_RDWR) != 0, "tk O_RDWR");
+        expect((flags & O_ACCMODE) == O_RDONLY && (flags & O_CLOEXEC) != 0, "tk O_RDONLY|O_CLOEXEC");
         ++openedCount;
         return 100;
     };
@@ -1054,6 +1054,39 @@ void testSileadTaProtocolAllCommandsAndTplStore() {
                "corrupt tpl fails checksum");
     }
     expect(reloaded.getIdList(true).empty(), "corrupt tpl auto-removed after 5 failures");
+
+    {
+        TempDir countTmp;
+        SileadTplStore counted;
+        counted.setPath(countTmp.path);
+        expect(counted.countTemplates() == 0u, "countTemplates empty store");
+
+        const std::vector<uint8_t> tplA = {1, 1, 2, 3, 5, 8};
+        const std::vector<uint8_t> tplB = {2, 7, 1, 8, 2, 8};
+        uint32_t fidA = 0u;
+        uint32_t fidB = 0u;
+        expect(counted.saveTemplate(tplA.data(), static_cast<uint32_t>(tplA.size()),
+                                    0x1111222233334444ull, fidA) == 0,
+               "countTemplates saveTemplate A");
+        expect(counted.countTemplates() == 1u, "countTemplates after first enrollment");
+        expect(counted.saveTemplate(tplB.data(), static_cast<uint32_t>(tplB.size()),
+                                    0x1111222233334444ull, fidB) == 0,
+               "countTemplates saveTemplate B");
+        expect(counted.countTemplates() == 2u, "countTemplates after second enrollment");
+
+        expect(counted.removeTemplate(fidA) == 0, "countTemplates removeTemplate A");
+        expect(counted.countTemplates() == 1u, "countTemplates after partial removal");
+        expect(counted.getPrimarySecId() == 0x1111222233334444ull,
+               "primary secId survives partial removal");
+
+        expect(counted.removeTemplate(fidB) == 0, "countTemplates removeTemplate B");
+        expect(counted.countTemplates() == 0u, "countTemplates reaches zero");
+        expect(counted.getPrimarySecId() == 0u, "primary secId cleared at zero templates");
+
+        SileadTplStore countedReload;
+        countedReload.setPath(countTmp.path);
+        expect(countedReload.countTemplates() == 0u, "countTemplates zero after reload");
+    }
 
     TempDir legacyTmp;
     LegacyTplIndex legacy{};
@@ -2622,6 +2655,12 @@ void testStoreNormalZeroAuthIdAndKeyMintHatVerifier() {
                "mismatched non-zero challenge rejected structurally before TEE");
         expect(verifier.verify(chHat, &errOut, 0x55u) == HatValidationResult::kOk,
                "matching non-zero challenge accepted");
+
+        expect(verifier.verify(hat, &errOut, 0u, 0x1122334455667788ull) ==
+                       HatValidationResult::kInvalidStructure,
+               "mismatched expectedUserId rejected structurally before TEE");
+        expect(verifier.verify(hat, &errOut, 0u, 0x42u) == HatValidationResult::kOk,
+               "matching expectedUserId accepted");
 
         failFinishTaOriginErr = true;
         expect(verifier.verify(hat, &errOut) == HatValidationResult::kTeeUnavailable,

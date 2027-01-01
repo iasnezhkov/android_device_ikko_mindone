@@ -209,6 +209,61 @@ int main(void) {
             assert(!g_sockets[i].in_use);
             assert(!g_filters[i].in_use);
         }
+
+        {
+            uint8_t b1[IMSA_BODY_FILTER_REGISTER];
+            uint8_t b2[IMSA_BODY_FILTER_REGISTER];
+            memset(b1, 0, sizeof(b1));
+            uint32_t id1 = 100, id2 = 101;
+            memcpy(b1, &id1, sizeof(id1));
+            b1[9] = 1;
+            b1[10] = 127;
+            b1[13] = 1;
+            uint16_t shared_port = 41999;
+            memcpy(b1 + 42, &shared_port, sizeof(shared_port));
+            memcpy(b2, b1, sizeof(b2));
+            memcpy(b2, &id2, sizeof(id2));
+
+            handle_imsa_filter_register(b1, sizeof(b1));
+            handle_imsa_filter_register(b2, sizeof(b2));
+            int s1 = filter_find_by_id(id1);
+            int s2 = filter_find_by_id(id2);
+            assert(s1 >= 0 && s2 >= 0);
+            int shared_sid = g_filters[s1].socket_id;
+            assert(shared_sid >= 0 && shared_sid == g_filters[s2].socket_id);
+
+            uint8_t dereg[IMSA_BODY_FILTER_DEREGISTER];
+            memset(dereg, 0, sizeof(dereg));
+            memcpy(dereg, &id1, sizeof(id1));
+            handle_imsa_filter_deregister(dereg, sizeof(dereg));
+            assert(g_sockets[shared_sid].in_use && g_sockets[shared_sid].fd >= 0);
+            assert(g_sockets[shared_sid].filter_id == s2);
+
+            memcpy(dereg, &id2, sizeof(id2));
+            handle_imsa_filter_deregister(dereg, sizeof(dereg));
+            assert(!g_sockets[shared_sid].in_use);
+        }
+
+        {
+            int bad_pipe[2];
+            assert(pipe(bad_pipe) == 0);
+            assert(filter_insert_socket(bad_pipe[0]) == -1);
+            close(bad_pipe[1]);
+
+            struct sockaddr_storage ss;
+            socklen_t slen = 0;
+            uint16_t port = 5060;
+            uint8_t lo4[4] = {127, 0, 0, 1};
+            assert(filter_addr(1, lo4, (const uint8_t *)&port, &ss, &slen) == 0);
+            assert(!is_allowed_remote_addr(&ss));
+            uint8_t ll4[4] = {169, 254, 1, 1};
+            assert(filter_addr(1, ll4, (const uint8_t *)&port, &ss, &slen) == 0);
+            assert(!is_allowed_remote_addr(&ss));
+            uint8_t pub4[4] = {203, 0, 113, 10};
+            assert(filter_addr(1, pub4, (const uint8_t *)&port, &ss, &slen) == 0);
+            assert(is_allowed_remote_addr(&ss));
+        }
+
         close(pipes[0]);
         close(pipes[1]);
         g_imsa.fd = -1;

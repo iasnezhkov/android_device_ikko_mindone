@@ -1009,7 +1009,7 @@ int venc_mt6789_set_param(struct venc_mt6789_enc *enc,
         }
         return 0;
     case VENC_SET_PARAM_ADJUST_MIN_QP:
-        if (data_item >= 1U && data && (int32_t)data[0] > 0 && data[0] <= 51U) {
+        if (data_item >= 1U && data && (int32_t)data[0] >= 0 && data[0] <= 51U) {
             venc_rc_set_qp_bounds(&enc->rc, data[0], enc->rc.cfg.max_qp);
         }
         return 0;

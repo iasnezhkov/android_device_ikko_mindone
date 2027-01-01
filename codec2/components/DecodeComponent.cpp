@@ -238,10 +238,7 @@ std::unique_ptr<VideoFramePool> DecodeComponent::getVideoFramePool(const ui::Siz
                                   mDecoderTaskRunner);
 }
 
-c2_status_t DecodeComponent::stop() {
-    ALOGV("%s()", __func__);
-    std::lock_guard<std::mutex> lock(mStartStopLock);
-
+c2_status_t DecodeComponent::stopLocked() {
     auto currentState = mComponentState.load();
     if (currentState != ComponentState::RUNNING && currentState != ComponentState::ERROR) {
         ALOGE("Could not stop at %s state", ComponentStateToString(currentState));
@@ -259,6 +256,12 @@ c2_status_t DecodeComponent::stop() {
     return C2_OK;
 }
 
+c2_status_t DecodeComponent::stop() {
+    ALOGV("%s()", __func__);
+    std::lock_guard<std::mutex> lock(mStartStopLock);
+    return stopLocked();
+}
+
 void DecodeComponent::stopTask() {
     ATRACE_CALL();
     ALOGV("%s()", __func__);
@@ -272,12 +275,13 @@ void DecodeComponent::stopTask() {
 
 c2_status_t DecodeComponent::reset() {
     ALOGV("%s()", __func__);
+    std::lock_guard<std::mutex> lock(mStartStopLock);
     auto currentState = mComponentState.load();
 
     if (currentState == ComponentState::STOPPED)
         return C2_OK;
 
-    return stop();
+    return stopLocked();
 }
 
 c2_status_t DecodeComponent::release() {
@@ -314,6 +318,7 @@ void DecodeComponent::releaseTask() {
 c2_status_t DecodeComponent::setListener_vb(const std::shared_ptr<C2Component::Listener>& listener,
                                             c2_blocking_t mayBlock) {
     ALOGV("%s()", __func__);
+    std::lock_guard<std::mutex> lock(mStartStopLock);
 
     auto currentState = mComponentState.load();
     if (currentState == ComponentState::RELEASED ||
@@ -327,14 +332,17 @@ c2_status_t DecodeComponent::setListener_vb(const std::shared_ptr<C2Component::L
         return C2_BLOCKING;
     }
 
-    if (!mDecoderThread.IsRunning()) {
+    if (!mDecoderThread.IsRunning() || !mDecoderTaskRunner) {
         mListener = listener;
         return C2_OK;
     }
 
     ::base::WaitableEvent done;
-    mDecoderTaskRunner->PostTask(
-            FROM_HERE, ::base::Bind(&DecodeComponent::setListenerTask, mWeakThis, listener, &done));
+    if (!mDecoderTaskRunner->PostTask(
+                FROM_HERE,
+                ::base::Bind(&DecodeComponent::setListenerTask, mWeakThis, listener, &done))) {
+        return C2_BAD_STATE;
+    }
     done.Wait();
     return C2_OK;
 }
@@ -350,15 +358,20 @@ void DecodeComponent::setListenerTask(const std::shared_ptr<Listener>& listener,
 
 c2_status_t DecodeComponent::queue_nb(std::list<std::unique_ptr<C2Work>>* const items) {
     ALOGV("%s()", __func__);
+    if (!items) {
+        return C2_BAD_VALUE;
+    }
+    std::lock_guard<std::mutex> lock(mStartStopLock);
 
     auto currentState = mComponentState.load();
-    if (currentState != ComponentState::RUNNING) {
+    if (currentState != ComponentState::RUNNING || !mDecoderThread.IsRunning() ||
+        !mDecoderTaskRunner) {
         ALOGE("Could not queue at state: %s", ComponentStateToString(currentState));
         return C2_BAD_STATE;
     }
 
     while (!items->empty()) {
-        if (ATRACE_ENABLED()) {
+        if (ATRACE_ENABLED() && items->front()) {
             const std::string atraceLabel = ::base::StringPrintf("#%u C2Work", mDebugStreamId);
             ATRACE_ASYNC_BEGIN(atraceLabel.c_str(),
                                items->front()->input.ordinal.frameIndex.peekull());
@@ -374,11 +387,16 @@ c2_status_t DecodeComponent::queue_nb(std::list<std::unique_ptr<C2Work>>* const 
 
 void DecodeComponent::queueTask(std::unique_ptr<C2Work> work) {
     ATRACE_CALL();
+    if (!work) {
+        ALOGE("Invalid work: null C2Work");
+        reportError(C2_BAD_VALUE);
+        return;
+    }
     ALOGV("%s(): flags=0x%x, index=%llu, timestamp=%llu", __func__, work->input.flags,
           work->input.ordinal.frameIndex.peekull(), work->input.ordinal.timestamp.peekull());
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
 
-    if (work->worklets.size() != 1u || work->input.buffers.size() > 1u) {
+    if (work->worklets.size() != 1u || !work->worklets.front() || work->input.buffers.size() > 1u) {
         ALOGE("Invalid work: worklets.size()=%zu, input.buffers.size()=%zu", work->worklets.size(),
               work->input.buffers.size());
         work->result = C2_CORRUPTED;
@@ -439,12 +457,17 @@ void DecodeComponent::pumpPendingWorks() {
         const bool isCSDWork = pendingWork->input.flags & C2FrameData::FLAG_CODEC_CONFIG;
         const bool isEmptyWork = pendingWork->input.buffers.front() == nullptr;
         const bool isEOSWork = pendingWork->input.flags & C2FrameData::FLAG_END_OF_STREAM;
-        const C2Work* work = pendingWork.get();
         ALOGV("Process C2Work bitstreamId=%d isCSDWork=%d, isEmptyWork=%d", bitstreamId, isCSDWork,
               isEmptyWork);
 
-        auto res = mWorksAtDecoder.insert(std::make_pair(bitstreamId, std::move(pendingWork)));
-        ALOGW_IF(!res.second, "We already inserted bitstreamId %d to decoder?", bitstreamId);
+        auto [it, inserted] = mWorksAtDecoder.try_emplace(bitstreamId, std::move(pendingWork));
+        if (!inserted) {
+            ALOGW("Duplicate bitstreamId %d already queued at decoder", bitstreamId);
+            pendingWork->result = C2_BAD_VALUE;
+            reportWork(std::move(pendingWork));
+            continue;
+        }
+        const C2Work* work = it->second.get();
 
         if (!isEmptyWork) {
             if (isCSDWork) {
@@ -499,9 +522,18 @@ bool DecodeComponent::updateCodedColorAspects(const C2Work* work,
 }
 
 void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* work) {
-
-    C2ConstLinearBlock linearBlock = work->input.buffers.front()->data().linearBlocks().front();
-    ALOG_ASSERT(linearBlock.size() > 0u, "Input buffer of work(%d) is empty.", bitstreamId);
+    if (!work || work->input.buffers.empty() || !work->input.buffers.front()) {
+        ALOGE("Missing input buffer in CSD work(%d)", bitstreamId);
+        reportError(C2_BAD_VALUE);
+        return;
+    }
+    const auto& linearBlocks = work->input.buffers.front()->data().linearBlocks();
+    if (linearBlocks.empty() || linearBlocks.front().size() == 0u) {
+        ALOGE("Input linear block of CSD work(%d) is missing or empty.", bitstreamId);
+        reportError(C2_BAD_VALUE);
+        return;
+    }
+    C2ConstLinearBlock linearBlock = linearBlocks.front();
 
     if (mIntfImpl->getVideoCodec() == VideoCodec::VP9) {
 
@@ -516,9 +548,18 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
 }
 
 void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work) {
-
-    C2ConstLinearBlock linearBlock = work->input.buffers.front()->data().linearBlocks().front();
-    ALOG_ASSERT(linearBlock.size() > 0u, "Input buffer of work(%d) is empty.", bitstreamId);
+    if (!work || work->input.buffers.empty() || !work->input.buffers.front()) {
+        ALOGE("Missing input buffer in work(%d)", bitstreamId);
+        reportError(C2_BAD_VALUE);
+        return;
+    }
+    const auto& linearBlocks = work->input.buffers.front()->data().linearBlocks();
+    if (linearBlocks.empty() || linearBlocks.front().size() == 0u) {
+        ALOGE("Input linear block of work(%d) is missing or empty.", bitstreamId);
+        reportError(C2_BAD_VALUE);
+        return;
+    }
+    C2ConstLinearBlock linearBlock = linearBlocks.front();
 
     if (!updateCodedColorAspects(work, linearBlock, true)) {
         return;
@@ -546,7 +587,10 @@ void DecodeComponent::onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStat
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
 
     auto it = mWorksAtDecoder.find(bitstreamId);
-    ALOG_ASSERT(it != mWorksAtDecoder.end());
+    if (it == mWorksAtDecoder.end()) {
+        ALOGW("onDecodeDone: bitstreamId=%d not found in mWorksAtDecoder", bitstreamId);
+        return;
+    }
     C2Work* work = it->second.get();
 
     switch (status) {
@@ -786,9 +830,11 @@ c2_status_t DecodeComponent::flush_sm(flush_mode_t mode,
                                       std::list<std::unique_ptr<C2Work>>* const  ) {
     ATRACE_CALL();
     ALOGV("%s()", __func__);
+    std::lock_guard<std::mutex> lock(mStartStopLock);
 
     auto currentState = mComponentState.load();
-    if (currentState != ComponentState::RUNNING) {
+    if (currentState != ComponentState::RUNNING || !mDecoderThread.IsRunning() ||
+        !mDecoderTaskRunner) {
         ALOGE("Could not flush at state: %s", ComponentStateToString(currentState));
         return C2_BAD_STATE;
     }
@@ -851,9 +897,11 @@ void DecodeComponent::reportAbandonedWorks() {
 
 c2_status_t DecodeComponent::drain_nb(drain_mode_t mode) {
     ALOGV("%s(mode=%u)", __func__, mode);
+    std::lock_guard<std::mutex> lock(mStartStopLock);
 
     auto currentState = mComponentState.load();
-    if (currentState != ComponentState::RUNNING) {
+    if (currentState != ComponentState::RUNNING || !mDecoderThread.IsRunning() ||
+        !mDecoderTaskRunner) {
         ALOGE("Could not drain at state: %s", ComponentStateToString(currentState));
         return C2_BAD_STATE;
     }

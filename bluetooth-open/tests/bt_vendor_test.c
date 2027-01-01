@@ -33,9 +33,12 @@ static pthread_mutex_t g_mock_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_mock_cond = PTHREAD_COND_INITIALIZER;
 static int g_open_fail_count;
 static int g_open_calls;
+static int g_last_open_flags;
 static int g_close_calls;
 static int g_ioctl_calls;
 static unsigned long g_last_ioctl_req;
+static uintptr_t g_last_ioctl_arg_val;
+static uint8_t g_last_ioctl_dbg[32];
 static bool g_prop_ready;
 static bool g_nvram_present;
 static uint8_t g_nvram_fixture[440];
@@ -52,7 +55,7 @@ static size_t g_alloc_outstanding;
 
 static int bt_sys_open(const char *path, int flags)
 {
-    (void)flags;
+    g_last_open_flags = flags;
     assert(strcmp(path, "/dev/stpbt") == 0);
     g_open_calls++;
     if (g_open_fail_count > 0) {
@@ -72,10 +75,12 @@ static int bt_sys_close(int fd)
 
 static int bt_sys_ioctl(int fd, unsigned long req, void *arg)
 {
-    (void)arg;
     assert(fd == 42);
     g_ioctl_calls++;
     g_last_ioctl_req = req;
+    g_last_ioctl_arg_val = (uintptr_t)arg;
+    if (req == _IOW(0xb0, 4, void *) && arg != NULL)
+        memcpy(g_last_ioctl_dbg, arg, sizeof(g_last_ioctl_dbg));
     return 0;
 }
 
@@ -136,15 +141,17 @@ struct reply_args {
 static void *reply_worker(void *arg)
 {
     struct reply_args *r = (struct reply_args *)arg;
-    HC_BT_HDR *evt = (HC_BT_HDR *)mock_alloc((int)(sizeof(HC_BT_HDR) + 6U));
+    const uint16_t off = (r->opcode == 0xFC1AU) ? 4U : 0U;
+    HC_BT_HDR *evt = (HC_BT_HDR *)mock_alloc((int)(sizeof(HC_BT_HDR) + off + 6U));
     evt->event = 0x1000U;
+    evt->offset = off;
     evt->len = 6U;
-    evt->data[0] = 0x0EU;
-    evt->data[1] = 4U;
-    evt->data[2] = 1U;
-    evt->data[3] = (uint8_t)(r->opcode & 0xFFU);
-    evt->data[4] = (uint8_t)((r->opcode >> 8) & 0xFFU);
-    evt->data[5] = (g_fail_opcode != 0 && r->opcode == g_fail_opcode) ? 0x12U : 0x00U;
+    evt->data[off + 0] = 0x0EU;
+    evt->data[off + 1] = 4U;
+    evt->data[off + 2] = 1U;
+    evt->data[off + 3] = (uint8_t)(r->opcode & 0xFFU);
+    evt->data[off + 4] = (uint8_t)((r->opcode >> 8) & 0xFFU);
+    evt->data[off + 5] = (g_fail_opcode != 0 && r->opcode == g_fail_opcode) ? 0x12U : 0x00U;
     r->cb(evt);
     free(r);
     return NULL;
@@ -280,6 +287,7 @@ static void test_full_mt6789_init_sequence(void)
     int fds[CH_MAX] = {-1, -1, -1, -1};
     assert(BLUETOOTH_VENDOR_LIB_INTERFACE.op(BT_VND_OP_USERIAL_OPEN, fds) == 1);
     assert(fds[CH_CMD] == 42);
+    assert((g_last_open_flags & O_CLOEXEC) != 0);
     assert(g_open_calls == 3);
 
     assert(BLUETOOTH_VENDOR_LIB_INTERFACE.op(BT_VND_OP_FW_CFG, NULL) == 0);
@@ -324,10 +332,15 @@ static void test_full_mt6789_init_sequence(void)
     uint8_t reason = 3;
     assert(BLUETOOTH_VENDOR_LIB_INTERFACE.op(BT_VND_OP_SET_FW_ASSERT, &reason) == 0);
     assert(g_last_ioctl_req == COMBO_IOCTL_FW_ASSERT);
+    assert(g_last_ioctl_arg_val == 3U);
 
-    uint32_t dbg[2] = {1, 2};
+    uint8_t dbg[32];
+    memset(dbg, 'A', sizeof(dbg));
     assert(BLUETOOTH_VENDOR_LIB_INTERFACE.op(BT_VND_OP_SET_BTHOST, dbg) == 0);
     assert(g_last_ioctl_req == COMBO_IOCTL_BT_HOST_DEBUG);
+    assert(g_last_ioctl_dbg[31] == '\0');
+    for (size_t i = 0; i < 31U; i++)
+        assert(g_last_ioctl_dbg[i] == 'A');
 
     assert(BLUETOOTH_VENDOR_LIB_INTERFACE.op((bt_vendor_opcode_t)99, NULL) == -1);
 
@@ -399,6 +412,40 @@ static void test_hci_error_propagates_fail(void)
     assert(g_alloc_outstanding == 0U);
 }
 
+static void test_bthost_debug_never_overreads_short_string(void)
+{
+    reset_mocks();
+    unsigned char init_bda[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    assert(BLUETOOTH_VENDOR_LIB_INTERFACE.init(&g_mock_cbs, init_bda) == 0);
+    int fds[CH_MAX] = {-1, -1, -1, -1};
+    assert(BLUETOOTH_VENDOR_LIB_INTERFACE.op(BT_VND_OP_USERIAL_OPEN, fds) == 1);
+
+    static const char kShort[] = "bthost";
+    char *exact = (char *)malloc(sizeof(kShort));
+    assert(exact != NULL);
+    memcpy(exact, kShort, sizeof(kShort));
+
+    memset(g_last_ioctl_dbg, 0x5A, sizeof(g_last_ioctl_dbg));
+    assert(BLUETOOTH_VENDOR_LIB_INTERFACE.op(BT_VND_OP_SET_BTHOST, exact) == 0);
+    free(exact);
+    assert(g_last_ioctl_req == COMBO_IOCTL_BT_HOST_DEBUG);
+    assert(memcmp(g_last_ioctl_dbg, kShort, sizeof(kShort)) == 0);
+    for (size_t i = sizeof(kShort); i < sizeof(g_last_ioctl_dbg); i++)
+        assert(g_last_ioctl_dbg[i] == 0);
+
+    char *unterminated = (char *)malloc(64U);
+    assert(unterminated != NULL);
+    memset(unterminated, 'Z', 64U);
+    assert(BLUETOOTH_VENDOR_LIB_INTERFACE.op(BT_VND_OP_SET_BTHOST, unterminated) == 0);
+    free(unterminated);
+    assert(g_last_ioctl_dbg[30] == 'Z');
+    assert(g_last_ioctl_dbg[31] == '\0');
+
+    assert(BLUETOOTH_VENDOR_LIB_INTERFACE.op(BT_VND_OP_USERIAL_CLOSE, NULL) == 0);
+    BLUETOOTH_VENDOR_LIB_INTERFACE.cleanup();
+    assert(g_alloc_outstanding == 0U);
+}
+
 static void test_reopen_after_close_retries_open(void)
 {
     reset_mocks();
@@ -426,7 +473,8 @@ int main(void)
     test_fallback_bdaddr_and_missing_nvram();
     test_early_close_cancels_inflight_fw_cfg();
     test_hci_error_propagates_fail();
+    test_bthost_debug_never_overreads_short_string();
     test_reopen_after_close_retries_open();
-    printf("PASS bt_vendor_mindone: 5/5 tests (init, fallback, early-close, error, reopen-retry)\n");
+    printf("PASS bt_vendor_mindone: 6/6 tests (init, fallback, early-close, error, bthost-bounded, reopen-retry)\n");
     return 0;
 }

@@ -1555,10 +1555,10 @@ void vdec_hevc_compute_stream_info(const struct vdec_hevc_sps *sps,
     uint32_t buf_h;
     uint32_t sub_w;
     uint32_t sub_h;
-    uint32_t crop_l = 0U;
-    uint32_t crop_r = 0U;
-    uint32_t crop_t = 0U;
-    uint32_t crop_b = 0U;
+    uint64_t crop_l = 0ULL;
+    uint64_t crop_r = 0ULL;
+    uint64_t crop_t = 0ULL;
+    uint64_t crop_b = 0ULL;
     uint32_t vis_w;
     uint32_t vis_h;
     uint32_t max_sub;
@@ -1580,21 +1580,21 @@ void vdec_hevc_compute_stream_info(const struct vdec_hevc_sps *sps,
     sub_h = (sps->chroma_format_idc == 1U) ? 2U : 1U;
 
     if (sps->conformance_window_flag) {
-        crop_l = sps->conf_win_left_offset * sub_w;
-        crop_r = sps->conf_win_right_offset * sub_w;
-        crop_t = sps->conf_win_top_offset * sub_h;
-        crop_b = sps->conf_win_bottom_offset * sub_h;
+        crop_l = (uint64_t)sps->conf_win_left_offset * (uint64_t)sub_w;
+        crop_r = (uint64_t)sps->conf_win_right_offset * (uint64_t)sub_w;
+        crop_t = (uint64_t)sps->conf_win_top_offset * (uint64_t)sub_h;
+        crop_b = (uint64_t)sps->conf_win_bottom_offset * (uint64_t)sub_h;
     }
-    if (crop_l + crop_r < coded_w) {
-        vis_w = coded_w - crop_l - crop_r;
+    if (crop_l <= (uint64_t)coded_w && crop_r < (uint64_t)coded_w - crop_l) {
+        vis_w = coded_w - (uint32_t)crop_l - (uint32_t)crop_r;
     } else {
-        crop_l = 0U;
+        crop_l = 0ULL;
         vis_w = coded_w;
     }
-    if (crop_t + crop_b < coded_h) {
-        vis_h = coded_h - crop_t - crop_b;
+    if (crop_t <= (uint64_t)coded_h && crop_b < (uint64_t)coded_h - crop_t) {
+        vis_h = coded_h - (uint32_t)crop_t - (uint32_t)crop_b;
     } else {
-        crop_t = 0U;
+        crop_t = 0ULL;
         vis_h = coded_h;
     }
 

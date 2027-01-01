@@ -1,4 +1,11 @@
 # SPDX-FileCopyrightText: 2026 The LineageOS Project
 # SPDX-License-Identifier: Apache-2.0
 
-allow hal_keymint_default tkcore_admin_device:chr_file { read write open ioctl };
+allow hal_keymint_default tkcore_admin_device:chr_file { read open ioctl };
+allowxperm hal_keymint_default tkcore_admin_device:chr_file ioctl {
+    MINDONE_TK_OPEN_SESSION_IOC
+    MINDONE_TK_INVOKE_COMMAND_IOC
+    MINDONE_TK_REQUEST_CANCELLATION_IOC
+    MINDONE_TK_ALLOC_SHM_IOC
+    MINDONE_TK_QUERY_DRV_FEATURE_IOC
+};

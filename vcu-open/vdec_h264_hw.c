@@ -123,6 +123,8 @@ struct vdec_h264_ctx {
     uint32_t cfg_buf_w;
     uint32_t cfg_buf_h;
     uint32_t cfg_dpb_sz;
+    uint32_t cfg_bitdepth;
+    uint32_t cfg_fourcc;
     struct vcu_v4l2_rect cfg_crop;
 
     struct vdec_h264_dpb dpb;
@@ -996,6 +998,8 @@ static void populate_vsi_from_sps(struct vdec_h264_ctx *h,
     h->cfg_buf_w = vsi->pic.buf_w;
     h->cfg_buf_h = vsi->pic.buf_h;
     h->cfg_dpb_sz = dpb_sz;
+    h->cfg_bitdepth = vsi->pic.bitdepth;
+    h->cfg_fourcc = vsi->pic.fourcc;
     h->cfg_crop = vsi->crop;
 }
 
@@ -1181,6 +1185,9 @@ static int h264_start(void *priv, struct vdec_vsi *vsi, const uint32_t data[6]) 
         if (bs_va != 0ULL) {
             (void)vdec_ring_push_bs(&vsi->list_free_bs, bs_va);
         }
+        if (fb_va != 0ULL) {
+            (void)vdec_ring_push_fb(&vsi->list_free, fb_va, 0ULL, 0U, 0U, 0U);
+        }
         return 0;
     }
 
@@ -1205,10 +1212,25 @@ static int h264_start(void *priv, struct vdec_vsi *vsi, const uint32_t data[6]) 
             return 0;
         }
 
+        const struct vdec_h264_sps *use_sps_ptr = &h->sps[use_sps];
+        uint32_t use_w = (use_sps_ptr->pic_width_in_mbs_minus1 + 1U) * 16U;
+        uint32_t use_h = (use_sps_ptr->pic_height_in_map_units_minus1 + 1U) *
+                         (2U - use_sps_ptr->frame_mbs_only_flag) * 16U;
+        if (use_w < 64U || use_h < 64U || use_w > 2560U || use_h > 1440U) {
+            vsi->dec.vdec_changed_info = VDEC_HW_NOT_SUPPORT;
+            if (bs_va != 0ULL) {
+                (void)vdec_ring_push_bs(&vsi->list_free_bs, bs_va);
+            }
+            if (fb_va != 0ULL) {
+                (void)vdec_ring_push_fb(&vsi->list_free, fb_va, 0ULL, 0U, 0U, 0U);
+            }
+            return 0;
+        }
+
         h->active_sps_id = use_sps;
-        populate_vsi_from_sps(h, vsi, &h->sps[use_sps]);
+        populate_vsi_from_sps(h, vsi, use_sps_ptr);
         vdec_h264_dpb_init(&h->dpb, h->cfg_dpb_sz,
-                           compute_reorder_depth(h, &h->sps[use_sps], h->cfg_dpb_sz));
+                           compute_reorder_depth(h, use_sps_ptr, h->cfg_dpb_sz));
         h->header_parsed = true;
         vsi->dec.vdec_changed_info = VDEC_RES_CHANGE;
         return 0;
@@ -1216,14 +1238,27 @@ static int h264_start(void *priv, struct vdec_vsi *vsi, const uint32_t data[6]) 
 
     if (slice_cnt == 0U) {
         if (latest_sps_id >= 0) {
+            const struct vdec_h264_sps *cand_sps = &h->sps[latest_sps_id];
+            uint32_t cand_w = (cand_sps->pic_width_in_mbs_minus1 + 1U) * 16U;
+            uint32_t cand_h = (cand_sps->pic_height_in_map_units_minus1 + 1U) *
+                              (2U - cand_sps->frame_mbs_only_flag) * 16U;
+            if (cand_w < 64U || cand_h < 64U || cand_w > 2560U || cand_h > 1440U) {
+                vsi->dec.vdec_changed_info = VDEC_HW_NOT_SUPPORT;
+                if (bs_va != 0ULL) {
+                    (void)vdec_ring_push_bs(&vsi->list_free_bs, bs_va);
+                }
+                (void)vdec_ring_push_fb(&vsi->list_free, fb_va, 0ULL, 0U, 0U, 0U);
+                return 0;
+            }
             struct vdec_pic_info npic;
             struct vcu_v4l2_rect ncrop;
             uint32_t ndpb = 1U;
-            vdec_h264_compute_stream_info(&h->sps[latest_sps_id], h->capture_fourcc,
+            vdec_h264_compute_stream_info(cand_sps, h->capture_fourcc,
                                           vsi->dec.fb_num_planes ? vsi->dec.fb_num_planes : 1U,
                                           &npic, &ncrop, &ndpb, NULL, NULL);
             if (npic.buf_w != h->cfg_buf_w || npic.buf_h != h->cfg_buf_h ||
                 npic.pic_w != h->cfg_pic_w || npic.pic_h != h->cfg_pic_h ||
+                npic.bitdepth != h->cfg_bitdepth || npic.fourcc != h->cfg_fourcc ||
                 ndpb != h->cfg_dpb_sz) {
                 struct vdec_h264_dpb_output disp[VDEC_H264_MAX_DPB_SLOTS];
                 struct vdec_h264_dpb_output free_list[VDEC_H264_MAX_DPB_SLOTS];
@@ -1269,6 +1304,20 @@ static int h264_start(void *priv, struct vdec_vsi *vsi, const uint32_t data[6]) 
     const struct vdec_h264_sps *active_sps = &h->sps[first_pps->sps_id];
 
     {
+        uint32_t act_w = (active_sps->pic_width_in_mbs_minus1 + 1U) * 16U;
+        uint32_t act_h = (active_sps->pic_height_in_map_units_minus1 + 1U) *
+                         (2U - active_sps->frame_mbs_only_flag) * 16U;
+        if (act_w < 64U || act_h < 64U || act_w > 2560U || act_h > 1440U) {
+            vsi->dec.vdec_changed_info = VDEC_HW_NOT_SUPPORT;
+            if (bs_va != 0ULL) {
+                (void)vdec_ring_push_bs(&vsi->list_free_bs, bs_va);
+            }
+            (void)vdec_ring_push_fb(&vsi->list_free, fb_va, 0ULL, 0U, 0U, 0U);
+            return 0;
+        }
+    }
+
+    {
         struct vdec_pic_info npic;
         struct vcu_v4l2_rect ncrop;
         uint32_t ndpb = 1U;
@@ -1278,6 +1327,7 @@ static int h264_start(void *priv, struct vdec_vsi *vsi, const uint32_t data[6]) 
                                       &npic, &ncrop, &ndpb, NULL, NULL);
         if (npic.buf_w != h->cfg_buf_w || npic.buf_h != h->cfg_buf_h ||
             npic.pic_w != h->cfg_pic_w || npic.pic_h != h->cfg_pic_h ||
+            npic.bitdepth != h->cfg_bitdepth || npic.fourcc != h->cfg_fourcc ||
             ndpb != h->cfg_dpb_sz) {
             struct vdec_h264_dpb_output disp[VDEC_H264_MAX_DPB_SLOTS];
             struct vdec_h264_dpb_output free_list[VDEC_H264_MAX_DPB_SLOTS];
@@ -1428,6 +1478,11 @@ static int h264_start(void *priv, struct vdec_vsi *vsi, const uint32_t data[6]) 
         } else {
             if (vdec_h264_parse_slice_header(bs_buf + sn->nal_offset, sn->nal_size,
                                              h->sps, h->pps, &sh) != 0) {
+                rc = -EINVAL;
+                goto unlock_out;
+            }
+            if (!h->pps[sh.pps_id].valid ||
+                h->pps[sh.pps_id].sps_id != active_sps->sps_id) {
                 rc = -EINVAL;
                 goto unlock_out;
             }

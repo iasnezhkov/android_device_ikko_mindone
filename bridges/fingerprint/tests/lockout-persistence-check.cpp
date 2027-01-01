@@ -154,6 +154,85 @@ int main(int argc, char** argv) {
         LockoutTracker tracker(19, root);
         assert(tracker.notifyLockout(cb));
     }
+    {
+        setenv("MINDONE_FP_BOOT_ID", "boot-alpha", 1);
+        {
+            LockoutTracker tracker(20, root);
+            assert(tracker.acceptResetHatTimestamp(7200000));
+            assert(!tracker.acceptResetHatTimestamp(7200000));
+            assert(!tracker.acceptResetHatTimestamp(60000));
+        }
+        {
+            LockoutTracker tracker(20, root);
+            assert(!tracker.acceptResetHatTimestamp(7200000));
+            assert(!tracker.acceptResetHatTimestamp(60000));
+            assert(tracker.acceptResetHatTimestamp(7200001));
+        }
+        setenv("MINDONE_FP_BOOT_ID", "boot-beta", 1);
+        {
+            LockoutTracker tracker(20, root);
+            assert(tracker.acceptResetHatTimestamp(60000));
+            assert(!tracker.acceptResetHatTimestamp(60000));
+            assert(tracker.acceptResetHatTimestamp(60001));
+        }
+        {
+            std::ofstream(root + "/20.hat_ts", std::ios::binary | std::ios::trunc) << "corrupt";
+            LockoutTracker tracker(20, root);
+            assert(!tracker.acceptResetHatTimestamp(0));
+            assert(!tracker.acceptResetHatTimestamp(1));
+        }
+        unsetenv("MINDONE_FP_BOOT_ID");
+    }
+    {
+        const uint64_t oldSecId = 0x1111222233334444ull;
+        const uint64_t newSecId = 0x5555666677778888ull;
+        {
+            LockoutStore store(21, root);
+            uint64_t probe = 0xdeadbeefull;
+            assert(store.clearBoundSecId());
+            assert(store.clearBoundSecId());
+            assert(store.loadBoundSecId(probe) && probe == 0u);
+            assert(store.saveBoundSecId(0x0123456789abcdefull));
+            assert(store.loadBoundSecId(probe) && probe == 0x0123456789abcdefull);
+            assert(store.clearBoundSecId());
+            assert(store.loadBoundSecId(probe) && probe == 0u);
+        }
+        {
+            LockoutTracker tracker(21, root);
+            assert(tracker.boundSecureUserId() == 0u);
+            tracker.bindSecureUserId(oldSecId);
+            assert(tracker.boundSecureUserId() == oldSecId);
+        }
+        {
+            LockoutTracker tracker(21, root);
+            assert(tracker.boundSecureUserId() == oldSecId);
+        }
+        {
+            LockoutTracker tracker(21, root);
+            tracker.clearSecureUserIdBinding();
+            assert(tracker.boundSecureUserId() == 0u);
+            tracker.clearSecureUserIdBinding();
+            assert(tracker.boundSecureUserId() == 0u);
+        }
+        assert(!std::filesystem::exists(root + "/21.secid"));
+        {
+            LockoutTracker tracker(21, root);
+            assert(tracker.boundSecureUserId() == 0u);
+            tracker.bindSecureUserId(newSecId);
+            assert(tracker.boundSecureUserId() == newSecId);
+        }
+        {
+            LockoutTracker tracker(21, root);
+            assert(tracker.boundSecureUserId() == newSecId);
+            tracker.bindSecureUserId(0u);
+            assert(tracker.boundSecureUserId() == newSecId);
+        }
+        {
+            LockoutTracker other(22, root);
+            assert(other.boundSecureUserId() == 0u);
+        }
+    }
     std::cout << "PASS persistence: restart, realtime expiry, CRC, corruption, missing record, "
-                 "user isolation, permanent, reset, storage failure\n";
+                 "user isolation, permanent, reset, storage failure, boot-bound hat_ts, "
+                 "secure-user-id bind/clear/rebind\n";
 }

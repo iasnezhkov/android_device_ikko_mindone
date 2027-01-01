@@ -208,6 +208,8 @@ class CameraSessionCore {
     void startOisPollingLocked();
     void stopOisPollingLocked();
     void resetEisStateLocked();
+    void ensureAiEngineLocked();
+    void updateAeSeedFromVideoLocked();
     void waitForDeferredBorrowedRelease();
     void stopC5Worker();
     void c5WorkerLoop();
@@ -240,6 +242,7 @@ class CameraSessionCore {
     std::shared_ptr<IOisDriver> ois_;
     std::shared_ptr<IImuGyroDriver> imu_;
     std::shared_ptr<AiPhotoEngine> ai_engine_;
+    float smooth_ae_gain_ = 0.0f;
     OpenThreeAEngine three_a_;
     VideoEisPipeline eis_;
     ZslRingBuffer zsl_;

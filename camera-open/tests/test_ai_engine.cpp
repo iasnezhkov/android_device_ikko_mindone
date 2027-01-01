@@ -832,7 +832,8 @@ void testMnnBridgeRuntimeLoadingAndInference() {
         CHECK(ai_ocl_fail.stats().pmrid_loaded);
         CHECK(!ai_ocl_fail.stats().pmrid_using_opencl);
         CHECK(!ai_ocl_fail.shouldRunPmrid(4096U, 3072U, 8.0f, false));
-        CHECK(ai_ocl_fail.shouldRunPmrid(4096U, 3072U, 16.0f, false));
+        CHECK(!ai_ocl_fail.shouldRunPmrid(4096U, 3072U, 16.0f, false));
+        CHECK(ai_ocl_fail.shouldRunPmrid(4096U, 3072U, 24.0f, false));
         CHECK(ai_ocl_fail.shouldRunPmrid(4096U, 3072U, 1.0f, true));
         ai_ocl_fail.shutdown();
     }

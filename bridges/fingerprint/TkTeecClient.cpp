@@ -98,7 +98,7 @@ TkTeecClient::~TkTeecClient() {
 bool TkTeecClient::openSession(const TeecUuid& uuid) {
     closeSession();
 
-    const int ctx = ops_.openFn(devPath_.c_str(), O_RDWR | O_CLOEXEC);
+    const int ctx = ops_.openFn(devPath_.c_str(), O_RDONLY | O_CLOEXEC);
     if (ctx < 0) {
         lastErr_ = kTeecErrorCommunication;
         lastOrigin_ = kTeecOriginComms;

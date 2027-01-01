@@ -1258,6 +1258,7 @@ Status CameraSessionCore::open() {
     gpu_3a_dispatch_ctr_ = 0U;
     flicker_frame_ctr_ = 0U;
     smooth_video_backlit_k_ = 0.0f;
+    smooth_ae_gain_ = 0.0f;
     zsl_.clear();
     cached_video_stats_ = {};
     gpu_prev_stats_ = {};
@@ -1296,9 +1297,13 @@ const SensorMode* CameraSessionCore::selectModeForStreams(const std::vector<Stre
     uint32_t max_video_w = 0U;
     uint32_t max_video_h = 0U;
     bool has_large_non_video = false;
+    bool want_video_eis = false;
     for (const auto& s : streams) {
         if (s.target_max_fps > requested_max_fps) {
             requested_max_fps = s.target_max_fps;
+        }
+        if (s.video_stabilization) {
+            want_video_eis = true;
         }
         if (s.use_case == StreamUseCase::VideoRecord) {
             max_video_w = std::max(max_video_w, s.width);
@@ -1319,7 +1324,11 @@ const SensorMode* CameraSessionCore::selectModeForStreams(const std::vector<Stre
         if (const SensorMode* m = profile_.findMode(2)) return m;
     }
     if (video_16_9) {
-        if (max_video_w <= 2048U && max_video_h <= 1152U && !has_large_non_video) {
+        const bool prefer_oversampled_1080p =
+            (want_video_eis || (requested_max_fps > 0U && requested_max_fps <= 30U)) &&
+            requested_max_fps <= 30U && max_video_w <= 2048U && max_video_h <= 1152U;
+        if (!prefer_oversampled_1080p && max_video_w <= 2048U && max_video_h <= 1152U &&
+            !has_large_non_video) {
             if (const SensorMode* m = profile_.findMode(2)) return m;
         }
         if (const SensorMode* m = profile_.findMode(1)) return m;
@@ -1345,9 +1354,17 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
     uint32_t eis_w = 1920;
     uint32_t eis_h = 1080;
 
+    const uint32_t max_stream_w = std::max<uint32_t>(
+        std::max(characteristics_.active_array_width, characteristics_.max_res_active_array_width),
+        8192U);
+    const uint32_t max_stream_h = std::max<uint32_t>(
+        std::max(characteristics_.active_array_height, characteristics_.max_res_active_array_height),
+        6144U);
+
     std::unordered_map<int32_t, StreamConfig> next_streams;
     for (const auto& s : streams) {
-        if (s.stream_id < 0 || s.width == 0 || s.height == 0) {
+        if (s.stream_id < 0 || s.width == 0 || s.height == 0 ||
+            s.width > max_stream_w || s.height > max_stream_h) {
             return Status::Error(ErrorCode::InvalidArgument, "invalid stream dimensions or id");
         }
         if (s.format == StreamFormat::Ycbcr420888 ||
@@ -1486,6 +1503,7 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
         static_cast<float>(eis_w) * (profile_.focal_length_mm /
                                      std::max(characteristics_.physical_width_mm, 1.0f));
     ecfg.readout_time_ns = chosen->readout_time_ns > 0ULL ? chosen->readout_time_ns : 11500000ULL;
+    ecfg.crop_margin = (chosen->max_fps > 30.0f) ? 0.07f : 0.12f;
     ecfg.flipped_front = flipped_front_;
     ecfg.enable_ois_fusion = (ois_ != nullptr);
     {
@@ -1512,6 +1530,7 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
     gpu_3a_dispatch_ctr_ = 0U;
     flicker_frame_ctr_ = 0U;
     smooth_video_backlit_k_ = 0.0f;
+    smooth_ae_gain_ = 0.0f;
     video_stats_skip_ctr_ = 0U;
     c5_dispatched_once_ = false;
     c5_last_dispatch_seq_ = 0ULL;
@@ -1724,7 +1743,25 @@ Status CameraSessionCore::processCaptureRequestInternal(
             active_mode_ = *m50;
             temp_switched_to_max_res = true;
             mode_restore_guard.active = true;
-            if (!request.ae_off) {
+            if (request.ae_off && request.manual_exposure_ns > 0ULL &&
+                request.manual_analog_gain > 0.0f &&
+                std::isfinite(request.manual_analog_gain)) {
+                if (auto sensor = std::dynamic_pointer_cast<ISensorDriver>(backend_)) {
+                    const float max_g =
+                        m50->max_analog_gain > 1.0f ? m50->max_analog_gain : 16.0f;
+                    const uint64_t min_dur50 =
+                        m50->max_fps > 0.0f
+                            ? static_cast<uint64_t>(1e9 / static_cast<double>(m50->max_fps))
+                            : 100000000ULL;
+                    const uint64_t pre_exp = request.manual_exposure_ns;
+                    const float pre_gain = std::clamp(request.manual_analog_gain, 1.0f, max_g);
+                    uint64_t pre_dur = std::max(min_dur50, pre_exp);
+                    if (request.manual_frame_duration_ns > 0ULL) {
+                        pre_dur = std::max(pre_dur, request.manual_frame_duration_ns);
+                    }
+                    (void)sensor->applyExposure(pre_exp, pre_gain, pre_dur);
+                }
+            } else if (!request.ae_off) {
                 if (auto sensor = std::dynamic_pointer_cast<ISensorDriver>(backend_)) {
                     const float max_g =
                         m50->max_analog_gain > 1.0f ? m50->max_analog_gain : 16.0f;
@@ -2000,7 +2037,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
         (three_a_.isPdafFallbackActive() || !pdaf_res.valid || pdaf_res.confidence < 0.35f);
     const bool can_use_gpu_prev_stats =
         gpu_prev_stats_valid_ && gpu_prev_stats_.valid() && !three_a_.isAfScanning() &&
-        (!need_sharpness || gpu_prev_stats_has_sharpness_) && !request.ae_precapture_start &&
+        !need_sharpness && !request.ae_precapture_start &&
         !request.af_trigger && !has_still_blob_early;
     if (can_use_gpu_prev_stats) {
         in_3a.current_exposure_ns = gpu_prev_exp_ns_;
@@ -2337,6 +2374,8 @@ Status CameraSessionCore::processCaptureRequestInternal(
     }
     if (request.ae_off) {
         isp_cfg.enable_auto_exposure = false;
+    } else if (isp_cfg.enable_auto_exposure && smooth_ae_gain_ > 0.1f) {
+        isp_cfg.ae_gain_seed = smooth_ae_gain_;
     }
 
     const uint8_t eff_nr_mode =
@@ -2469,8 +2508,9 @@ Status CameraSessionCore::processCaptureRequestInternal(
     if (has_default_look_ && eff_tm_mode != 0U && eff_cc_mode != 0U) {
         const bool need_lut_copy =
             need_still_isp || !vk_isp_ || vk_isp_->deviceInfo().using_cpu_fallback;
+        isp_cfg.awb_manual = use_custom_gains;
         if (need_lut_copy) {
-            applyLookPresetToConfig(default_look_, &isp_cfg);
+            applyLookPresetToConfig(default_look_, profile_, &isp_cfg);
         } else {
             isp_cfg.saturation = default_look_.saturation;
             isp_cfg.shadow_lift = default_look_.shadow_lift;
@@ -2478,8 +2518,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
             isp_cfg.local_contrast_fine = default_look_.local_contrast_fine;
             isp_cfg.local_contrast_mid = default_look_.local_contrast_mid;
             isp_cfg.rl_strength = default_look_.rl_strength;
-            isp_cfg.cct_kelvin =
-                std::clamp(isp_cfg.cct_kelvin + default_look_.warmth_shift_k, 2300.0f, 9000.0f);
+            applyWarmthShiftToConfig(default_look_, profile_, &isp_cfg);
         }
     }
     if (hdr_scene) {
@@ -2637,16 +2676,8 @@ Status CameraSessionCore::processCaptureRequestInternal(
     RgbImageU8 processed_srgb;
     std::array<float, 4> effective_still_norm_crop = norm_crop;
     if (need_still_isp) {
-        if (is_still_photo && !ai_engine_) {
-            auto ai = std::make_shared<AiPhotoEngine>();
-            AiPhotoConfig aicfg;
-            aicfg.enable_selfie_mask = true;
-            if (allowWritableAiOverride()) {
-                (void)AiPhotoConfig::loadJsonOverride(
-                    "/data/vendor/camera/mindone/ai_override.json", &aicfg);
-            }
-            (void)ai->initialize(aicfg);
-            ai_engine_ = std::move(ai);
+        if (is_still_photo && !use_custom_tm && !use_custom_ccm && (eff_nr_mode >= 2U)) {
+            ensureAiEngineLocked();
         }
         const bool want_pmrid =
             is_still_photo && !use_custom_tm && !use_custom_ccm && (eff_nr_mode >= 2U) &&
@@ -3200,6 +3231,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
             if (gpu_3a_ptr && next_gpu_3a_stats.valid()) {
                 captured_gpu_3a_stats = true;
             }
+            updateAeSeedFromVideoLocked();
             if (vtimings.zero_copy_out_dmabuf) {
                 dual_primary_out.written_direct = true;
                 if (request.mark_direct_nv12_written) {
@@ -3269,6 +3301,12 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 out_f.raw_copy.packed_raw10.clear();
                 out_f.raw_copy.packed_raw10.shrink_to_fit();
                 out_f.raw_copy.packed_is_mtk_raw10 = false;
+            }
+            if (out_f.raw_copy.is_quad_bayer) {
+                Status rst = remosaicQuadBayerRaw16(&out_f.raw_copy);
+                if (!rst.ok()) {
+                    return rst;
+                }
             }
         } else if ((sc.format == StreamFormat::Ycbcr420888 ||
                     sc.format == StreamFormat::ImplementationDefined) &&
@@ -3345,6 +3383,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
             if (gpu_3a_ptr && next_gpu_3a_stats.valid()) {
                 captured_gpu_3a_stats = true;
             }
+            updateAeSeedFromVideoLocked();
             if (vtimings.zero_copy_out_dmabuf) {
                 out_f.written_direct = true;
                 if (request.mark_direct_nv12_written) {
@@ -3485,6 +3524,7 @@ Status CameraSessionCore::flush() {
     gpu_3a_dispatch_ctr_ = 0U;
     flicker_frame_ctr_ = 0U;
     smooth_video_backlit_k_ = 0.0f;
+    smooth_ae_gain_ = 0.0f;
     video_stats_skip_ctr_ = 0U;
     c5_dispatched_once_ = false;
     c5_last_dispatch_seq_ = 0ULL;
@@ -3604,6 +3644,7 @@ void CameraSessionCore::close() {
     gpu_3a_dispatch_ctr_ = 0U;
     flicker_frame_ctr_ = 0U;
     smooth_video_backlit_k_ = 0.0f;
+    smooth_ae_gain_ = 0.0f;
     video_stats_skip_ctr_ = 0U;
     if (vk_isp_) {
         vk_isp_->clearImportedDmabufs();
@@ -3721,6 +3762,7 @@ void CameraSessionCore::closeWarm() {
     gpu_3a_dispatch_ctr_ = 0U;
     flicker_frame_ctr_ = 0U;
     smooth_video_backlit_k_ = 0.0f;
+    smooth_ae_gain_ = 0.0f;
     video_stats_skip_ctr_ = 0U;
     if (vk_isp_) {
         vk_isp_->clearImportedDmabufs();
@@ -3811,6 +3853,35 @@ void CameraSessionCore::setImuGyroDriver(std::shared_ptr<IImuGyroDriver> imu) {
     std::lock_guard<std::mutex> lock(mu_);
     stopImuPollingLocked();
     imu_ = std::move(imu);
+}
+
+void CameraSessionCore::updateAeSeedFromVideoLocked() {
+    if (!vk_isp_) {
+        return;
+    }
+    const float gain = vk_isp_->lastVideoAeGain();
+    if (!std::isfinite(gain) || gain <= 0.1f) {
+        return;
+    }
+    smooth_ae_gain_ =
+        (smooth_ae_gain_ > 0.1f) ? (0.85f * smooth_ae_gain_ + 0.15f * gain) : gain;
+}
+
+void CameraSessionCore::ensureAiEngineLocked() {
+    if (ai_engine_) {
+        return;
+    }
+    auto ai = std::make_shared<AiPhotoEngine>();
+    AiPhotoConfig aicfg;
+    aicfg.enable_selfie_mask = true;
+    if (allowWritableAiOverride()) {
+        (void)AiPhotoConfig::loadJsonOverride("/data/vendor/camera/mindone/ai_override.json",
+                                             &aicfg);
+    }
+    if (!ai->initialize(aicfg).ok()) {
+        return;
+    }
+    ai_engine_ = std::move(ai);
 }
 
 void CameraSessionCore::setAiEngine(std::shared_ptr<AiPhotoEngine> ai) {

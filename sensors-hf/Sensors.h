@@ -88,6 +88,7 @@ class Sensors : public BnSensors {
     void readerLoop();
     void proxLoop();
     void signalProxWake();
+    void signalReaderWake();
 
     bool isTouchProximityHandle(int32_t handle) const;
     ::ndk::ScopedAStatus activateTouchProximityLocked(bool enabled);
@@ -156,6 +157,7 @@ class Sensors : public BnSensors {
     std::mutex writeLock_;
 
     std::thread readerThread_;
+    int readerWakePipe_[2] = {-1, -1};
     std::atomic<bool> stopReader_{false};
     std::atomic<bool> magActive_{false};
     std::atomic<bool> uncalMagActive_{false};

@@ -111,6 +111,8 @@ def make_sensor_info_shim():
 def main():
     parser = argparse.ArgumentParser(description="Host ASan/UBSan test for DirectChannelManager and SensorTypeMap direct flags")
     parser.add_argument("--cxx", default=os.environ.get("CXX", "clang++"))
+    parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--no-sanitizers", action="store_true")
     args = parser.parse_args()
 
     source = Path(__file__).resolve().parent.parent
@@ -132,16 +134,20 @@ def main():
             "-Wextra",
             "-Werror",
             "-pthread",
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=all",
+        ]
+        if not args.no_sanitizers:
+            cmd.extend(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
+        cmd.extend([
             "-I", str(out),
             "-I", str(source),
             str(source / "DirectChannel.cpp"),
             str(source / "SensorTypeMap.cpp"),
             str(source / "tests/direct_channel_test.cpp"),
             "-o", str(binary),
-        ]
+        ])
         subprocess.run(cmd, check=True, timeout=60)
+        if args.compile_only:
+            return
         res = subprocess.run([str(binary)], check=False, capture_output=True, text=True, timeout=30)
         if res.stdout:
             sys.stdout.write(res.stdout)

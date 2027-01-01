@@ -11,7 +11,9 @@ use mindone_bip_ap_core::engine::{BipEngine, BipTransport, EngineError};
 
 const CCCI_BIP_DEVICE: &str = "/dev/ccci_bip";
 const OPEN_RETRY_MS: u64 = 250;
-const POLL_IDLE_MS: libc::c_int = 250;
+const POLL_IDLE_MS: libc::c_int = -1;
+const IO_BACKOFF_MIN_MS: u64 = 250;
+const IO_BACKOFF_MAX_MS: u64 = 30_000;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -205,6 +207,8 @@ fn main() {
         std::process::exit(1);
     }
 
+    let mut io_backoff_ms = IO_BACKOFF_MIN_MS;
+
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         #[cfg(any(target_os = "android", target_os = "linux"))]
         if let Some(mon) = nl_monitor.as_mut() {
@@ -214,30 +218,35 @@ fn main() {
         }
         match engine.step(&mut device) {
             Ok(0) => {
-                let mut pfds = [
-                    libc::pollfd {
-                        fd: device.fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: -1,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                ];
+                let mut pfds = Vec::with_capacity(4);
+                pfds.push(libc::pollfd {
+                    fd: device.fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
                 #[cfg(any(target_os = "android", target_os = "linux"))]
-                let nfds: libc::nfds_t = if let Some(mon) = nl_monitor.as_ref() {
-                    pfds[1].fd = mon.raw_fd();
-                    2
-                } else {
-                    1
+                if let Some(mon) = nl_monitor.as_ref() {
+                    pfds.push(libc::pollfd {
+                        fd: mon.raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                }
+                for fd in engine.channels().pollable_fds() {
+                    pfds.push(libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                }
+                let _ = unsafe {
+                    libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, POLL_IDLE_MS)
                 };
-                #[cfg(not(any(target_os = "android", target_os = "linux")))]
-                let nfds: libc::nfds_t = 1;
-                let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, POLL_IDLE_MS) };
+                io_backoff_ms = IO_BACKOFF_MIN_MS;
             }
-            Ok(_) => {}
+            Ok(_) => {
+                io_backoff_ms = IO_BACKOFF_MIN_MS;
+            }
             Err(EngineError::Closed) => {
                 log_info("ccci_bip closed by modem, exiting");
                 break;
@@ -246,8 +255,9 @@ fn main() {
                 log_info(&format!("wire error: {e}"));
             }
             Err(EngineError::Io(e)) => {
-                log_info(&format!("io error on ccci_bip: {e}"));
-                std::thread::sleep(Duration::from_millis(OPEN_RETRY_MS));
+                log_info(&format!("io error on ccci_bip: {e} (retry in {io_backoff_ms} ms)"));
+                std::thread::sleep(Duration::from_millis(io_backoff_ms));
+                io_backoff_ms = (io_backoff_ms.saturating_mul(2)).min(IO_BACKOFF_MAX_MS);
             }
             Err(EngineError::UnexpectedFrameDuringHandshake) => {}
         }

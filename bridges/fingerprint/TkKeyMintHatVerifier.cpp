@@ -271,14 +271,15 @@ bool TkKeyMintHatVerifier::getOrGenerateKeyLocked(uint64_t userId, bool forceRef
 
 HatValidationResult TkKeyMintHatVerifier::verify(
         const std::array<uint8_t, kHwAuthTokenSize>& hatBytes, int32_t* outKmError,
-        uint64_t challenge) {
+        uint64_t challenge, uint64_t expectedUserId) {
     std::lock_guard<std::mutex> guard(mutex_);
     if (outKmError != nullptr) {
         *outKmError = 0;
     }
     const uint64_t hatChallenge = readU64Le(hatBytes.data() + 1u);
     const uint64_t userId = readU64Le(hatBytes.data() + 9u);
-    if (hatBytes[0] != 0u || userId == 0u || (challenge != 0u && hatChallenge != challenge)) {
+    if (hatBytes[0] != 0u || userId == 0u || (challenge != 0u && hatChallenge != challenge) ||
+        (expectedUserId != 0u && userId != expectedUserId)) {
         return HatValidationResult::kInvalidStructure;
     }
 

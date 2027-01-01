@@ -67,6 +67,9 @@ inline bool shouldEnableEncoderHighQuality(uint32_t effectiveOperatingRate) {
     return effectiveOperatingRate <= 60u;
 }
 
+constexpr int32_t kEncoderDefaultMinQp = 10;
+constexpr int32_t kEncoderDefaultMaxQp = 51;
+
 inline size_t computeDecoderOutputBufferCount(size_t driverMinBuffers, size_t fallbackMinBuffers,
                                               bool lowLatency) {
     const size_t extraMargin = lowLatency ? 3u : 7u;
@@ -107,27 +110,48 @@ inline DecoderEventAction classifyDecoderEvent(uint32_t type, uint32_t srcChange
 
 struct MdpFallbackTracker {
     static constexpr uint32_t kMaxConsecutiveFailures = 3u;
+    static constexpr uint32_t kMdpRetryIntervalFrames = 300u;
 
     uint32_t consecutiveFailures = 0u;
+    uint32_t framesSinceDisabled = 0u;
     bool disabled = false;
+
+    void recordPrimaryAttempt() { framesSinceDisabled = 0u; }
 
     bool recordPrimaryFailure() {
         if (disabled) {
+            framesSinceDisabled = 0u;
             return false;
         }
         ++consecutiveFailures;
         if (consecutiveFailures >= kMaxConsecutiveFailures) {
             disabled = true;
+            framesSinceDisabled = 0u;
             return true;
         }
         return false;
     }
 
-    void recordSuccess() { consecutiveFailures = 0u; }
+    void recordSuccess() {
+        consecutiveFailures = 0u;
+        framesSinceDisabled = 0u;
+        disabled = false;
+    }
+
+    void recordCpuFallbackFrame() {
+        if (disabled && framesSinceDisabled < kMdpRetryIntervalFrames) {
+            ++framesSinceDisabled;
+        }
+    }
 
     void resetForResolutionChange() {
         consecutiveFailures = 0u;
+        framesSinceDisabled = 0u;
         disabled = false;
+    }
+
+    bool shouldTryPrimary() const {
+        return !disabled || framesSinceDisabled >= kMdpRetryIntervalFrames;
     }
 
     bool isDisabled() const { return disabled; }

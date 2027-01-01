@@ -7,9 +7,9 @@
 #include <math.h>
 #include <string.h>
 
-#define RC_ABS_MIN_QP 10U
+#define RC_ABS_MIN_QP 8U
 #define RC_ABS_MAX_QP 51U
-#define RC_DEFAULT_MIN_QP 14U
+#define RC_DEFAULT_MIN_QP 10U
 #define RC_DEFAULT_MAX_QP 48U
 #define RC_DEFAULT_IP_DELTA 2
 
@@ -168,7 +168,7 @@ void venc_rc_set_qp_bounds(struct venc_rc_state *rc, uint32_t min_qp, uint32_t m
     if (!rc) {
         return;
     }
-    if ((int32_t)min_qp > 0 && min_qp <= RC_ABS_MAX_QP) {
+    if ((int32_t)min_qp >= 0 && min_qp <= RC_ABS_MAX_QP) {
         rc->cfg.min_qp = rc_clamp_u32(min_qp, RC_ABS_MIN_QP, RC_ABS_MAX_QP);
     }
     if ((int32_t)max_qp > 0 && max_qp <= RC_ABS_MAX_QP) {

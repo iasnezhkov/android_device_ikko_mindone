@@ -31,7 +31,7 @@ OPEN_HWC_COMPOSER_EXEC = re.compile(
     r'\s+u:object_r:hal_graphics_composer_default_exec:s0\s*$', re.M)
 OPEN_HWC_INTERNAL_PROP = 'vendor_mindone_open_hwc_prop'
 OPEN_HWC_RETIRED_GRALLOC_PROP = 'vendor_mindone_open_hwc_gralloc_prop'
-OPEN_HWC_ALLOWED_AFBC = {'AFBC_16X16', 'AFBC_32X8', 'AFBC_BLOCK_SPLIT'}
+OPEN_HWC_ALLOWED_AFBC = {'AFBC_32X8', 'AFBC_BLOCK_SPLIT'}
 DONOR_DPU = (
     Path(os.environ['MINDONE_DONOR_A075F_ROOT']) / 'vendor/etc/gralloc/dpu.xml'
     if os.environ.get('MINDONE_DONOR_A075F_ROOT')
@@ -70,7 +70,7 @@ REQUIRED_OPEN_PROPS = {
     'vendor.hwc.drm.device': '/dev/dri/card0',
     'ro.vendor.hwc.use_overlay_planes': '1',
     'vendor.hwc.drm.scale_with_gpu': '0',
-    'vendor.hwc.drm.flattening': '1',
+    'vendor.hwc.drm.flattening': '0',
     'ro.vendor.hwc.drm.present_fence_not_reliable': '0',
     'debug.mediatek.disp_decompress': '1',
     'debug.sf.treat_170m_as_sRGB': '1',
@@ -238,9 +238,34 @@ def check_files(errors):
             'if (!enabled && vsync_worker_)',
             'vsync_worker_->SetVsyncTimestampTracking(false);',
             'ProcessCapacityHigh HighPerformance',
+            'static constexpr size_t kPrimaryOvlPlanes = 6;',
         ):
             if marker not in patch_text:
                 errors.append(f'{patches[0].name} missing required fix: {marker}')
+    patch3 = sorted((DEVICE_DIR / 'patches').glob('external_drm_hwcomposer-0003-*.patch'))
+    if not patch3:
+        errors.append('missing patches/external_drm_hwcomposer-0003-*.patch for solid-color, MDP scroll and prior-frame reaping')
+    else:
+        patch3_text = patch3[0].read_text(encoding='utf-8')
+        for marker in (
+            'TryCleanupSignaledPriorFrame',
+            'UpdateMdpIdleReap',
+            'already_signaled',
+        ):
+            if marker not in patch3_text:
+                errors.append(f'{patch3[0].name} missing required fix: {marker}')
+        for banned in (
+            'SCHED_OTHER',
+            'kIdleReapDelay',
+            'cleanup_armed_',
+            'setpriority(PRIO_PROCESS, 0, -4)',
+            'sp.sched_priority = 0;',
+            'sp.sched_priority = 1;',
+        ):
+            if banned in patch3_text:
+                errors.append(f'{patch3[0].name} re-adds the hwc-atomic/hwc-vsync priority and idle '
+                              f'reap-delay regression: {banned}; both threads must stay SCHED_FIFO '
+                              'priority 2 and the atomic worker must block on the present fence')
     patch4 = sorted((DEVICE_DIR / 'patches').glob('external_drm_hwcomposer-0004-*.patch'))
     if not patch4:
         errors.append('missing patches/external_drm_hwcomposer-0004-*.patch for wake vsync and dim layer offload')
@@ -275,9 +300,11 @@ def check_files(errors):
             'occluded_solid_layers',
             'lock.unlock();',
             'pending_wake_fence_',
-            'WaitPendingWakeFence',
+            'PollPendingWakeFence',
+            'sync_wait(*pending_wake_fence_, 0) == 0',
             'flattened_for_idle_',
             'kFlatteningTimeout * 3',
+            'for (int slice = 0; slice < 2; ++slice) {',
         ):
             if marker not in patch5_text:
                 errors.append(f'{patch5[0].name} missing required fix: {marker}')

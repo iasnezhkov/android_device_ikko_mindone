@@ -15,13 +15,14 @@ namespace android {
 namespace {
 
 constexpr uint32_t kMaxShortTermRefPicSets = 64;
+constexpr int kMaxDeltaPocs = 16;
 
 struct StRefPicSet {
 
     int numNegativePics;
     int numPositivePics;
-    int deltaPocS0[kMaxShortTermRefPicSets];
-    int deltaPocS1[kMaxShortTermRefPicSets];
+    int deltaPocS0[kMaxDeltaPocs];
+    int deltaPocS1[kMaxDeltaPocs];
 
     int numDeltaPocs;
 };
@@ -82,92 +83,119 @@ bool skipStRefPicSet(ABitReader* br, uint32_t stRpsIdx, uint32_t numShortTermRef
         uint32_t deltaIdxMinus1 = 0;
         if (stRpsIdx == numShortTermRefPicSets) {
             if (!NalParser::parseUE(br, &deltaIdxMinus1)) return false;
-            if (deltaIdxMinus1 + 1 > stRpsIdx) {
+            if (deltaIdxMinus1 >= stRpsIdx) {
                 ALOGW("deltaIdxMinus1 is out of range");
                 return false;
             }
         }
-        int refRpsIdx = stRpsIdx - (static_cast<int>(deltaIdxMinus1) + 1);
+        int refRpsIdx = static_cast<int>(stRpsIdx) - (static_cast<int>(deltaIdxMinus1) + 1);
+        if (refRpsIdx < 0 || static_cast<uint32_t>(refRpsIdx) >= stRpsIdx) return false;
         uint32_t deltaRpsSign;
         uint32_t absDeltaRpsMinus1;
         if (!br->getBitsGraceful(1, &deltaRpsSign)) return false;
         if (!NalParser::parseUE(br, &absDeltaRpsMinus1)) return false;
+        if (absDeltaRpsMinus1 > 32767u) return false;
         int deltaRps = (1 - 2 * static_cast<int>(deltaRpsSign)) *
                        (static_cast<int>(absDeltaRpsMinus1) + 1);
         const StRefPicSet& refSet = allRefPicSets[refRpsIdx];
-        uint32_t useDeltaFlag[kMaxShortTermRefPicSets];
+        if (refSet.numNegativePics < 0 || refSet.numPositivePics < 0 ||
+            refSet.numDeltaPocs < 0 || refSet.numDeltaPocs > kMaxDeltaPocs ||
+            refSet.numNegativePics + refSet.numPositivePics != refSet.numDeltaPocs) {
+            return false;
+        }
+        uint32_t useDeltaFlag[kMaxDeltaPocs + 1];
 
-        std::fill_n(useDeltaFlag, kMaxShortTermRefPicSets, 1);
+        std::fill_n(useDeltaFlag, kMaxDeltaPocs + 1, 1u);
 
         for (int j = 0; j <= refSet.numDeltaPocs; j++) {
             uint32_t usedByCurrPicFlag;
             if (!br->getBitsGraceful(1, &usedByCurrPicFlag)) return false;
-            if (!usedByCurrPicFlag)
+            if (!usedByCurrPicFlag) {
                 if (!br->getBitsGraceful(1, &useDeltaFlag[j])) return false;
+            }
         }
         int i = 0;
         for (int j = refSet.numPositivePics - 1; j >= 0; --j) {
             int dPoc = refSet.deltaPocS1[j] + deltaRps;
-            if (dPoc < 0 && useDeltaFlag[refSet.numNegativePics + j])
+            if (dPoc < 0 && useDeltaFlag[refSet.numNegativePics + j]) {
+                if (i >= kMaxDeltaPocs) return false;
                 currRefPicSet->deltaPocS0[i++] = dPoc;
+            }
         }
         if (deltaRps < 0 && useDeltaFlag[refSet.numDeltaPocs]) {
+            if (i >= kMaxDeltaPocs) return false;
             currRefPicSet->deltaPocS0[i++] = deltaRps;
         }
         for (int j = 0; j < refSet.numNegativePics; ++j) {
             int dPoc = refSet.deltaPocS0[j] + deltaRps;
-            if (dPoc < 0 && useDeltaFlag[j]) currRefPicSet->deltaPocS0[i++] = dPoc;
+            if (dPoc < 0 && useDeltaFlag[j]) {
+                if (i >= kMaxDeltaPocs) return false;
+                currRefPicSet->deltaPocS0[i++] = dPoc;
+            }
         }
         currRefPicSet->numNegativePics = i;
         i = 0;
         for (int j = refSet.numNegativePics - 1; j >= 0; --j) {
             int dPoc = refSet.deltaPocS0[j] + deltaRps;
-            if (dPoc > 0 && useDeltaFlag[j]) currRefPicSet->deltaPocS1[i++] = dPoc;
+            if (dPoc > 0 && useDeltaFlag[j]) {
+                if (i >= kMaxDeltaPocs) return false;
+                currRefPicSet->deltaPocS1[i++] = dPoc;
+            }
         }
-        if (deltaRps > 0 && useDeltaFlag[refSet.numDeltaPocs])
+        if (deltaRps > 0 && useDeltaFlag[refSet.numDeltaPocs]) {
+            if (i >= kMaxDeltaPocs) return false;
             currRefPicSet->deltaPocS1[i++] = deltaRps;
+        }
         for (int j = 0; j < refSet.numPositivePics; ++j) {
             int dPoc = refSet.deltaPocS1[j] + deltaRps;
-            if (dPoc > 0 && useDeltaFlag[refSet.numNegativePics + j])
+            if (dPoc > 0 && useDeltaFlag[refSet.numNegativePics + j]) {
+                if (i >= kMaxDeltaPocs) return false;
                 currRefPicSet->deltaPocS1[i++] = dPoc;
+            }
         }
         currRefPicSet->numPositivePics = i;
     } else {
-        uint32_t uintForRead;
-        if (!NalParser::parseUE(br, &uintForRead)) return false;
-        currRefPicSet->numNegativePics = static_cast<int>(uintForRead);
-        if (!NalParser::parseUE(br, &uintForRead)) return false;
-        currRefPicSet->numPositivePics = static_cast<int>(uintForRead);
-        if (currRefPicSet->numNegativePics > kMaxShortTermRefPicSets ||
-            currRefPicSet->numPositivePics > kMaxShortTermRefPicSets) {
+        uint32_t numNeg = 0;
+        uint32_t numPos = 0;
+        if (!NalParser::parseUE(br, &numNeg)) return false;
+        if (!NalParser::parseUE(br, &numPos)) return false;
+        if (numNeg > static_cast<uint32_t>(kMaxDeltaPocs) ||
+            numPos > static_cast<uint32_t>(kMaxDeltaPocs) ||
+            numNeg + numPos > static_cast<uint32_t>(kMaxDeltaPocs)) {
             ALOGW("num_negative_pics or num_positive_pics is out of range");
             return false;
         }
+        currRefPicSet->numNegativePics = static_cast<int>(numNeg);
+        currRefPicSet->numPositivePics = static_cast<int>(numPos);
         for (int i = 0; i < currRefPicSet->numNegativePics; ++i) {
             uint32_t deltaPocS0Minus1;
+            uint32_t usedFlag;
             if (!NalParser::parseUE(br, &deltaPocS0Minus1)) return false;
+            if (deltaPocS0Minus1 > 32767u) return false;
             if (i == 0) {
                 currRefPicSet->deltaPocS0[i] = -(static_cast<int>(deltaPocS0Minus1) + 1);
             } else {
                 currRefPicSet->deltaPocS0[i] =
                         currRefPicSet->deltaPocS0[i - 1] - (static_cast<int>(deltaPocS0Minus1) + 1);
             }
-            br->skipBits(1);
+            if (!br->getBitsGraceful(1, &usedFlag)) return false;
         }
         for (int i = 0; i < currRefPicSet->numPositivePics; ++i) {
             uint32_t deltaPocS1Minus1;
+            uint32_t usedFlag;
             if (!NalParser::parseUE(br, &deltaPocS1Minus1)) return false;
+            if (deltaPocS1Minus1 > 32767u) return false;
             if (i == 0) {
                 currRefPicSet->deltaPocS1[i] = static_cast<int>(deltaPocS1Minus1) + 1;
             } else {
                 currRefPicSet->deltaPocS1[i] =
                         currRefPicSet->deltaPocS1[i - 1] + static_cast<int>(deltaPocS1Minus1) + 1;
             }
-            br->skipBits(1);
+            if (!br->getBitsGraceful(1, &usedFlag)) return false;
         }
     }
     currRefPicSet->numDeltaPocs = currRefPicSet->numNegativePics + currRefPicSet->numPositivePics;
-    if (currRefPicSet->numDeltaPocs > kMaxShortTermRefPicSets) {
+    if (currRefPicSet->numDeltaPocs > kMaxDeltaPocs) {
         ALOGW("numDeltaPocs is out of range");
         return false;
     }
@@ -207,9 +235,7 @@ uint8_t HEVCNalParser::type() const {
 
 bool HEVCNalParser::findCodedColorAspects(ColorAspects* colorAspects) {
     ALOG_ASSERT(colorAspects);
-    ALOG_ASSERT(type() == kSPSType);
-
-    if (length() <= 2) return false;
+    if (!colorAspects || length() <= 2 || type() != kSPSType) return false;
     NALBitReader br(mCurrNalDataPos + 2, length() - 2);
 
     br.skipBits(4);

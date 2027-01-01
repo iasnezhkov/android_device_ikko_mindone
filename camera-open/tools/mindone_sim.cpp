@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
             std::cerr << "look preset failed: " << lst.message << "\n";
             return EXIT_FAILURE;
         }
-        mindone::cam::applyLookPresetToConfig(preset, &cfg);
+        mindone::cam::applyLookPresetToConfig(preset, profile, &cfg);
     }
     if (sat_override) {
         cfg.saturation = sat;

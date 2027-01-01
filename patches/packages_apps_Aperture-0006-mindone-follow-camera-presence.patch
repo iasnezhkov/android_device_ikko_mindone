@@ -17,6 +17,10 @@ to appear, because the hall broadcast and the provider's PRESENT report
 travel separately. With the switch off both cameras are always listed, the
 cached list is returned and the wait ends at once.
 
+The wait runs on Dispatchers.IO: availableCameraInfos, Camera2CameraInfo
+and the extensions query behind mapToCamera all block, and on the main
+dispatcher they froze the UI for the whole flip.
+
 ---
 diff --git a/app/src/main/java/org/lineageos/aperture/repositories/CameraRepository.kt b/app/src/main/java/org/lineageos/aperture/repositories/CameraRepository.kt
 --- a/app/src/main/java/org/lineageos/aperture/repositories/CameraRepository.kt
@@ -71,7 +75,15 @@ diff --git a/app/src/main/java/org/lineageos/aperture/repositories/CameraReposit
 diff --git a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
 --- a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
 +++ b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
-@@ -1284,16 +1284,16 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -58,6 +58,7 @@ import kotlinx.coroutines.flow.shareIn
+ import kotlinx.coroutines.flow.stateIn
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.withContext
+ import org.lineageos.aperture.ext.applicationContext
+ import org.lineageos.aperture.ext.broadcastReceiverFlow
+ import org.lineageos.aperture.ext.flashMode
+@@ -1284,16 +1285,16 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
          if (_cameraConfiguration.value == null) {
              return@launch
          }
@@ -93,7 +105,7 @@ diff --git a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel
                  Log.e(LOG_TAG, "No camera available for requested facing $cameraFacing")
                  return@updateConfiguration cameraConfiguration
              }
-@@ -1307,6 +1307,25 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1307,6 +1308,27 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                  cameraMode = cameraConfiguration.cameraMode,
              )
          }
@@ -101,13 +113,15 @@ diff --git a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel
 +
 +    private suspend fun awaitMainCamera(
 +        cameraFacing: CameraFacing,
-+    ) = kotlinx.coroutines.withTimeoutOrNull(2000L) {
-+        var camera = mainCamera(cameraFacing)
-+        while (camera == null) {
-+            kotlinx.coroutines.delay(100L)
-+            camera = mainCamera(cameraFacing)
++    ) = withContext(Dispatchers.IO) {
++        kotlinx.coroutines.withTimeoutOrNull(2000L) {
++            var camera = mainCamera(cameraFacing)
++            while (camera == null) {
++                kotlinx.coroutines.delay(100L)
++                camera = mainCamera(cameraFacing)
++            }
++            camera
 +        }
-+        camera
 +    }
 +
 +    private fun mainCamera(

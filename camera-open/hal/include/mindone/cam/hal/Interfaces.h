@@ -47,6 +47,7 @@ struct StreamConfig {
     bool max_resolution = false;
     bool dynamic_range_hlg10 = false;
     uint32_t target_max_fps = 0;
+    bool video_stabilization = false;
 };
 
 struct CapturedFrame {

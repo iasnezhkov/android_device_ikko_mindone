@@ -199,7 +199,10 @@ mod tests {
             sock.write_all(reply).unwrap();
         });
 
-        let mut client = PlainTcpHttpClient::default();
+        let mut client = PlainTcpHttpClient {
+            allow_private_when_unmarked: true,
+            ..PlainTcpHttpClient::default()
+        };
         let req = XcapHttpRequest {
             url: format!("http://{addr}/simservs"),
             method: HttpMethod::Put,
@@ -221,6 +224,42 @@ mod tests {
         assert_eq!(out.status_code, 200);
         assert_eq!(out.content_type, "application/xml");
         assert_eq!(out.body, b"<saved></saved>");
+    }
+
+    #[test]
+    fn default_client_blocks_loopback_link_local_and_private_ssrf_when_netid_zero() {
+        let mut client = PlainTcpHttpClient::default();
+        for url in [
+            "http://127.0.0.1:8080/xcap",
+            "http://[::1]:8080/xcap",
+            "http://169.254.169.254/latest",
+            "http://192.168.1.1/xcap",
+            "http://10.0.0.1/xcap",
+            "http://[fe80::1]:8080/xcap",
+            "http://[fc00::1]:8080/xcap",
+            "http://[::ffff:127.0.0.1]:8080/xcap",
+        ] {
+            let req = XcapHttpRequest {
+                url: url.to_string(),
+                method: HttpMethod::Get,
+                netinfo: XcapNetInfo::default(),
+                timeout_ms: 1000,
+                always_trust: false,
+                enable_gzip: false,
+                dns_ipv4_first: true,
+                http_type: XcapHttpType::Xcap,
+                connection_ipv4v6_select: 0,
+                dns_ttl: 60,
+                reuse_connection: false,
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            assert_eq!(
+                client.execute(&req),
+                Err(HttpError::ConnectFailed),
+                "expected {url} to be blocked"
+            );
+        }
     }
 
     #[test]
@@ -433,7 +472,10 @@ mod tests {
             }
         });
 
-        let mut client = PlainTcpHttpClient { max_body_len: 16 };
+        let mut client = PlainTcpHttpClient {
+            max_body_len: 16,
+            allow_private_when_unmarked: true,
+        };
         let req = XcapHttpRequest {
             url: format!("http://{addr}/check"),
             method: HttpMethod::Get,
@@ -640,7 +682,10 @@ mod tests {
             drop(held_sockets);
         });
 
-        let mut client = PlainTcpHttpClient { max_body_len: 64 };
+        let mut client = PlainTcpHttpClient {
+            max_body_len: 64,
+            allow_private_when_unmarked: true,
+        };
         let req = XcapHttpRequest {
             url: format!("http://{addr}/ka"),
             method: HttpMethod::Get,

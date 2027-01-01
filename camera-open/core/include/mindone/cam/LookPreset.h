@@ -36,6 +36,10 @@ Status loadLookPresetJsonFile(const std::string& json_path, LookPreset* out_pres
 
 Status saveCubeLutFile(const std::string& path, const std::string& title, const Lut3D& lut);
 
-void applyLookPresetToConfig(const LookPreset& look, LinearIspConfig* cfg);
+void applyWarmthShiftToConfig(const LookPreset& look, const SensorProfile& profile,
+                              LinearIspConfig* cfg);
+
+void applyLookPresetToConfig(const LookPreset& look, const SensorProfile& profile,
+                             LinearIspConfig* cfg);
 
 }

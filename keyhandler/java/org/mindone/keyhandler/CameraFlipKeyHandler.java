@@ -8,7 +8,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.hardware.camera2.CameraManager;
 import android.os.Handler;
-import android.os.Looper;
+import android.os.HandlerThread;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.os.UserHandle;
@@ -22,11 +22,16 @@ import com.android.internal.os.DeviceKeyHandler;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class CameraFlipKeyHandler implements DeviceKeyHandler {
     private static final String TAG = "MindOneCameraFlip";
+
+    private static final String CAMERA_CALLBACK_THREAD = "CameraFlipKeyHandler";
 
     private static final int POSITION_FOR_KEYCODE_F2 = CameraFlipContract.POSITION_BACK;
 
@@ -45,6 +50,8 @@ public class CameraFlipKeyHandler implements DeviceKeyHandler {
     private final PowerManager mPowerManager;
     private final PowerManager.WakeLock mCameraWakeLock;
     private final Set<String> mCameraInUse = ConcurrentHashMap.newKeySet();
+    private final HandlerThread mCameraCallbackThread;
+    private volatile Set<String> mKnownCameraIds = Collections.emptySet();
     private volatile boolean mCameraLaunchConsumed;
     private volatile long mLaunchPendingUntilMs;
     private volatile long mLastCameraReleasedMs;
@@ -60,12 +67,8 @@ public class CameraFlipKeyHandler implements DeviceKeyHandler {
 
                 @Override
                 public void onCameraUnavailable(String cameraId) {
-                    if (mCameraManager == null) {
-                        return;
-                    }
-                    try {
-                        mCameraManager.getCameraCharacteristics(cameraId);
-                    } catch (Exception e) {
+                    final Set<String> known = mKnownCameraIds;
+                    if (!known.isEmpty() && !known.contains(cameraId)) {
                         return;
                     }
                     mCameraInUse.add(cameraId);
@@ -85,14 +88,32 @@ public class CameraFlipKeyHandler implements DeviceKeyHandler {
         }
         mCameraManager = context.getSystemService(CameraManager.class);
         if (mCameraManager != null) {
+            mCameraCallbackThread = new HandlerThread(CAMERA_CALLBACK_THREAD);
+            mCameraCallbackThread.start();
+            final Handler handler = new Handler(mCameraCallbackThread.getLooper());
+            handler.post(this::cacheCameraIds);
             try {
                 mCameraManager.registerAvailabilityCallback(
-                        mCameraAvailabilityCallback, new Handler(Looper.getMainLooper()));
+                        mCameraAvailabilityCallback, handler);
             } catch (Exception e) {
                 Log.w(TAG, "failed to register camera availability callback", e);
+                mCameraCallbackThread.quitSafely();
             }
+        } else {
+            mCameraCallbackThread = null;
         }
         tryInitializeFromKernelBootState();
+    }
+
+    private void cacheCameraIds() {
+        try {
+            final String[] ids = mCameraManager.getCameraIdList();
+            if (ids != null && ids.length != 0) {
+                mKnownCameraIds = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(ids)));
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "failed to enumerate cameras; treating every id as in use", e);
+        }
     }
 
     @Override

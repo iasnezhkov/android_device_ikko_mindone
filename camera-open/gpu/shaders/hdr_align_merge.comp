@@ -978,8 +978,8 @@ void main() {
     for (uint a = 0u; a < pc.num_alts; ++a) {
         uint ai = pc.alt_base + a;
         vec2 sh = tile_shifts[pc.shift_src_base + ai * ntiles + tile_idx];
-        float bx = float(tx) + sh.x;
-        float by = float(ty) + sh.y;
+        float bx = float(tx) + round(sh.x);
+        float by = float(ty) + round(sh.y);
         bool interior = (pc.width >= 17u) && (pc.height >= 17u) && (bx >= 0.0) && (by >= 0.0) &&
                         (bx + 16.0 < float(pc.width)) && (by + 16.0 < float(pc.height));
         if (interior) {
@@ -1084,7 +1084,8 @@ void main() {
         barrier();
 
         float dc_d = uintBitsToFloat(s_mem[417u]) - dc_ref;
-        float dc_gate = (cs2 * 4.0) / (dc_d * dc_d + cs2 * 4.0);
+        float dc_d2 = (dc_d * dc_d) * 0.00390625;
+        float dc_gate = (cs2 * 4.0) / (dc_d2 + cs2 * 4.0);
         float w_scale = dc_gate * hi_guard;
 
 #define WIENER_PAIR(OFF, ACC_OFF_A, ACC_OFF_B, ALT_A, ALT_B, IS_DC)                \

@@ -1,0 +1,84 @@
+From 1031f399cdba4938f6fba4a719f4c087180bf4af Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Fri, 1 Jan 2027 11:40:00 +0700
+Subject: [PATCH] panvk: floor the AFBC tiling area on the renderblock grid and
+ clamp it
+
+GENX(pan_align_fb_tiling_area)() already grows the tiling area to
+pan_afbc_renderblock_size() for every attachment that has a store, and
+render_state_set_color_attachment() always fills fb.spill.store, so every
+bound AFBC colour attachment is covered even with storeOp DONT_CARE.
+What is missing is a floor on the renderblock extent itself and a clamp:
+pan_fb_bbox_align() can push tiling_area_px past the last pixel of the
+framebuffer, and pan_fb_has_partial_tiles() and the frame shader key are
+both computed from that unclamped box.
+
+Take the largest pan_afbc_renderblock_size() per axis over every bound
+AFBC colour attachment (32x16 for the MT6789 WSI 32x8 + YTR surfaces,
+since pan_afbc_renderblock_size() keeps the superblock width and rounds
+the superblock height up to the 16-pixel render tile), align the tiling
+area to it and clamp the result to the framebuffer, so the invariant
+render_area_px <= tiling_area_px <= framebuffer holds before anything
+reads it.
+
+The load configuration is deliberately untouched: in_bounds_load stays
+at the API loadOp and border_load stays PAN_FB_LOAD_IMAGE, so a partial
+renderArea with VK_ATTACHMENT_LOAD_OP_CLEAR still clears inside the
+render area and preloads the superblock remainder outside it instead of
+dropping the clear or leaving the other half of the superblock undefined.
+---
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c | 31 +++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 23d63e3..db91ff1 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -9,6 +9,7 @@
+ #include "panvk_device_memory.h"
+ #include "panvk_entrypoints.h"
+ 
++#include "pan_afbc.h"
+ #include "pan_desc.h"
+ #include "pan_util.h"
+ 
+@@ -709,6 +710,36 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
+    GENX(pan_align_fb_tiling_area)(&render->fb.layout, &render->fb.store);
+    GENX(pan_align_fb_tiling_area)(&render->fb.layout, &render->fb.spill.store);
+ 
++   uint32_t afbc_align_w = 0, afbc_align_h = 0;
++   for (uint32_t i = 0; i < render->fb.layout.rt_count; i++) {
++      if (!(render->bound_attachments & MESA_VK_RP_ATTACHMENT_COLOR_BIT(i)))
++         continue;
++
++      const struct panvk_image_view *iview =
++         render->color_attachments.iviews[i];
++      const struct pan_image_plane_ref pref =
++         pan_image_view_get_color_plane(&iview->pview);
++
++      if (!pref.image || !drm_is_afbc(pref.image->props.modifier))
++         continue;
++
++      const uint64_t mod = pref.image->props.modifier;
++      const struct pan_image_block_size rb = pan_afbc_renderblock_size(mod);
++
++      afbc_align_w = MAX2(afbc_align_w, rb.width);
++      afbc_align_h = MAX2(afbc_align_h, rb.height);
++   }
++
++   if (afbc_align_w > 0 && afbc_align_h > 0) {
++      render->fb.layout.tiling_area_px = pan_fb_bbox_align(
++         render->fb.layout.tiling_area_px, afbc_align_w, afbc_align_h);
++   }
++
++   render->fb.layout.tiling_area_px = pan_fb_bbox_clamp(
++      render->fb.layout.tiling_area_px,
++      pan_fb_bbox_from_xywh(0, 0, render->fb.layout.width_px,
++                            render->fb.layout.height_px));
++
+    /* Try to optimize and remove unnecessary resolves if we can */
+    GENX(pan_fb_fold_resolve_into_store)(&render->fb.layout,
+                                         &render->fb.resolve,
+-- 
+2.54.0 (Apple Git-157)
+

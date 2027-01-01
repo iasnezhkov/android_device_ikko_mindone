@@ -182,6 +182,27 @@ void SileadBackend::setCallbacks(BackendCallbacks callbacks) {
     callbacks_ = std::move(callbacks);
 }
 
+void SileadBackend::detachCallbacks() {
+    setCallbacks({});
+    cancelAndWaitIdle();
+}
+
+uint64_t SileadBackend::getEnrolledUserSecureId() {
+    std::lock_guard<std::mutex> taGuard(taLock_);
+    if (!isStoreNormal()) {
+        return 0u;
+    }
+    return tplStore_.getPrimarySecId();
+}
+
+std::optional<size_t> SileadBackend::enrolledTemplateCount() {
+    std::lock_guard<std::mutex> taGuard(taLock_);
+    if (!isStoreNormal()) {
+        return std::nullopt;
+    }
+    return tplStore_.countTemplates();
+}
+
 BackendCallbacks SileadBackend::copyCallbacks() const {
     std::lock_guard<std::mutex> guard(stateLock_);
     return callbacks_;

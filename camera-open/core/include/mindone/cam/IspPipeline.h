@@ -52,7 +52,9 @@ struct LinearIspConfig {
     float shadow_lift = 0.42f;
     float highlight_rolloff = 0.88f;
     float saturation = 1.10f;
-    float highlight_despill_luma = 190.0f / 255.0f;
+    float highlight_despill_luma = 222.0f / 255.0f;
+    float ae_gain_seed = 0.0f;
+    bool awb_manual = false;
     float local_contrast_fine = 0.14f;
     float local_contrast_mid = 0.10f;
     uint32_t rl_iterations = 1;

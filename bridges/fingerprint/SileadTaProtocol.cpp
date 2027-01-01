@@ -82,10 +82,28 @@ bool SileadTplStore::ensureDirectory(const std::string& dir) {
     return true;
 }
 
+bool SileadTplStore::isSafeTemplateFilename(const char (&raw)[64]) {
+    size_t len = 0;
+    while (len < sizeof(raw) && raw[len] != '\0') {
+        ++len;
+    }
+    if (len == 0 || len == sizeof(raw)) return false;
+    if (raw[0] == '.') return false;
+    for (size_t i = 0; i < len; ++i) {
+        const char c = raw[i];
+        if (c == '/' || c == '\\') return false;
+        if (c == '.' && i + 1 < len && raw[i + 1] == '.') return false;
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') || c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 bool SileadTplStore::writeFileAtomic(const std::string& path, const uint8_t* data, size_t len) {
     if (path.empty() || data == nullptr || len == 0) return false;
     const std::string bak = path + ".bak";
-    const int fd = ::open(bak.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    const int fd = ::open(bak.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return false;
     size_t written = 0;
     while (written < len) {
@@ -186,8 +204,10 @@ int32_t SileadTplStore::ensureLoadedLocked(bool readOnly) {
     std::memset(&index_, 0, sizeof(index_));
 
     const std::string indexPath = joinPath("silead.tpl");
-    FILE* fp = std::fopen(indexPath.c_str(), "rb");
+    const int idxFd = ::open(indexPath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    FILE* fp = idxFd >= 0 ? ::fdopen(idxFd, "rb") : nullptr;
     if (fp == nullptr) {
+        if (idxFd >= 0) ::close(idxFd);
         index_.initialized = 1u;
         index_.dbId = readOnly ? 0u : generateNonZeroDbId(0u);
         loaded_ = true;
@@ -210,6 +230,9 @@ int32_t SileadTplStore::ensureLoadedLocked(bool readOnly) {
             index_ = candidate;
             uint32_t activeCount = 0;
             for (size_t i = 0; i < kSileadMaxTplSlots; ++i) {
+                if (!isSafeTemplateFilename(index_.entries[i].filename)) {
+                    std::memset(index_.entries[i].filename, 0, sizeof(index_.entries[i].filename));
+                }
                 if (index_.entries[i].fid >= kSileadMinValidFid) ++activeCount;
             }
             index_.count = activeCount;
@@ -229,6 +252,9 @@ int32_t SileadTplStore::ensureLoadedLocked(bool readOnly) {
             index_.dbId = readOnly ? 0u : generateNonZeroDbId(0u);
             uint32_t activeCount = 0;
             for (size_t i = 0; i < kSileadMaxTplSlots; ++i) {
+                if (!isSafeTemplateFilename(index_.entries[i].filename)) {
+                    std::memset(index_.entries[i].filename, 0, sizeof(index_.entries[i].filename));
+                }
                 if (index_.entries[i].fid >= kSileadMinValidFid) ++activeCount;
             }
             index_.count = activeCount;
@@ -280,11 +306,12 @@ int32_t SileadTplStore::loadTemplate(uint32_t fid, std::vector<uint8_t>& out, ui
     TplEntry& entry = index_.entries[slot];
     const uint32_t prevFails = entry.failCount;
     const uint32_t readLen = std::min(entry.size, maxSize);
-    if (readLen == 0 || entry.filename[0] == '\0') {
+    if (readLen == 0 || !isSafeTemplateFilename(entry.filename)) {
         ++entry.failCount;
     } else {
         const std::string filePath = joinPath(entry.filename);
-        FILE* fp = std::fopen(filePath.c_str(), "rb");
+        const int tplFd = ::open(filePath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        FILE* fp = tplFd >= 0 ? ::fdopen(tplFd, "rb") : nullptr;
         if (fp != nullptr) {
             out.assign(readLen, 0u);
             size_t totalRead = 0;
@@ -304,12 +331,14 @@ int32_t SileadTplStore::loadTemplate(uint32_t fid, std::vector<uint8_t>& out, ui
                     return static_cast<int32_t>(readLen);
                 }
             }
+        } else if (tplFd >= 0) {
+            ::close(tplFd);
         }
         ++entry.failCount;
     }
 
     if (entry.failCount >= 5u) {
-        if (entry.filename[0] != '\0') {
+        if (isSafeTemplateFilename(entry.filename)) {
             ::unlink(joinPath(entry.filename).c_str());
         }
         std::memset(&entry, 0, sizeof(entry));
@@ -355,7 +384,7 @@ int32_t SileadTplStore::saveTemplate(const uint8_t* data, uint32_t len, uint64_t
         if (evictSlot < 0) return kSlErrStoOp;
         targetSlot = evictSlot;
         evicting = true;
-        if (index_.entries[targetSlot].filename[0] != '\0') {
+        if (isSafeTemplateFilename(index_.entries[targetSlot].filename)) {
             evictedFile = joinPath(index_.entries[targetSlot].filename);
         }
     }
@@ -416,7 +445,8 @@ int32_t SileadTplStore::updateTemplate(uint32_t fid, const uint8_t* data, uint32
         return kSlSuccess;
     }
 
-    if (!writeFileAtomic(joinPath(entry.filename), data, len)) {
+    if (!isSafeTemplateFilename(entry.filename) ||
+        !writeFileAtomic(joinPath(entry.filename), data, len)) {
         return kSlErrStoOp;
     }
 
@@ -444,7 +474,7 @@ int32_t SileadTplStore::removeTemplate(uint32_t fid) {
         return kSlErrStoOp;
     }
 
-    if (backup.filename[0] != '\0') {
+    if (isSafeTemplateFilename(backup.filename)) {
         ::unlink(joinPath(backup.filename).c_str());
     }
     return kSlSuccess;
@@ -456,7 +486,7 @@ int32_t SileadTplStore::removeAll() {
     if (loadRc < 0) return loadRc;
 
     for (size_t i = 0; i < kSileadMaxTplSlots; ++i) {
-        if (index_.entries[i].filename[0] != '\0') {
+        if (isSafeTemplateFilename(index_.entries[i].filename)) {
             ::unlink(joinPath(index_.entries[i].filename).c_str());
         }
     }
@@ -477,7 +507,7 @@ int32_t SileadTplStore::incFailCount(uint32_t fid) {
     TplEntry& entry = index_.entries[slot];
     ++entry.failCount;
     if (entry.failCount >= 5u) {
-        if (entry.filename[0] != '\0') {
+        if (isSafeTemplateFilename(entry.filename)) {
             ::unlink(joinPath(entry.filename).c_str());
         }
         std::memset(&entry, 0, sizeof(entry));
@@ -510,6 +540,27 @@ uint64_t SileadTplStore::getSecId(uint32_t fid) {
     const int32_t slot = findSlotLocked(fid);
     if (slot < 0) return 0u;
     return index_.entries[slot].secId;
+}
+
+uint64_t SileadTplStore::getPrimarySecId() {
+    std::lock_guard<std::mutex> guard(lock_);
+    if (ensureLoadedLocked(true) < 0) return 0u;
+    for (size_t i = 0; i < kSileadMaxTplSlots; ++i) {
+        if (index_.entries[i].fid >= kSileadMinValidFid && index_.entries[i].secId != 0u) {
+            return index_.entries[i].secId;
+        }
+    }
+    return 0u;
+}
+
+size_t SileadTplStore::countTemplates() {
+    std::lock_guard<std::mutex> guard(lock_);
+    if (ensureLoadedLocked(true) < 0) return 0u;
+    size_t used = 0u;
+    for (size_t i = 0; i < kSileadMaxTplSlots; ++i) {
+        if (index_.entries[i].fid >= kSileadMinValidFid) ++used;
+    }
+    return used;
 }
 
 SileadTaProtocol::SileadTaProtocol(ITkTeecTransport& transport) : transport_(transport) {}

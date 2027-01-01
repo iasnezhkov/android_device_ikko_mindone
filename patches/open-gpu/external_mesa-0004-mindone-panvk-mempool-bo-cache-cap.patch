@@ -1,9 +1,14 @@
-From 5d91efe482a3656d0ebdbb82e30551f8cbda02c4 Mon Sep 17 00:00:00 2001
+From 8af5679c70ea5443b219bc81a224f4df2baf9a77 Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Mon, 21 Dec 2026 06:31:18 +1000
 Subject: [PATCH] panvk: cap and mark evictable command-pool BO cache at 16 MiB
 
 ---
+ src/panfrost/vulkan/panvk_device.h  |   1 +
+ src/panfrost/vulkan/panvk_mempool.c | 151 ++++++++++++++++++----------
+ src/panfrost/vulkan/panvk_priv_bo.h |   1 +
+ 3 files changed, 98 insertions(+), 55 deletions(-)
+
 diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
 index 76e955e..c966e30 100644
 --- a/src/panfrost/vulkan/panvk_device.h
@@ -17,10 +22,10 @@ index 76e955e..c966e30 100644
  };
  
 diff --git a/src/panfrost/vulkan/panvk_mempool.c b/src/panfrost/vulkan/panvk_mempool.c
-index 75b243a..648abcc 100644
+index 75b243a..9bc3ad0 100644
 --- a/src/panfrost/vulkan/panvk_mempool.c
 +++ b/src/panfrost/vulkan/panvk_mempool.c
-@@ -9,12 +9,64 @@
+@@ -9,12 +9,71 @@
  #include "panvk_priv_bo.h"
  
  #include "kmod/pan_kmod.h"
@@ -52,11 +57,17 @@ index 75b243a..648abcc 100644
 +      list_del(&bo->node);
 +
 +      if (bo_pool && cap > 0) {
-+         if (cap == UINT64_MAX ||
-+             (keep_one && list_is_empty(&bo_pool->free_bos))) {
++         const bool hot = keep_one && list_is_empty(&bo_pool->free_bos);
++
++         if (hot || cap == UINT64_MAX) {
 +            p_atomic_add(&dev->pool_cached_bytes, (int64_t)sz);
-+            pan_kmod_bo_make_evictable(bo->bo);
-+            list_add(&bo->node, &bo_pool->free_bos);
++            if (hot) {
++               list_add(&bo->node, &bo_pool->free_bos);
++            } else {
++               pan_kmod_bo_make_evictable(bo->bo);
++               bo->evictable = true;
++               list_addtail(&bo->node, &bo_pool->free_bos);
++            }
 +            continue;
 +         }
 +         if (sz <= cap) {
@@ -64,7 +75,8 @@ index 75b243a..648abcc 100644
 +               p_atomic_add_return(&dev->pool_cached_bytes, (int64_t)sz);
 +            if ((uint64_t)after <= cap) {
 +               pan_kmod_bo_make_evictable(bo->bo);
-+               list_add(&bo->node, &bo_pool->free_bos);
++               bo->evictable = true;
++               list_addtail(&bo->node, &bo_pool->free_bos);
 +               continue;
 +            }
 +            p_atomic_add(&dev->pool_cached_bytes, -(int64_t)sz);
@@ -85,7 +97,7 @@ index 75b243a..648abcc 100644
        list_del(&bo->node);
        panvk_priv_bo_unref(bo);
     }
-@@ -41,48 +93,43 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
+@@ -41,48 +100,47 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
                              panvk_get_gpu_page_size(pool->dev));
     struct panvk_priv_bo *bo = NULL;
  
@@ -108,7 +120,9 @@ index 75b243a..648abcc 100644
 +         list_del(&pooled_bo->node);
 +         p_atomic_add(&pool->dev->pool_cached_bytes,
 +                      -(int64_t)pan_kmod_bo_size(pooled_bo->bo));
-+         if (pan_kmod_bo_make_unevictable(pooled_bo->bo)) {
++         if (!pooled_bo->evictable ||
++             pan_kmod_bo_make_unevictable(pooled_bo->bo)) {
++            pooled_bo->evictable = false;
 +            bo = pooled_bo;
 +            break;
 +         }
@@ -122,7 +136,9 @@ index 75b243a..648abcc 100644
 +            list_del(&pooled_bo->node);
 +            p_atomic_add(&pool->dev->pool_cached_bytes,
 +                         -(int64_t)picked_bo_sz);
-+            if (pan_kmod_bo_make_unevictable(pooled_bo->bo)) {
++            if (!pooled_bo->evictable ||
++                pan_kmod_bo_make_unevictable(pooled_bo->bo)) {
++               pooled_bo->evictable = false;
                 bo = pooled_bo;
 -               list_del(&bo->node);
                 break;
@@ -165,7 +181,7 @@ index 75b243a..648abcc 100644
        }
     }
  
-@@ -216,25 +263,8 @@ panvk_pool_init(struct panvk_pool *pool, struct panvk_device *dev,
+@@ -216,25 +274,8 @@ panvk_pool_init(struct panvk_pool *pool, struct panvk_device *dev,
  void
  panvk_pool_reset(struct panvk_pool *pool)
  {
@@ -193,3 +209,18 @@ index 75b243a..648abcc 100644
  
     if (!pool->props.owns_bos)
        panvk_priv_bo_unref(pool->transient_bo);
+diff --git a/src/panfrost/vulkan/panvk_priv_bo.h b/src/panfrost/vulkan/panvk_priv_bo.h
+index 3f570a4..2d4b159 100644
+--- a/src/panfrost/vulkan/panvk_priv_bo.h
++++ b/src/panfrost/vulkan/panvk_priv_bo.h
+@@ -23,6 +23,7 @@ struct panvk_priv_bo {
+       uint64_t dev;
+       void *host;
+    } addr;
++   bool evictable;
+ };
+ 
+ VkResult panvk_priv_bo_create(struct panvk_device *dev, uint64_t size,
+-- 
+2.54.0 (Apple Git-157)
+

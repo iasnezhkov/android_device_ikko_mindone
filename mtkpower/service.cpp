@@ -48,6 +48,8 @@ using android::hardware::Void;
 namespace mtk = vendor::mediatek::hardware::mtkpower;
 using Clock = std::chrono::steady_clock;
 constexpr uint32_t kMaximumLifetimeMs = 300000;
+constexpr size_t kMaximumLocks = 256;
+constexpr uid_t kFirstAppUid = 10000;
 
 static Return<void> unsupported(const char* method) {
     LOG(ERROR) << method << ": unsupported";
@@ -87,8 +89,9 @@ class Locks {
         if (resolved != 0) {
             return resolved;
         }
-        if (!duration) {
-            LOG(WARNING) << "Capping zero-duration lock at " << kMaximumLifetimeMs << " ms";
+        if (!duration || duration > kMaximumLifetimeMs) {
+            LOG(WARNING) << "Capping lock duration " << duration << " at " << kMaximumLifetimeMs
+                         << " ms";
             duration = kMaximumLifetimeMs;
         }
         const auto* caller = android::hardware::IPCThreadState::self();
@@ -101,6 +104,8 @@ class Locks {
             if (old->second.uid != caller->getCallingUid() ||
                 old->second.pid != caller->getCallingPid()) return -EPERM;
             if (old->second.until <= Clock::now()) return -ETIME;
+        } else if (mLocks.size() >= kMaximumLocks) {
+            return -ENOSPC;
         }
         for (const auto& hint : hints) {
             bool supported = false;
@@ -158,6 +163,9 @@ class Locks {
     int watch(const android::sp<mtk::V1_1::IMtkPowerCallback>& callback) {
         if (!callback) return -EINVAL;
         auto* caller = android::hardware::IPCThreadState::self();
+        if (caller->getCallingUid() >= kFirstAppUid) {
+            return -EPERM;
+        }
         uint64_t cookie;
         {
             std::lock_guard guard(mMutex);
@@ -189,6 +197,10 @@ class Locks {
     }
 
     void appEvent(const hidl_string& pack, const hidl_string& act, int pid, int state, int uid) {
+        auto* caller = android::hardware::IPCThreadState::self();
+        if (caller->getCallingUid() >= kFirstAppUid) {
+            return;
+        }
         std::lock_guard guard(mMutex);
         for (const auto& entry : mCallbacks) {
             if (mEvents.size() >= 1024) {
@@ -206,6 +218,10 @@ class Locks {
     }
 
     bool interaction(int duration) {
+        if (duration <= 0) return false;
+        if (static_cast<uint32_t>(duration) > kMaximumLifetimeMs) {
+            duration = static_cast<int>(kMaximumLifetimeMs);
+        }
         std::lock_guard guard(mMutex);
         bool supported = false;
         return mPower && mPower->isBoostSupported(Boost::INTERACTION, &supported).isOk() &&
@@ -569,7 +585,11 @@ class Perf : public mtk::V1_2::IMtkPerf {
     Return<int32_t> perfCusLockHint(int32_t hint, uint32_t duration) override {
         auto name = scenarioHint(hint);
         int result = name.empty() ? -EOPNOTSUPP : mLocks.acquire(0, duration, {}, {name});
-        if (result > 0) mLocks.hintEvent(hint, duration ? duration : kMaximumLifetimeMs);
+        if (result > 0) {
+            uint32_t clamped = duration ? std::min(duration, static_cast<uint32_t>(kMaximumLifetimeMs))
+                                        : static_cast<uint32_t>(kMaximumLifetimeMs);
+            mLocks.hintEvent(hint, static_cast<int32_t>(clamped));
+        }
         return result;
     }
 
@@ -585,7 +605,7 @@ class Power : public mtk::V1_2::IMtkPower {
             if (!mLocks.interaction(data)) {
                 LOG(ERROR) << "Interaction power boost failed";
             } else {
-                mLocks.hintEvent(hint, data);
+                mLocks.hintEvent(hint, std::min(data, static_cast<int32_t>(kMaximumLifetimeMs)));
             }
             return Void();
         }
@@ -595,14 +615,14 @@ class Power : public mtk::V1_2::IMtkPower {
         if (hint == 36 || hint == 37 || hint == 38 || hint == 44 || hint == 46) {
             int result = mLocks.audio(hint, duration);
             if (result) LOG(ERROR) << "Audio power mode failed: " << result;
-            else mLocks.hintEvent(hint, duration ? kMaximumLifetimeMs : 0);
+            else mLocks.hintEvent(hint, duration ? static_cast<int32_t>(kMaximumLifetimeMs) : 0);
             return Void();
         }
         auto name = scenarioHint(hint);
         if (name.empty() || duration <= 0) return unsupported("mtkCusPowerHint");
         int result = mLocks.acquire(0, duration, {}, {name});
         if (result < 0) LOG(ERROR) << "mtkCusPowerHint failed: " << result;
-        else mLocks.hintEvent(hint, duration);
+        else mLocks.hintEvent(hint, std::min(duration, static_cast<int32_t>(kMaximumLifetimeMs)));
         return Void();
     }
     Return<void> notifyAppState(const hidl_string& pack, const hidl_string& act, int32_t pid,

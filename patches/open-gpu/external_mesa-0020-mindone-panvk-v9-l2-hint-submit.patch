@@ -1,0 +1,194 @@
+From 5e92d353175c4c8525bc9079607755b88f855f25 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Fri, 1 Jan 2027 11:05:00 +0700
+Subject: [PATCH] panvk/jm: keep L2 hot across jobs of a single vkQueueSubmit
+
+The mindone panfrost kmod advertises PANFROST_SUBMIT_CAP_L2_HINT through
+DRM_PANFROST_PARAM_SUBMIT_CAPS_EXT and then honours two per-job
+requirement bits: PANFROST_JD_REQ_END_NO_FLUSH skips the L2 clean at job
+end and PANFROST_JD_REQ_START_NO_INV skips the L2 invalidate at job
+start.
+
+Inside one vkQueueSubmit every CPU write to descriptors, UBOs and push
+uniforms is already flushed before job 0 is queued
+(pan_kmod_flush_bo_map_syncs()), and every job after the first one only
+waits on queue->sync, so the tiler/varying/descriptor working set can
+stay resident in L2 across the whole submit: JS1 hands its output to the
+JS0 of the same batch, and the JS0 of one batch hands the descriptor
+heap to the JS1 of the next one.
+
+Emit END_NO_FLUSH on every job that is followed by another job of the
+same submit and START_NO_INV on every job that follows one, leaving the
+first job invalidating and the last job cleaning so host-visible
+results, exported fences and dmabuf readbacks stay coherent.
+
+A batch carrying event ops ends the chain, and the scan that looks for
+one walks every batch of the submit, not only the batches that carry
+jobs: vkCmdSetEvent() and vkCmdWaitEvents() can be the whole content of
+a batch, and such a batch has no vtc_jc.first_job and no
+frag_jc.first_job. Testing the event ops before the job-less batches are
+skipped is what keeps the chain from running past a vkCmdSetEvent(), so
+the job that precedes it still cleans L2 and a host vkGetEventStatus()
+cannot observe stale GPU data.
+
+PANVK_DEBUG(TRACE), PANVK_DEBUG(SYNC) and PANVK_DEBUG(DUMP) all read
+GPU-written memory back from the host between jobs, so they opt out of
+the hints entirely, matching the PANVK_DEBUG(DUMP) opt-out the
+write-back mmap memory type uses.
+---
+ src/panfrost/vulkan/jm/panvk_queue.h        |  1 +
+ src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c | 76 ++++++++++++++++++++-
+ 2 files changed, 75 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/vulkan/jm/panvk_queue.h b/src/panfrost/vulkan/jm/panvk_queue.h
+index 09d0a06..a58b5db 100644
+--- a/src/panfrost/vulkan/jm/panvk_queue.h
++++ b/src/panfrost/vulkan/jm/panvk_queue.h
+@@ -20,6 +20,7 @@ struct panvk_gpu_queue {
+    struct vk_queue vk;
+    uint32_t sync;
+    uint32_t jm_ctx_handle;
++   bool supports_l2_hint;
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(panvk_gpu_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+index aeb70a7..7073361 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -33,6 +33,25 @@
+ 
+ #include "drm-uapi/panfrost_drm.h"
+ 
++#define DRM_PANFROST_PARAM_SUBMIT_CAPS_EXT                                    \
++   (DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY + 3)
++#define PANFROST_SUBMIT_CAP_L2_HINT  (1ULL << 1)
++#define PANFROST_JD_REQ_END_NO_FLUSH (1 << 3)
++#define PANFROST_JD_REQ_START_NO_INV (1 << 4)
++
++static uint64_t
++panvk_query_submit_caps(int drm_fd)
++{
++   struct drm_panfrost_get_param param = {
++      .param = DRM_PANFROST_PARAM_SUBMIT_CAPS_EXT,
++   };
++
++   if (pan_kmod_ioctl(drm_fd, DRM_IOCTL_PANFROST_GET_PARAM, &param))
++      return 0;
++
++   return param.value;
++}
++
+ static inline void
+ panvk_append_unique_bo(uint32_t *bos, unsigned *count, uint32_t handle)
+ {
+@@ -61,12 +80,15 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+                          uint32_t *frag_bos, unsigned nr_frag_bos,
+                          unsigned nr_frag_write_bos, uint32_t *vtc_in_fences,
+                          unsigned nr_vtc_in_fences, uint32_t *frag_in_fences,
+-                         unsigned nr_frag_in_fences)
++                         unsigned nr_frag_in_fences, bool l2_prev_job,
++                         bool l2_next_job)
+ {
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    struct panvk_physical_device *phys_dev =
+       to_panvk_physical_device(dev->vk.physical);
+    int ret;
++   const bool l2_hint = queue->supports_l2_hint && !PANVK_DEBUG(TRACE) &&
++                        !PANVK_DEBUG(SYNC) && !PANVK_DEBUG(DUMP);
+ 
+    if (batch->issued) {
+       util_dynarray_foreach(&batch->jobs, void *, job)
+@@ -110,6 +132,12 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+          submit.requirements |= (1u << 2);
+          submit.pad = nr_vtc_write_bos;
+       }
++      if (l2_hint) {
++         if (l2_prev_job)
++            submit.requirements |= PANFROST_JD_REQ_START_NO_INV;
++         if (batch->frag_jc.first_job || l2_next_job)
++            submit.requirements |= PANFROST_JD_REQ_END_NO_FLUSH;
++      }
+       if (batch->need_cycle_count &&
+           phys_dev->kmod.dev->props.gpu_can_query_timestamp)
+          submit.requirements |= PANFROST_JD_REQ_CYCLE_COUNT;
+@@ -156,6 +184,12 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+          submit.requirements |= (1u << 2);
+          submit.pad = nr_frag_write_bos;
+       }
++      if (l2_hint) {
++         if (batch->vtc_jc.first_job || l2_prev_job)
++            submit.requirements |= PANFROST_JD_REQ_START_NO_INV;
++         if (l2_next_job)
++            submit.requirements |= PANFROST_JD_REQ_END_NO_FLUSH;
++      }
+       if (batch->need_cycle_count &&
+           phys_dev->kmod.dev->props.gpu_can_query_timestamp)
+          submit.requirements |= PANFROST_JD_REQ_CYCLE_COUNT;
+@@ -380,6 +414,33 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+ 
+    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+ 
++   unsigned nr_job_batches = 0;
++   unsigned l2_chain_end = 0;
++   bool l2_chain_open = true;
++   for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
++      struct panvk_cmd_buffer *cmdbuf =
++         container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
++
++      list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
++         if (l2_chain_open &&
++             util_dynarray_num_elements(&batch->event_ops,
++                                        struct panvk_cmd_event_op) != 0) {
++            l2_chain_end = nr_job_batches;
++            l2_chain_open = false;
++         }
++
++         if (!batch->vtc_jc.first_job && !batch->frag_jc.first_job)
++            continue;
++
++         nr_job_batches++;
++      }
++   }
++
++   if (l2_chain_open)
++      l2_chain_end = nr_job_batches;
++
++   unsigned job_batch_idx = 0;
++
+    bool waits_consumed = false;
+    for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
+       struct panvk_cmd_buffer *cmdbuf =
+@@ -527,10 +588,17 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+             nr_frag_fences = nr_vtc_fences;
+          }
+ 
++         const bool l2_prev_job =
++            job_batch_idx > 0 && job_batch_idx < l2_chain_end;
++         const bool l2_next_job = job_batch_idx + 1 < l2_chain_end;
++
++         if (has_vtc || has_frag)
++            job_batch_idx++;
++
+          result = panvk_queue_submit_batch(
+             queue, cmdbuf, batch, vtc_bos, nr_vtc_bos, nr_vtc_write_bos,
+             frag_bos, nr_frag_bos, nr_frag_write_bos, vtc_fences, nr_vtc_fences,
+-            frag_fences, nr_frag_fences);
++            frag_fences, nr_frag_fences, l2_prev_job, l2_next_job);
+          if (frag_fences != stack_frag_fences)
+             free(frag_fences);
+          if (vtc_fences != stack_vtc_fences)
+@@ -650,6 +718,10 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
+       goto err_destroy_jm_ctx;
+    }
+ 
++   const uint64_t submit_caps = panvk_query_submit_caps(device->drm_fd);
++
++   queue->supports_l2_hint = (submit_caps & PANFROST_SUBMIT_CAP_L2_HINT) != 0;
++
+    queue->vk.driver_submit = panvk_per_arch(gpu_queue_submit);
+    *out_queue = &queue->vk;
+    return VK_SUCCESS;
+-- 
+2.54.0 (Apple Git-157)
+

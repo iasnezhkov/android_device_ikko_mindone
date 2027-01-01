@@ -177,12 +177,110 @@ bool decodeCertChain(Reader& r, std::vector<std::vector<uint8_t>>* cert_chain) {
     return true;
 }
 
+size_t encodedParamSetSize(const std::vector<KmParam>& params) {
+    size_t total = 4u;
+    for (const auto& p : params) {
+        total += kWireParamRecordSize;
+        const uint32_t type = p.tag & kTagTypeMask;
+        if (type == kTagTypeBignum || type == kTagTypeBytes) {
+            total += p.blob_value.size();
+        }
+    }
+    return total;
+}
+
+size_t encodedAttestationBlockSize(const std::optional<KmAttestationKey>& attestation_key) {
+    if (!attestation_key.has_value()) {
+        return 4u;
+    }
+    return 16u + encodedParamSetSize(attestation_key->attest_key_params) +
+           attestation_key->key_blob.size() + attestation_key->issuer_subject_name.size();
+}
+
+}
+
+bool validateWireBlob(const std::vector<uint8_t>& blob) {
+    return blob.size() <= kMaxWireBlobSize;
+}
+
+bool validateParamSet(const std::vector<KmParam>& params) {
+    if (params.size() > kMaxWireParamCount) {
+        return false;
+    }
+    size_t total = 4u;
+    for (const auto& p : params) {
+        if (total > kMaxWireBlobSize - kWireParamRecordSize) {
+            return false;
+        }
+        total += kWireParamRecordSize;
+        const uint32_t type = p.tag & kTagTypeMask;
+        if (type == kTagTypeBignum || type == kTagTypeBytes) {
+            if (p.blob_value.size() > kMaxWireBlobSize ||
+                p.blob_value.size() > kMaxWireBlobSize - total) {
+                return false;
+            }
+            total += p.blob_value.size();
+        }
+    }
+    return true;
+}
+
+bool validateAttestationKey(const std::optional<KmAttestationKey>& attestation_key) {
+    if (!attestation_key.has_value()) {
+        return true;
+    }
+    if (!validateParamSet(attestation_key->attest_key_params) ||
+        !validateWireBlob(attestation_key->key_blob) ||
+        !validateWireBlob(attestation_key->issuer_subject_name)) {
+        return false;
+    }
+    const uint64_t total =
+        12ull + static_cast<uint64_t>(encodedParamSetSize(attestation_key->attest_key_params)) +
+        static_cast<uint64_t>(attestation_key->key_blob.size()) +
+        static_cast<uint64_t>(attestation_key->issuer_subject_name.size());
+    return total <= std::numeric_limits<uint32_t>::max();
+}
+
+bool validateHmacSharingParams(const std::vector<KmHmacSharingParams>& params) {
+    if (params.size() > kMaxWireParamCount) {
+        return false;
+    }
+    for (const auto& p : params) {
+        if (p.seed.size() > kMaxWireBlobSize || p.nonce.size() > kMaxWireBlobSize ||
+            p.seed.size() > kMaxWireBlobSize - p.nonce.size()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool validateRkpCsrInputs(
+    const std::vector<std::vector<uint8_t>>& keys_to_sign,
+    const std::vector<uint8_t>& eek_chain,
+    const std::vector<uint8_t>& challenge) {
+    if (keys_to_sign.size() > kMaxRkpKeysCount || !validateWireBlob(eek_chain) ||
+        !validateWireBlob(challenge)) {
+        return false;
+    }
+    for (const auto& k : keys_to_sign) {
+        if (!validateWireBlob(k)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::vector<uint8_t> encodeParamSet(const std::vector<KmParam>& params) {
     std::vector<uint8_t> out;
     const size_t count = std::min<size_t>(params.size(), kMaxWireParamCount);
-    out.reserve(4u + count * kWireParamRecordSize);
+    size_t reserve_bytes = 4u + count * kWireParamRecordSize;
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t type = params[i].tag & kTagTypeMask;
+        if (type == kTagTypeBignum || type == kTagTypeBytes) {
+            reserve_bytes += std::min<size_t>(params[i].blob_value.size(), kMaxWireBlobSize);
+        }
+    }
+    out.reserve(reserve_bytes);
     appendU32Le(out, static_cast<uint32_t>(count));
     for (size_t i = 0; i < count; ++i) {
         const auto& p = params[i];
@@ -342,9 +440,11 @@ std::vector<uint8_t> encodeBeginReq(
     const std::vector<uint8_t>& key_blob,
     const std::vector<KmParam>& in_params,
     const std::vector<uint8_t>& auth_token) {
+    const std::vector<uint8_t> param_wire = encodeParamSet(in_params);
     std::vector<uint8_t> out;
+    out.reserve(12u + key_blob.size() + param_wire.size() + auth_token.size());
     appendLenPrefixed(out, key_blob);
-    appendLenPrefixed(out, encodeParamSet(in_params));
+    appendLenPrefixed(out, param_wire);
     appendLenPrefixed(out, auth_token);
     return out;
 }
@@ -364,9 +464,11 @@ std::vector<uint8_t> encodeUpdateReq(
     const std::vector<uint8_t>& input,
     const std::vector<KmParam>& in_params,
     const std::vector<uint8_t>& auth_token) {
+    const std::vector<uint8_t> param_wire = encodeParamSet(in_params);
     std::vector<uint8_t> out;
+    out.reserve(12u + input.size() + param_wire.size() + auth_token.size());
     appendLenPrefixed(out, input);
-    appendLenPrefixed(out, encodeParamSet(in_params));
+    appendLenPrefixed(out, param_wire);
     appendLenPrefixed(out, auth_token);
     return out;
 }
@@ -375,9 +477,11 @@ std::vector<uint8_t> encodeFinishReq(
     const std::vector<uint8_t>& signature,
     const std::vector<KmParam>& in_params,
     const std::vector<uint8_t>& auth_token) {
+    const std::vector<uint8_t> param_wire = encodeParamSet(in_params);
     std::vector<uint8_t> out;
+    out.reserve(12u + signature.size() + param_wire.size() + auth_token.size());
     appendLenPrefixed(out, signature);
-    appendLenPrefixed(out, encodeParamSet(in_params));
+    appendLenPrefixed(out, param_wire);
     appendLenPrefixed(out, auth_token);
     return out;
 }
@@ -407,8 +511,10 @@ bool decodeFinishResp(const uint8_t* data, size_t len, KmFinishResult* out) {
 std::vector<uint8_t> encodeImportRawKeyReq(
     const std::vector<KmParam>& key_params,
     const std::vector<uint8_t>& raw_key) {
+    const std::vector<uint8_t> param_wire = encodeParamSet(key_params);
     std::vector<uint8_t> out;
-    appendLenPrefixed(out, encodeParamSet(key_params));
+    out.reserve(8u + param_wire.size() + raw_key.size());
+    appendLenPrefixed(out, param_wire);
     appendU32Le(out, 0u);
     appendBytes(out, raw_key.data(), raw_key.size());
     return out;
@@ -418,8 +524,13 @@ std::vector<uint8_t> encodeImportRsaKeyReq(
     const std::vector<KmParam>& key_params,
     const std::optional<KmAttestationKey>& attestation_key,
     const RsaKeyComponents& rsa) {
+    const std::vector<uint8_t> param_wire = encodeParamSet(key_params);
     std::vector<uint8_t> out;
-    appendLenPrefixed(out, encodeParamSet(key_params));
+    out.reserve(
+        4u + param_wire.size() + encodedAttestationBlockSize(attestation_key) + 32u +
+        rsa.n.size() + rsa.e.size() + rsa.d.size() + rsa.p.size() + rsa.q.size() +
+        rsa.dmp1.size() + rsa.dmq1.size() + rsa.iqmp.size());
+    appendLenPrefixed(out, param_wire);
     appendAttestationBlock(out, attestation_key);
     appendLenPrefixed(out, rsa.n);
     appendLenPrefixed(out, rsa.e);
@@ -436,8 +547,12 @@ std::vector<uint8_t> encodeImportEcKeyReq(
     const std::vector<KmParam>& key_params,
     const std::optional<KmAttestationKey>& attestation_key,
     const EcKeyComponents& ec) {
+    const std::vector<uint8_t> param_wire = encodeParamSet(key_params);
     std::vector<uint8_t> out;
-    appendLenPrefixed(out, encodeParamSet(key_params));
+    out.reserve(
+        4u + param_wire.size() + encodedAttestationBlockSize(attestation_key) + 16u +
+        ec.x.size() + ec.y.size() + ec.d.size());
+    appendLenPrefixed(out, param_wire);
     appendAttestationBlock(out, attestation_key);
     appendU32Le(out, ec.key_bits);
     appendLenPrefixed(out, ec.x);
@@ -548,8 +663,11 @@ std::vector<uint8_t> encodeImportWrappedKeyReq(
     const std::vector<KmParam>& unwrapping_params,
     uint64_t password_sid,
     uint64_t biometric_sid) {
+    const std::vector<uint8_t> param_wire = encodeParamSet(unwrapping_params);
     std::vector<uint8_t> out;
-    appendLenPrefixed(out, encodeParamSet(unwrapping_params));
+    out.reserve(
+        32u + param_wire.size() + wrapped_key.size() + wrapping_key.size() + masking_key.size());
+    appendLenPrefixed(out, param_wire);
     appendLenPrefixed(out, wrapped_key);
     appendLenPrefixed(out, wrapping_key);
     appendLenPrefixed(out, masking_key);

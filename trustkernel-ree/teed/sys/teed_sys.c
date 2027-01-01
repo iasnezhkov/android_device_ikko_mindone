@@ -127,7 +127,7 @@ _Static_assert(
 int teed_sys_drop_privs(void) {
 #ifdef __linux__
     umask(0007);
-    if (getgid() == 1000u) {
+    if (getuid() == 1000u && getgid() == 1000u) {
         return 0;
     }
     if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) < 0) {

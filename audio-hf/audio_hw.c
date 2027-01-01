@@ -208,6 +208,9 @@ struct mindone_stream_in {
     int64_t aidl_time_ns;
     size_t capture_settle_done;
 
+    bool has_pending_gain;
+    float pending_gain;
+
     struct mindone_sco_rx *sco_rx;
     struct mindone_mic_dsp *mic_dsp;
     int input_source;
@@ -2746,19 +2749,18 @@ static int in_set_route(struct mindone_stream_in *in, audio_devices_t new_mask)
     return 0;
 }
 
-static int in_set_gain(struct mindone_stream_in *in, float gain)
+static void apply_input_pga_gain(struct mindone_audio_device *adev, float gain)
 {
-    struct mindone_audio_device *adev = in->dev;
     struct mixer_ctl *ctl;
     int min, max, value;
     unsigned int i, num_values;
 
     if (!adev->mixer)
-        return 0;
+        return;
 
     ctl = mixer_get_ctl_by_name(adev->mixer, "PGA Volume");
     if (!ctl)
-        return 0;
+        return;
 
     if (gain < 0.0f) gain = 0.0f;
     if (gain > 1.0f) gain = 1.0f;
@@ -2770,6 +2772,20 @@ static int in_set_gain(struct mindone_stream_in *in, float gain)
     num_values = mixer_ctl_get_num_values(ctl);
     for (i = 0; i < num_values; i++)
         mixer_ctl_set_value(ctl, (int)i, value);
+}
+
+static int in_set_gain(struct mindone_stream_in *in, float gain)
+{
+    struct mindone_audio_device *adev = in->dev;
+
+    pthread_mutex_lock(&in->lock);
+    pthread_mutex_lock(&adev->lock);
+    in->has_pending_gain = true;
+    in->pending_gain = gain;
+    if (in->routed_device == IN_DEVICE_HEADSET_MIC)
+        apply_input_pga_gain(adev, gain);
+    pthread_mutex_unlock(&adev->lock);
+    pthread_mutex_unlock(&in->lock);
     return 0;
 }
 
@@ -2866,6 +2882,8 @@ static int start_input_stream(struct mindone_stream_in *in)
     }
     adev->active_in = in;
     in->routed_device = new_dev;
+    if (in->has_pending_gain && in->routed_device == IN_DEVICE_HEADSET_MIC)
+        apply_input_pga_gain(adev, in->pending_gain);
     in->capture_settle_done = 0;
     in->standby = false;
     if (in->mic_dsp && (new_dev == IN_DEVICE_MAIN_MIC || new_dev == IN_DEVICE_BACK_MIC)) {
@@ -2943,12 +2961,16 @@ static ssize_t in_read(struct mindone_stream_in *in, void *buffer, size_t bytes)
 
     pthread_mutex_lock(&in->lock);
     const size_t frame_size = in->frame_size;
-    if (!frame_size || bytes % frame_size || (!buffer && bytes)) {
+    if (!frame_size || bytes > (size_t)SSIZE_MAX || bytes % frame_size || (!buffer && bytes)) {
         result = -EINVAL;
         goto done;
     }
     if (!bytes)
         goto done;
+    if (bytes / frame_size > SIZE_MAX / (IN_CHANNEL_COUNT * sizeof(int16_t))) {
+        result = -EINVAL;
+        goto done;
+    }
     pthread_mutex_lock(&in->dev->lock);
     ret = in->reopen_pending && !in->standby;
     pthread_mutex_unlock(&in->dev->lock);
@@ -3486,6 +3508,8 @@ static int open_input_stream(struct mindone_audio_device *adev, audio_io_handle_
     in->device = devices;
     in->standby = true;
     in->routed_device = IN_DEVICE_NONE;
+    in->has_pending_gain = false;
+    in->pending_gain = 0.0f;
     pthread_mutex_init(&in->lock, NULL);
 
     pthread_mutex_lock(&adev->lock);

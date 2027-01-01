@@ -270,6 +270,17 @@ c2_status_t EncodeComponent::start() {
 
     if (!success) {
         ALOGE("Failed to initialize encoder");
+        if (mEncoderThread.IsRunning()) {
+            ::base::WaitableEvent stopDone;
+            if (mEncoderTaskRunner &&
+                mEncoderTaskRunner->PostTask(
+                        FROM_HERE,
+                        ::base::BindOnce(&EncodeComponent::stopTask, mWeakThis, &stopDone))) {
+                stopDone.Wait();
+            }
+            mEncoderThread.Stop();
+            mEncoderTaskRunner = nullptr;
+        }
         return C2_CORRUPTED;
     }
 
@@ -277,24 +288,20 @@ c2_status_t EncodeComponent::start() {
     return C2_OK;
 }
 
-c2_status_t EncodeComponent::stop() {
-    ALOGV("%s()", __func__);
-
-    std::lock_guard<std::mutex> lock(mComponentLock);
-
+c2_status_t EncodeComponent::stopLocked() {
     if (mComponentState != ComponentState::RUNNING && mComponentState != ComponentState::ERROR) {
         return C2_BAD_STATE;
     }
 
-    if (!mEncoderThread.IsRunning()) {
-        return C2_OK;
+    if (mEncoderThread.IsRunning() && mEncoderTaskRunner) {
+        ::base::WaitableEvent done;
+        if (mEncoderTaskRunner->PostTask(
+                    FROM_HERE, ::base::BindOnce(&EncodeComponent::stopTask, mWeakThis, &done))) {
+            done.Wait();
+        }
+        mEncoderThread.Stop();
+        mEncoderTaskRunner = nullptr;
     }
-
-    ::base::WaitableEvent done;
-    mEncoderTaskRunner->PostTask(FROM_HERE,
-                                 ::base::BindOnce(&EncodeComponent::stopTask, mWeakThis, &done));
-    done.Wait();
-    mEncoderThread.Stop();
 
     setComponentState(ComponentState::LOADED);
 
@@ -302,14 +309,22 @@ c2_status_t EncodeComponent::stop() {
     return C2_OK;
 }
 
+c2_status_t EncodeComponent::stop() {
+    ALOGV("%s()", __func__);
+
+    std::lock_guard<std::mutex> lock(mComponentLock);
+    return stopLocked();
+}
+
 c2_status_t EncodeComponent::reset() {
     ALOGV("%s()", __func__);
 
+    std::lock_guard<std::mutex> lock(mComponentLock);
     if (mComponentState == ComponentState::UNLOADED) {
         return C2_BAD_STATE;
     }
 
-    stop();
+    stopLocked();
 
     return C2_OK;
 }
@@ -317,16 +332,23 @@ c2_status_t EncodeComponent::reset() {
 c2_status_t EncodeComponent::release() {
     ALOGV("%s()", __func__);
 
-    reset();
-
-    setComponentState(ComponentState::UNLOADED);
+    std::lock_guard<std::mutex> lock(mComponentLock);
+    if (mComponentState != ComponentState::UNLOADED) {
+        stopLocked();
+        setComponentState(ComponentState::UNLOADED);
+    }
     return C2_OK;
 }
 
 c2_status_t EncodeComponent::queue_nb(std::list<std::unique_ptr<C2Work>>* const items) {
     ALOGV("%s()", __func__);
+    if (!items) {
+        return C2_BAD_VALUE;
+    }
 
-    if (mComponentState != ComponentState::RUNNING) {
+    std::lock_guard<std::mutex> lock(mComponentLock);
+    if (mComponentState != ComponentState::RUNNING || !mEncoderThread.IsRunning() ||
+        !mEncoderTaskRunner) {
         ALOGE("Trying to queue work item while component is not running");
         return C2_BAD_STATE;
     }
@@ -348,7 +370,9 @@ c2_status_t EncodeComponent::drain_nb(drain_mode_t mode) {
         return C2_OMITTED;
     }
 
-    if (mComponentState != ComponentState::RUNNING) {
+    std::lock_guard<std::mutex> lock(mComponentLock);
+    if (mComponentState != ComponentState::RUNNING || !mEncoderThread.IsRunning() ||
+        !mEncoderTaskRunner) {
         return C2_BAD_STATE;
     }
 
@@ -365,13 +389,17 @@ c2_status_t EncodeComponent::flush_sm(flush_mode_t mode,
         return C2_OMITTED;
     }
 
-    if (mComponentState != ComponentState::RUNNING) {
+    std::lock_guard<std::mutex> lock(mComponentLock);
+    if (mComponentState != ComponentState::RUNNING || !mEncoderThread.IsRunning() ||
+        !mEncoderTaskRunner) {
         return C2_BAD_STATE;
     }
 
     ::base::WaitableEvent done;
-    mEncoderTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(&EncodeComponent::flushTask, mWeakThis,
-                                                             &done, flushedWork));
+    if (!mEncoderTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(&EncodeComponent::flushTask,
+                                                                  mWeakThis, &done, flushedWork))) {
+        return C2_BAD_STATE;
+    }
     done.Wait();
 
     return C2_OK;
@@ -383,20 +411,25 @@ c2_status_t EncodeComponent::announce_nb(const std::vector<C2WorkOutline>& items
 
 c2_status_t EncodeComponent::setListener_vb(const std::shared_ptr<Listener>& listener,
                                             c2_blocking_t mayBlock) {
-    ALOG_ASSERT(mComponentState != ComponentState::UNLOADED);
-
     std::lock_guard<std::mutex> lock(mComponentLock);
+    if (mComponentState == ComponentState::UNLOADED) {
+        return C2_BAD_STATE;
+    }
 
-    if (!mEncoderThread.IsRunning()) {
+    if (!mEncoderThread.IsRunning() || !mEncoderTaskRunner) {
         mListener = listener;
         return C2_OK;
     }
 
-    ALOG_ASSERT(mayBlock == c2_blocking_t::C2_MAY_BLOCK);
+    if (mayBlock != c2_blocking_t::C2_MAY_BLOCK) {
+        return C2_BLOCKING;
+    }
 
     ::base::WaitableEvent done;
-    mEncoderTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(&EncodeComponent::setListenerTask,
-                                                             mWeakThis, listener, &done));
+    if (!mEncoderTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(&EncodeComponent::setListenerTask,
+                                                                  mWeakThis, listener, &done))) {
+        return C2_BAD_STATE;
+    }
     done.Wait();
 
     return C2_OK;
@@ -440,22 +473,33 @@ void EncodeComponent::queueTask(std::unique_ptr<C2Work> work) {
     ATRACE_CALL();
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mEncoderTaskRunner->RunsTasksInCurrentSequence());
-    ALOG_ASSERT(mEncoder);
 
     auto failWork = [this, &work](c2_status_t status) {
+        if (!work) return;
         work->result = status;
         work->input.buffers.clear();
         work->workletsProcessed = 0;
+        if (!mListener) return;
         std::list<std::unique_ptr<C2Work>> failedWorks;
         failedWorks.emplace_back(std::move(work));
         mListener->onWorkDone_nb(weak_from_this(), std::move(failedWorks));
     };
+    if (!work || !mEncoder) {
+        failWork(C2_BAD_STATE);
+        return;
+    }
     if (mComponentState == ComponentState::ERROR) {
         failWork(C2_BAD_STATE);
         return;
     }
 
-    ALOG_ASSERT(work->input.buffers.size() <= 1u && work->worklets.size() == 1u);
+    if (work->input.buffers.size() > 1u || work->worklets.size() != 1u ||
+        !work->worklets.front()) {
+        ALOGE("Invalid encode work: input.buffers=%zu worklets=%zu", work->input.buffers.size(),
+              work->worklets.size());
+        failWork(C2_BAD_VALUE);
+        return;
+    }
 
     work->worklets.front()->output.flags = static_cast<C2FrameData::flags_t>(0);
     work->worklets.front()->output.buffers.clear();
@@ -480,6 +524,13 @@ void EncodeComponent::queueTask(std::unique_ptr<C2Work> work) {
 
     if (!mOutputBlockPool && !getBlockPool()) {
         reportError(C2_CORRUPTED);
+        return;
+    }
+
+    if (!work->input.buffers.empty() &&
+        work->input.buffers.front()->data().graphicBlocks().empty()) {
+        ALOGE("Input buffer has no graphic block");
+        failWork(C2_BAD_VALUE);
         return;
     }
 
@@ -803,7 +854,9 @@ void EncodeComponent::flush() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mEncoderTaskRunner->RunsTasksInCurrentSequence());
 
-    mEncoder->flush();
+    if (mEncoder) {
+        mEncoder->flush();
+    }
 
     std::list<std::unique_ptr<C2Work>> abortedWorkItems;
     while (!mInputConverterQueue.empty()) {
@@ -824,7 +877,7 @@ void EncodeComponent::flush() {
         abortedWorkItems.push_back(std::move(work));
         mWorkQueue.pop_front();
     }
-    if (!abortedWorkItems.empty()) {
+    if (!abortedWorkItems.empty() && mListener) {
         mListener->onWorkDone_nb(weak_from_this(), std::move(abortedWorkItems));
     }
 }
@@ -1009,7 +1062,9 @@ void EncodeComponent::reportWork(std::unique_ptr<C2Work> work) {
 
     std::list<std::unique_ptr<C2Work>> finishedWorkList;
     finishedWorkList.emplace_back(std::move(work));
-    mListener->onWorkDone_nb(weak_from_this(), std::move(finishedWorkList));
+    if (mListener) {
+        mListener->onWorkDone_nb(weak_from_this(), std::move(finishedWorkList));
+    }
 }
 
 bool EncodeComponent::getBlockPool() {
@@ -1037,10 +1092,10 @@ void EncodeComponent::reportError(c2_status_t error) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mEncoderTaskRunner->RunsTasksInCurrentSequence());
 
-    std::lock_guard<std::mutex> lock(mComponentLock);
-    if (mComponentState != ComponentState::ERROR) {
-        setComponentState(ComponentState::ERROR);
-        mListener->onError_nb(weak_from_this(), static_cast<uint32_t>(error));
+    if (mComponentState.exchange(ComponentState::ERROR) != ComponentState::ERROR) {
+        if (mListener) {
+            mListener->onError_nb(weak_from_this(), static_cast<uint32_t>(error));
+        }
     }
 }
 

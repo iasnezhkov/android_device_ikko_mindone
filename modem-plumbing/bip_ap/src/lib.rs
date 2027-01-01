@@ -94,6 +94,7 @@ mod tests {
     fn loopback_config() -> ChannelConfig {
         ChannelConfig {
             uicc_bind_ip: Ipv4Addr::LOCALHOST,
+            allow_private_destinations: true,
             connect_timeout: Duration::from_secs(2),
             io_timeout: Duration::from_secs(2),
         }
@@ -251,6 +252,62 @@ mod tests {
     }
 
     #[test]
+    fn decoder_recovers_after_malformed_header_instead_of_wedging() {
+        let good = encode_req_bytes(9, &BipMessage::UiccSimErrorInd { sim_id: 1 });
+
+        let malformed: Vec<Vec<u8>> = vec![
+            AgentHeader {
+                pkt_type: 0xDEAD_BEEF,
+                pkt_seq: 7,
+                pkt_data_len: 0,
+            }
+            .encode()
+            .to_vec(),
+            AgentHeader {
+                pkt_type: PKT_TYPE_DATA,
+                pkt_seq: 7,
+                pkt_data_len: (MAX_PKT_DATA_LEN + 1) as u32,
+            }
+            .encode()
+            .to_vec(),
+            {
+                let mut short_data = AgentHeader {
+                    pkt_type: PKT_TYPE_DATA,
+                    pkt_seq: 7,
+                    pkt_data_len: 4,
+                }
+                .encode()
+                .to_vec();
+                short_data.extend_from_slice(&[0u8; 4]);
+                short_data
+            },
+        ];
+
+        for bad in malformed {
+            let mut dec = FrameDecoder::new();
+            dec.push(&bad).unwrap();
+            assert!(dec.next_frame().is_err());
+            assert_eq!(dec.pending_len(), 0);
+
+            dec.push(&good).unwrap();
+            let frame = dec.next_frame().unwrap().expect("good frame after malformed");
+            match frame {
+                AgentFrame::Data(pkt) => assert_eq!(pkt.seq, 9),
+                other => panic!("unexpected frame after recovery: {other:?}"),
+            }
+            assert_eq!(dec.pending_len(), 0);
+            assert!(dec.next_frame().unwrap().is_none());
+        }
+
+        let mut dec = FrameDecoder::new();
+        dec.push(&[0xFFu8; AGENT_HDR_LEN]).unwrap();
+        assert!(dec.next_frame().is_err());
+        assert_eq!(dec.pending_len(), 0);
+        dec.push(&good).unwrap();
+        assert!(dec.next_frame().unwrap().is_some());
+    }
+
+    #[test]
     fn wire_rejects_truncation_overflow_and_bounds() {
         assert_eq!(decode_frame(&[0u8; 4]), Err(WireError::Truncated));
 
@@ -311,6 +368,51 @@ mod tests {
             dec.push(&vec![0u8; MAX_DECODER_BUFFER + 1]),
             Err(WireError::BufferOverflow)
         );
+    }
+
+    #[test]
+    fn default_config_binds_loopback_and_blocks_ssrf_and_privileged_ports() {
+        let cfg = ChannelConfig::default();
+        assert_eq!(cfg.uicc_bind_ip, Ipv4Addr::LOCALHOST);
+        assert!(!cfg.allow_private_destinations);
+
+        let mut mgr = crate::channels::ChannelManager::new(cfg);
+        assert_eq!(
+            mgr.uicc_create_connection(0, 0, 80, IPPROTO_TCP_U32),
+            (STATUS_ERR_PARAM, LINK_STATUS_CLOSED)
+        );
+        let mut bad_bind = crate::channels::ChannelManager::new(ChannelConfig {
+            uicc_bind_ip: Ipv4Addr::UNSPECIFIED,
+            ..cfg
+        });
+        assert_eq!(
+            bad_bind.uicc_create_connection(0, 0, 8080, IPPROTO_TCP_U32),
+            (STATUS_ERR_PARAM, LINK_STATUS_CLOSED)
+        );
+
+        let blocked_addrs = [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::BROADCAST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+            IpAddr::V6(Ipv4Addr::new(192, 168, 1, 1).to_ipv6_mapped()),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            IpAddr::V6("fc00::1".parse().unwrap()),
+        ];
+        for addr in blocked_addrs {
+            assert_eq!(
+                mgr.client_open_channel(0, 0, addr, 80, BipProtocol::Tcp, false),
+                (STATUS_ERR_PARAM, LINK_STATUS_CLOSED),
+                "expected {addr} to be rejected"
+            );
+        }
     }
 
     #[test]

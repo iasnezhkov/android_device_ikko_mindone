@@ -7,7 +7,7 @@ use crate::protocol::{
     is_valid_chip_id, normalize_loader_chip_id, COMBO_IOCTL_CONNSYS_SOC_HW_INIT,
     COMBO_IOCTL_DO_MODULE_INIT, COMBO_IOCTL_GET_ADIE_CHIP_ID, COMBO_IOCTL_GET_SOC_CHIP_ID,
     COMBO_IOCTL_MODULE_CLEANUP, COMBO_IOCTL_SET_CHIP_ID, DEV_WMT_DETECT,
-    PROC_WMT_DBG, PROP_ADIE_CHIP_ID, PROP_CHIP_ID, PROP_DRIVER_READY, SHELL_UID, SYSTEM_GID,
+    PROC_WMT_DBG, PROP_ADIE_CHIP_ID, PROP_CHIP_ID, PROP_DRIVER_READY, SYSTEM_GID,
 };
 
 const TAG: &str = "wmt_loader";
@@ -33,7 +33,7 @@ impl Default for LoaderConfig {
             max_detect_retries: 20,
             detect_retry_delay_ms: 200,
             chown_paths: vec![PROC_WMT_DBG.to_string()],
-            dbg_uid: SHELL_UID,
+            dbg_uid: SYSTEM_GID,
             dbg_gid: SYSTEM_GID,
         }
     }

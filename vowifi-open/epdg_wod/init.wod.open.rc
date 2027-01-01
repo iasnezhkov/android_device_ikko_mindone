@@ -41,9 +41,9 @@ service vendor.charon_vici /vendor/bin/charon
 service vendor.epdg_wod /vendor/bin/epdg_wod
     class late_start
     user system
-    group system shell log inet radio net_admin
+    group system log inet radio net_admin
     socket wod_action stream 660 system system
     socket wod_sim stream 660 system system
     socket wod_ipsec stream 660 system system
-    capabilities NET_RAW NET_ADMIN WAKE_ALARM CHOWN KILL NET_BIND_SERVICE
+    capabilities NET_RAW NET_ADMIN WAKE_ALARM NET_BIND_SERVICE
     disabled

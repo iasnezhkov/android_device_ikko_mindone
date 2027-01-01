@@ -41,6 +41,7 @@
 #include <v4l2_codec2/v4l2/MdpImageValidation.h>
 #include <v4l2_codec2/v4l2/MdpReplay.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cerrno>
@@ -1625,6 +1626,62 @@ void testDecoderPolicyAndTrackers() {
     mdp.resetForResolutionChange();
     assert(!mdp.isDisabled());
 
+    android::MdpFallbackTracker recov;
+    assert(recov.shouldTryPrimary());
+    for (uint32_t i = 0; i + 1u < android::MdpFallbackTracker::kMaxConsecutiveFailures; ++i) {
+        assert(!recov.recordPrimaryFailure());
+    }
+    assert(recov.recordPrimaryFailure());
+    assert(recov.isDisabled());
+    assert(!recov.shouldTryPrimary());
+
+    for (uint32_t i = 0; i + 1u < android::MdpFallbackTracker::kMdpRetryIntervalFrames; ++i) {
+        recov.recordCpuFallbackFrame();
+        assert(!recov.shouldTryPrimary());
+        assert(recov.isDisabled());
+    }
+    recov.recordCpuFallbackFrame();
+    assert(recov.shouldTryPrimary());
+    assert(recov.isDisabled());
+
+    assert(!recov.recordPrimaryFailure());
+    assert(recov.isDisabled());
+    assert(!recov.shouldTryPrimary());
+
+    for (uint32_t i = 0; i < android::MdpFallbackTracker::kMdpRetryIntervalFrames; ++i) {
+        recov.recordCpuFallbackFrame();
+    }
+    assert(recov.shouldTryPrimary());
+    recov.recordSuccess();
+    assert(!recov.isDisabled());
+    assert(recov.shouldTryPrimary());
+    assert(recov.consecutiveFailures == 0u);
+    assert(recov.framesSinceDisabled == 0u);
+
+    for (uint32_t i = 0; i + 1u < android::MdpFallbackTracker::kMaxConsecutiveFailures; ++i) {
+        assert(!recov.recordPrimaryFailure());
+    }
+    assert(recov.recordPrimaryFailure());
+    assert(recov.isDisabled());
+    for (uint32_t i = 0; i < android::MdpFallbackTracker::kMdpRetryIntervalFrames; ++i) {
+        recov.recordCpuFallbackFrame();
+    }
+    assert(recov.shouldTryPrimary());
+    recov.resetForResolutionChange();
+    assert(!recov.isDisabled());
+    assert(recov.framesSinceDisabled == 0u);
+
+    android::MdpFallbackTracker healthy;
+    for (uint32_t i = 0; i < android::MdpFallbackTracker::kMdpRetryIntervalFrames * 2u; ++i) {
+        healthy.recordCpuFallbackFrame();
+    }
+    assert(!healthy.isDisabled());
+    assert(healthy.shouldTryPrimary());
+    assert(healthy.framesSinceDisabled == 0u);
+
+    assert(android::kEncoderDefaultMinQp == 10);
+    assert(android::kEncoderDefaultMaxQp == 51);
+
     android::CaptureErrorTracker errs;
     for (uint32_t i = 0; i + 1u < android::CaptureErrorTracker::kMaxConsecutiveErrors; ++i) {
         assert(!errs.recordError());
@@ -1636,6 +1693,156 @@ void testDecoderPolicyAndTrackers() {
     assert(errs.recordError());
     errs.reset();
     assert(!errs.recordError());
+}
+
+enum class MdpProbeOutcome {
+    kSuccess,
+    kPrimaryFailed,
+    kFenceBusy,
+    kNoGraphicBlock,
+};
+
+struct MdpSimulationResult {
+    uint32_t probes = 0u;
+    uint32_t maxConsecutiveErrors = 0u;
+    bool fatalError = false;
+    uint32_t framesRun = 0u;
+};
+
+MdpSimulationResult simulateMdpDetileFrames(android::MdpFallbackTracker* mdp,
+                                            bool haveMdpConverter, MdpProbeOutcome outcome,
+                                            uint32_t frames) {
+    MdpSimulationResult result;
+    android::CaptureErrorTracker errors;
+
+    for (uint32_t i = 0u; i < frames; ++i) {
+        ++result.framesRun;
+
+        const bool tryPrimary = haveMdpConverter && mdp->shouldTryPrimary();
+        if (tryPrimary) {
+            mdp->recordPrimaryAttempt();
+            ++result.probes;
+        }
+
+        const bool fenceBusy = tryPrimary && outcome == MdpProbeOutcome::kFenceBusy;
+        const bool primaryFailed = tryPrimary && outcome == MdpProbeOutcome::kPrimaryFailed;
+        bool detiled = tryPrimary && outcome == MdpProbeOutcome::kSuccess;
+
+        if (detiled) {
+            mdp->recordSuccess();
+        } else if (!fenceBusy) {
+            if (primaryFailed) {
+                mdp->recordPrimaryFailure();
+            } else if (!tryPrimary) {
+                mdp->recordCpuFallbackFrame();
+            }
+            detiled = true;
+        }
+
+        if (fenceBusy) {
+            if (errors.recordError()) {
+                result.fatalError = true;
+            }
+            result.maxConsecutiveErrors =
+                    std::max(result.maxConsecutiveErrors, errors.consecutiveErrors);
+            if (result.fatalError) {
+                return result;
+            }
+        } else {
+            assert(detiled);
+            errors.recordGoodFrame();
+        }
+    }
+
+    return result;
+}
+
+void testMdpRetryProbeBackoff() {
+    const uint32_t interval = android::MdpFallbackTracker::kMdpRetryIntervalFrames;
+    const uint32_t probeCycle = interval + 1u;
+    const uint32_t simulatedFrames = probeCycle * 3u + 7u;
+
+    const MdpProbeOutcome unresolvedOutcomes[] = {
+            MdpProbeOutcome::kFenceBusy,
+            MdpProbeOutcome::kNoGraphicBlock,
+    };
+
+    for (MdpProbeOutcome outcome : unresolvedOutcomes) {
+        android::MdpFallbackTracker mdp;
+        for (uint32_t i = 0u; i + 1u < android::MdpFallbackTracker::kMaxConsecutiveFailures; ++i) {
+            assert(!mdp.recordPrimaryFailure());
+        }
+        assert(mdp.recordPrimaryFailure());
+        assert(mdp.isDisabled());
+        assert(!mdp.shouldTryPrimary());
+        assert(mdp.framesSinceDisabled == 0u);
+
+        const MdpSimulationResult result =
+                simulateMdpDetileFrames(&mdp, true, outcome, simulatedFrames);
+
+        assert(!result.fatalError);
+        assert(result.framesRun == simulatedFrames);
+        assert(result.probes == 3u);
+        assert(mdp.isDisabled());
+        assert(mdp.framesSinceDisabled < interval);
+        assert(!mdp.shouldTryPrimary());
+        assert(result.maxConsecutiveErrors <= 1u);
+        assert(result.maxConsecutiveErrors < android::CaptureErrorTracker::kMaxConsecutiveErrors);
+    }
+
+    {
+        android::MdpFallbackTracker mdp;
+        for (uint32_t i = 0u; i + 1u < android::MdpFallbackTracker::kMaxConsecutiveFailures; ++i) {
+            assert(!mdp.recordPrimaryFailure());
+        }
+        assert(mdp.recordPrimaryFailure());
+        assert(mdp.isDisabled());
+
+        for (uint32_t i = 0u; i < interval; ++i) {
+            mdp.recordCpuFallbackFrame();
+        }
+        assert(mdp.shouldTryPrimary());
+
+        mdp.recordPrimaryAttempt();
+        assert(mdp.isDisabled());
+        assert(mdp.framesSinceDisabled == 0u);
+        assert(!mdp.shouldTryPrimary());
+
+        for (uint32_t i = 0u; i + 1u < interval; ++i) {
+            mdp.recordCpuFallbackFrame();
+            assert(!mdp.shouldTryPrimary());
+        }
+        mdp.recordCpuFallbackFrame();
+        assert(mdp.shouldTryPrimary());
+        assert(mdp.isDisabled());
+    }
+
+    {
+        android::MdpFallbackTracker mdp;
+        for (uint32_t i = 0u; i + 1u < android::MdpFallbackTracker::kMaxConsecutiveFailures; ++i) {
+            assert(!mdp.recordPrimaryFailure());
+        }
+        assert(mdp.recordPrimaryFailure());
+        assert(mdp.isDisabled());
+
+        const MdpSimulationResult recovered = simulateMdpDetileFrames(
+                &mdp, true, MdpProbeOutcome::kSuccess, simulatedFrames);
+        assert(!recovered.fatalError);
+        assert(recovered.probes == simulatedFrames - interval);
+        assert(!mdp.isDisabled());
+        assert(mdp.consecutiveFailures == 0u);
+        assert(mdp.framesSinceDisabled == 0u);
+    }
+
+    {
+        android::MdpFallbackTracker mdp;
+        const MdpSimulationResult noConverter = simulateMdpDetileFrames(
+                &mdp, false, MdpProbeOutcome::kNoGraphicBlock, simulatedFrames);
+        assert(noConverter.probes == 0u);
+        assert(!noConverter.fatalError);
+        assert(!mdp.isDisabled());
+        assert(mdp.framesSinceDisabled == 0u);
+    }
 }
 
 void testEncodeInputLayoutClamping() {
@@ -1807,6 +2014,7 @@ int main() {
     testMdpDirectBlitMinigbmLayouts();
     testLinearP010Conversion();
     testDecoderPolicyAndTrackers();
+    testMdpRetryProbeBackoff();
     testEncodeInputLayoutClamping();
     testDvfsColorDescCacheFlagsAndPoolSizing();
     testMdpZeroCopyValidation();

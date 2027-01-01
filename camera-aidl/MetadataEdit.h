@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 extern "C" {
@@ -22,11 +23,35 @@ namespace mindone::camera {
 using Metadata = std::unique_ptr<camera_metadata_t, decltype(&free_camera_metadata)>;
 
 template <class T>
+constexpr int metadataEntryType() {
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        return TYPE_BYTE;
+    } else if constexpr (std::is_same_v<T, int32_t>) {
+        return TYPE_INT32;
+    } else if constexpr (std::is_same_v<T, float>) {
+        return TYPE_FLOAT;
+    } else if constexpr (std::is_same_v<T, int64_t>) {
+        return TYPE_INT64;
+    } else if constexpr (std::is_same_v<T, double>) {
+        return TYPE_DOUBLE;
+    } else if constexpr (std::is_same_v<T, camera_metadata_rational_t>) {
+        return TYPE_RATIONAL;
+    } else {
+        return -1;
+    }
+}
+
+template <class T>
 std::vector<T> values(const camera_metadata_t* metadata, uint32_t tag) {
+    constexpr int expectedType = metadataEntryType<T>();
+    static_assert(expectedType >= 0, "unsupported camera metadata value type");
     camera_metadata_ro_entry_t entry;
     if (find_camera_metadata_ro_entry(metadata, tag, &entry) != 0) return {};
-    const auto* data = reinterpret_cast<const T*>(entry.data.u8);
-    return std::vector<T>(data, data + entry.count);
+    if (entry.type != expectedType) return {};
+    if (entry.count == 0) return {};
+    std::vector<T> out(entry.count);
+    std::memcpy(out.data(), entry.data.u8, entry.count * sizeof(T));
+    return out;
 }
 
 inline bool store(camera_metadata_t* metadata, uint32_t tag, const void* data, size_t count) {

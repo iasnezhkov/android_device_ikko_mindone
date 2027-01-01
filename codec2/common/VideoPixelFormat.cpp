@@ -252,6 +252,9 @@ android::ui::Size planeSize(VideoPixelFormat format, size_t plane,
     }
 
     const android::ui::Size subsample = SampleSize(format, plane);
+    if (subsample.width <= 0 || subsample.height <= 0) {
+        return android::ui::Size(0, 0);
+    }
     ALOG_ASSERT(width % subsample.width == 0);
     ALOG_ASSERT(height % subsample.height == 0);
     return android::ui::Size(bytesPerElement(format, plane) * width / subsample.width,
@@ -259,20 +262,33 @@ android::ui::Size planeSize(VideoPixelFormat format, size_t plane,
 }
 
 int planeHorizontalBitsPerPixel(VideoPixelFormat format, size_t plane) {
-    ALOG_ASSERT(isValidPlane(format, plane));
+    if (!isValidPlane(format, plane)) {
+        return 0;
+    }
     const int bitsPerElement = 8 * bytesPerElement(format, plane);
     const int horizPixelsPerElement = SampleSize(format, plane).width;
+    if (horizPixelsPerElement <= 0) {
+        return 0;
+    }
     ALOG_ASSERT(bitsPerElement % horizPixelsPerElement == 0);
     return bitsPerElement / horizPixelsPerElement;
 }
 
 int planeBitsPerPixel(VideoPixelFormat format, size_t plane) {
-    ALOG_ASSERT(isValidPlane(format, plane));
-    return planeHorizontalBitsPerPixel(format, plane) / SampleSize(format, plane).height;
+    if (!isValidPlane(format, plane)) {
+        return 0;
+    }
+    const int vertPixelsPerElement = SampleSize(format, plane).height;
+    if (vertPixelsPerElement <= 0) {
+        return 0;
+    }
+    return planeHorizontalBitsPerPixel(format, plane) / vertPixelsPerElement;
 }
 
 int bytesPerElement(VideoPixelFormat format, size_t plane) {
-    ALOG_ASSERT(isValidPlane(format, plane));
+    if (!isValidPlane(format, plane)) {
+        return 0;
+    }
     switch (format) {
     case VideoPixelFormat::ARGB:
     case VideoPixelFormat::BGRA:
@@ -302,7 +318,9 @@ int bytesPerElement(VideoPixelFormat format, size_t plane) {
     case VideoPixelFormat::NV12:
     case VideoPixelFormat::NV21: {
         static const int bytes_per_element[] = {1, 2};
-        ALOG_ASSERT(plane < base::size(bytes_per_element));
+        if (plane >= base::size(bytes_per_element)) {
+            return 0;
+        }
         return bytes_per_element[plane];
     }
     case VideoPixelFormat::YV12:

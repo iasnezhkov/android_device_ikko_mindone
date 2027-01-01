@@ -8,10 +8,15 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <string>
 #include <unistd.h>
 #include <utility>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 namespace mindone {
 
@@ -56,11 +61,136 @@ class LockoutStore {
         return ok;
     }
 
+    bool loadLastResetHatTs(int64_t& tsMs) {
+        int dir = openDirectory();
+        if (dir < 0) return false;
+        Record record{};
+        int res = readRecord(dir, name_ + ".hat_ts", record);
+        close(dir);
+        if (res == ENOENT) {
+            tsMs = -1;
+            return true;
+        }
+        if (res != 0) return false;
+        if (get(record, 0) != kResetTsMagic || get(record, 4) != 2 ||
+            get(record, 8) != uint32_t(userId_) || get(record, 28) != crc(record)) {
+            return false;
+        }
+        if (get(record, 12, 8) != currentBootTag()) {
+            tsMs = -1;
+            return true;
+        }
+        uint64_t raw = get(record, 20, 8);
+        if (raw > static_cast<uint64_t>(INT64_MAX)) return false;
+        tsMs = static_cast<int64_t>(raw);
+        return true;
+    }
+
+    bool saveLastResetHatTs(int64_t tsMs) {
+        if (tsMs < 0) return false;
+        int dir = openDirectory();
+        if (dir < 0) return false;
+        Record record{};
+        put(record, 0, kResetTsMagic);
+        put(record, 4, 2);
+        put(record, 8, userId_);
+        put(record, 12, currentBootTag(), 8);
+        put(record, 20, static_cast<uint64_t>(tsMs), 8);
+        put(record, 28, crc(record));
+        bool ok = writeRecord(dir, name_ + ".hat_ts", record);
+        close(dir);
+        return ok;
+    }
+
+    bool loadBoundSecId(uint64_t& secId) {
+        int dir = openDirectory();
+        if (dir < 0) return false;
+        Record record{};
+        int res = readRecord(dir, name_ + ".secid", record);
+        close(dir);
+        if (res == ENOENT) {
+            secId = 0u;
+            return true;
+        }
+        if (res != 0) return false;
+        if (get(record, 0) != kSecIdMagic || get(record, 4) != 1 ||
+            get(record, 8) != uint32_t(userId_) || get(record, 28) != crc(record)) {
+            return false;
+        }
+        secId = get(record, 20, 8);
+        return secId != 0u;
+    }
+
+    bool saveBoundSecId(uint64_t secId) {
+        if (secId == 0u) return false;
+        int dir = openDirectory();
+        if (dir < 0) return false;
+        Record record{};
+        put(record, 0, kSecIdMagic);
+        put(record, 4, 1);
+        put(record, 8, userId_);
+        put(record, 20, secId, 8);
+        put(record, 28, crc(record));
+        bool ok = writeRecord(dir, name_ + ".secid", record);
+        close(dir);
+        return ok;
+    }
+
+    bool clearBoundSecId() {
+        int dir = openDirectory();
+        if (dir < 0) return false;
+        const std::string name = name_ + ".secid";
+        bool ok = unlinkat(dir, name.c_str(), 0) == 0 || errno == ENOENT;
+        if (ok) ok = fsync(dir) == 0;
+        close(dir);
+        return ok;
+    }
+
   private:
     using Record = std::array<uint8_t, 32>;
     static constexpr uint32_t kMagic = 0x314c5046;
     static constexpr uint32_t kMarkerMagic = 0x314d5046;
     static constexpr uint32_t kPendingMagic = 0x31575046;
+    static constexpr uint32_t kResetTsMagic = 0x31545046;
+    static constexpr uint32_t kSecIdMagic = 0x31535046;
+
+    static uint64_t hashBytes(const void* data, size_t len) {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < len; ++i) {
+            h ^= bytes[i];
+            h *= 0x100000001b3ull;
+        }
+        return h == 0u ? 1u : h;
+    }
+
+    static uint64_t currentBootTag() {
+#ifndef __ANDROID__
+        if (const char* overrideId = std::getenv("MINDONE_FP_BOOT_ID")) {
+            if (overrideId[0] != '\0') {
+                return hashBytes(overrideId, std::strlen(overrideId));
+            }
+        }
+#endif
+        int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[64];
+            ssize_t n = read(fd, buf, sizeof(buf));
+            close(fd);
+            if (n > 0) {
+                return hashBytes(buf, static_cast<size_t>(n));
+            }
+        }
+#ifdef __APPLE__
+        int mib[2] = {CTL_KERN, KERN_BOOTTIME};
+        struct timeval tv{};
+        size_t sz = sizeof(tv);
+        if (sysctl(mib, 2, &tv, &sz, nullptr, 0) == 0 && sz == sizeof(tv)) {
+            return hashBytes(&tv, sizeof(tv));
+        }
+#endif
+        return 1u;
+    }
 
     static uint32_t crc(const Record& record) {
         uint32_t value = 0xffffffff;

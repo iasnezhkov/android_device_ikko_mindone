@@ -1,0 +1,77 @@
+From 77ab069625024e939e8d77123a5e740247148ba0 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Fri, 1 Jan 2027 12:10:00 +0700
+Subject: [PATCH] panvk: floor nonCoherentAtomSize at 64B and hide HOST_CACHED
+ under dump
+
+The HOST_CACHED memory type, PAN_KMOD_BO_FLAG_WB_MMAP allocation and the
+DRM_IOCTL_PANFROST_SYNC_BO wiring of vkFlushMappedMemoryRanges() and
+vkInvalidateMappedMemoryRanges() are already in place, but two details
+of that path are wrong on MT6789.
+
+util_cache_granularity() computes the write-back granule as
+4 << CTR_EL0.CWG. Arm defines CWG == 0 as "this register does not
+provide cache write-back granule information", in which case the
+architectural maximum has to be assumed, yet the helper returns 4 bytes
+for it. Reporting a nonCoherentAtomSize below the real cache line size
+lets an application flush one half of a line and invalidate the other
+half, so the invalidate drops the flushed bytes. Never report less than
+the 64 bytes the fallback already uses.
+
+get_device_heaps() gates the HOST_CACHED type on NO_WB_MMAP and the KMD
+advertising WB_MMAP, while panvk_device_adjust_bo_flags() also strips
+WB_MMAP under PANVK_DEBUG=dump. With dump enabled the driver therefore
+advertises a non-coherent cached type whose allocations are actually
+mapped write-combine. Gate both on the same condition.
+---
+ src/panfrost/vulkan/panvk_physical_device.c    |  2 +-
+ src/panfrost/vulkan/panvk_vX_physical_device.c | 13 ++++++++++++-
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index c235c14..5fb631f 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -278,7 +278,7 @@ get_device_heaps(struct panvk_physical_device *device,
+       .heapIndex = 0,
+    };
+ 
+-   if (!PANVK_DEBUG(NO_WB_MMAP) &&
++   if (!PANVK_DEBUG(NO_WB_MMAP) && !PANVK_DEBUG(DUMP) &&
+        (device->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_WB_MMAP)) {
+       assert(device->memory.type_count < ARRAY_SIZE(device->memory.types));
+       host_cached_not_coherent_idx = device->memory.type_count;
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 14499b0..924448e 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -789,6 +789,17 @@ get_conformance_version()
+    return (VkConformanceVersion){0, 0, 0, 0};
+ }
+ 
++static size_t
++panvk_non_coherent_atom_size(void)
++{
++   if (!util_has_cache_ops())
++      return 64;
++
++   const size_t granularity = util_cache_granularity();
++
++   return granularity < 64 ? 64 : granularity;
++}
++
+ void
+ panvk_per_arch(get_physical_device_properties)(
+    const struct panvk_instance *instance,
+@@ -1005,7 +1016,7 @@ panvk_per_arch(get_physical_device_properties)(
+       .optimalBufferCopyRowPitchAlignment = 64,
+ 
+       /* If we can't detect the cacheline size, assume 64 bytes cachelines. */
+-      .nonCoherentAtomSize = util_has_cache_ops() ? util_cache_granularity() : 64,
++      .nonCoherentAtomSize = panvk_non_coherent_atom_size(),
+ 
+       /* Vulkan 1.0 sparse properties */
+       .sparseResidencyNonResidentStrict = false,
+-- 
+2.54.0 (Apple Git-157)
+

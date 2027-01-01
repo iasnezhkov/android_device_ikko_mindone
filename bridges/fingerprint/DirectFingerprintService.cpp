@@ -15,6 +15,7 @@
 #include <android-base/stringprintf.h>
 
 #include <chrono>
+#include <optional>
 
 namespace mindone {
 
@@ -91,21 +92,36 @@ DirectSession::DirectSession(std::shared_ptr<SileadBackend> backend, int32_t use
         return;
     }
 
-    BackendCallbacks cbs;
-    cbs.onAcquired = [this](int32_t info, int32_t vendor) { onBackendAcquired(info, vendor); };
-    cbs.onEnrollProgress = [this](uint32_t fid, uint32_t rem) {
-        onBackendEnrollProgress(fid, rem);
-    };
-    cbs.onAuthenticated = [this](uint32_t fid, const std::array<uint8_t, kSileadHatSize>& hat) {
-        onBackendAuthenticated(fid, hat);
-    };
-    cbs.onError = [this](int32_t err, int32_t vendor) { onBackendError(err, vendor); };
-    cbs.onEnumerated = [this](const std::vector<uint32_t>& ids) { onBackendEnumerated(ids); };
-    cbs.onRemoved = [this](const std::vector<uint32_t>& ids) { onBackendRemoved(ids); };
-    backend_->setCallbacks(std::move(cbs));
-
     LOG(INFO) << "direct session user " << userId_ << " (" << storePath
               << ", store_normal=" << backend_->isStoreNormal() << ")";
+}
+
+void DirectSession::attach() {
+    if (dead_.load(std::memory_order_acquire) || !active_.load(std::memory_order_acquire) ||
+        !backend_) {
+        return;
+    }
+    std::weak_ptr<DirectSession> weakSelf = ref<DirectSession>();
+    BackendCallbacks cbs;
+    cbs.onAcquired = [weakSelf](int32_t info, int32_t vendor) {
+        if (auto self = weakSelf.lock()) self->onBackendAcquired(info, vendor);
+    };
+    cbs.onEnrollProgress = [weakSelf](uint32_t fid, uint32_t rem) {
+        if (auto self = weakSelf.lock()) self->onBackendEnrollProgress(fid, rem);
+    };
+    cbs.onAuthenticated = [weakSelf](uint32_t fid, const std::array<uint8_t, kSileadHatSize>& hat) {
+        if (auto self = weakSelf.lock()) self->onBackendAuthenticated(fid, hat);
+    };
+    cbs.onError = [weakSelf](int32_t err, int32_t vendor) {
+        if (auto self = weakSelf.lock()) self->onBackendError(err, vendor);
+    };
+    cbs.onEnumerated = [weakSelf](const std::vector<uint32_t>& ids) {
+        if (auto self = weakSelf.lock()) self->onBackendEnumerated(ids);
+    };
+    cbs.onRemoved = [weakSelf](const std::vector<uint32_t>& ids) {
+        if (auto self = weakSelf.lock()) self->onBackendRemoved(ids);
+    };
+    backend_->setCallbacks(std::move(cbs));
 }
 
 DirectSession::~DirectSession() {
@@ -115,8 +131,7 @@ DirectSession::~DirectSession() {
 void DirectSession::deactivate() {
     const bool wasActive = active_.exchange(false, std::memory_order_acq_rel);
     if (wasActive && backend_) {
-        backend_->setCallbacks({});
-        backend_->cancel();
+        backend_->detachCallbacks();
     }
     if (lockout_) {
         lockout_->detach(cb_);
@@ -191,6 +206,14 @@ void DirectSession::onBackendEnumerated(const std::vector<uint32_t>& fingerIds) 
     cb_->onEnrollmentsEnumerated(out);
 }
 
+void DirectSession::releaseSecureUserIdIfUnenrolled() {
+    if (!backend_ || !lockout_) return;
+    const std::optional<size_t> remaining = backend_->enrolledTemplateCount();
+    if (remaining.has_value() && remaining.value() == 0u) {
+        lockout_->clearSecureUserIdBinding();
+    }
+}
+
 void DirectSession::onBackendRemoved(const std::vector<uint32_t>& fingerIds) {
     if (!active_.load(std::memory_order_acquire)) return;
     if (fingerIds.empty()) {
@@ -231,6 +254,9 @@ ndk::ScopedAStatus DirectSession::enroll(const km::HardwareAuthToken& hat,
         std::lock_guard<std::mutex> guard(authLock_);
         authenticating_ = false;
         lockedOut_ = false;
+    }
+    if (hat.userId != 0) {
+        lockout_->bindSecureUserId(static_cast<uint64_t>(hat.userId));
     }
     const auto bytes = hatToBytes(hat);
     backend_->enroll(bytes, static_cast<uint32_t>(userId_), kEnrollTimeoutSec);
@@ -280,14 +306,17 @@ ndk::ScopedAStatus DirectSession::removeEnrollments(const std::vector<int32_t>& 
         cb_->onEnrollmentsRemoved({});
         return ndk::ScopedAStatus::ok();
     }
+    std::weak_ptr<DirectSession> weakSelf = ref<DirectSession>();
     const bool started = removal_.start(
             ids,
             [backend = backend_](int32_t id) {
                 return backend->remove(static_cast<uint32_t>(id)) >= 0;
             },
-            [this](const std::vector<int32_t>& removed) {
-                if (active_.load(std::memory_order_acquire)) {
-                    cb_->onEnrollmentsRemoved(removed);
+            [weakSelf](const std::vector<int32_t>& removed) {
+                if (auto self = weakSelf.lock();
+                    self && self->active_.load(std::memory_order_acquire)) {
+                    self->releaseSecureUserIdIfUnenrolled();
+                    self->cb_->onEnrollmentsRemoved(removed);
                 }
             });
     if (!started) {
@@ -315,24 +344,41 @@ ndk::ScopedAStatus DirectSession::invalidateAuthenticatorId() {
 }
 
 ndk::ScopedAStatus DirectSession::resetLockout(const km::HardwareAuthToken& hat) {
+    const bool active = active_.load(std::memory_order_acquire);
     const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   ::android::base::boot_clock::now().time_since_epoch())
                                   .count();
     const bool requireTeeVerify =
-            ::android::base::GetBoolProperty("ro.vendor.mindone.fp.tee_hat_verify", false);
+            ::android::base::GetBoolProperty("ro.vendor.mindone.fp.tee_hat_verify", true);
     int32_t kmErr = 0;
-    const HatValidationResult validation = validateResetLockoutHat(
-            hat, nowMs, requireTeeVerify,
-            [this, &kmErr](const std::array<uint8_t, kHwAuthTokenSize>& hatBytes) {
-                std::lock_guard<std::mutex> guard(hatVerifierLock_);
-                if (!hatVerifier_) {
-                    hatVerifier_ = std::make_unique<TkKeyMintHatVerifier>();
-                }
-                return hatVerifier_->verify(hatBytes, &kmErr);
-            });
-    if (validation != HatValidationResult::kOk) {
-        LOG(ERROR) << "resetLockout: rejecting HAT (reason=" << static_cast<int>(validation)
-                   << ", kmErr=" << kmErr << ", timestamp=" << hat.timestamp.milliSeconds
+    HatValidationResult validation = HatValidationResult::kInvalidStructure;
+    bool secIdOk = false;
+    bool accepted = false;
+    if (active) {
+        const bool storeOk = !backend_ || backend_->isStoreNormal();
+        uint64_t expectedSecId = backend_ ? backend_->getEnrolledUserSecureId() : 0u;
+        if (expectedSecId == 0u) {
+            expectedSecId = lockout_->boundSecureUserId();
+        }
+        validation = validateResetLockoutHat(
+                hat, nowMs, requireTeeVerify,
+                [this, &kmErr, expectedSecId](const std::array<uint8_t, kHwAuthTokenSize>& hatBytes) {
+                    std::lock_guard<std::mutex> guard(hatVerifierLock_);
+                    if (!hatVerifier_) {
+                        hatVerifier_ = std::make_unique<TkKeyMintHatVerifier>();
+                    }
+                    return hatVerifier_->verify(hatBytes, &kmErr, 0u, expectedSecId);
+                });
+        secIdOk = storeOk &&
+                  (expectedSecId == 0u || static_cast<uint64_t>(hat.userId) == expectedSecId);
+        accepted = validation == HatValidationResult::kOk && secIdOk &&
+                   lockout_->acceptResetHatTimestamp(hat.timestamp.milliSeconds);
+    }
+    if (!accepted) {
+        LOG(ERROR) << "resetLockout: rejecting HAT (active=" << active
+                   << ", reason=" << static_cast<int>(validation)
+                   << ", kmErr=" << kmErr << ", secIdOk=" << secIdOk
+                   << ", timestamp=" << hat.timestamp.milliSeconds
                    << " ms, limit=" << kMaxResetLockoutHatAgeMs << " ms, userId=" << hat.userId
                    << ", authType=" << static_cast<uint32_t>(hat.authenticatorType)
                    << ", macLen=" << hat.mac.size() << ")";
@@ -446,6 +492,7 @@ ndk::ScopedAStatus DirectFingerprintService::createSession(
             lockout = std::make_shared<LockoutTracker>(userId);
         }
         session = ndk::SharedRefBase::make<DirectSession>(backend_, userId, cb, lockout);
+        session->attach();
         activeSession_ = session;
     }
     *out = session;

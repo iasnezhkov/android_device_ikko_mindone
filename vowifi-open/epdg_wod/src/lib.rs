@@ -15,9 +15,9 @@ mod tests {
 
     use crate::backoff::{BackoffConfig, BackoffDecision, FailureKind, ResetReason, RetryBackoffController};
     use crate::engine::{
-        EpdgWodEngine, SessionState, EPDG_ERR_BACKOFF_ACTIVE, EPDG_ERR_XFRM_FAILED,
-        SUSTAINED_HEALTHY_SECS, VICI_INITIATE_ASYNC_TIMEOUT_MS, XFRM_ROUTE_TABLE_BASE,
-        XFRM_RULE_PRIORITY_BASE,
+        EpdgWodEngine, SessionState, DEFAULT_ATTACH_TIMEOUT_SECS, EPDG_ERR_BACKOFF_ACTIVE,
+        EPDG_ERR_XFRM_FAILED, SUSTAINED_HEALTHY_SECS, VICI_INITIATE_ASYNC_TIMEOUT_MS,
+        XFRM_ROUTE_TABLE_BASE, XFRM_RULE_PRIORITY_BASE,
     };
     use crate::vici::{
         parse_sa_event, EpdgConnConfig, ViciClient, ViciError, ViciPacket, ViciSaEvent,
@@ -1239,6 +1239,96 @@ mod tests {
     }
 
     #[test]
+    fn next_deadline_secs_is_the_minimum_pending_attach_or_healthy_deadline() {
+        let mut engine = EpdgWodEngine::new(
+            AsyncMockVici::default(),
+            MockXfrm::default(),
+            BackoffConfig::default(),
+        );
+        assert_eq!(engine.next_deadline_secs(), None);
+
+        let _ = engine.handle_frame(
+            ChannelTarget::CcciWoa,
+            WoaFrame::Command(WoaCommand::WoWifi {
+                sim_id: 0,
+                ifname: "wlan0".to_string(),
+                ap_mac: "aa:bb:cc:dd:ee:ff".to_string(),
+                ssid: "HomeWiFi".to_string(),
+                ipv4: "192.168.1.10".to_string(),
+                ipv6: String::new(),
+            }),
+            10,
+        );
+        assert_eq!(engine.next_deadline_secs(), None);
+
+        let _ = engine.handle_frame(
+            ChannelTarget::CcciWoa,
+            WoaFrame::Command(WoaCommand::WoAttach {
+                sim_id: 0,
+                apn: "ims".to_string(),
+                cid: 1,
+                ifname: "epdg1".to_string(),
+                ip_type: 1,
+                pdn_type: 0,
+                emergency: 0,
+                seq_num: 1,
+            }),
+            100,
+        );
+        assert_eq!(
+            engine.next_deadline_secs(),
+            Some(100 + DEFAULT_ATTACH_TIMEOUT_SECS)
+        );
+
+        let _ = engine.handle_vici_event(
+            ViciSaEvent::IkeUpDown {
+                conn_name: "epdg_sim0_cid1".to_string(),
+                up: true,
+                local_host: "192.168.1.10".to_string(),
+                remote_host: "203.0.113.10".to_string(),
+                local_vips: vec!["10.0.0.1".to_string()],
+                pcscf_v4: Vec::new(),
+                pcscf_v6: Vec::new(),
+                dns_v4: Vec::new(),
+                dns_v6: Vec::new(),
+            },
+            110,
+        );
+        assert_eq!(
+            engine.next_deadline_secs(),
+            Some(110 + SUSTAINED_HEALTHY_SECS)
+        );
+
+        let _ = engine.handle_frame(
+            ChannelTarget::CcciWoa,
+            WoaFrame::Command(WoaCommand::WoAttach {
+                sim_id: 1,
+                apn: "ims".to_string(),
+                cid: 1,
+                ifname: "epdg1_s1".to_string(),
+                ip_type: 1,
+                pdn_type: 0,
+                emergency: 0,
+                seq_num: 1,
+            }),
+            150,
+        );
+        assert_eq!(
+            engine.next_deadline_secs(),
+            Some(110 + SUSTAINED_HEALTHY_SECS)
+        );
+
+        let _ = engine.tick(110 + SUSTAINED_HEALTHY_SECS);
+        assert_eq!(
+            engine.next_deadline_secs(),
+            Some(150 + DEFAULT_ATTACH_TIMEOUT_SECS)
+        );
+
+        let _ = engine.tick(150 + DEFAULT_ATTACH_TIMEOUT_SECS);
+        assert_eq!(engine.next_deadline_secs(), None);
+    }
+
+    #[test]
     fn dual_sim_routing_tables_reattach_teardown_and_backoff_hardening() {
         let mut engine = EpdgWodEngine::new(
             AsyncMockVici::default(),
@@ -1645,5 +1735,227 @@ mod tests {
             12,
         );
         assert!(stray.is_empty());
+    }
+
+    #[test]
+    fn security_hardening_rejects_bad_ifname_priv_escalation_overflow_utf8_and_bad_vips() {
+        assert_eq!(
+            build_xfrm_newlink(1, "tun0", 0x101, None),
+            Err(NetlinkError::InvalidInterfaceName)
+        );
+        assert_eq!(
+            build_xfrm_dellink(2, "tun0"),
+            Err(NetlinkError::InvalidInterfaceName)
+        );
+        assert!(build_xfrm_newlink(3, "epdg1", 0x101, None).is_ok());
+        assert!(build_xfrm_newlink(4, "epdg1_s1", 0x111, None).is_ok());
+
+        struct StubVici {
+            loaded: usize,
+        }
+        impl crate::engine::ViciBackend for StubVici {
+            fn register_events(&mut self) -> Result<(), crate::vici::ViciError> {
+                Ok(())
+            }
+            fn load_conn(&mut self, _cfg: &EpdgConnConfig) -> Result<(), crate::vici::ViciError> {
+                self.loaded += 1;
+                Ok(())
+            }
+            fn unload_conn(&mut self, _name: &str) -> Result<(), crate::vici::ViciError> {
+                Ok(())
+            }
+            fn initiate(
+                &mut self,
+                _ike: &str,
+                _child: &str,
+                _timeout_ms: i32,
+            ) -> Result<ViciSection, crate::vici::ViciError> {
+                Ok(ViciSection::new())
+            }
+            fn terminate(
+                &mut self,
+                _ike: Option<&str>,
+                _child: Option<&str>,
+                _force: bool,
+            ) -> Result<ViciSection, crate::vici::ViciError> {
+                Ok(ViciSection::new())
+            }
+            fn list_sas(
+                &mut self,
+                _ike: Option<&str>,
+            ) -> Result<ViciSection, crate::vici::ViciError> {
+                Ok(ViciSection::new())
+            }
+            fn poll_event(&mut self) -> Result<Option<ViciSaEvent>, crate::vici::ViciError> {
+                Ok(None)
+            }
+        }
+
+        let mut engine = EpdgWodEngine::new(
+            StubVici { loaded: 0 },
+            MockXfrm::default(),
+            BackoffConfig::default(),
+        );
+
+        let escal = engine.handle_frame_from_peer(
+            ChannelTarget::SimSocket,
+            Some(1),
+            WoaFrame::Command(WoaCommand::WoEmSet {
+                sim_id: 0,
+                key: "epdg_fqdn".to_string(),
+                value: "evil.example".to_string(),
+            }),
+            10,
+        );
+        assert!(escal.is_empty());
+        assert_ne!(engine.derive_epdg_fqdn(0), "evil.example");
+
+        let bad_if = engine.handle_frame(
+            ChannelTarget::CcciWoa,
+            WoaFrame::Command(WoaCommand::WoAttach {
+                sim_id: 0,
+                apn: "ims".to_string(),
+                cid: 0,
+                ifname: "tun0".to_string(),
+                ip_type: 1,
+                pdn_type: 0,
+                emergency: 0,
+                seq_num: 1,
+            }),
+            10,
+        );
+        assert!(bad_if.iter().any(|o| matches!(
+            o.frame,
+            WoaFrame::Indication(WoaIndication::WoAttachFail {
+                err: EPDG_ERR_XFRM_FAILED,
+                ..
+            })
+        )));
+        assert_eq!(engine.vici_mut().loaded, 0);
+        assert!(engine.xfrm_mut().deleted.is_empty());
+
+        let bad_apn = engine.handle_frame(
+            ChannelTarget::CcciWoa,
+            WoaFrame::Command(WoaCommand::WoAttach {
+                sim_id: 0,
+                apn: "%any".to_string(),
+                cid: 0,
+                ifname: "epdg0".to_string(),
+                ip_type: 1,
+                pdn_type: 0,
+                emergency: 0,
+                seq_num: 2,
+            }),
+            11,
+        );
+        assert!(bad_apn.iter().any(|o| matches!(
+            o.frame,
+            WoaFrame::Indication(WoaIndication::WoAttachFail {
+                err: EPDG_ERR_XFRM_FAILED,
+                ..
+            })
+        )));
+
+        let bad_cid = engine.handle_frame(
+            ChannelTarget::CcciWoa,
+            WoaFrame::Command(WoaCommand::WoAttach {
+                sim_id: 0,
+                apn: "ims".to_string(),
+                cid: 16,
+                ifname: "epdg0".to_string(),
+                ip_type: 1,
+                pdn_type: 0,
+                emergency: 0,
+                seq_num: 3,
+            }),
+            12,
+        );
+        assert!(bad_cid.iter().any(|o| matches!(
+            o.frame,
+            WoaFrame::Indication(WoaIndication::WoAttachFail {
+                err: EPDG_ERR_XFRM_FAILED,
+                ..
+            })
+        )));
+
+        let _ = engine.handle_frame(
+            ChannelTarget::CcciWoa,
+            WoaFrame::Command(WoaCommand::WoSim {
+                sim_id: 0,
+                imsi: "\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}".to_string(),
+                imei: "123".to_string(),
+                impi: String::new(),
+                plmn: "\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}".to_string(),
+                sim_type: 2,
+            }),
+            13,
+        );
+        assert_eq!(
+            engine.derive_epdg_fqdn(0),
+            "epdg.epc.mnc000.mcc000.pub.3gppnetwork.org"
+        );
+
+        let _ = engine.handle_frame(
+            ChannelTarget::CcciWoa,
+            WoaFrame::Command(WoaCommand::WoAttach {
+                sim_id: 0,
+                apn: "ims".to_string(),
+                cid: 1,
+                ifname: "epdg1".to_string(),
+                ip_type: 1,
+                pdn_type: 0,
+                emergency: 0,
+                seq_num: 4,
+            }),
+            14,
+        );
+        let _ = engine.handle_frame(
+            ChannelTarget::CcciWoa,
+            WoaFrame::Command(WoaCommand::WoDetach {
+                sim_id: 0,
+                apn: "ims".to_string(),
+                cid: 1,
+                reason: 0,
+            }),
+            15,
+        );
+        assert!(engine.xfrm_mut().deleted.is_empty());
+
+        let _ = engine.handle_frame(
+            ChannelTarget::CcciWoa,
+            WoaFrame::Command(WoaCommand::WoAttach {
+                sim_id: 0,
+                apn: "ims".to_string(),
+                cid: 2,
+                ifname: "epdg2".to_string(),
+                ip_type: 3,
+                pdn_type: 0,
+                emergency: 0,
+                seq_num: 6,
+            }),
+            16,
+        );
+        let bad_vip = engine.handle_vici_event(
+            ViciSaEvent::IkeUpDown {
+                conn_name: "epdg_sim0_cid2".to_string(),
+                up: true,
+                local_host: "192.168.1.2".to_string(),
+                remote_host: "203.0.113.1".to_string(),
+                local_vips: vec!["127.0.0.1".to_string(), "169.254.1.1".to_string()],
+                pcscf_v4: Vec::new(),
+                pcscf_v6: Vec::new(),
+                dns_v4: Vec::new(),
+                dns_v6: Vec::new(),
+            },
+            17,
+        );
+        assert!(bad_vip.iter().any(|o| matches!(
+            o.frame,
+            WoaFrame::Indication(WoaIndication::WoAttachFail {
+                err: EPDG_ERR_XFRM_FAILED,
+                ..
+            })
+        )));
+        assert!(engine.xfrm_mut().addrs.is_empty());
     }
 }

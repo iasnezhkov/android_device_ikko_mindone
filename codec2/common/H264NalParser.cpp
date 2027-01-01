@@ -95,7 +95,7 @@ uint8_t H264NalParser::type() const {
 
 bool H264NalParser::findCodedColorAspects(ColorAspects* colorAspects) {
     ALOG_ASSERT(colorAspects);
-    ALOG_ASSERT(type() == kSPSType);
+    if (!colorAspects || length() <= 1 || type() != kSPSType) return false;
 
     NALBitReader br(mCurrNalDataPos + 1, length() - 1);
 
@@ -140,10 +140,10 @@ bool H264NalParser::findCodedColorAspects(ColorAspects* colorAspects) {
         parseSE(&br, &unused_i);
         parseSE(&br, &unused_i);
         uint32_t numReferenceFrames;
-        if (!parseUE(&br, &numReferenceFrames))
+        if (!parseUE(&br, &numReferenceFrames) || numReferenceFrames > 255u)
             return false;
         for (uint32_t i = 0; i < numReferenceFrames; ++i) {
-            parseUE(&br, &unused);
+            if (!parseSE(&br, &unused_i)) return false;
         }
     }
 

@@ -553,7 +553,7 @@ index 56b2831..a9d5734 100644
 +                }
                  applyFlash(this, request.flashMode, hasFlash)
                  set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY)
-                 set(CaptureRequest.JPEG_THUMBNAIL_SIZE, Size(0, 0))
+                 set(CaptureRequest.JPEG_THUMBNAIL_SIZE, Size(320, 240))
 -- 
 2.54.0 (Apple Git-157)
 

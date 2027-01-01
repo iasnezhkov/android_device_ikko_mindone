@@ -487,6 +487,16 @@ static void vp9_populate_vsi(struct vdec_vp9_ctx *h, struct vdec_vsi *vsi,
         vsi->color_desc.transform_character = 1U;
         vsi->color_desc.matrix_coeffs = 1U;
         break;
+    case 3U:
+        vsi->color_desc.color_primaries = 6U;
+        vsi->color_desc.transform_character = 6U;
+        vsi->color_desc.matrix_coeffs = 6U;
+        break;
+    case 4U:
+        vsi->color_desc.color_primaries = 7U;
+        vsi->color_desc.transform_character = 7U;
+        vsi->color_desc.matrix_coeffs = 7U;
+        break;
     case 5U:
         vsi->color_desc.color_primaries = 9U;
         vsi->color_desc.transform_character = 14U;

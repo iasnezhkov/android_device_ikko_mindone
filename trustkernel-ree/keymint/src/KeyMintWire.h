@@ -13,6 +13,15 @@
 
 namespace mindone::keymint {
 
+bool validateParamSet(const std::vector<KmParam>& params);
+bool validateWireBlob(const std::vector<uint8_t>& blob);
+bool validateAttestationKey(const std::optional<KmAttestationKey>& attestation_key);
+bool validateHmacSharingParams(const std::vector<KmHmacSharingParams>& params);
+bool validateRkpCsrInputs(
+    const std::vector<std::vector<uint8_t>>& keys_to_sign,
+    const std::vector<uint8_t>& eek_chain,
+    const std::vector<uint8_t>& challenge);
+
 std::vector<uint8_t> encodeParamSet(const std::vector<KmParam>& params);
 bool decodeParamSet(const uint8_t* data, size_t len, size_t* consumed, std::vector<KmParam>* out);
 bool decodeCharacteristics(const uint8_t* data, size_t len, KmCharacteristics* out);

@@ -200,9 +200,9 @@ on boot
     chmod 0660 /proc/driver/wmt_aee
 
     write /sys/power/pm_freeze_timeout 2000
-    write /sys/module/drm/parameters/vblankoffdelay 100
 
 on property:sys.boot_completed=1
+    write /proc/sys/vm/watermark_scale_factor 20
     write /dev/sys/block/by-name/rootdisk/queue/iostats 1
     write /dev/sys/block/by-name/rootdisk/queue/read_ahead_kb 128
     write /dev/sys/block/by-name/rootdisk/queue/nr_requests 128

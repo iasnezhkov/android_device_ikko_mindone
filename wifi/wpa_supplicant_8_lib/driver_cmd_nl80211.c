@@ -61,6 +61,9 @@ int wpa_driver_nl80211_driver_cmd(void *priv, char *cmd, char *buf, size_t buf_l
 	android_wifi_priv_cmd priv_cmd;
 	int ret = 0;
 
+	if (cmd == NULL)
+		return -1;
+
 	if (os_strcasecmp(cmd, "START") == 0) {
 		dl_list_for_each(driver, &drv->global->interfaces, struct wpa_driver_nl80211_data, list) {
 			int iface_ret = linux_set_iface_flags(drv->global->ioctl_sock,
@@ -74,21 +77,31 @@ int wpa_driver_nl80211_driver_cmd(void *priv, char *cmd, char *buf, size_t buf_l
 		}
 		return ret;
 	}
+	if (buf == NULL || buf_len == 0)
+		return -1;
+
 	if (os_strcasecmp(cmd, "MACADDR") == 0) {
 		u8 macaddr[ETH_ALEN] = {};
 
 		ret = linux_get_ifhwaddr(drv->global->ioctl_sock, bss->ifname, macaddr);
-		if (!ret)
+		if (!ret) {
 			ret = os_snprintf(buf, buf_len, "Macaddr = " MACSTR "\n", MAC2STR(macaddr));
+			if (os_snprintf_error(buf_len, ret)) {
+				buf[buf_len - 1] = '\0';
+				return -1;
+			}
+		}
 		return ret;
 	}
 
-	/* Private driver command: the string is copied into buf, the driver writes the reply back into it. */
-	if (os_strlen(cmd) + 1 > buf_len)
+	char orig_cmd[MAX_DRV_CMD_SIZE];
+	size_t cmd_len = os_strlen(cmd);
+	if (cmd_len + 1 > sizeof(orig_cmd) || cmd_len + 1 > buf_len)
 		return -1;
+	os_memcpy(orig_cmd, cmd, cmd_len + 1);
 	os_memset(&ifr, 0, sizeof(ifr));
 	os_memset(&priv_cmd, 0, sizeof(priv_cmd));
-	os_memcpy(buf, cmd, os_strlen(cmd) + 1);
+	os_memmove(buf, orig_cmd, cmd_len + 1);
 	os_strlcpy(ifr.ifr_name, bss->ifname, IFNAMSIZ);
 	priv_cmd.buf = buf;
 	priv_cmd.used_len = buf_len;
@@ -97,14 +110,15 @@ int wpa_driver_nl80211_driver_cmd(void *priv, char *cmd, char *buf, size_t buf_l
 
 	ret = ioctl(drv->global->ioctl_sock, SIOCDEVPRIVATE + 1, &ifr);
 	if (ret < 0) {
-		wpa_printf(MSG_ERROR, "%s: private command '%s' failed: %s", __func__, cmd, strerror(errno));
+		wpa_printf(MSG_ERROR, "%s: private command '%s' failed: %s", __func__, orig_cmd, strerror(errno));
 		return ret;
 	}
+	buf[buf_len - 1] = '\0';
 	ret = 0;
-	if (os_strcasecmp(cmd, "LINKSPEED") == 0 || os_strcasecmp(cmd, "RSSI") == 0 ||
-	    os_strcasecmp(cmd, "GETBAND") == 0)
+	if (os_strcasecmp(orig_cmd, "LINKSPEED") == 0 || os_strcasecmp(orig_cmd, "RSSI") == 0 ||
+	    os_strcasecmp(orig_cmd, "GETBAND") == 0)
 		ret = os_strlen(buf);
-	else if (os_strcasecmp(cmd, "STOP") == 0) {
+	else if (os_strcasecmp(orig_cmd, "STOP") == 0) {
 		dl_list_for_each(driver, &drv->global->interfaces, struct wpa_driver_nl80211_data, list) {
 			int iface_ret = linux_set_iface_flags(drv->global->ioctl_sock,
 						    driver->first_bss->ifname, 0);
@@ -116,8 +130,8 @@ int wpa_driver_nl80211_driver_cmd(void *priv, char *cmd, char *buf, size_t buf_l
 			wpa_msg(driver->ctx, MSG_INFO, WPA_EVENT_DRIVER_STATE "STOPPED");
 		}
 	} else
-		wpa_printf(MSG_DEBUG, "%s: '%s' → '%s'", __func__, cmd, buf);
-	notify_country_change(drv->ctx, cmd);
+		wpa_printf(MSG_DEBUG, "%s: '%s' -> '%s'", __func__, orig_cmd, buf);
+	notify_country_change(drv->ctx, orig_cmd);
 	return ret;
 }
 

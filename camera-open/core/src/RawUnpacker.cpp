@@ -1151,4 +1151,141 @@ Status writePngFile(const std::string& path, const RgbImageU8& img) {
     return Status::Ok();
 }
 
+Status remosaicQuadBayerRaw16(RawImage* raw) {
+    if (!raw) {
+        return Status::Error(ErrorCode::InvalidArgument, "null raw image");
+    }
+    if (!raw->is_quad_bayer) {
+        return Status::Ok();
+    }
+    if (raw->width < 4U || raw->height < 4U || (raw->width & 3U) != 0U ||
+        (raw->height & 3U) != 0U) {
+        return Status::Error(ErrorCode::InvalidArgument, "quad-bayer dimensions must be multiples of 4");
+    }
+    const size_t n_px = static_cast<size_t>(raw->width) * raw->height;
+    if (raw->pixels.size() != n_px) {
+        return Status::Error(ErrorCode::InvalidArgument, "unpacked raw pixels required for remosaic");
+    }
+
+    const uint32_t w = raw->width;
+    const uint32_t h = raw->height;
+    const uint32_t hw = w >> 1U;
+    const uint32_t hh = h >> 1U;
+    const uint32_t qw = w >> 2U;
+    const uint32_t qh = h >> 2U;
+
+    uint16_t* pix = raw->pixels.data();
+    std::vector<uint16_t> binned(static_cast<size_t>(hw) * hh);
+    TileWorkerPool& pool = TileWorkerPool::shared();
+    auto binRows = [&](uint32_t y0, uint32_t y1, uint32_t) {
+        for (uint32_t by = y0; by < y1; ++by) {
+            const uint16_t* r0 = pix + static_cast<size_t>(by * 2U) * w;
+            const uint16_t* r1 = r0 + w;
+            uint16_t* dst_b = binned.data() + static_cast<size_t>(by) * hw;
+            for (uint32_t bx = 0; bx < hw; ++bx) {
+                const uint32_t x = bx * 2U;
+                const uint32_t s = static_cast<uint32_t>(r0[x]) + static_cast<uint32_t>(r0[x + 1U]) +
+                                   static_cast<uint32_t>(r1[x]) + static_cast<uint32_t>(r1[x + 1U]);
+                dst_b[bx] = static_cast<uint16_t>((s + 2U) >> 2U);
+            }
+        }
+    };
+    if (hh >= 64U) {
+        pool.parallelFor(0U, hh, 32U, binRows);
+    } else {
+        binRows(0U, hh, 0U);
+    }
+
+    struct AxisTap {
+        uint32_t b0;
+        uint32_t b1;
+        int32_t w0;
+        int32_t w1;
+    };
+    auto buildTaps = [](uint32_t dim, uint32_t qdim, uint32_t phase, std::vector<AxisTap>* out) {
+        out->resize(dim);
+        for (uint32_t i = 0; i < dim; ++i) {
+            const uint32_t k = i >> 2U;
+            const int32_t r = static_cast<int32_t>(i & 3U);
+            const int32_t off = 2 * r - (4 * static_cast<int32_t>(phase) + 1);
+            uint32_t k0 = 0U;
+            uint32_t k1 = 0U;
+            int32_t w0 = 0;
+            int32_t w1 = 0;
+            if (off < 0) {
+                k0 = (k > 0U) ? (k - 1U) : 0U;
+                k1 = k;
+                w0 = -off;
+                w1 = 8 + off;
+            } else {
+                k0 = k;
+                k1 = (k + 1U < qdim) ? (k + 1U) : (qdim - 1U);
+                w0 = 8 - off;
+                w1 = off;
+            }
+            (*out)[i] = {k0 * 2U + phase, k1 * 2U + phase, w0, w1};
+        }
+    };
+
+    std::vector<AxisTap> x_taps[2];
+    std::vector<AxisTap> y_taps[2];
+    buildTaps(w, qw, 0U, &x_taps[0]);
+    buildTaps(w, qw, 1U, &x_taps[1]);
+    buildTaps(h, qh, 0U, &y_taps[0]);
+    buildTaps(h, qh, 1U, &y_taps[1]);
+
+    const int32_t max_dn =
+        raw->white_level > 0.0f
+            ? static_cast<int32_t>(std::clamp(std::lround(raw->white_level), 1L, 65535L))
+            : static_cast<int32_t>((raw->bit_depth > 0U && raw->bit_depth <= 16U)
+                                       ? ((1U << raw->bit_depth) - 1U)
+                                       : 65535U);
+
+    auto remosaicRows = [&](uint32_t y0, uint32_t y1, uint32_t) {
+        for (uint32_t y = y0; y < y1; ++y) {
+            const uint32_t tpy = y & 1U;
+            const uint32_t spy = (y >> 1U) & 1U;
+            const AxisTap& ty = y_taps[tpy][y];
+            const AxisTap& sy = y_taps[spy][y];
+            const uint16_t* tb0 = binned.data() + static_cast<size_t>(ty.b0) * hw;
+            const uint16_t* tb1 = binned.data() + static_cast<size_t>(ty.b1) * hw;
+            const uint16_t* sb0 = binned.data() + static_cast<size_t>(sy.b0) * hw;
+            const uint16_t* sb1 = binned.data() + static_cast<size_t>(sy.b1) * hw;
+            uint16_t* row = pix + static_cast<size_t>(y) * w;
+
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint32_t tpx = x & 1U;
+                const uint32_t spx = (x >> 1U) & 1U;
+                if (spx == tpx && spy == tpy) {
+                    continue;
+                }
+                const AxisTap& tx = x_taps[tpx][x];
+                const AxisTap& sx = x_taps[spx][x];
+                const int32_t t0 = tx.w0 * static_cast<int32_t>(tb0[tx.b0]) +
+                                   tx.w1 * static_cast<int32_t>(tb0[tx.b1]);
+                const int32_t t1 = tx.w0 * static_cast<int32_t>(tb1[tx.b0]) +
+                                   tx.w1 * static_cast<int32_t>(tb1[tx.b1]);
+                const int32_t target_base = (ty.w0 * t0 + ty.w1 * t1 + 32) >> 6;
+
+                const int32_t u0 = sx.w0 * static_cast<int32_t>(sb0[sx.b0]) +
+                                   sx.w1 * static_cast<int32_t>(sb0[sx.b1]);
+                const int32_t u1 = sx.w0 * static_cast<int32_t>(sb1[sx.b0]) +
+                                   sx.w1 * static_cast<int32_t>(sb1[sx.b1]);
+                const int32_t same_base = (sy.w0 * u0 + sy.w1 * u1 + 32) >> 6;
+
+                const int32_t val = target_base + (static_cast<int32_t>(row[x]) - same_base);
+                row[x] = static_cast<uint16_t>(std::clamp(val, 0, max_dn));
+            }
+        }
+    };
+    if (h >= 128U) {
+        pool.parallelFor(0U, h, 32U, remosaicRows);
+    } else {
+        remosaicRows(0U, h, 0U);
+    }
+
+    raw->is_quad_bayer = false;
+    return Status::Ok();
+}
+
 }

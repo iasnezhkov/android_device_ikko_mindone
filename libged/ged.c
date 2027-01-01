@@ -81,11 +81,13 @@ int ged_ge_alloc(int region_num, uint32_t *region_sizes) {
     int32_t in_size = 0;
 
     if (region_sizes == NULL) return -1;
-    if (ged_payload_size(sizeof(struct GED_BRIDGE_IN_GE_ALLOC), region_num,
-                         &in_size) != 0)
+    if (region_num < 0 || region_num > GE_ALLOC_STRUCT_NUM) return -1;
+
+    if (ged_payload_size(sizeof(struct GED_BRIDGE_IN_GE_ALLOC),
+                         GE_ALLOC_STRUCT_NUM, &in_size) != 0)
         return -1;
 
-    struct GED_BRIDGE_IN_GE_ALLOC *in = malloc((size_t)in_size);
+    struct GED_BRIDGE_IN_GE_ALLOC *in = calloc(1, (size_t)in_size);
     if (in == NULL) return -1;
 
     in->region_num = region_num;
@@ -194,15 +196,8 @@ int ged_dmabuf_set_name(int32_t share_fd, const char *name) {
     return ret != 0 ? -1 : out.eError;
 }
 
-void ged_log_disconnect(void *handle) {
-    if (handle == NULL) return;
-
-    int fd;
-    memcpy(&fd, handle, sizeof(fd));
-    if (fd < 0) return;
-
-    GED_SYS_CLOSE(fd);
-    free(handle);
+void ged_log_disconnect(void *hLogBuf) {
+    (void)hLogBuf;
 }
 
 void ged_fr_swd_mark_frame(int from, int pid, void *queue, void *frame) {

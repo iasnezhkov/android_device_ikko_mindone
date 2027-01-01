@@ -1243,21 +1243,23 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
     const float safe_lc_mid = finiteOr(cfg.local_contrast_mid, 0.10f);
     const float safe_shadow_lift = finiteOr(cfg.shadow_lift, 0.42f);
     const float safe_hi_rolloff = finiteOr(cfg.highlight_rolloff, 0.88f);
-    const float safe_despill_luma = std::clamp(finiteOr(cfg.highlight_despill_luma, 190.0f / 255.0f), 0.10f, 0.99f);
+    const float safe_despill_luma = std::clamp(finiteOr(cfg.highlight_despill_luma, 222.0f / 255.0f), 0.10f, 0.99f);
+    const float despill_luma_lo = std::max(safe_despill_luma - 0.13f, 0.10f);
 
     const Matrix3x3 ccm = cfg.use_custom_ccm ? cfg.custom_ccm : profile.interpolateCcm(safe_cct);
-    const float hi_iso_t = smoothstep(0.85f, 4.0f, std::log2(safe_gain));
+    const float hi_iso_t = smoothstep(1.20f, 6.0f, std::log2(safe_gain));
+    const float chroma_iso_t = smoothstep(0.85f, 4.0f, std::log2(safe_gain));
     const float iso_desat = 1.0f - 0.14f * smoothstep(16.0f, 64.0f, safe_gain);
     const float eff_sat = std::clamp(safe_sat, 0.0f, 2.0f) * iso_desat;
     const float eff_cnr =
-        std::clamp(safe_cnr + (0.96f - safe_cnr) * hi_iso_t, 0.0f, 0.97f);
+        std::clamp(safe_cnr + (0.96f - safe_cnr) * chroma_iso_t, 0.0f, 0.97f);
     const float eff_wide_cnr =
         (cfg.enable_chroma_nr && safe_cnr > 0.0f)
-            ? std::clamp(0.96f * smoothstep(0.05f, 0.60f, hi_iso_t), 0.0f, 0.96f)
+            ? std::clamp(0.96f * smoothstep(0.05f, 0.60f, chroma_iso_t), 0.0f, 0.96f)
             : 0.0f;
     const float eff_ynr =
         (cfg.enable_luma_nr && safe_ynr > 0.0f)
-            ? std::clamp(safe_ynr * hi_iso_t, 0.0f, 0.85f)
+            ? std::clamp(safe_ynr * hi_iso_t, 0.0f, 0.65f)
             : 0.0f;
     const float sharp_iso_scale = 1.0f - 0.78f * hi_iso_t;
     const float eff_rl_strength = std::clamp(safe_rl_str * (1.0f - 0.85f * hi_iso_t), 0.0f, 1.0f);
@@ -1336,9 +1338,11 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
             const float32x4_t v045 = vdupq_n_f32(0.45f);
             const float32x4_t vinv040_sh = vdupq_n_f32(1.0f / (0.85f - 0.45f));
             const float32x4_t vinv038_sh = vdupq_n_f32(1.0f / (1.38f - 1.00f));
-            const float32x4_t vdesp_lo = vdupq_n_f32(safe_despill_luma);
-            const float desp_span = std::max(0.83f - safe_despill_luma, 1e-5f);
+            const float32x4_t vdesp_lo = vdupq_n_f32(despill_luma_lo);
+            const float desp_span = std::max(safe_despill_luma - despill_luma_lo, 1e-5f);
             const float32x4_t vdesp_inv = vdupq_n_f32(1.0f / desp_span);
+            const float32x4_t v010 = vdupq_n_f32(0.10f);
+            const float32x4_t vinv024 = vdupq_n_f32(1.0f / (0.34f - 0.10f));
             const float32x4_t v022 = vdupq_n_f32(0.22f);
             const float32x4_t vinv016 = vdupq_n_f32(1.0f / (0.38f - 0.22f));
             const float32x4_t veps4 = vdupq_n_f32(1e-4f);
@@ -1425,11 +1429,21 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
                             float32x4_t srgb_chroma = vdivq_f32(vsubq_f32(smax, smin), smax);
                             float32x4_t luma_w = neonSmoothstep(vdesp_lo, vdesp_inv, srgb_l);
                             float32x4_t clip_mag = neonSmoothstep(v095, vinv035, min_rb_post);
+                            float32x4_t rb_asym = vdivq_f32(
+                                vabsq_f32(vsubq_f32(sr, sb)),
+                                vmaxq_f32(vsubq_f32(vminq_f32(sr, sb), sg), veps4));
+                            float32x4_t led_w = vmaxq_f32(
+                                vmaxq_f32(vsubq_f32(vone,
+                                                    neonSmoothstep(v010, vinv024, rb_asym)),
+                                          clip_mag),
+                                sm);
                             float32x4_t neutral_w = vmaxq_f32(
                                 vsubq_f32(vone, neonSmoothstep(v022, vinv016, srgb_chroma)),
                                 clip_mag);
                             float32x4_t despill = vbslq_f32(
-                                active, vmulq_f32(vmulq_f32(luma_w, neutral_w), v092), vzero);
+                                active,
+                                vmulq_f32(vmulq_f32(vmulq_f32(luma_w, neutral_w), led_w), v092),
+                                vzero);
                             float32x4_t inv_d = vsubq_f32(vone, despill);
                             r_out = vfmaq_f32(vmulq_f32(r_out, inv_d), y_post, despill);
                             g_out = vfmaq_f32(vmulq_f32(g_out, inv_d), y_post, despill);
@@ -1514,18 +1528,23 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
                 float srgb_l = srgbOetf(std::min(y_post, 1.0f));
                 float min_rb_post = std::min(r_out, b_out);
                 float mag_excess = min_rb_post - g_out;
-                if (srgb_l > safe_despill_luma && mag_excess > 0.0f) {
+                if (srgb_l > despill_luma_lo && mag_excess > 0.0f) {
                     float sr = srgbOetf(std::min(r_out, 1.0f));
                     float sg = srgbOetf(std::min(g_out, 1.0f));
                     float sb = srgbOetf(std::min(b_out, 1.0f));
                     float smax = std::max({sr, sg, sb, 1e-4f});
                     float smin = std::min({sr, sg, sb});
                     float srgb_chroma = (smax - smin) / smax;
-                    float luma_w = smoothstep(safe_despill_luma, 0.83f, srgb_l);
+                    float luma_w = smoothstep(despill_luma_lo, safe_despill_luma, srgb_l);
                     float clip_mag = smoothstep(0.95f, 1.30f, min_rb_post);
+                    float rb_asym = std::abs(sr - sb) /
+                                    std::max(std::min(sr, sb) - sg, 1e-4f);
+                    float led_w = std::max(std::max(1.0f - smoothstep(0.10f, 0.34f, rb_asym),
+                                                    clip_mag),
+                                           sm);
                     float neutral_w = std::max(1.0f - smoothstep(0.22f, 0.38f, srgb_chroma),
                                                clip_mag);
-                    float despill = luma_w * neutral_w * 0.92f;
+                    float despill = luma_w * neutral_w * led_w * 0.92f;
                     r_out = r_out * (1.0f - despill) + y_post * despill;
                     g_out = g_out * (1.0f - despill) + y_post * despill;
                     b_out = b_out * (1.0f - despill) + y_post * despill;
@@ -1579,11 +1598,23 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
                 float gain_mid = 0.175f / std::max(p50, 0.025f);
                 float gain_hi = 1.25f / std::max(p98, 0.25f);
                 ae_gain = std::clamp(std::min(gain_mid, std::max(gain_hi, 1.0f)), 0.85f, 1.95f);
+                const float ae_seed = finiteOr(cfg.ae_gain_seed, 0.0f);
+                if (ae_seed > 0.1f) {
+                    const float seed_lo = std::max(ae_seed * 0.82f, 0.85f);
+                    const float seed_hi = std::min(ae_seed * 1.18f, 1.95f);
+                    ae_gain = std::clamp(ae_gain, std::min(seed_lo, seed_hi),
+                                         std::max(seed_lo, seed_hi));
+                }
                 float eff_p50 = p50 * ae_gain;
                 float eff_p95 = p95 * ae_gain;
                 float backlit_hi = smoothstep(0.60f, 0.92f, eff_p95);
                 float backlit_lo = 1.0f - smoothstep(0.055f, 0.115f, eff_p50);
                 backlit_w = backlit_hi * backlit_lo;
+                if (finiteOr(cfg.ae_gain_seed, 0.0f) > 0.1f) {
+                    const float seed_bk =
+                        std::clamp(finiteOr(cfg.video_backlit_k, 0.0f), 0.0f, 0.88f) / 0.88f;
+                    backlit_w = std::clamp(0.5f * backlit_w + 0.5f * seed_bk, 0.0f, 1.0f);
+                }
             }
         }
 
@@ -1986,9 +2017,9 @@ Status finishLinearRgbInPlace(float* rgb_data, uint32_t w, uint32_t h, const flo
         const bool nr_lsc_rad = cfg.enable_lsc && lsc_ref.valid();
         const float rad_gain = nr_lsc_rad ? 0.65f : 0.0f;
         const float ynr_rad_gain = nr_lsc_rad ? 0.30f : 0.0f;
-        const float sig_cy = 0.075f + 0.065f * hi_iso_t;
-        const float sig_cuv_wide = 0.22f + 0.12f * hi_iso_t;
-        const float sig_cuv_fine = 0.18f + 0.10f * hi_iso_t;
+        const float sig_cy = 0.075f + 0.065f * chroma_iso_t;
+        const float sig_cuv_wide = 0.22f + 0.12f * chroma_iso_t;
+        const float sig_cuv_fine = 0.18f + 0.10f * chroma_iso_t;
         const float sig_y_base = 0.011f + 0.028f * hi_iso_t;
         const float inv_half_w = 2.0f / static_cast<float>(std::max<uint32_t>(w, 1U));
         const float inv_half_h = 2.0f / static_cast<float>(std::max<uint32_t>(h, 1U));

@@ -109,6 +109,8 @@ private:
     bool configureHEVC(C2Config::profile_t outputProfile,
                        std::optional<const uint8_t> outputHevcLevel);
 
+    void applyQpBounds(uint32_t stdMinQpCtrlId, uint32_t stdMaxQpCtrlId);
+
     bool configureBitrateMode(C2Config::bitrate_mode_t bitrateMode);
 
     bool startDevicePoll();

@@ -48,7 +48,7 @@ class HfManagerClient {
     bool requestCaliReports(uint8_t sensorType, bool enable);
     bool requestTempReports(uint8_t sensorType, bool enable);
 
-    bool waitAndReadEvents(int timeoutMs, std::vector<hf_manager_event>* out);
+    bool waitAndReadEvents(int timeoutMs, std::vector<hf_manager_event>* out, int wakeFd = -1);
 
   private:
     int fd_ = -1;

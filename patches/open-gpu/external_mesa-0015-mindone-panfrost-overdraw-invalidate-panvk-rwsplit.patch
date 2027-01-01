@@ -1,4 +1,4 @@
-From 04ba3273304e599a709bb435fefabfe87089bebf Mon Sep 17 00:00:00 2001
+From fd982e9621850238b1301b391ab570700b9e15ed Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Thu, 31 Dec 2026 17:00:29 +0700
 Subject: [PATCH] mesa/panfrost: align AFBC draw_extent, fix color invalidate
@@ -10,7 +10,7 @@ Subject: [PATCH] mesa/panfrost: align AFBC draw_extent, fix color invalidate
  src/gallium/drivers/panfrost/pan_cmdstream.c |  63 ++++++-
  src/gallium/drivers/panfrost/pan_device.h    |   1 +
  src/gallium/drivers/panfrost/pan_jm.c        |  47 +++--
- src/gallium/drivers/panfrost/pan_job.c       | 162 +++++++++++++++--
+ src/gallium/drivers/panfrost/pan_job.c       | 157 +++++++++++++++-
  src/gallium/drivers/panfrost/pan_job.h       |   2 +
  src/gallium/drivers/panfrost/pan_resource.c  |  25 ++-
  src/panfrost/lib/pan_blend.c                 |  16 ++
@@ -18,7 +18,7 @@ Subject: [PATCH] mesa/panfrost: align AFBC draw_extent, fix color invalidate
  src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c  | 179 ++++++++++++-------
  src/panfrost/vulkan/panvk_blend.h            |   2 +
  src/panfrost/vulkan/panvk_vX_blend.c         |  10 ++
- 12 files changed, 447 insertions(+), 97 deletions(-)
+ 12 files changed, 446 insertions(+), 93 deletions(-)
 
 diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
 index c1e9e85..b702f36 100644
@@ -313,7 +313,7 @@ index 88f10f1..4fba8b3 100644
           goto done;
     }
 diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
-index dc11075..8c42304 100644
+index dc11075..9757f29 100644
 --- a/src/gallium/drivers/panfrost/pan_job.c
 +++ b/src/gallium/drivers/panfrost/pan_job.c
 @@ -13,6 +13,7 @@
@@ -324,7 +324,7 @@ index dc11075..8c42304 100644
  #include "pan_bo.h"
  #include "pan_context.h"
  #include "pan_trace.h"
-@@ -554,6 +555,61 @@ panfrost_batch_to_fb_info(const struct panfrost_batch *batch,
+@@ -554,6 +555,63 @@ panfrost_batch_to_fb_info(const struct panfrost_batch *batch,
           fb->rts[i].preload = true;
     }
  
@@ -351,24 +351,26 @@ index dc11075..8c42304 100644
 +         if (!drm_is_afbc(prsrc->image.props.modifier))
 +            continue;
 +
-+         struct pan_image_block_size rb =
-+            pan_afbc_renderblock_size(prsrc->image.props.modifier);
++         const uint64_t mod = prsrc->image.props.modifier;
++         const struct pan_image_block_size rb = pan_afbc_renderblock_size(mod);
++         const unsigned rb_width = rb.width;
++         const unsigned rb_height = rb.height;
 +
-+         fb->draw_extent.minx &= ~(rb.width - 1);
-+         fb->draw_extent.miny &= ~(rb.height - 1);
++         fb->draw_extent.minx &= ~(rb_width - 1);
++         fb->draw_extent.miny &= ~(rb_height - 1);
 +         fb->draw_extent.maxx =
-+            ALIGN_POT(fb->draw_extent.maxx + 1, rb.width) - 1;
++            ALIGN_POT(fb->draw_extent.maxx + 1, rb_width) - 1;
 +         fb->draw_extent.maxy =
-+            ALIGN_POT(fb->draw_extent.maxy + 1, rb.height) - 1;
++            ALIGN_POT(fb->draw_extent.maxy + 1, rb_height) - 1;
 +      }
 +
-+      unsigned clamped_maxx = MIN2(fb->draw_extent.maxx, fb->width - 1);
-+      unsigned clamped_maxy = MIN2(fb->draw_extent.maxy, fb->height - 1);
++      fb->draw_extent.maxx = MIN2(fb->draw_extent.maxx, fb->width - 1);
++      fb->draw_extent.maxy = MIN2(fb->draw_extent.maxy, fb->height - 1);
 +
 +      if (fb->draw_extent.minx < orig_minx ||
 +          fb->draw_extent.miny < orig_miny ||
-+          clamped_maxx > orig_maxx ||
-+          clamped_maxy > orig_maxy) {
++          fb->draw_extent.maxx > orig_maxx ||
++          fb->draw_extent.maxy > orig_maxy) {
 +         for (unsigned i = 0; i < fb->rt_count; i++) {
 +            const struct pipe_surface *surf = &batch->key.cbufs[i];
 +            unsigned mask = PIPE_CLEAR_COLOR0 << i;
@@ -386,7 +388,7 @@ index dc11075..8c42304 100644
     const struct pan_image_view *s_view = NULL, *z_view = NULL;
     struct panfrost_resource *z_rsrc = NULL, *s_rsrc = NULL;
  
-@@ -863,10 +919,73 @@ panfrost_batch_clear(struct panfrost_batch *batch, unsigned buffers,
+@@ -863,10 +921,74 @@ panfrost_batch_clear(struct panfrost_batch *batch, unsigned buffers,
  {
     struct panfrost_context *ctx = batch->ctx;
     struct panfrost_device *dev = pan_device(ctx->base.screen);
@@ -408,8 +410,9 @@ index dc11075..8c42304 100644
 +         if (!drm_is_afbc(prsrc->image.props.modifier))
 +            continue;
 +
-+         struct pan_image_block_size rb =
-+            pan_afbc_renderblock_size(prsrc->image.props.modifier);
++         const uint64_t mod = prsrc->image.props.modifier;
++         const struct pan_image_block_size rb = pan_afbc_renderblock_size(mod);
++
 +         afbc_align_w = MAX2(afbc_align_w, rb.width);
 +         afbc_align_h = MAX2(afbc_align_h, rb.height);
 +      }
@@ -461,7 +464,7 @@ index dc11075..8c42304 100644
              continue;
  
           enum pipe_format format = ctx->pipe_framebuffer.cbufs[i].format;
-@@ -875,24 +994,45 @@ panfrost_batch_clear(struct panfrost_batch *batch, unsigned buffers,
+@@ -875,24 +997,45 @@ panfrost_batch_clear(struct panfrost_batch *batch, unsigned buffers,
        }
     }
  
@@ -477,21 +480,17 @@ index dc11075..8c42304 100644
  
 -   batch->clear |= buffers;
 -   batch->resolve |= buffers;
-+   if (hw_buffers) {
-+      batch->clear |= hw_buffers;
-+      batch->resolve |= hw_buffers;
++   batch->clear |= hw_buffers;
++   batch->resolve |= hw_buffers;
  
--   /* Clearing affects the entire framebuffer (by definition -- this is
--    * the Gallium clear callback, which clears the whole framebuffer. If
--    * the scissor test were enabled from the GL side, the gallium frontend
--    * would emit a quad instead and we wouldn't go down this code path) */
-+      /* Clearing affects the entire framebuffer (by definition -- this is
-+       * the Gallium clear callback, which clears the whole framebuffer. If
-+       * the scissor test were enabled from the GL side, the gallium frontend
-+       * would emit a quad instead and we wouldn't go down this code path) */
+    /* Clearing affects the entire framebuffer (by definition -- this is
+     * the Gallium clear callback, which clears the whole framebuffer. If
+     * the scissor test were enabled from the GL side, the gallium frontend
+     * would emit a quad instead and we wouldn't go down this code path) */
  
 -   panfrost_batch_union_scissor(batch, 0, 0, ctx->pipe_framebuffer.width,
 -                                ctx->pipe_framebuffer.height);
++   if (hw_buffers) {
 +      panfrost_batch_union_scissor(batch, 0, 0, ctx->pipe_framebuffer.width,
 +                                   ctx->pipe_framebuffer.height);
 +   }

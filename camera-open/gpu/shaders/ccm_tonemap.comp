@@ -186,9 +186,12 @@ void tonemapPass(uint x, uint y) {
 
     float c_max = max(sat_c.r, max(sat_c.g, sat_c.b));
     float c_min = min(sat_c.r, min(sat_c.g, sat_c.b));
+    float c_mid = max(min(sat_c.r, sat_c.g), min(max(sat_c.r, sat_c.g), sat_c.b));
     float hi_shoulder =
-        smoothstep(0.92, 1.38, c_max) * smoothstep(0.45, 0.85, max(c_min, y_lin * 0.85));
-    float sm = max(sat_mask[idx], hi_shoulder);
+        smoothstep(0.92, 1.38, c_max) *
+        max(smoothstep(0.45, 0.85, c_min), smoothstep(1.00, 1.38, c_mid));
+    float sm_raw = sat_mask[idx];
+    float sm = max(sm_raw, hi_shoulder);
     if (sm > 0.0) {
         float neutral = max(y_lin, max(sat_c.g, c_min));
         sat_c = mix(sat_c, vec3(neutral), sm);
@@ -196,9 +199,10 @@ void tonemapPass(uint x, uint y) {
 
     float y_post = dot(sat_c, kBt709);
     if (min(sat_c.r, sat_c.b) > sat_c.g) {
-        float despill_thresh = (u.color_params.z > 0.1) ? u.color_params.z : (190.0 / 255.0);
+        float despill_thresh = (u.color_params.z > 0.1) ? u.color_params.z : (222.0 / 255.0);
+        float despill_lo = max(despill_thresh - 0.13, 0.10);
         float despill_gate =
-            (u.color_params.w > 0.0) ? u.color_params.w : (despill_thresh * despill_thresh * 0.78);
+            (u.color_params.w > 0.0) ? u.color_params.w : (despill_lo * despill_lo * 0.78);
         if (despill_thresh < 1.0 && y_post > despill_gate) {
             float y_clamped = clamp(y_post, 0.0, 1.0);
             float srgb_l;
@@ -214,14 +218,18 @@ void tonemapPass(uint x, uint y) {
                 p = fma(p, sq, -0.00635094);
                 srgb_l = clamp(1.055 * p - 0.055, 0.0, 1.0);
             }
-            if (srgb_l > despill_thresh) {
+            if (srgb_l > despill_lo) {
                 vec3 srgb_c = srgbOetfVec3(sat_c);
                 float smax = max(srgb_c.r, max(srgb_c.g, max(srgb_c.b, 1e-4)));
                 float smin = min(srgb_c.r, min(srgb_c.g, srgb_c.b));
-                float luma_w = smoothstep(despill_thresh, max(0.83, despill_thresh + 0.02), srgb_l);
+                float luma_w = smoothstep(despill_lo, despill_thresh, srgb_l);
                 float clip_mag = smoothstep(0.95, 1.30, min(sat_c.r, sat_c.b));
+                float rb_asym = abs(srgb_c.r - srgb_c.b) /
+                                max(min(srgb_c.r, srgb_c.b) - srgb_c.g, 1e-4);
+                float led_w = max(max(1.0 - smoothstep(0.10, 0.34, rb_asym), clip_mag),
+                                  clamp(sm_raw, 0.0, 1.0));
                 float neutral_w = max(1.0 - smoothstep(0.22, 0.38, (smax - smin) / smax), clip_mag);
-                sat_c = mix(sat_c, vec3(y_post), luma_w * neutral_w * 0.92);
+                sat_c = mix(sat_c, vec3(y_post), luma_w * neutral_w * led_w * 0.92);
             }
         }
     }

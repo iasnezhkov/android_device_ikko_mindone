@@ -14,8 +14,9 @@ MindOneMaxResCapturer:
 - Resume preview repeating immediately in stillRequest.onCaptureStarted
   (after HAL P1 drain) with an AtomicBoolean guard so finally never
   double-submits (cuts viewfinder blackout by ~500ms).
-- Set JPEG_THUMBNAIL_SIZE to Size(0, 0) to skip redundant 50MP EXIF
-  thumbnail MDP/JPEG work.
+- Set JPEG_THUMBNAIL_SIZE to Size(320, 240) so 50MP JPEGs carry a
+  standard EXIF thumbnail for MediaStore, gallery, and share targets instead
+  of decoding the full 50MP frame.
 - Move jpegReader callbacks to a dedicated HandlerThread so 10-20MB
   copies do not block Camera2 session callbacks.
 ---
@@ -389,7 +390,7 @@ index b4f86c6..51d0da7 100644
                          }
                          set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
                          set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY)
-+                        set(CaptureRequest.JPEG_THUMBNAIL_SIZE, Size(0, 0))
++                        set(CaptureRequest.JPEG_THUMBNAIL_SIZE, Size(320, 240))
                          set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
                          if (!request.inSingleCaptureMode && request.location != null) {
                              set(CaptureRequest.JPEG_GPS_LOCATION, request.location)
@@ -497,7 +498,7 @@ index b4f86c6..51d0da7 100644
                  set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, request.evIndex)
                  applyFlash(this, request.flashMode, hasFlash)
                  set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY)
-+                set(CaptureRequest.JPEG_THUMBNAIL_SIZE, Size(0, 0))
++                set(CaptureRequest.JPEG_THUMBNAIL_SIZE, Size(320, 240))
                  set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
                  if (!request.inSingleCaptureMode && request.location != null) {
                      set(CaptureRequest.JPEG_GPS_LOCATION, request.location)

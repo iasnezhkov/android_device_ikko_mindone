@@ -18,8 +18,8 @@
 #define MIC_DSP_PI 3.14159265358979323846
 #define MIC_DSP_MAX_CH 2U
 #define MIC_DSP_RAW_GAIN_Q8 3072
-#define MIC_DSP_UNPROCESSED_GAIN 4.0f
-#define MIC_DSP_LINEAR_GAIN 5.0f
+#define MIC_DSP_UNPROCESSED_GAIN 6.0f
+#define MIC_DSP_LINEAR_GAIN 9.0f
 #define MIC_DSP_RNN_PREGAIN 4.0f
 #define MIC_DSP_PRE_LIM_KNEE 0.85f
 #define MIC_DSP_PRE_LIM_CEILING 0.98f
@@ -30,11 +30,11 @@
 #define MIC_DSP_VOICE_TARGET_RMS 0.158f
 #define MIC_DSP_CAM_TARGET_RMS 0.126f
 #define MIC_DSP_VOICE_POST_MIN 0.50f
-#define MIC_DSP_VOICE_POST_NOM 1.41f
-#define MIC_DSP_VOICE_POST_MAX 3.16f
+#define MIC_DSP_VOICE_POST_NOM 3.00f
+#define MIC_DSP_VOICE_POST_MAX 5.00f
 #define MIC_DSP_CAM_POST_MIN 0.63f
-#define MIC_DSP_CAM_POST_NOM 1.26f
-#define MIC_DSP_CAM_POST_MAX 2.51f
+#define MIC_DSP_CAM_POST_NOM 2.50f
+#define MIC_DSP_CAM_POST_MAX 4.00f
 
 #define MIC_SRC_DEFAULT 0
 #define MIC_SRC_MIC 1
@@ -403,6 +403,7 @@ static void process_neural_block(struct mindone_mic_dsp *dsp,
 
     const float target_rms = is_cam ? MIC_DSP_CAM_TARGET_RMS : MIC_DSP_VOICE_TARGET_RMS;
     const float post_min = is_cam ? MIC_DSP_CAM_POST_MIN : MIC_DSP_VOICE_POST_MIN;
+    const float post_nom = is_cam ? MIC_DSP_CAM_POST_NOM : MIC_DSP_VOICE_POST_NOM;
     const float post_max = is_cam ? MIC_DSP_CAM_POST_MAX : MIC_DSP_VOICE_POST_MAX;
 
     if (max_rms > 1e-4f) {
@@ -415,7 +416,8 @@ static void process_neural_block(struct mindone_mic_dsp *dsp,
         if (desired < dsp->agc_post) {
             const float atk = is_cam ? 0.14f : 0.25f;
             dsp->agc_post += (desired - dsp->agc_post) * atk;
-        } else if (dsp->vad_smooth > 0.45f && max_rms > 0.008f) {
+        } else if (dsp->vad_smooth > 0.45f &&
+                   (max_rms > 0.008f || dsp->agc_post < post_nom)) {
             const float rel = is_cam ? 0.025f : 0.05f;
             dsp->agc_post += (desired - dsp->agc_post) * rel;
         }

@@ -1,0 +1,64 @@
+From 39787cac9cbe63c38815664e09987eb03ae6ddea Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Fri, 1 Jan 2027 12:30:00 +0700
+Subject: [PATCH] pan/bi: stop folding fabs/fneg into FREXPM and FREXPE on
+ Valhall
+
+The Valhall FREXP group declares its source as
+<src float="true" swizzle="true"/>, with no absneg, so neither FREXPM nor
+FREXPE can encode an abs or a negate on v9+. The Bifrost encodings are
+not the same for the two opcodes, so the modifier propagation pass has to
+treat them separately.
+
+FREXPM.f32 and FREXPM.v2f16 carry abs0 (and neg0) in both the fma and the
+add encodings, so bi_get_opcode_props()->abs has the bit set and the
+default arm of bi_takes_fabs() lets a FABSNEG fold into FREXPM on every
+arch, Valhall included. FREXPE.f32 and FREXPE.v2f16 carry only neg0 in
+those encodings and never an abs0, on Bifrost as much as on Valhall.
+bi_takes_fneg() already refuses a negate on FREXPE for the mode reason.
+
+va_pack_alu() then reaches the non-absneg branch and calls
+invalid_instruction(), which ends in UNREACHABLE(). In a release build
+that is __builtin_unreachable(), so instead of an abort the packer runs
+off the end of the function, which is how a Geekbench 7 OpenCL kernel
+built around fabs()/frexp() argument reduction turns into a SIGILL
+inside the compiler rather than a clean compile failure.
+
+Give bi_takes_fabs() a case per opcode: reject an abs on FREXPE
+unconditionally, since no Bifrost or Valhall encoding of it has abs0, and
+reject one on FREXPM for arch >= 9 only, leaving the Bifrost fma/add
+encodings that do have abs0 untouched. Reject fneg on FREXPM the same
+conservative way FREXPE is already handled.
+---
+ src/panfrost/compiler/bifrost/bi_opt_mod_props.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/panfrost/compiler/bifrost/bi_opt_mod_props.c b/src/panfrost/compiler/bifrost/bi_opt_mod_props.c
+index e4c86d7..ac96000 100644
+--- a/src/panfrost/compiler/bifrost/bi_opt_mod_props.c
++++ b/src/panfrost/compiler/bifrost/bi_opt_mod_props.c
+@@ -38,6 +38,12 @@ bi_takes_fabs(unsigned arch, bi_instr *I, bi_index repl, unsigned s)
+    case BI_OPCODE_V2F32_TO_V2F16:
+       /* TODO: Needs both match or lower */
+       return false;
++   case BI_OPCODE_FREXPE_F32:
++   case BI_OPCODE_FREXPE_V2F16:
++      return false;
++   case BI_OPCODE_FREXPM_F32:
++   case BI_OPCODE_FREXPM_V2F16:
++      return arch <= 8;
+    case BI_OPCODE_FLOG_TABLE_F32:
+       /* TODO: Need to check mode */
+       return false;
+@@ -57,6 +63,8 @@ bi_takes_fneg(unsigned arch, bi_instr *I, unsigned s)
+       return arch >= 9;
+    case BI_OPCODE_FREXPE_F32:
+    case BI_OPCODE_FREXPE_V2F16:
++   case BI_OPCODE_FREXPM_F32:
++   case BI_OPCODE_FREXPM_V2F16:
+    case BI_OPCODE_FLOG_TABLE_F32:
+       /* TODO: Need to check mode */
+       return false;
+-- 
+2.54.0 (Apple Git-157)
+

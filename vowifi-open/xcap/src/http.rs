@@ -602,12 +602,51 @@ pub trait TlsHttpClient {
 #[derive(Debug, Clone)]
 pub struct PlainTcpHttpClient {
     pub max_body_len: usize,
+    pub allow_private_when_unmarked: bool,
 }
 
 impl Default for PlainTcpHttpClient {
     fn default() -> Self {
         Self {
             max_body_len: XCAP_BUF_HTTP_BODY_SIZE,
+            allow_private_when_unmarked: false,
+        }
+    }
+}
+
+fn is_allowed_xcap_ipv4(v4: std::net::Ipv4Addr, netid: u32, allow_private: bool) -> bool {
+    if v4.octets()[0] == 0 || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local() {
+        return false;
+    }
+    if v4.is_loopback() {
+        return allow_private;
+    }
+    if netid == 0 && !allow_private && v4.is_private() {
+        return false;
+    }
+    true
+}
+
+pub fn is_allowed_xcap_ip(ip: IpAddr, netid: u32, allow_private: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_allowed_xcap_ipv4(v4, netid, allow_private),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_allowed_xcap_ipv4(v4, netid, allow_private);
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            if v6.is_unspecified() || v6.is_multicast() || is_link_local {
+                return false;
+            }
+            if v6.is_loopback() {
+                return allow_private;
+            }
+            if netid == 0 && !allow_private && is_ula {
+                return false;
+            }
+            true
         }
     }
 }
@@ -626,12 +665,18 @@ impl PlainTcpHttpClient {
         };
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
 
-        let addrs = resolve_addrs(
+        let addrs: Vec<SocketAddr> = resolve_addrs(
             &url.host,
             url.port,
             req.connection_ipv4v6_select,
             req.dns_ipv4_first,
-        )?;
+        )?
+        .into_iter()
+        .filter(|a| is_allowed_xcap_ip(a.ip(), req.netinfo.netid, self.allow_private_when_unmarked))
+        .collect();
+        if addrs.is_empty() {
+            return Err(HttpError::ConnectFailed);
+        }
         let mut stream = connect_with_mark(&addrs, req.netinfo.netid, deadline)?;
 
         let rem = deadline

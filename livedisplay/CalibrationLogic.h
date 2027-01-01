@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <sstream>
 #include <string>
@@ -14,6 +15,11 @@
 namespace mindone {
 
 constexpr int32_t kUnity = 2048;
+
+inline bool isTransientEventError(int error) {
+    return error == EINTR || error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS ||
+           error == ENOMEM;
+}
 
 inline bool validRgb(const std::array<int32_t, 3>& rgb) {
     return std::all_of(rgb.begin(), rgb.end(), [](int32_t v) { return v >= 0 && v <= kUnity; });

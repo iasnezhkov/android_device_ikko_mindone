@@ -36,6 +36,11 @@ enum class RequestTemplateKind : uint8_t {
     Manual = 6,
 };
 
+enum class SessionParamKey : uint8_t {
+    AeTargetFpsRange = 0,
+    VideoStabilizationMode = 1,
+};
+
 struct ProviderDeviceCost {
     int32_t resource_cost = 100;
     std::vector<std::string> conflicting_devices;
@@ -159,6 +164,7 @@ class OpenCameraProviderService {
     OpenCameraProviderService(const OpenCameraProviderService&) = delete;
     OpenCameraProviderService& operator=(const OpenCameraProviderService&) = delete;
 
+    static std::vector<SessionParamKey> availableSessionParamKeys();
     static std::string toAidlDeviceName(const std::string& camera_id);
     static std::string fromAidlDeviceName(const std::string& aidl_name);
     static StreamFormat classifyStreamFormat(uint32_t hal_pixel_format, int32_t dataspace);

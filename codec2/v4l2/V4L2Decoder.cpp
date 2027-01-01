@@ -360,6 +360,13 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
+    if (mOutputQueue->isStreaming()) {
+        mOutputQueue->streamoff();
+    }
+    if (mOutputQueue->allocatedBuffersCount() > 0) {
+        mOutputQueue->deallocateBuffers();
+    }
+
     const std::optional<struct v4l2_format> format = getFormatInfo();
     std::optional<size_t> driverMin = getDriverMinOutputBuffers();
     if (!format || !driverMin) {
@@ -371,13 +378,6 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
                     : computeDecoderOutputBufferCount(*driverMin, minOutputBuffersCount,
                                                       mLowLatency);
     std::optional<size_t> numOutputBuffers = numOutputBuffersValue;
-
-    if (mOutputQueue->isStreaming()) {
-        mOutputQueue->streamoff();
-    }
-    if (mOutputQueue->allocatedBuffersCount() > 0) {
-        mOutputQueue->deallocateBuffers();
-    }
 
     const ui::Size codedSize(format->fmt.pix_mp.width, format->fmt.pix_mp.height);
     if (!setupOutputFormat(codedSize, format->fmt.pix_mp.pixelformat)) {
@@ -678,11 +678,27 @@ void V4L2Decoder::flush() {
     mInputQueue->streamoff();
 
     mInputQueue->streamon();
-    if (isOutputStreaming) {
-        mOutputQueue->streamon();
+
+    const DecoderEventAction pendingAction = dequeueEvents();
+    if (pendingAction == DecoderEventAction::kFatalError) {
+        ALOGE("Received V4L2_EVENT_MTK_VDEC_ERROR while flushing.");
+        onError();
+        return;
     }
 
-    if (mVideoFramePool) {
+    bool needResolutionChange = (pendingAction == DecoderEventAction::kResolutionChange);
+    if (isOutputStreaming && !needResolutionChange && !mOutputQueue->streamon()) {
+        ALOGW("Failed to restart CAPTURE queue during flush, reconfiguring for source change.");
+        needResolutionChange = true;
+    }
+
+    if (needResolutionChange) {
+        if (!changeResolution()) {
+            ALOGE("Failed to change resolution while flushing.");
+            onError();
+            return;
+        }
+    } else if (mVideoFramePool) {
         tryFetchVideoFrame();
     }
 
@@ -760,16 +776,22 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
               bufferId, bitstreamId, bytesUsed, isLast, isError);
 
         auto it = mFrameAtDevice.find(bufferId);
-        if (it == mFrameAtDevice.end() && isLast) continue;
-        ALOG_ASSERT(it != mFrameAtDevice.end(), "buffer %zu is not found at mFrameAtDevice",
-                    bufferId);
+        if (it == mFrameAtDevice.end()) {
+            if (isLast) continue;
+            ALOGE("buffer %zu is not found at mFrameAtDevice", bufferId);
+            onError();
+            return;
+        }
         auto frame = std::move(it->second);
         mFrameAtDevice.erase(it);
 
         auto recycleOutputSlot = [&]() -> bool {
             dequeuedBuffer.reset();
             auto outputBuffer = mOutputQueue->getFreeBuffer(bufferId);
-            ALOG_ASSERT(outputBuffer, "V4L2 output queue slot %zu is not freed.", bufferId);
+            if (!outputBuffer) {
+                ALOGE("V4L2 output queue slot %zu is not freed.", bufferId);
+                return false;
+            }
 
             TiledCaptureBuffer* recycledTiled = mTiledCaptureBuffers.bufferAt(bufferId);
             if (!recycledTiled || !recycledTiled->isValid()) {
@@ -852,27 +874,45 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
                 tiledImage.strideUV = mCaptureStrideY;
                 tiledImage.dmaBufFd = decodedTiled->fd();
                 tiledImage.dmaBufSize = decodedTiled->size();
+                const bool mdpRetryProbe = mMdpFallback.isDisabled();
+                const bool tryPrimary = mMdpImageConverter && mMdpFallback.shouldTryPrimary();
                 ImageConverter* const primaryConverter =
-                        (mMdpImageConverter && !mMdpFallback.isDisabled())
-                                ? mMdpImageConverter.get()
-                                : nullptr;
+                        tryPrimary ? mMdpImageConverter.get() : nullptr;
+                if (tryPrimary) {
+                    mMdpFallback.recordPrimaryAttempt();
+                }
                 detiled = primaryConverter &&
                           frame->detileFrom(primaryConverter, nullptr, tiledImage,
                                             mCodedSize.width, mCodedSize.height, &primaryFailed,
                                             &fenceBusy);
                 if (detiled) {
+                    if (mdpRetryProbe) {
+                        ALOGI("MDP hardware image converter recovered after %u frames, "
+                              "resuming hardware detile",
+                              MdpFallbackTracker::kMdpRetryIntervalFrames);
+                    }
                     mMdpFallback.recordSuccess();
                 } else if (!fenceBusy) {
-                    if (primaryFailed && mMdpFallback.recordPrimaryFailure()) {
-                        ALOGE("MDP hardware image converter failed %u consecutive frames, "
-                              "falling back to CPU libyuv detile until next resolution change",
-                              MdpFallbackTracker::kMaxConsecutiveFailures);
+                    if (primaryFailed) {
+                        if (mMdpFallback.recordPrimaryFailure()) {
+                            ALOGE("MDP hardware image converter failed %u consecutive frames, "
+                                  "falling back to CPU libyuv detile, retrying every %u frames",
+                                  MdpFallbackTracker::kMaxConsecutiveFailures,
+                                  MdpFallbackTracker::kMdpRetryIntervalFrames);
+                        }
+                    } else if (!tryPrimary) {
+                        mMdpFallback.recordCpuFallbackFrame();
                     }
                     const uint8_t* mapped = decodedTiled->data();
-                    if (mapped) {
+                    const size_t codedH = mCodedSize.height > 0
+                                                  ? static_cast<size_t>(mCodedSize.height)
+                                                  : 0u;
+                    const size_t strideY = static_cast<size_t>(mCaptureStrideY);
+                    const size_t yPlaneBytes = strideY * codedH;
+                    if (mapped && mCodedSize.width > 0 && codedH > 0u &&
+                        yPlaneBytes / codedH == strideY && yPlaneBytes <= decodedTiled->size()) {
                         tiledImage.y = mapped;
-                        tiledImage.uv = mapped +
-                                        static_cast<size_t>(mCaptureStrideY) * mCodedSize.height;
+                        tiledImage.uv = mapped + yPlaneBytes;
                         decodedTiled->syncStartRead();
                         detiled = frame->detileFrom(nullptr, mImageConverter.get(), tiledImage,
                                                     mCodedSize.width, mCodedSize.height, nullptr);

@@ -849,6 +849,9 @@ fn mtk_ims_voice_modem_at_dispatch() {
 
     h.request(11, Request::SendOemHookStrings(vec!["AT+UNKNOWN=1".into()]));
     assert_eq!(h.response(11).error, RadioError::RequestNotSupported);
+
+    h.request(12, Request::SendOemHookStrings(vec!["AT+EIMSESS=0;+CFUN=0".into()]));
+    assert_eq!(h.response(12).error, RadioError::RequestNotSupported);
 }
 
 #[test]

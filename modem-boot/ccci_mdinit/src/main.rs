@@ -30,14 +30,25 @@ use std::io::Read;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
 use std::time::Duration;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static STOP_WAKE_READ_FD: AtomicI32 = AtomicI32::new(-1);
+static STOP_WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+fn signal_stop_wake() {
+    let wfd = STOP_WAKE_WRITE_FD.load(Ordering::Acquire);
+    if wfd >= 0 {
+        let byte: u8 = 1;
+        let _ = unsafe { libc::write(wfd, (&raw const byte).cast::<libc::c_void>(), 1) };
+    }
+}
 
 extern "C" fn handle_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
+    signal_stop_wake();
 }
 
 #[cfg(target_os = "android")]
@@ -162,6 +173,7 @@ impl FsCharDevice for PosixFsDevice {
 struct PosixTimeSyncPort {
     fd: OwnedFd,
     last_tz: i32,
+    last_tz_pushed: Option<i32>,
 }
 
 impl PosixTimeSyncPort {
@@ -175,6 +187,7 @@ impl PosixTimeSyncPort {
                     return Some(Self {
                         fd,
                         last_tz: PosixTimezone.current_tz_minutes_west(),
+                        last_tz_pushed: None,
                     });
                 }
                 Err(err) if err == libc::ENOENT || err == libc::EAGAIN => {
@@ -239,12 +252,22 @@ impl PosixTimeSyncPort {
                 if STOP_REQUESTED.load(Ordering::SeqCst) {
                     return Err(TimeSyncError::Interrupted);
                 }
-                let mut pfd = libc::pollfd {
-                    fd: tfd.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let prc = unsafe { libc::poll(&raw mut pfd, 1, 1000) };
+                let wake_fd = STOP_WAKE_READ_FD.load(Ordering::Acquire);
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: tfd.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let nfds: libc::nfds_t = if wake_fd >= 0 { 2 } else { 1 };
+                let timeout_ms: libc::c_int = if wake_fd >= 0 { -1 } else { 1000 };
+                let prc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
                 if prc < 0 {
                     let err = last_errno();
                     if err == libc::EINTR {
@@ -254,6 +277,14 @@ impl PosixTimeSyncPort {
                 }
                 if prc == 0 {
                     continue;
+                }
+                if STOP_REQUESTED.load(Ordering::SeqCst)
+                    || (wake_fd >= 0 && pfds[1].revents != 0)
+                {
+                    return Err(TimeSyncError::Interrupted);
+                }
+                if (pfds[0].revents & libc::POLLIN) == 0 {
+                    return Err(TimeSyncError::Os(libc::EIO));
                 }
                 let mut expirations: u64 = 0;
                 let n = unsafe {
@@ -324,6 +355,7 @@ impl TimeSyncPort for PosixTimeSyncPort {
             Err(TimeSyncError::Os(last_errno()))
         } else {
             self.last_tz = tz_minutes_west;
+            self.last_tz_pushed = Some(tz_minutes_west);
             Ok(())
         }
     }
@@ -353,6 +385,10 @@ impl TimeSyncPort for PosixTimeSyncPort {
         {
             self.wait_time_update_ioctl()
         }
+    }
+
+    fn last_tz(&self) -> Option<i32> {
+        self.last_tz_pushed
     }
 }
 
@@ -786,6 +822,26 @@ fn main() -> ExitCode {
         }
     };
 
+    let mut wake_pipe_fds = [-1 as libc::c_int; 2];
+    let wake_pipe_owners: Option<(OwnedFd, OwnedFd)> =
+        if unsafe { libc::pipe(wake_pipe_fds.as_mut_ptr()) } == 0 {
+            for fd in wake_pipe_fds {
+                let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                if flags >= 0 {
+                    let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+                }
+            }
+            STOP_WAKE_READ_FD.store(wake_pipe_fds[0], Ordering::Release);
+            STOP_WAKE_WRITE_FD.store(wake_pipe_fds[1], Ordering::Release);
+            Some((
+                unsafe { OwnedFd::from_raw_fd(wake_pipe_fds[0]) },
+                unsafe { OwnedFd::from_raw_fd(wake_pipe_fds[1]) },
+            ))
+        } else {
+            None
+        };
+
     let time_handle = thread::Builder::new()
         .name("ccci_time_sync".to_string())
         .spawn(|| {
@@ -817,6 +873,7 @@ fn main() -> ExitCode {
     }
 
     STOP_REQUESTED.store(true, Ordering::SeqCst);
+    signal_stop_wake();
     drop(ioctl_fd_owner);
     drop(monitor_fd);
     if let Ok(h) = fsd_handle {
@@ -825,5 +882,8 @@ fn main() -> ExitCode {
     if let Ok(h) = time_handle {
         let _ = h.join();
     }
+    STOP_WAKE_WRITE_FD.store(-1, Ordering::Release);
+    STOP_WAKE_READ_FD.store(-1, Ordering::Release);
+    drop(wake_pipe_owners);
     ExitCode::SUCCESS
 }

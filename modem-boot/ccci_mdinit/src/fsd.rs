@@ -967,7 +967,12 @@ impl OtpBackend for PosixReadOnlyOtp {
     }
 
     fn read_bytes(&self, _dev_type: u32, offset: u32, out: &mut [u8]) -> Result<usize, i32> {
-        let half = self.query_length(0).unwrap_or(0);
+        let half = self.query_length(0)?;
+        let out_len = u32::try_from(out.len()).map_err(|_| FS_PARAM_ERROR)?;
+        let end_off = offset.checked_add(out_len).ok_or(FS_PARAM_ERROR)?;
+        if end_off > half {
+            return Err(FS_PARAM_ERROR);
+        }
         let base_off = if self.md_id == 0 { 0 } else { half };
         let abs_off = base_off.checked_add(offset).ok_or(FS_PARAM_ERROR)?;
 

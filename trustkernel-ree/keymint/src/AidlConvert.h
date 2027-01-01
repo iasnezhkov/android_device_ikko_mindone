@@ -24,8 +24,9 @@ namespace mindone::keymint {
 
 ::ndk::ScopedAStatus kmErrorToStatus(int32_t err);
 
-std::vector<KmParam> aidlParamsToKm(
-    const std::vector<::aidl::android::hardware::security::keymint::KeyParameter>& params);
+bool aidlParamsToKm(
+    const std::vector<::aidl::android::hardware::security::keymint::KeyParameter>& params,
+    std::vector<KmParam>* out);
 
 std::vector<::aidl::android::hardware::security::keymint::KeyParameter> kmParamsToAidl(
     const std::vector<KmParam>& params);
@@ -36,8 +37,9 @@ kmCharacteristicsToAidl(
     const KmCharacteristics& chars,
     bool include_keystore_enforced);
 
-std::optional<KmAttestationKey> aidlAttestationKeyToKm(
-    const std::optional<::aidl::android::hardware::security::keymint::AttestationKey>& att);
+bool aidlAttestationKeyToKm(
+    const std::optional<::aidl::android::hardware::security::keymint::AttestationKey>& att,
+    std::optional<KmAttestationKey>* out);
 
 std::optional<KmHwAuthToken> aidlAuthTokenToKm(
     const std::optional<::aidl::android::hardware::security::keymint::HardwareAuthToken>& tok);

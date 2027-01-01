@@ -86,10 +86,11 @@
       "Values": [
         "45",
         "28",
+        "24",
         "20",
         "0"
       ],
-      "DefaultIndex": 3,
+      "DefaultIndex": 4,
       "ResetOnInit": true
     },
     {
@@ -534,49 +535,79 @@
       "PowerHint": "INTERACTION",
       "Node": "CPULittleClusterMinFreq",
       "Value": "1200000",
-      "Duration": 450
+      "Duration": 600
     },
     {
       "PowerHint": "INTERACTION",
       "Node": "CPUBigClusterMinFreq",
       "Value": "1600000",
-      "Duration": 450
+      "Duration": 600
     },
     {
       "PowerHint": "INTERACTION",
       "Node": "TAUClampBoost",
       "Value": "25",
-      "Duration": 450
+      "Duration": 600
     },
     {
       "PowerHint": "INTERACTION",
       "Node": "FGUClampBoost",
-      "Value": "20",
-      "Duration": 450
+      "Value": "24",
+      "Duration": 600
     },
     {
       "PowerHint": "INTERACTION",
       "Node": "BGUClampMax",
       "Value": "15",
-      "Duration": 450
+      "Duration": 600
+    },
+    {
+      "PowerHint": "INTERACTION",
+      "Node": "GPUMinFreqIndex",
+      "Value": "596000000",
+      "Duration": 600
     },
     {
       "PowerHint": "INTERACTION",
       "Node": "DVFSRCDdrMinFreq",
       "Value": "3200000000",
-      "Duration": 450
+      "Duration": 600
     },
     {
       "PowerHint": "DISPLAY_UPDATE_IMMINENT",
       "Node": "CPULittleClusterMinFreq",
-      "Value": "1150000",
-      "Duration": 150
+      "Value": "1500000",
+      "Duration": 400
+    },
+    {
+      "PowerHint": "DISPLAY_UPDATE_IMMINENT",
+      "Node": "CPUBigClusterMinFreq",
+      "Value": "1600000",
+      "Duration": 400
     },
     {
       "PowerHint": "DISPLAY_UPDATE_IMMINENT",
       "Node": "TAUClampBoost",
-      "Value": "15",
-      "Duration": 150
+      "Value": "25",
+      "Duration": 400
+    },
+    {
+      "PowerHint": "DISPLAY_UPDATE_IMMINENT",
+      "Node": "FGUClampBoost",
+      "Value": "28",
+      "Duration": 400
+    },
+    {
+      "PowerHint": "DISPLAY_UPDATE_IMMINENT",
+      "Node": "GPUMinFreqIndex",
+      "Value": "596000000",
+      "Duration": 400
+    },
+    {
+      "PowerHint": "DISPLAY_UPDATE_IMMINENT",
+      "Node": "DVFSRCDdrMinFreq",
+      "Value": "3200000000",
+      "Duration": 400
     },
     {
       "PowerHint": "LAUNCH",
@@ -1020,7 +1051,7 @@
       "UclampMin_LoadReset": 256,
       "UclampMin_High": 640,
       "UclampMin_Low": 64,
-      "ReportingRateLimitNs": 16666666,
+      "ReportingRateLimitNs": 10416666,
       "TargetTimeFactor": 1.0,
       "StaleTimeFactor": 10.0
     },
@@ -1063,12 +1094,12 @@
       "SamplingWindow_I": 0,
       "SamplingWindow_D": 1,
       "UclampMin_On": true,
-      "UclampMin_Init": 256,
+      "UclampMin_Init": 320,
       "UclampMin_LoadUp": 640,
-      "UclampMin_LoadReset": 256,
+      "UclampMin_LoadReset": 320,
       "UclampMin_High": 640,
       "UclampMin_Low": 160,
-      "ReportingRateLimitNs": 16666666,
+      "ReportingRateLimitNs": 10416666,
       "TargetTimeFactor": 1.0,
       "StaleTimeFactor": 10.0
     },

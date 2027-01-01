@@ -19,6 +19,10 @@ use crate::abi::{
 
 mod sys_fs {
     use std::ffi::{c_char, c_int};
+    #[cfg(not(target_os = "macos"))]
+    use std::ffi::c_long;
+    #[cfg(target_os = "macos")]
+    use std::ffi::c_void;
 
     pub const O_RDONLY: c_int = 0;
     pub const O_WRONLY: c_int = 1;
@@ -26,6 +30,8 @@ mod sys_fs {
     pub const F_OK: c_int = 0;
     pub const W_OK: c_int = 2;
     pub const R_OK: c_int = 4;
+    #[cfg(not(target_os = "macos"))]
+    pub const SEEK_SET: c_int = 0;
 
     #[cfg(target_os = "macos")]
     pub type ModeT = u16;
@@ -72,6 +78,8 @@ mod sys_fs {
         any(target_arch = "aarch64", target_arch = "arm")
     ))]
     pub const O_NOFOLLOW: c_int = 0o010_0000;
+    #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+    pub const SYS_GETDENTS64: c_long = 61;
 
     #[cfg(all(
         not(target_os = "macos"),
@@ -83,6 +91,19 @@ mod sys_fs {
         not(any(target_arch = "aarch64", target_arch = "arm"))
     ))]
     pub const O_NOFOLLOW: c_int = 0o040_0000;
+    #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+    pub const SYS_GETDENTS64: c_long = 217;
+
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    pub struct MacDirent {
+        pub d_ino: u64,
+        pub d_seekoff: u64,
+        pub d_reclen: u16,
+        pub d_namlen: u16,
+        pub d_type: u8,
+        pub d_name: [u8; 1024],
+    }
 
     extern "C" {
         pub fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
@@ -104,7 +125,27 @@ mod sys_fs {
             newpath: *const c_char,
             flag: c_int,
         ) -> c_int;
-        pub fn access(path: *const c_char, amode: c_int) -> c_int;
+        pub fn faccessat(dirfd: c_int, path: *const c_char, amode: c_int, flag: c_int) -> c_int;
+        pub fn readlinkat(
+            dirfd: c_int,
+            path: *const c_char,
+            buf: *mut c_char,
+            bufsiz: usize,
+        ) -> isize;
+        #[cfg(not(target_os = "macos"))]
+        pub fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
+        #[cfg(not(target_os = "macos"))]
+        pub fn syscall(num: c_long, ...) -> c_long;
+        #[cfg(target_os = "macos")]
+        pub fn dup(fd: c_int) -> c_int;
+        #[cfg(target_os = "macos")]
+        #[cfg_attr(target_arch = "x86_64", link_name = "fdopendir$INODE64")]
+        pub fn fdopendir(fd: c_int) -> *mut c_void;
+        #[cfg(target_os = "macos")]
+        #[cfg_attr(target_arch = "x86_64", link_name = "readdir$INODE64")]
+        pub fn readdir(dirp: *mut c_void) -> *const MacDirent;
+        #[cfg(target_os = "macos")]
+        pub fn closedir(dirp: *mut c_void) -> c_int;
     }
 }
 
@@ -128,6 +169,8 @@ impl Drop for OwnedDirFd {
 }
 
 const MAX_PATH_BYTES: usize = 4096;
+const MAX_OPEN_FILES: usize = 256;
+const MAX_OPEN_DIRS: usize = 64;
 
 const PROTECTED_TA_PREFIXES: [&[u8]; 5] = [
     b"E62563B4905C52822EADA8E32E5180D6",
@@ -261,6 +304,9 @@ impl<E: FsEnv> ReeFs<E> {
     }
 
     fn alloc_fd(&mut self, file: File) -> i32 {
+        if self.files.len() >= MAX_OPEN_FILES {
+            return -1;
+        }
         loop {
             let fd = self.next_fd;
             self.next_fd = if self.next_fd >= i32::MAX - 1 {
@@ -276,6 +322,9 @@ impl<E: FsEnv> ReeFs<E> {
     }
 
     fn alloc_dir(&mut self, iter: OpenDirIter) -> i32 {
+        if self.dirs.len() >= MAX_OPEN_DIRS {
+            return -1;
+        }
         loop {
             let h = self.next_dir;
             self.next_dir = if self.next_dir >= i32::MAX - 1 {
@@ -528,22 +577,18 @@ impl<E: FsEnv> ReeFs<E> {
             Some(r) => r,
             None => return -1,
         };
-        let (path, _dir_fd) = match open_dir_nofollow(&root, rel, true) {
+        let (_, dir_fd) = match open_dir_nofollow(&root, rel, true) {
             Some(t) => t,
             None => return -1,
         };
-        let rd = match fs::read_dir(&path) {
-            Ok(r) => r,
-            Err(_) => return -1,
+        let all_entries = match read_dir_fd(&dir_fd) {
+            Some(e) => e,
+            None => return -1,
         };
-        let mut entries = Vec::new();
-        for item in rd.flatten() {
-            if let Ok(name) = item.file_name().into_string() {
-                if !name.starts_with('.') {
-                    entries.push(name);
-                }
-            }
-        }
+        let entries: Vec<String> = all_entries
+            .into_iter()
+            .filter(|name| !name.starts_with('.'))
+            .collect();
         self.alloc_dir(OpenDirIter { entries, cursor: 0 })
     }
 
@@ -605,13 +650,13 @@ impl<E: FsEnv> ReeFs<E> {
             Some(s) => s,
             None => return -1,
         };
-        let path = match self.resolve_path(rel, flags) {
-            Some(p) => p,
+        let comps = match parse_rel_components(rel) {
+            Some(c) => c,
             None => return -1,
         };
-        let cpath = match CString::new(path.as_os_str().as_bytes()) {
-            Ok(c) => c,
-            Err(_) => return -1,
+        let root = match self.select_root(rel, flags) {
+            Some(r) => r,
+            None => return -1,
         };
         let mut mode = sys_fs::F_OK;
         if (flags & 1) != 0 {
@@ -620,7 +665,26 @@ impl<E: FsEnv> ReeFs<E> {
         if (flags & 2) != 0 {
             mode |= sys_fs::W_OK;
         }
-        if unsafe { sys_fs::access(cpath.as_ptr(), mode) } == 0 {
+        if comps.is_empty() {
+            let (_, dir_fd) = match open_dir_nofollow(&root, rel, true) {
+                Some(t) => t,
+                None => return -1,
+            };
+            let dot = CString::new(".").unwrap();
+            return if unsafe { sys_fs::faccessat(dir_fd.raw(), dot.as_ptr(), mode, 0) } == 0 {
+                0
+            } else {
+                -1
+            };
+        }
+        let (_, parent_fd, leaf) = match open_parent_dir(&root, rel) {
+            Some(t) => t,
+            None => return -1,
+        };
+        if is_symlink_at(&parent_fd, &leaf) {
+            return -1;
+        }
+        if unsafe { sys_fs::faccessat(parent_fd.raw(), leaf.as_ptr(), mode, 0) } == 0 {
             0
         } else {
             -1
@@ -771,7 +835,7 @@ impl<E: FsEnv> ReeFs<E> {
             Some(r) => r,
             None => return -1,
         };
-        let (path, parent_fd, leaf) = match open_parent_dir(&root, rel) {
+        let (_, parent_fd, leaf) = match open_parent_dir(&root, rel) {
             Some(t) => t,
             None => return -1,
         };
@@ -787,19 +851,11 @@ impl<E: FsEnv> ReeFs<E> {
             return -1;
         }
         let target_fd = OwnedDirFd(target_raw);
-        let rd = match fs::read_dir(&path) {
-            Ok(r) => r,
-            Err(_) => return -1,
+        let entries = match read_dir_fd(&target_fd) {
+            Some(e) => e,
+            None => return -1,
         };
-        for item in rd {
-            let entry = match item {
-                Ok(e) => e,
-                Err(_) => return -1,
-            };
-            let name = match entry.file_name().into_string() {
-                Ok(n) => n,
-                Err(_) => return -1,
-            };
+        for name in entries {
             if name.starts_with('.') {
                 continue;
             }
@@ -832,7 +888,7 @@ impl<E: FsEnv> ReeFs<E> {
             Some(r) => r,
             None => return -1,
         };
-        let (old_dir, old_fd) = match open_dir_nofollow(&old_root, old_rel, false) {
+        let (_, old_fd) = match open_dir_nofollow(&old_root, old_rel, false) {
             Some(t) => t,
             None => return -1,
         };
@@ -840,19 +896,11 @@ impl<E: FsEnv> ReeFs<E> {
             Some(t) => t,
             None => return -1,
         };
-        let rd = match fs::read_dir(&old_dir) {
-            Ok(r) => r,
-            Err(_) => return -1,
+        let entries = match read_dir_fd(&old_fd) {
+            Some(e) => e,
+            None => return -1,
         };
-        for item in rd {
-            let entry = match item {
-                Ok(e) => e,
-                Err(_) => return -1,
-            };
-            let name = match entry.file_name().into_string() {
-                Ok(n) => n,
-                Err(_) => return -1,
-            };
+        for name in entries {
             if name.starts_with('.') || name.starts_with('m') {
                 continue;
             }
@@ -869,6 +917,89 @@ impl<E: FsEnv> ReeFs<E> {
         }
         0
     }
+}
+
+fn is_symlink_at(parent_fd: &OwnedDirFd, leaf: &CString) -> bool {
+    let mut probe: [std::ffi::c_char; 1] = [0];
+    unsafe { sys_fs::readlinkat(parent_fd.raw(), leaf.as_ptr(), probe.as_mut_ptr(), 1) >= 0 }
+}
+
+#[cfg(target_os = "macos")]
+fn read_dir_fd(dir_fd: &OwnedDirFd) -> Option<Vec<String>> {
+    let dup_fd = unsafe { sys_fs::dup(dir_fd.raw()) };
+    if dup_fd < 0 {
+        return None;
+    }
+    let dirp = unsafe { sys_fs::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        unsafe {
+            let _ = sys_fs::close(dup_fd);
+        }
+        return None;
+    }
+    let mut entries = Vec::new();
+    loop {
+        let ent = unsafe { sys_fs::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        let namlen = unsafe { (*ent).d_namlen as usize };
+        if namlen == 0 || namlen > 1024 {
+            continue;
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(std::ptr::addr_of!((*ent).d_name).cast::<u8>(), namlen)
+        };
+        if let Ok(name) = std::str::from_utf8(bytes) {
+            entries.push(name.to_string());
+        }
+    }
+    unsafe {
+        let _ = sys_fs::closedir(dirp);
+    }
+    Some(entries)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_dir_fd(dir_fd: &OwnedDirFd) -> Option<Vec<String>> {
+    if unsafe { sys_fs::lseek(dir_fd.raw(), 0, sys_fs::SEEK_SET) } < 0 {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = unsafe {
+            sys_fs::syscall(
+                sys_fs::SYS_GETDENTS64,
+                dir_fd.raw(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return None;
+        }
+        if n == 0 {
+            break;
+        }
+        let limit = n as usize;
+        let mut off = 0usize;
+        while off + 19 <= limit {
+            let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen < 19 || off + reclen > limit {
+                return None;
+            }
+            let name_field = &buf[off + 19..off + reclen];
+            let nul = name_field.iter().position(|&b| b == 0).unwrap_or(name_field.len());
+            if let Ok(name) = std::str::from_utf8(&name_field[..nul]) {
+                if !name.is_empty() {
+                    entries.push(name.to_string());
+                }
+            }
+            off += reclen;
+        }
+    }
+    Some(entries)
 }
 
 fn parse_rel_components(rel: &str) -> Option<Vec<&str>> {
@@ -965,12 +1096,10 @@ fn open_parent_dir(root: &Path, rel: &str) -> Option<(PathBuf, OwnedDirFd, CStri
     if current.as_os_str().len() >= MAX_PATH_BYTES {
         return None;
     }
-    if let Ok(meta) = fs::symlink_metadata(&current) {
-        if meta.file_type().is_symlink() {
-            return None;
-        }
-    }
     let leaf = CString::new(leaf_str).ok()?;
+    if is_symlink_at(&dir_fd, &leaf) {
+        return None;
+    }
     Some((current, dir_fd, leaf))
 }
 

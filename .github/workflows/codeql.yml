@@ -69,6 +69,12 @@ jobs:
           clang++ -std=c++20 -Ibridges/fingerprint/tests/stub -Ibridges/fingerprint bridges/fingerprint/TkTeecClient.cpp bridges/fingerprint/TkKeyMintHatVerifier.cpp bridges/fingerprint/SileadDevice.cpp bridges/fingerprint/SileadTaProtocol.cpp bridges/fingerprint/SileadBackend.cpp bridges/fingerprint/tests/silead_direct_test.cpp -o "$out/silead_direct_test" -pthread
           clang++ -std=c++20 -DOPENSSL_SUPPRESS_DEPRECATED -Itrustkernel-ree/include -Itrustkernel-ree/keymint/src trustkernel-ree/keymint/src/KeyMintPkcs8.cpp trustkernel-ree/keymint/src/KeyMintWire.cpp trustkernel-ree/keymint/src/KeyMintTaClient.cpp trustkernel-ree/keymint/src/keymint_test.cpp -lcrypto -o "$out/keymint_test"
           clang -std=gnu11 -Ivowifi-open/strongswan vowifi-open/strongswan/plugins/wod_attr/wod_attr_store.c vowifi-open/strongswan/plugins/eap_simaka_wod/eap_simaka_wod_proto.c vowifi-open/strongswan/tests/strongswan_plugins_test.c -o "$out/strongswan_plugins_test" -pthread
+          clang -std=c11 -O1 -Ivcu-open vcu-open/tests/vcu_open_test.c vcu-open/vcu_ipc.c vcu-open/venc_mt6789_hw.c vcu-open/venc_bitstream.c vcu-open/venc_rc.c vcu-open/vdec_hw_common.c vcu-open/vdec_h264_parse.c vcu-open/vdec_h264_hw.c vcu-open/vdec_hevc_parse.c vcu-open/vdec_hevc_hw.c vcu-open/vdec_vp9_parse.c vcu-open/vdec_vp9_hw.c vcu-open/vdec_vp8_hw.c vcu-open/vdec_mpeg4_hw.c vcu-open/vdec_service.c -lm -lpthread -o "$out/vcu_open_test"
+          clang -std=c11 -O1 -Ibluetooth-open bluetooth-open/tests/bt_vendor_test.c -pthread -o "$out/bt_vendor_test"
+          python3 -B sensors-hf/tests/direct_channel_check.py --cxx clang++ --compile-only --no-sanitizers
+          python3 -B audio-hf/tests/mic_dsp_check.py --compile-only --no-sanitizers
+          cmake -S camera-open -B "$out/camera-open-build" -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++
+          cmake --build "$out/camera-open-build" -j"$(nproc)"
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c

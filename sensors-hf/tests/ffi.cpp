@@ -60,10 +60,16 @@ ssize_t fixture_write(int fd, const void* input, size_t count) {
     return 0;
 }
 
+constexpr int kWakeFd = 9;
+
 int poll_result = 1;
 int poll_error = 0;
 short poll_revents = POLLIN;
+short wake_revents = 0;
+int expected_wake_fd = -1;
+int expected_timeout = 100;
 size_t read_calls = 0;
+size_t wake_drains = 0;
 bool continuous = false;
 bool interrupted = false;
 
@@ -75,14 +81,27 @@ struct ReadStep {
 std::deque<ReadStep> read_steps;
 
 int fixture_poll(struct pollfd* descriptor, nfds_t count, int timeout) {
-    expect(count == 1 && descriptor->fd == 7 && timeout == 100,
+    const nfds_t wanted = expected_wake_fd >= 0 ? 2 : 1;
+    expect(count == wanted && descriptor[0].fd == 7 && descriptor[0].events == POLLIN &&
+                   timeout == expected_timeout,
            "production reader polls the owned fd with the requested timeout");
-    descriptor->revents = poll_revents;
+    if (wanted == 2) {
+        expect(descriptor[1].fd == expected_wake_fd && descriptor[1].events == POLLIN,
+               "production reader also polls the caller wake fd for readability");
+        descriptor[1].revents = wake_revents;
+    }
+    descriptor[0].revents = poll_revents;
     errno = poll_error;
     return poll_result;
 }
 
 ssize_t fixture_read(int fd, void* output, size_t capacity) {
+    if (fd == kWakeFd) {
+        expect(expected_wake_fd == kWakeFd, "wake fd is only drained when it was polled");
+        ++wake_drains;
+        errno = EAGAIN;
+        return -1;
+    }
     expect(fd == 7, "production reader reads only its owned fd");
     ++read_calls;
     if (read_calls > 200) {
@@ -114,10 +133,11 @@ class HfManagerClient {
     bool requestFlush(uint8_t sensorType);
     bool configCalibration(uint8_t sensorType, const void* data, uint8_t length);
     bool setRawData(uint8_t sensorType, bool enable);
-    bool waitAndReadEvents(int timeoutMs, std::vector<hf_manager_event>* out);
+    bool waitAndReadEvents(int timeoutMs, std::vector<hf_manager_event>* out, int wakeFd = -1);
 
   private:
     int fd_ = 7;
+    std::vector<hf_manager_event> readBuf_;
 };
 
 PRODUCTION_FUNCTIONS
@@ -237,7 +257,11 @@ void reset_reader() {
     poll_result = 1;
     poll_error = 0;
     poll_revents = POLLIN;
+    wake_revents = 0;
+    expected_wake_fd = -1;
+    expected_timeout = 100;
     read_calls = 0;
+    wake_drains = 0;
     continuous = false;
     interrupted = false;
     read_steps.clear();
@@ -324,10 +348,54 @@ void bounded_production_reader() {
            "later read failure clears the previously drained prefix");
 }
 
+void wake_fd_reader() {
+    mindone::hf::HfManagerClient client;
+    std::vector<mindone::hf::hf_manager_event> output(3);
+
+    reset_reader();
+    expected_wake_fd = kWakeFd;
+    expected_timeout = -1;
+    wake_revents = POLLIN;
+    poll_revents = 0;
+    expect(client.waitAndReadEvents(-1, &output, kWakeFd) && output.empty() &&
+                   wake_drains == 1 && read_calls == 0,
+           "an indefinite wait woken only by the wake fd drains it and reads no events");
+
+    reset_reader();
+    expected_wake_fd = kWakeFd;
+    expected_timeout = -1;
+    wake_revents = POLLIN;
+    poll_revents = POLLIN;
+    poll_result = 2;
+    read_steps.push_back({76, 0});
+    expect(client.waitAndReadEvents(-1, &output, kWakeFd) && output.size() == 1 &&
+                   wake_drains == 1 && read_calls == 1,
+           "a simultaneous wake and event wakeup drains the pipe and still delivers events");
+
+    reset_reader();
+    expected_wake_fd = kWakeFd;
+    expected_timeout = -1;
+    wake_revents = POLLHUP;
+    poll_revents = 0;
+    expect(!client.waitAndReadEvents(-1, &output, kWakeFd) && output.empty() &&
+                   wake_drains == 0 && read_calls == 0,
+           "a broken wake pipe is a bounded failure instead of an indefinite spin");
+
+    reset_reader();
+    expected_wake_fd = kWakeFd;
+    expected_timeout = -1;
+    wake_revents = POLLIN;
+    poll_revents = POLLIN | POLLHUP;
+    expect(!client.waitAndReadEvents(-1, &output, kWakeFd) && output.empty() &&
+                   read_calls == 0,
+           "an event fd hangup still never reads a stale stream when a wake fd is present");
+}
+
 int main() {
     commands_and_events();
     ffi_rejects_invalid_pointers_and_lengths();
     info_ffi();
     bounded_production_reader();
-    std::printf("PASS %zu assertions; 10000 command/event replays; bounded production read controls\n", checks);
+    wake_fd_reader();
+    std::printf("PASS %zu assertions; 10000 command/event replays; bounded production read and wake-fd controls\n", checks);
 }

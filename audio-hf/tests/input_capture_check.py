@@ -89,6 +89,7 @@ def main():
         extract(audio_hw, "static int do_in_standby("),
         extract(audio_hw, "static int in_standby("),
         extract(audio_hw, "static void in_refresh_mic_dsp("),
+        extract(audio_hw, "static void apply_input_pga_gain("),
         extract(audio_hw, "static int start_input_stream("),
         extract(audio_hw, "static void apply_dmic_anti_pop("),
         extract(audio_hw, "static ssize_t in_read("),
@@ -98,6 +99,8 @@ def main():
         extract(audio_hw, "static int set_mic_mute("),
         extract(audio_hw, "int mindone_audio_input_set_source("),
         extract(audio_hw, "int mindone_audio_input_get_config("),
+        extract(audio_hw, "static int in_set_gain("),
+        extract(audio_hw, "int mindone_audio_input_gain("),
     ]
     code = (
         harness

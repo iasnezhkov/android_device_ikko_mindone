@@ -1176,8 +1176,12 @@ inline float srgbEotfScalar(float enc) {
     return std::pow((c + 0.055f) / 1.055f, 2.4f);
 }
 
+inline float despillLumaLo(float despill_thresh) {
+    return std::max(despill_thresh - 0.13f, 0.10f);
+}
+
 inline float despillLinearGate(float despill_thresh) {
-    return std::max(srgbEotfScalar(despill_thresh) - 1e-4f, 0.0f);
+    return std::max(srgbEotfScalar(despillLumaLo(despill_thresh)) - 1e-4f, 0.0f);
 }
 
 inline void sampleLscQuad(const LscTable& lsc, float norm_x, float norm_y,
@@ -1247,8 +1251,10 @@ inline void applyCcmSatDespillPixel(float r_in, float g_in, float b_in, float sa
 
     float c_max = std::max({ro, go, bo});
     float c_min = std::min({ro, go, bo});
+    float c_mid = std::max(std::min(ro, go), std::min(std::max(ro, go), bo));
     float hi_sh = smoothstepf(0.92f, 1.38f, c_max) *
-                  smoothstepf(0.45f, 0.85f, std::max(c_min, y_lin * 0.85f));
+                  std::max(smoothstepf(0.45f, 0.85f, c_min),
+                           smoothstepf(1.00f, 1.38f, c_mid));
     float sm = std::max(sat_m, hi_sh);
     if (sm > 0.0f) {
         float neutral = std::max({y_lin, go, c_min});
@@ -1263,7 +1269,8 @@ inline void applyCcmSatDespillPixel(float r_in, float g_in, float b_in, float sa
         float mag_excess = min_rb_post - go;
         if (mag_excess > 0.0f && y_post > despill_gate) {
             float srgb_l = srgbOetfScalar(std::clamp(y_post, 0.0f, 1.0f));
-            if (srgb_l <= despill_thresh) {
+            const float luma_lo = despillLumaLo(despill_thresh);
+            if (srgb_l <= luma_lo) {
                 *out_r = ro;
                 *out_g = go;
                 *out_b = bo;
@@ -1275,11 +1282,14 @@ inline void applyCcmSatDespillPixel(float r_in, float g_in, float b_in, float sa
             float smax = std::max({sr, sg, sb, 1e-4f});
             float smin = std::min({sr, sg, sb});
             float srgb_chroma = (smax - smin) / smax;
-            float luma_hi = std::max(0.83f, despill_thresh + 0.02f);
-            float luma_w = smoothstepf(despill_thresh, luma_hi, srgb_l);
+            float luma_w = smoothstepf(luma_lo, despill_thresh, srgb_l);
             float clip_mag = smoothstepf(0.95f, 1.30f, min_rb_post);
+            float rb_asym = std::abs(sr - sb) / std::max(std::min(sr, sb) - sg, 1e-4f);
+            float led_w = std::max(
+                std::max(1.0f - smoothstepf(0.10f, 0.34f, rb_asym), clip_mag),
+                std::clamp(sat_m, 0.0f, 1.0f));
             float neutral_w = std::max(1.0f - smoothstepf(0.22f, 0.38f, srgb_chroma), clip_mag);
-            float w = luma_w * neutral_w * 0.92f;
+            float w = luma_w * neutral_w * led_w * 0.92f;
             ro = ro * (1.0f - w) + y_post * w;
             go = go * (1.0f - w) + y_post * w;
             bo = bo * (1.0f - w) + y_post * w;
@@ -1288,6 +1298,22 @@ inline void applyCcmSatDespillPixel(float r_in, float g_in, float b_in, float sa
     *out_r = ro;
     *out_g = go;
     *out_b = bo;
+}
+
+AeStats applyPreviewAeSeed(AeStats ae, const LinearIspConfig& cfg) {
+    if (!cfg.enable_ltm || !cfg.enable_auto_exposure) {
+        return ae;
+    }
+    const float seed = finiteOr(cfg.ae_gain_seed, 0.0f);
+    if (seed <= 0.1f) {
+        return ae;
+    }
+    const float lo = std::max(seed * 0.82f, 0.85f);
+    const float hi = std::min(seed * 1.18f, 1.95f);
+    ae.ae_gain = std::clamp(ae.ae_gain, std::min(lo, hi), std::max(lo, hi));
+    const float seed_bk = std::clamp(finiteOr(cfg.video_backlit_k, 0.0f), 0.0f, 0.88f);
+    ae.backlit_k = std::clamp(0.5f * ae.backlit_k + 0.5f * seed_bk, 0.0f, 0.88f);
+    return ae;
 }
 
 AeStats computeAeStatsFromHist(const std::array<uint64_t, 512>& hist, uint64_t total) {
@@ -2471,12 +2497,6 @@ struct VulkanIspPipeline::RuntimeHandles {
                 bound_scale_dst_uv_range = 0ULL;
             }
             nv12_scale_descriptors_dirty = true;
-        }
-        if (slot.buffer != 0 && bound_black_lsc_raw_buf == slot.buffer) {
-            bound_black_lsc_raw_buf = 0;
-            bound_black_lsc_raw_off = 0ULL;
-            bound_black_lsc_raw_range = 0ULL;
-            descriptors_dirty = true;
         }
         if (device) {
             if (slot.buffer && destroy_buffer) {
@@ -4858,7 +4878,6 @@ Status VulkanIspPipeline::loadAllShaderAssetsLocked() {
             rt_->persistPipelineCache();
         }
         if (rt_->video_ready) {
-            std::scoped_lock<std::mutex, std::mutex> vlock(rt_->gpu_mu, rt_->video_mu);
             (void)rt_->ensureBuffer(rt_->buf_vid_ubo, sizeof(VideoParamsUbo),
                                     kVkBufferUsageUniformBufferBit, BufferAccess::Upload,
                                     &rt_->video_descriptors_dirty);
@@ -4950,6 +4969,10 @@ VulkanPassTimings VulkanIspPipeline::lastTimings() const {
     return last_timings_;
 }
 
+float VulkanIspPipeline::lastVideoAeGain() const {
+    return video_ae_gain_.load(std::memory_order_acquire);
+}
+
 std::vector<SpirvShaderAsset> VulkanIspPipeline::loadedShaders() const {
     std::lock_guard<std::mutex> lock(state_mu_);
     return shaders_;
@@ -5026,9 +5049,10 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
     const float safe_shadow_lift = std::clamp(finiteOr(cfg.shadow_lift, 0.42f), 0.0f, 2.0f);
     const float safe_hi_rolloff = std::clamp(finiteOr(cfg.highlight_rolloff, 0.88f), 0.20f, 4.0f);
     const float safe_despill_luma =
-        std::clamp(finiteOr(cfg.highlight_despill_luma, 190.0f / 255.0f), 0.10f, 0.99f);
+        std::clamp(finiteOr(cfg.highlight_despill_luma, 222.0f / 255.0f), 0.10f, 0.99f);
     const float safe_sat_thresh = finiteOr(cfg.highlight_sat_threshold, 0.84f);
-    const float hi_iso_t = smoothstepf(0.85f, 4.0f, std::log2(safe_gain));
+    const float hi_iso_t = smoothstepf(1.20f, 6.0f, std::log2(safe_gain));
+    const float chroma_iso_t = smoothstepf(0.85f, 4.0f, std::log2(safe_gain));
     const float eff_lc_fine = std::max(safe_lc_fine, 0.0f) * (1.0f - 0.68f * hi_iso_t);
     const float eff_lc_mid = std::max(safe_lc_mid, 0.0f);
     const bool do_lsc = cfg.enable_lsc && lsc.valid();
@@ -5038,11 +5062,11 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
     const bool do_rl = cfg.enable_rl_deconv && safe_rl_str > 0.0f && cfg.rl_iterations > 0U;
     const bool do_cnr = cfg.enable_chroma_nr && safe_cnr > 0.0f;
     const float eff_cnr =
-        std::clamp(safe_cnr + (0.96f - safe_cnr) * hi_iso_t, 0.0f, 0.97f);
+        std::clamp(safe_cnr + (0.96f - safe_cnr) * chroma_iso_t, 0.0f, 0.97f);
     const float eff_wide_cnr =
-        do_cnr ? std::clamp(0.96f * smoothstepf(0.05f, 0.60f, hi_iso_t), 0.0f, 0.96f) : 0.0f;
+        do_cnr ? std::clamp(0.96f * smoothstepf(0.05f, 0.60f, chroma_iso_t), 0.0f, 0.96f) : 0.0f;
     const float eff_ynr = (cfg.enable_luma_nr && safe_ynr > 0.0f)
-                              ? std::clamp(safe_ynr * hi_iso_t, 0.0f, 0.85f)
+                              ? std::clamp(safe_ynr * hi_iso_t, 0.0f, 0.65f)
                               : 0.0f;
     const bool do_wide_cnr = do_cnr && eff_wide_cnr > 0.01f;
     const bool do_ynr = cfg.enable_luma_nr && eff_ynr > 0.005f;
@@ -5210,9 +5234,9 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
         std::clamp(safe_cas * (1.0f - 0.62f * hi_iso_t), 0.0f, 1.0f);
     const float eff_cas_coring = std::max(safe_cor, 0.0f) + 0.022f * hi_iso_t;
     const float eff_detail = std::max(safe_detail, 0.0f) * sharp_iso_scale;
-    const float sig_cy = 0.075f + 0.065f * hi_iso_t;
-    const float sig_cuv_wide = 0.22f + 0.12f * hi_iso_t;
-    const float sig_cuv_fine = 0.18f + 0.10f * hi_iso_t;
+    const float sig_cy = 0.075f + 0.065f * chroma_iso_t;
+    const float sig_cuv_wide = 0.22f + 0.12f * chroma_iso_t;
+    const float sig_cuv_fine = 0.18f + 0.10f * chroma_iso_t;
     const float sig_y_nr = 0.011f + 0.028f * hi_iso_t;
     const float nr_rad_gain = do_lsc ? 0.65f : 0.0f;
     const float nr_ynr_rad_gain = do_lsc ? 0.30f : 0.0f;
@@ -5226,7 +5250,8 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
     const float rl_w2 = rl_k4 * rl_inv_sum;
 
     TileWorkerPool& pool = rt_->workerPool();
-    const AeStats ae = computeGlobalAeStatsFromRaw(raw, cfg, ccm, eff_sat, lsc, do_lsc, &pool);
+    const AeStats ae = applyPreviewAeSeed(
+        computeGlobalAeStatsFromRaw(raw, cfg, ccm, eff_sat, lsc, do_lsc, &pool), cfg);
 
     if (out_linear) {
         out_linear->width = w;
@@ -6289,7 +6314,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
                            raw.height >= 8U && std::max(eff_scale_x, eff_scale_y) < 1.50f &&
                            rt_->pipe_video_eis_bilin[packed_mtk ? 1U : 0U] != 0;
     const bool use_fast_single_quad = !do_full_res_mhc && !use_bilin && !raw.is_quad_bayer &&
-                                      std::min(eff_scale_x, eff_scale_y) >= 2.0f;
+                                      std::min(eff_scale_x, eff_scale_y) >= 2.0f &&
+                                      out_w >= 256U && out_h >= 256U;
 
     const uint32_t spec_idx = (packed_mtk ? 1U : 0U) | (raw.is_quad_bayer ? 2U : 0U);
     const bool want_gpu_3a =
@@ -6660,6 +6686,18 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
         out_gpu_3a_stats->highlight_clipped_fraction =
             ncells > 0U ? static_cast<float>(clipped_cnt) / static_cast<float>(ncells) : 0.0f;
     }
+    if (do_gpu_ae) {
+        rt_->invalidateBuffer(rt_->buf_vid_ae);
+        const auto* ae_words = static_cast<const uint32_t*>(rt_->buf_vid_ae.mapped);
+        if (ae_words != nullptr && ae_words[2] != 0U) {
+            float gpu_ae_gain = 0.0f;
+            std::memcpy(&gpu_ae_gain, &ae_words[0], sizeof(gpu_ae_gain));
+            if (std::isfinite(gpu_ae_gain)) {
+                video_ae_gain_.store(std::clamp(gpu_ae_gain, 0.85f, 1.95f),
+                                     std::memory_order_release);
+            }
+        }
+    }
     auto tr1 = std::chrono::steady_clock::now();
 
     if (out_timings) {
@@ -6764,6 +6802,9 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
     AeStats ae{};
     if (cfg.enable_ltm && cfg.enable_auto_exposure && cfg.enable_video_digital_ae) {
         ae = computeGlobalAeStatsFromRaw(raw, cfg, ccm, eff_sat, lsc, do_lsc, nullptr, true);
+        if (std::isfinite(ae.ae_gain)) {
+            video_ae_gain_.store(std::clamp(ae.ae_gain, 0.85f, 1.95f), std::memory_order_release);
+        }
     } else {
         ae.ae_gain = 1.0f;
         ae.backlit_k = std::isfinite(cfg.video_backlit_k)
@@ -6782,6 +6823,8 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
     const float eff_scale_y = std::hypot(mh[4], mh[5]) * scale_y;
     const bool do_full_res_mhc = allow_full_res_mhc && !raw.is_quad_bayer && raw.width >= 8U &&
                                  raw.height >= 8U && std::min(eff_scale_x, eff_scale_y) < 1.35f;
+    const bool use_bilin = !do_full_res_mhc && !raw.is_quad_bayer && raw.width >= 8U &&
+                           raw.height >= 8U && std::max(eff_scale_x, eff_scale_y) < 1.50f;
     const uint32_t shift = raw.is_quad_bayer ? 2U : 1U;
     const float inv_step = raw.is_quad_bayer ? 0.25f : 0.5f;
     const float off = raw.is_quad_bayer ? 1.5f : 0.5f;
@@ -6852,15 +6895,16 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
         const float max_raw5 = std::max(
             max_raw, std::max({loadRawAt(px, py - 2), loadRawAt(px, py + 2), loadRawAt(px - 2, py),
                                loadRawAt(px + 2, py)}));
-        const bool use_bilin = (max_raw5 > sat_lo * wl);
+        const bool use_bilin_hl = (max_raw5 > sat_lo * wl);
         float r = 0.0f;
         float g = 0.0f;
         float b = 0.0f;
         if (ch == 0U || ch == 3U) {
-            g = use_bilin ? (n1 + s1 + w1 + e1) * 0.25f
-                          : (4.0f * c + 2.0f * (n1 + s1 + w1 + e1) - (n2 + s2 + w2 + e2)) * 0.125f;
+            g = use_bilin_hl
+                    ? (n1 + s1 + w1 + e1) * 0.25f
+                    : (4.0f * c + 2.0f * (n1 + s1 + w1 + e1) - (n2 + s2 + w2 + e2)) * 0.125f;
             const float opp =
-                use_bilin
+                use_bilin_hl
                     ? (nw + ne + sw + se) * 0.25f
                     : (6.0f * c + 2.0f * (nw + ne + sw + se) - 1.5f * (n2 + s2 + w2 + e2)) * 0.125f;
             if (ch == 0U) {
@@ -6874,11 +6918,11 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
             g = c;
             const float diag = nw + ne + sw + se;
             const float h_col =
-                use_bilin
+                use_bilin_hl
                     ? (w1 + e1) * 0.5f
                     : (5.0f * c + 4.0f * (w1 + e1) - (diag + w2 + e2) + 0.5f * (n2 + s2)) * 0.125f;
             const float v_col =
-                use_bilin
+                use_bilin_hl
                     ? (n1 + s1) * 0.5f
                     : (5.0f * c + 4.0f * (n1 + s1) - (diag + n2 + s2) + 0.5f * (w2 + e2)) * 0.125f;
             if (ch == 1U) {
@@ -6972,6 +7016,104 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
         (*out_rgba)[3] = sm_raw;
     };
 
+    auto sampleBilin = [&](float spx, float spy, const std::array<float, 4>& lg,
+                           std::array<float, 4>* out_rgba) {
+        const int max_xi = static_cast<int>(max_px);
+        const int max_yi = static_cast<int>(max_py);
+        const int rx = static_cast<int>(cfa & 1U);
+        const int ry = static_cast<int>((cfa >> 1U) & 1U);
+        const int bx = 1 - rx;
+        const int by = 1 - ry;
+        const int gp = ((rx + ry) & 1) ^ 1;
+        const int max_rx = std::max((max_xi - rx) >> 1, 0);
+        const int max_ry = std::max((max_yi - ry) >> 1, 0);
+        const int max_bx = std::max((max_xi - bx) >> 1, 0);
+        const int max_by = std::max((max_yi - by) >> 1, 0);
+
+        const float sc_r = inv_r * lg[0] * cfg.wb_gains[0] * ev_scale;
+        const float sc_g0 = inv_g0 * lg[1] * cfg.wb_gains[1] * ev_scale;
+        const float sc_g1 = inv_g1 * lg[2] * cfg.wb_gains[1] * ev_scale;
+        const float sc_b = inv_b * lg[3] * cfg.wb_gains[2] * ev_scale;
+
+        const float rfx = std::clamp((spx - static_cast<float>(rx)) * 0.5f, 0.0f,
+                                     static_cast<float>(max_rx));
+        const float rfy = std::clamp((spy - static_cast<float>(ry)) * 0.5f, 0.0f,
+                                     static_cast<float>(max_ry));
+        const int rx0 = static_cast<int>(rfx);
+        const int ry0 = static_cast<int>(rfy);
+        const int rx1 = std::min(rx0 + 1, max_rx);
+        const int ry1 = std::min(ry0 + 1, max_ry);
+        const float rtx = rfx - static_cast<float>(rx0);
+        const float rty = rfy - static_cast<float>(ry0);
+        const float r00 = loadRawAt(rx0 * 2 + rx, ry0 * 2 + ry);
+        const float r10 = loadRawAt(rx1 * 2 + rx, ry0 * 2 + ry);
+        const float r01 = loadRawAt(rx0 * 2 + rx, ry1 * 2 + ry);
+        const float r11 = loadRawAt(rx1 * 2 + rx, ry1 * 2 + ry);
+        float max_raw = std::max({r00, r10, r01, r11});
+        const float r_mix = ((r00 * (1.0f - rtx) + r10 * rtx) * (1.0f - rty) +
+                             (r01 * (1.0f - rtx) + r11 * rtx) * rty);
+        float cr = (r_mix - raw.black_level[0]) * sc_r;
+
+        const float bfx = std::clamp((spx - static_cast<float>(bx)) * 0.5f, 0.0f,
+                                     static_cast<float>(max_bx));
+        const float bfy = std::clamp((spy - static_cast<float>(by)) * 0.5f, 0.0f,
+                                     static_cast<float>(max_by));
+        const int bx0 = static_cast<int>(bfx);
+        const int by0 = static_cast<int>(bfy);
+        const int bx1 = std::min(bx0 + 1, max_bx);
+        const int by1 = std::min(by0 + 1, max_by);
+        const float btx = bfx - static_cast<float>(bx0);
+        const float bty = bfy - static_cast<float>(by0);
+        const float b00 = loadRawAt(bx0 * 2 + bx, by0 * 2 + by);
+        const float b10 = loadRawAt(bx1 * 2 + bx, by0 * 2 + by);
+        const float b01 = loadRawAt(bx0 * 2 + bx, by1 * 2 + by);
+        const float b11 = loadRawAt(bx1 * 2 + bx, by1 * 2 + by);
+        max_raw = std::max(max_raw, std::max({b00, b10, b01, b11}));
+        const float b_mix = ((b00 * (1.0f - btx) + b10 * btx) * (1.0f - bty) +
+                             (b01 * (1.0f - btx) + b11 * btx) * bty);
+        float cb = (b_mix - raw.black_level[3]) * sc_b;
+
+        const float px_c = std::clamp(spx, 0.0f, static_cast<float>(max_xi));
+        const float py_c = std::clamp(spy, 0.0f, static_cast<float>(max_yi));
+        const float du = 0.5f * (px_c + py_c - static_cast<float>(gp));
+        const float dv = 0.5f * (px_c - py_c - static_cast<float>(gp));
+        const int iu0 = static_cast<int>(std::floor(du));
+        const int iv0 = static_cast<int>(std::floor(dv));
+        const float fu = du - static_cast<float>(iu0);
+        const float fv = dv - static_cast<float>(iv0);
+        float cg = 0.0f;
+        for (uint32_t gk = 0U; gk < 4U; ++gk) {
+            const int iu = iu0 + static_cast<int>(gk & 1U);
+            const int iv = iv0 + static_cast<int>((gk >> 1U) & 1U);
+            const uint32_t gx_i = reflectIdx(iu + iv + gp, max_xi);
+            const uint32_t gy_i = reflectIdx(iu - iv, max_yi);
+            const float gv = static_cast<float>(raw.pixels[static_cast<size_t>(gy_i) * raw.width + gx_i]);
+            max_raw = std::max(max_raw, gv);
+            const bool is_g0 = ((static_cast<int>(gy_i) & 1) == ry);
+            const float bl_g = is_g0 ? raw.black_level[1] : raw.black_level[2];
+            const float sc_g = is_g0 ? sc_g0 : sc_g1;
+            const float gw = (((gk & 1U) != 0U) ? fu : (1.0f - fu)) *
+                             (((gk & 2U) != 0U) ? fv : (1.0f - fv));
+            cg += (gv - bl_g) * sc_g * gw;
+        }
+        float sm_raw = 0.0f;
+        if (max_raw > sat_lo * wl) {
+            cr = std::clamp(cr, -0.25f, 3.0f);
+            cg = std::clamp(cg, -0.25f, 3.0f);
+            cb = std::clamp(cb, -0.25f, 3.0f);
+            sm_raw = smoothstepf(sat_lo, sat_hi, max_raw / wl);
+            const float y_c = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+            const float neu = std::max(y_c, std::max(cg, std::min(cr, cb)));
+            cr = cr * (1.0f - sm_raw) + neu * sm_raw;
+            cg = cg * (1.0f - sm_raw) + neu * sm_raw;
+            cb = cb * (1.0f - sm_raw) + neu * sm_raw;
+        }
+        (*out_rgba)[0] = std::clamp(cr, -0.25f, 3.0f);
+        (*out_rgba)[1] = std::clamp(cg, -0.25f, 3.0f);
+        (*out_rgba)[2] = std::clamp(cb, -0.25f, 3.0f);
+        (*out_rgba)[3] = sm_raw;
+    };
+
     RgbImageU8 rgb;
     rgb.width = out_w;
     rgb.height = out_h;
@@ -7002,49 +7144,62 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
                     }
                 }
 
-                std::array<float, 4> c00{};
-                std::array<float, 4> c10{};
-                std::array<float, 4> c01{};
-                std::array<float, 4> c11{};
-                float tx = 0.0f;
-                float ty = 0.0f;
-                if (do_full_res_mhc) {
-                    const float pfx = std::clamp(sx, 0.0f, static_cast<float>(max_px));
-                    const float pfy = std::clamp(sy, 0.0f, static_cast<float>(max_py));
-                    const uint32_t px0 = static_cast<uint32_t>(pfx);
-                    const uint32_t py0 = static_cast<uint32_t>(pfy);
-                    const uint32_t px1 = std::min(px0 + 1U, max_px);
-                    const uint32_t py1 = std::min(py0 + 1U, max_py);
-                    tx = pfx - static_cast<float>(px0);
-                    ty = pfy - static_cast<float>(py0);
-                    sampleMhc(static_cast<int>(px0), static_cast<int>(py0), lg, &c00);
-                    sampleMhc(static_cast<int>(px1), static_cast<int>(py0), lg, &c10);
-                    sampleMhc(static_cast<int>(px0), static_cast<int>(py1), lg, &c01);
-                    sampleMhc(static_cast<int>(px1), static_cast<int>(py1), lg, &c11);
+                float cam_r = 0.0f;
+                float cam_g = 0.0f;
+                float cam_b = 0.0f;
+                float sm_raw = 0.0f;
+                if (use_bilin) {
+                    std::array<float, 4> bc{};
+                    sampleBilin(sx, sy, lg, &bc);
+                    cam_r = bc[0];
+                    cam_g = bc[1];
+                    cam_b = bc[2];
+                    sm_raw = bc[3];
                 } else {
-                    const float qfx = std::clamp((sx - off) * inv_step, 0.0f,
-                                                 static_cast<float>(max_qx));
-                    const float qfy = std::clamp((sy - off) * inv_step, 0.0f,
-                                                 static_cast<float>(max_qy));
-                    const uint32_t qx0 = static_cast<uint32_t>(qfx);
-                    const uint32_t qy0 = static_cast<uint32_t>(qfy);
-                    const uint32_t qx1 = std::min(qx0 + 1U, max_qx);
-                    const uint32_t qy1 = std::min(qy0 + 1U, max_qy);
-                    tx = qfx - static_cast<float>(qx0);
-                    ty = qfy - static_cast<float>(qy0);
-                    sampleQuad(qx0, qy0, lg, &c00);
-                    sampleQuad(qx1, qy0, lg, &c10);
-                    sampleQuad(qx0, qy1, lg, &c01);
-                    sampleQuad(qx1, qy1, lg, &c11);
+                    std::array<float, 4> c00{};
+                    std::array<float, 4> c10{};
+                    std::array<float, 4> c01{};
+                    std::array<float, 4> c11{};
+                    float tx = 0.0f;
+                    float ty = 0.0f;
+                    if (do_full_res_mhc) {
+                        const float pfx = std::clamp(sx, 0.0f, static_cast<float>(max_px));
+                        const float pfy = std::clamp(sy, 0.0f, static_cast<float>(max_py));
+                        const uint32_t px0 = static_cast<uint32_t>(pfx);
+                        const uint32_t py0 = static_cast<uint32_t>(pfy);
+                        const uint32_t px1 = std::min(px0 + 1U, max_px);
+                        const uint32_t py1 = std::min(py0 + 1U, max_py);
+                        tx = pfx - static_cast<float>(px0);
+                        ty = pfy - static_cast<float>(py0);
+                        sampleMhc(static_cast<int>(px0), static_cast<int>(py0), lg, &c00);
+                        sampleMhc(static_cast<int>(px1), static_cast<int>(py0), lg, &c10);
+                        sampleMhc(static_cast<int>(px0), static_cast<int>(py1), lg, &c01);
+                        sampleMhc(static_cast<int>(px1), static_cast<int>(py1), lg, &c11);
+                    } else {
+                        const float qfx = std::clamp((sx - off) * inv_step, 0.0f,
+                                                     static_cast<float>(max_qx));
+                        const float qfy = std::clamp((sy - off) * inv_step, 0.0f,
+                                                     static_cast<float>(max_qy));
+                        const uint32_t qx0 = static_cast<uint32_t>(qfx);
+                        const uint32_t qy0 = static_cast<uint32_t>(qfy);
+                        const uint32_t qx1 = std::min(qx0 + 1U, max_qx);
+                        const uint32_t qy1 = std::min(qy0 + 1U, max_qy);
+                        tx = qfx - static_cast<float>(qx0);
+                        ty = qfy - static_cast<float>(qy0);
+                        sampleQuad(qx0, qy0, lg, &c00);
+                        sampleQuad(qx1, qy0, lg, &c10);
+                        sampleQuad(qx0, qy1, lg, &c01);
+                        sampleQuad(qx1, qy1, lg, &c11);
+                    }
+                    cam_r = (c00[0] * (1.0f - tx) + c10[0] * tx) * (1.0f - ty) +
+                            (c01[0] * (1.0f - tx) + c11[0] * tx) * ty;
+                    cam_g = (c00[1] * (1.0f - tx) + c10[1] * tx) * (1.0f - ty) +
+                            (c01[1] * (1.0f - tx) + c11[1] * tx) * ty;
+                    cam_b = (c00[2] * (1.0f - tx) + c10[2] * tx) * (1.0f - ty) +
+                            (c01[2] * (1.0f - tx) + c11[2] * tx) * ty;
+                    sm_raw = (c00[3] * (1.0f - tx) + c10[3] * tx) * (1.0f - ty) +
+                             (c01[3] * (1.0f - tx) + c11[3] * tx) * ty;
                 }
-                float cam_r = (c00[0] * (1.0f - tx) + c10[0] * tx) * (1.0f - ty) +
-                              (c01[0] * (1.0f - tx) + c11[0] * tx) * ty;
-                float cam_g = (c00[1] * (1.0f - tx) + c10[1] * tx) * (1.0f - ty) +
-                              (c01[1] * (1.0f - tx) + c11[1] * tx) * ty;
-                float cam_b = (c00[2] * (1.0f - tx) + c10[2] * tx) * (1.0f - ty) +
-                              (c01[2] * (1.0f - tx) + c11[2] * tx) * ty;
-                float sm_raw = (c00[3] * (1.0f - tx) + c10[3] * tx) * (1.0f - ty) +
-                               (c01[3] * (1.0f - tx) + c11[3] * tx) * ty;
 
                 if (cfg.enable_highlight_magenta_despill) {
                     const float min_rb = std::min(cam_r, cam_b);
@@ -7080,8 +7235,10 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
 
                 float c_max = std::max({sr, sg, sb});
                 float c_min = std::min({sr, sg, sb});
+                float c_mid = std::max(std::min(sr, sg), std::min(std::max(sr, sg), sb));
                 float hi_sh = smoothstepf(0.92f, 1.38f, c_max) *
-                              smoothstepf(0.45f, 0.85f, std::max(c_min, y_lin * 0.85f));
+                              std::max(smoothstepf(0.45f, 0.85f, c_min),
+                                       smoothstepf(1.00f, 1.38f, c_mid));
                 float sm = std::max(sm_raw, hi_sh);
                 if (sm > 0.0f) {
                     float neu = std::max({y_lin, sg, c_min});
@@ -7094,19 +7251,24 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
                     const float min_rb_post = std::min(sr, sb);
                     if (min_rb_post > sg && y_post > despill_gate) {
                         const float srgb_l = srgbOetfScalar(y_post);
-                        if (srgb_l > despill_thresh) {
+                        const float luma_lo = despillLumaLo(despill_thresh);
+                        if (srgb_l > luma_lo) {
                             const float sc_r = srgbOetfScalar(sr);
                             const float sc_g = srgbOetfScalar(sg);
                             const float sc_b = srgbOetfScalar(sb);
                             const float smax = std::max({sc_r, sc_g, sc_b, 1e-4f});
                             const float smin = std::min({sc_r, sc_g, sc_b});
                             const float chroma = (smax - smin) / smax;
-                            const float luma_hi = std::max(0.83f, despill_thresh + 0.02f);
                             const float clip_mag = smoothstepf(0.95f, 1.30f, min_rb_post);
+                            const float rb_asym = std::abs(sc_r - sc_b) /
+                                                  std::max(std::min(sc_r, sc_b) - sc_g, 1e-4f);
+                            const float led_w = std::max(
+                                std::max(1.0f - smoothstepf(0.10f, 0.34f, rb_asym), clip_mag),
+                                std::clamp(sm_raw, 0.0f, 1.0f));
                             const float neutral_w =
                                 std::max(1.0f - smoothstepf(0.22f, 0.38f, chroma), clip_mag);
-                            const float w = smoothstepf(despill_thresh, luma_hi, srgb_l) *
-                                            neutral_w * 0.92f;
+                            const float w = smoothstepf(luma_lo, despill_thresh, srgb_l) *
+                                            neutral_w * led_w * 0.92f;
                             sr = sr * (1.0f - w) + y_post * w;
                             sg = sg * (1.0f - w) + y_post * w;
                             sb = sb * (1.0f - w) + y_post * w;

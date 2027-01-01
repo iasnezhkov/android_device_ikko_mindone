@@ -131,6 +131,15 @@ int32_t parsePkcs8RsaKey(const std::vector<uint8_t>& pkcs8_der, RsaKeyComponents
     if (!n || !e || !d || !p || !q || !dmp1 || !dmq1 || !iqmp) {
         return kKmErrorInvalidArgument;
     }
+    if (RSA_check_key(rsa.get()) != 1) {
+        return kKmErrorInvalidArgument;
+    }
+    const BIGNUM* components[] = {n, e, d, p, q, dmp1, dmq1, iqmp};
+    for (const BIGNUM* c : components) {
+        if (BN_is_zero(c) || BN_is_negative(c)) {
+            return kKmErrorInvalidArgument;
+        }
+    }
     out->n = bnToBytes(n);
     out->e = bnToBytes(e);
     out->d = bnToBytes(d);
@@ -139,6 +148,10 @@ int32_t parsePkcs8RsaKey(const std::vector<uint8_t>& pkcs8_der, RsaKeyComponents
     out->dmp1 = bnToBytes(dmp1);
     out->dmq1 = bnToBytes(dmq1);
     out->iqmp = bnToBytes(iqmp);
+    if (out->n.empty() || out->e.empty() || out->d.empty() || out->p.empty() || out->q.empty() ||
+        out->dmp1.empty() || out->dmq1.empty() || out->iqmp.empty()) {
+        return kKmErrorInvalidArgument;
+    }
     return kKmErrorOk;
 }
 
@@ -159,6 +172,9 @@ int32_t parsePkcs8EcKey(const std::vector<uint8_t>& pkcs8_der, EcKeyComponents* 
     const BIGNUM* priv = EC_KEY_get0_private_key(ec.get());
     const EC_GROUP* group = EC_KEY_get0_group(ec.get());
     if (!pub || !priv || !group) {
+        return kKmErrorInvalidArgument;
+    }
+    if (EC_KEY_check_key(ec.get()) != 1 || BN_is_zero(priv) || BN_is_negative(priv)) {
         return kKmErrorInvalidArgument;
     }
     const int nid = EC_GROUP_get_curve_name(group);
@@ -193,6 +209,9 @@ int32_t parsePkcs8EcKey(const std::vector<uint8_t>& pkcs8_der, EcKeyComponents* 
     out->x = bnToBytes(x.get());
     out->y = bnToBytes(y.get());
     out->d = bnToBytes(priv);
+    if (out->x.empty() || out->y.empty() || out->d.empty()) {
+        return kKmErrorInvalidArgument;
+    }
     return kKmErrorOk;
 }
 

@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Fri, 1 Jan 2027 14:20:00 +0700
+Subject: [PATCH] mindone: set the video target frame rate before binding so it
+ reaches session params
+
+Aperture configured CONTROL_AE_TARGET_FPS_RANGE only through
+Camera2CameraControl.setCaptureRequestOptions, which runs after
+CameraController.bindToLifecycle and the initialization future, so it
+only ever reached the repeating request. CameraX builds the capture
+session parameters from the use case SessionConfig when the camera
+graph is created (CameraGraphConfigProvider puts
+SessionConfig.expectedFrameRateRange into sessionParameters), so the
+range was missing from the SessionConfiguration that
+Camera3Device::filterParamsAndConfigureLocked forwards to
+configureStreams, and the HAL saw no session frame rate at all.
+
+Set CameraController.videoCaptureTargetFrameRate next to the other
+video use case settings, before setEnabledUseCases and
+bindToLifecycle. CameraController forwards it to
+VideoCapture.Builder.setTargetFrameRate when it recreates the use
+case, so the resolved StreamSpec frame rate range now reaches
+sessionParams and the open camera HAL can pick its sensor mode from
+the real target frame rate instead of guessing.
+---
+ .../main/java/org/lineageos/aperture/CameraActivity.kt    | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+index 15c6705..8ba6ae7 100644
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -32,6 +32,7 @@ import android.os.Looper
+ import android.os.Message
+ import android.provider.MediaStore
+ import android.util.Log
++import android.util.Range
+ import android.util.Size
+ import android.view.GestureDetector
+ import android.view.KeyEvent
+@@ -68,6 +69,7 @@ import androidx.camera.viewfinder.core.ZoomGestureDetector
+ import androidx.cardview.widget.CardView
+ import androidx.constraintlayout.widget.ConstraintLayout
+ import androidx.core.content.ContextCompat
++import androidx.core.util.toRange
+ import androidx.core.view.ViewCompat
+ import androidx.core.view.WindowCompat
+ import androidx.core.view.WindowInsetsCompat
+@@ -2400,6 +2402,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                 viewModel.cameraController.videoCaptureDynamicRange =
+                     cameraConfiguration.videoDynamicRange.dynamicRange
+ 
++                viewModel.cameraController.videoCaptureTargetFrameRate =
++                    cameraConfiguration.videoFrameRate?.range?.toRange()
++                        ?: UNSPECIFIED_FRAME_RATE_RANGE
++
+                 // Set video mirror mode
+                 viewModel.cameraController.videoCaptureMirrorMode =
+                     when (cameraConfiguration.videoMirrorMode) {
+@@ -2926,6 +2932,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+     companion object {
+         private val LOG_TAG = CameraActivity::class.simpleName!!
+ 
++        private val UNSPECIFIED_FRAME_RATE_RANGE = Range(0, 0)
++
+         private const val MSG_HIDE_ZOOM_SLIDER = 0
+         private const val MSG_HIDE_FOCUS_RING = 1
+         private const val MSG_HIDE_EXPOSURE_SLIDER = 2

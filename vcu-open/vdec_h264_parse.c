@@ -466,8 +466,13 @@ int vdec_h264_parse_sps(const uint8_t *nal, size_t nal_size, struct vdec_h264_sp
         if (sps.chroma_format_idc == 3U) {
             sps.separate_colour_plane_flag = (uint8_t)vdec_h264_br_u1(&br);
         }
-        sps.bit_depth_luma_minus8 = (uint8_t)vdec_h264_br_ue(&br);
-        sps.bit_depth_chroma_minus8 = (uint8_t)vdec_h264_br_ue(&br);
+        uint32_t bd_y = vdec_h264_br_ue(&br);
+        uint32_t bd_c = vdec_h264_br_ue(&br);
+        if (br.error || bd_y > 6U || bd_c > 6U) {
+            return -EINVAL;
+        }
+        sps.bit_depth_luma_minus8 = (uint8_t)bd_y;
+        sps.bit_depth_chroma_minus8 = (uint8_t)bd_c;
         sps.qpprime_y_zero_transform_bypass_flag = (uint8_t)vdec_h264_br_u1(&br);
         sps.seq_scaling_matrix_present_flag = (uint8_t)vdec_h264_br_u1(&br);
         if (sps.seq_scaling_matrix_present_flag) {
@@ -582,8 +587,19 @@ int vdec_h264_parse_sps(const uint8_t *nal, size_t nal_size, struct vdec_h264_sp
     if (sps.pic_width_in_mbs_minus1 > 511U || sps.pic_height_in_map_units_minus1 > 511U) {
         return -EINVAL;
     }
+    if (sps.chroma_format_idc != 1U || sps.separate_colour_plane_flag != 0U) {
+        return -ENOTSUP;
+    }
     if (sps.bit_depth_luma_minus8 != 0U || sps.bit_depth_chroma_minus8 != 0U) {
         return -ENOTSUP;
+    }
+    {
+        uint32_t coded_w = (sps.pic_width_in_mbs_minus1 + 1U) * 16U;
+        uint32_t coded_h = (sps.pic_height_in_map_units_minus1 + 1U) *
+                           (2U - sps.frame_mbs_only_flag) * 16U;
+        if (coded_w > 2560U || coded_h > 1440U) {
+            return -ENOTSUP;
+        }
     }
 
     sps.valid = true;
@@ -1085,12 +1101,12 @@ void vdec_h264_compute_stream_info(const struct vdec_h264_sps *sps,
     uint32_t coded_h;
     uint32_t buf_w;
     uint32_t buf_h;
-    uint32_t crop_unit_x = 1U;
-    uint32_t crop_unit_y = 1U;
-    uint32_t crop_l = 0U;
-    uint32_t crop_r = 0U;
-    uint32_t crop_t = 0U;
-    uint32_t crop_b = 0U;
+    uint64_t crop_unit_x = 1ULL;
+    uint64_t crop_unit_y = 1ULL;
+    uint64_t crop_l = 0ULL;
+    uint64_t crop_r = 0ULL;
+    uint64_t crop_t = 0ULL;
+    uint64_t crop_b = 0ULL;
     uint32_t vis_w;
     uint32_t vis_h;
     uint32_t pic_mbs;
@@ -1111,30 +1127,30 @@ void vdec_h264_compute_stream_info(const struct vdec_h264_sps *sps,
     if (sps->frame_cropping_flag) {
         uint8_t chroma_array = sps->separate_colour_plane_flag ? 0U : sps->chroma_format_idc;
         if (chroma_array == 0U) {
-            crop_unit_x = 1U;
-            crop_unit_y = 2U - sps->frame_mbs_only_flag;
+            crop_unit_x = 1ULL;
+            crop_unit_y = 2ULL - sps->frame_mbs_only_flag;
         } else {
-            uint32_t sub_w = (chroma_array == 1U || chroma_array == 2U) ? 2U : 1U;
-            uint32_t sub_h = (chroma_array == 1U) ? 2U : 1U;
+            uint64_t sub_w = (chroma_array == 1U || chroma_array == 2U) ? 2ULL : 1ULL;
+            uint64_t sub_h = (chroma_array == 1U) ? 2ULL : 1ULL;
             crop_unit_x = sub_w;
-            crop_unit_y = sub_h * (2U - sps->frame_mbs_only_flag);
+            crop_unit_y = sub_h * (2ULL - sps->frame_mbs_only_flag);
         }
-        crop_l = sps->crop_left * crop_unit_x;
-        crop_r = sps->crop_right * crop_unit_x;
-        crop_t = sps->crop_top * crop_unit_y;
-        crop_b = sps->crop_bottom * crop_unit_y;
+        crop_l = (uint64_t)sps->crop_left * crop_unit_x;
+        crop_r = (uint64_t)sps->crop_right * crop_unit_x;
+        crop_t = (uint64_t)sps->crop_top * crop_unit_y;
+        crop_b = (uint64_t)sps->crop_bottom * crop_unit_y;
     }
 
-    if (crop_l + crop_r < coded_w) {
-        vis_w = coded_w - crop_l - crop_r;
+    if (crop_l <= (uint64_t)coded_w && crop_r < (uint64_t)coded_w - crop_l) {
+        vis_w = coded_w - (uint32_t)crop_l - (uint32_t)crop_r;
     } else {
-        crop_l = 0U;
+        crop_l = 0ULL;
         vis_w = coded_w;
     }
-    if (crop_t + crop_b < coded_h) {
-        vis_h = coded_h - crop_t - crop_b;
+    if (crop_t <= (uint64_t)coded_h && crop_b < (uint64_t)coded_h - crop_t) {
+        vis_h = coded_h - (uint32_t)crop_t - (uint32_t)crop_b;
     } else {
-        crop_t = 0U;
+        crop_t = 0ULL;
         vis_h = coded_h;
     }
 

@@ -415,7 +415,7 @@ mod android_os {
                     (&mut shm_io as *mut TeeShmIo).cast(),
                 )
             };
-            if rc < 0 || shm_io.fd_shm < 0 {
+            if rc < 0 || shm_io.fd_shm <= 0 {
                 return Err(if rc < 0 { rc } else { -12 });
             }
             let ptr = unsafe { teed_sys_mmap_rw(shm_io.fd_shm, cmd.size as usize) };
@@ -454,7 +454,7 @@ mod android_os {
                     (&mut shm_io as *mut TeeShmIo).cast(),
                 )
             };
-            if rc < 0 || shm_io.fd_shm < 0 {
+            if rc < 0 || shm_io.fd_shm <= 0 {
                 return Err(if rc < 0 { rc } else { -12 });
             }
             let ptr = unsafe { teed_sys_mmap_rw(shm_io.fd_shm, size) };

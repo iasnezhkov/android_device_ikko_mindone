@@ -395,23 +395,54 @@ bool VideoFrame::detileFrom10(ImageConverter* converter, const TiledMT10Image& s
     }
 
     const C2PlanarLayout layout = view.layout();
-    if (layout.numPlanes < 2) {
-        ALOGE("Graphic block has %u planes, cannot detile 10-bit into it", layout.numPlanes);
+    if (width <= 0 || height <= 0 || width == std::numeric_limits<int>::max() ||
+        height == std::numeric_limits<int>::max() ||
+        view.width() < static_cast<uint32_t>(width) ||
+        view.height() < static_cast<uint32_t>(height) ||
+        view.crop().left != 0 || view.crop().top != 0 ||
+        view.crop().width < static_cast<uint32_t>(width) ||
+        view.crop().height < static_cast<uint32_t>(height) ||
+        layout.type != C2PlanarLayout::TYPE_YUV || layout.numPlanes < 2) {
+        ALOGE("Unsupported graphic block geometry/layout for 10-bit detile");
         return false;
     }
-    if (layout.planes[C2PlanarLayout::PLANE_U].colInc != 4) {
-        ALOGE("Graphic block chroma colInc=%d is not interleaved 16-bit, cannot detile 10-bit "
-              "into it",
-              layout.planes[C2PlanarLayout::PLANE_U].colInc);
+    const C2PlaneInfo& yPlane = layout.planes[C2PlanarLayout::PLANE_Y];
+    const C2PlaneInfo& uPlane = layout.planes[C2PlanarLayout::PLANE_U];
+    if (yPlane.colInc != 2 || uPlane.colInc != 4 || yPlane.rowInc <= 0 || uPlane.rowInc <= 0) {
+        ALOGE("Graphic block plane steps invalid for 10-bit P010 detile (y=%d/%d u=%d/%d)",
+              yPlane.colInc, yPlane.rowInc, uPlane.colInc, uPlane.rowInc);
+        return false;
+    }
+    const uint64_t yRowBytes = static_cast<uint64_t>(width) * 2u;
+    const uint64_t uvRowBytes = ((static_cast<uint64_t>(width) + 1u) / 2u) * 4u;
+    if (static_cast<uint64_t>(yPlane.rowInc) < yRowBytes ||
+        static_cast<uint64_t>(uPlane.rowInc) < uvRowBytes) {
+        ALOGE("Graphic block stride too small for 10-bit P010 detile");
         return false;
     }
 
     uint8_t* const* data = view.data();
+    if (!data || !data[C2PlanarLayout::PLANE_Y] || !data[C2PlanarLayout::PLANE_U]) {
+        return false;
+    }
+    const uintptr_t yStart = reinterpret_cast<uintptr_t>(data[C2PlanarLayout::PLANE_Y]);
+    const uintptr_t uvStart = reinterpret_cast<uintptr_t>(data[C2PlanarLayout::PLANE_U]);
+    const uint64_t ySpan =
+            static_cast<uint64_t>(height - 1) * static_cast<uint64_t>(yPlane.rowInc) + yRowBytes;
+    const uint64_t chromaRows = (static_cast<uint64_t>(height) + 1u) / 2u;
+    const uint64_t uvSpan =
+            (chromaRows - 1u) * static_cast<uint64_t>(uPlane.rowInc) + uvRowBytes;
+    if (ySpan > std::numeric_limits<uintptr_t>::max() - yStart ||
+        uvSpan > std::numeric_limits<uintptr_t>::max() - uvStart ||
+        (yStart < uvStart + static_cast<uintptr_t>(uvSpan) &&
+         uvStart < yStart + static_cast<uintptr_t>(ySpan))) {
+        return false;
+    }
     P010WritableImage dst;
     dst.y = data[C2PlanarLayout::PLANE_Y];
     dst.uv = data[C2PlanarLayout::PLANE_U];
-    dst.strideY = static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_Y].rowInc);
-    dst.strideUV = static_cast<size_t>(layout.planes[C2PlanarLayout::PLANE_U].rowInc);
+    dst.strideY = static_cast<size_t>(yPlane.rowInc);
+    dst.strideUV = static_cast<size_t>(uPlane.rowInc);
 
     return converter->convertMT10ToP010(src, dst, width, height);
 }

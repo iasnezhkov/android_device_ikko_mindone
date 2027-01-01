@@ -15,6 +15,14 @@ namespace {
 constexpr float kRadToDeg = 57.29577951308232f;
 constexpr size_t kMaxHistorySamples = 2048U;
 
+float smoothstepf(float edge0, float edge1, float x) {
+    if (!std::isfinite(x) || edge1 <= edge0) {
+        return 0.0f;
+    }
+    const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 Matrix3x3 matMul3x3(const Matrix3x3& a, const Matrix3x3& b) {
     Matrix3x3 out;
     for (size_t r = 0; r < 3; ++r) {
@@ -138,6 +146,7 @@ void VideoEisPipeline::reset(VideoEisConfig cfg) {
     smooth_initialized_ = false;
     last_sof_ns_ = 0;
     last_gyro_ts_ = 0;
+    pan_rate_rad_s_ = 0.0f;
     integrated_q_ = {};
 }
 
@@ -290,28 +299,47 @@ Status VideoEisPipeline::computeFrameMesh(uint64_t sof_boottime_ns, uint64_t exp
     if (!smooth_initialized_) {
         smooth_q_ = q_mid;
         smooth_initialized_ = true;
+        pan_rate_rad_s_ = 0.0f;
     } else {
         float alpha_eff = cfg_.smooth_alpha;
+        double dt_s = 0.0;
         if (sof_boottime_ns > last_sof_ns_ && last_sof_ns_ > 0ULL) {
-            const double dt_s = std::clamp(
-                static_cast<double>(sof_boottime_ns - last_sof_ns_) * 1e-9, 1e-3, 0.25);
+            dt_s = std::clamp(static_cast<double>(sof_boottime_ns - last_sof_ns_) * 1e-9, 1e-3,
+                              0.25);
             const double base_alpha = std::clamp(static_cast<double>(cfg_.smooth_alpha), 1e-3, 0.999);
             const double tau = -(1.0 / 30.0) / std::log(1.0 - base_alpha);
-            alpha_eff = static_cast<float>(std::clamp(1.0 - std::exp(-dt_s / tau), 1e-3, 0.999));
+            const double pan_t =
+                static_cast<double>(smoothstepf(0.17f, 0.70f, pan_rate_rad_s_));
+            const double tau_eff = std::max(tau * (1.0 - 0.72 * pan_t), 1e-4);
+            alpha_eff = static_cast<float>(std::clamp(1.0 - std::exp(-dt_s / tau_eff), 1e-3, 0.999));
         }
+        const Quaternion prev_smooth = smooth_q_;
         smooth_q_ = Quaternion::slerp(smooth_q_, q_mid, alpha_eff);
+        if (dt_s > 0.0) {
+            const float step_rate = Quaternion::angleBetweenRad(prev_smooth, smooth_q_) /
+                                    static_cast<float>(dt_s);
+            const float safe_rate = std::isfinite(step_rate) ? std::max(step_rate, 0.0f) : 0.0f;
+            pan_rate_rad_s_ = 0.80f * pan_rate_rad_s_ + 0.20f * safe_rate;
+        }
     }
     last_sof_ns_ = sof_boottime_ns;
 
     float max_angle_rad =
         std::atan2(0.45f * cfg_.crop_margin * static_cast<float>(std::min(cfg_.frame_width, cfg_.frame_height)),
                    std::max(cfg_.focal_length_px, 100.0f));
+    const float knee_rad = 0.70f * max_angle_rad;
+    const float knee_span = std::max(max_angle_rad - knee_rad, 1e-6f);
     float diff_rad = Quaternion::angleBetweenRad(smooth_q_, q_mid);
     float clamped_rad = diff_rad;
-    if (diff_rad > max_angle_rad && diff_rad > 1e-6f) {
-        float pull = 1.0f - (max_angle_rad / diff_rad);
+    if (diff_rad > knee_rad && diff_rad > 1e-6f) {
+        const float over = diff_rad - knee_rad;
+        const float allowed =
+            (over < 2.0f * knee_span)
+                ? (knee_rad + over - (over * over) / (4.0f * knee_span))
+                : max_angle_rad;
+        float pull = 1.0f - (allowed / diff_rad);
         smooth_q_ = Quaternion::slerp(smooth_q_, q_mid, pull);
-        clamped_rad = max_angle_rad;
+        clamped_rad = allowed;
     }
 
     out_mesh->frame_sof_ns = sof_boottime_ns;

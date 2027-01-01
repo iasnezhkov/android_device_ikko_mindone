@@ -933,21 +933,6 @@ int cmdDevelop(int argc, char** argv) {
         std::cerr << "develop requires --in <file.dng|file.mraw>\n";
         return EXIT_FAILURE;
     }
-    if (!look_name.empty()) {
-        float saved_sat = cfg.saturation;
-        LookPreset preset;
-        Status lst = endsWith(look_name, ".json")
-                         ? loadLookPresetJsonFile(look_name, &preset)
-                         : createBuiltinLookPreset(look_name, &preset);
-        if (!lst.ok()) {
-            std::cerr << "look preset failed: " << lst.message << "\n";
-            return EXIT_FAILURE;
-        }
-        applyLookPresetToConfig(preset, &cfg);
-        if (sat_override) {
-            cfg.saturation = saved_sat;
-        }
-    }
 
     auto t0 = std::chrono::steady_clock::now();
     auto profile = createImx766MindOneProfile();
@@ -958,6 +943,21 @@ int cmdDevelop(int argc, char** argv) {
             return EXIT_FAILURE;
         }
         applyImx766EepromToProfile(ee, &profile, eeprom_lsc);
+    }
+    if (!look_name.empty()) {
+        float saved_sat = cfg.saturation;
+        LookPreset preset;
+        Status lst = endsWith(look_name, ".json")
+                         ? loadLookPresetJsonFile(look_name, &preset)
+                         : createBuiltinLookPreset(look_name, &preset);
+        if (!lst.ok()) {
+            std::cerr << "look preset failed: " << lst.message << "\n";
+            return EXIT_FAILURE;
+        }
+        applyLookPresetToConfig(preset, profile, &cfg);
+        if (sat_override) {
+            cfg.saturation = saved_sat;
+        }
     }
     VulkanIspConfig vk_cfg;
     vk_cfg.force_cpu_fallback = force_cpu;
@@ -1299,21 +1299,6 @@ int cmdGpuBench(int argc, char** argv) {
         std::cerr << "gpu-bench requires --in <file.dng>\n";
         return EXIT_FAILURE;
     }
-    if (!look_name.empty()) {
-        float saved_sat = cfg.saturation;
-        LookPreset preset;
-        Status lst = endsWith(look_name, ".json")
-                         ? loadLookPresetJsonFile(look_name, &preset)
-                         : createBuiltinLookPreset(look_name, &preset);
-        if (!lst.ok()) {
-            std::cerr << "look preset failed: " << lst.message << "\n";
-            return EXIT_FAILURE;
-        }
-        applyLookPresetToConfig(preset, &cfg);
-        if (sat_override) {
-            cfg.saturation = saved_sat;
-        }
-    }
 
     RawImage raw;
     DngMetadata meta;
@@ -1341,6 +1326,21 @@ int cmdGpuBench(int argc, char** argv) {
     }
 
     auto profile = createImx766MindOneProfile();
+    if (!look_name.empty()) {
+        float saved_sat = cfg.saturation;
+        LookPreset preset;
+        Status lst = endsWith(look_name, ".json")
+                         ? loadLookPresetJsonFile(look_name, &preset)
+                         : createBuiltinLookPreset(look_name, &preset);
+        if (!lst.ok()) {
+            std::cerr << "look preset failed: " << lst.message << "\n";
+            return EXIT_FAILURE;
+        }
+        applyLookPresetToConfig(preset, profile, &cfg);
+        if (sat_override) {
+            cfg.saturation = saved_sat;
+        }
+    }
     VulkanIspConfig vk_cfg;
     if (!shader_dir.empty()) {
         vk_cfg.shader_search_dirs.insert(vk_cfg.shader_search_dirs.begin(), shader_dir);
@@ -1809,6 +1809,11 @@ int cmdVideoBench(int argc, char** argv) {
         std::cerr << "video-bench requires --in <file.dng>\n";
         return EXIT_FAILURE;
     }
+    if (no_ae) {
+        cfg.enable_auto_exposure = false;
+    }
+
+    auto profile = createImx766MindOneProfile();
     if (!look_name.empty()) {
         LookPreset preset;
         Status lst = endsWith(look_name, ".json")
@@ -1818,13 +1823,8 @@ int cmdVideoBench(int argc, char** argv) {
             std::cerr << "look preset failed: " << lst.message << "\n";
             return EXIT_FAILURE;
         }
-        applyLookPresetToConfig(preset, &cfg);
+        applyLookPresetToConfig(preset, profile, &cfg);
     }
-    if (no_ae) {
-        cfg.enable_auto_exposure = false;
-    }
-
-    auto profile = createImx766MindOneProfile();
     RawImage raw;
     DngMetadata meta;
     Status st;
@@ -2063,6 +2063,7 @@ int cmdHdrBench(int argc, char** argv) {
         }
     }
 
+    auto profile = createImx766MindOneProfile();
     if (!look_name.empty()) {
         LookPreset preset;
         Status lst = endsWith(look_name, ".json")
@@ -2072,10 +2073,9 @@ int cmdHdrBench(int argc, char** argv) {
             std::cerr << "look preset failed: " << lst.message << "\n";
             return EXIT_FAILURE;
         }
-        applyLookPresetToConfig(preset, &cfg);
+        applyLookPresetToConfig(preset, profile, &cfg);
     }
 
-    auto profile = createImx766MindOneProfile();
     std::vector<RawImage> burst;
     DngMetadata first_meta{};
     bool used_synthetic_frames = false;

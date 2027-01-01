@@ -14,8 +14,10 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <utility>
 #include <vector>
 
+#include "KeyMintOperationState.h"
 #include "KeyMintPkcs8.h"
 #include "KeyMintTaClient.h"
 #include "KeyMintTypes.h"
@@ -889,7 +891,7 @@ void testAll21TaCommandsAndReplay() {
            kKmErrorSecureHwCommunicationFailed);
 }
 
-void testConfigureFailureReplaysOnNextCall() {
+void testRejectedConfigureIsNotLatched() {
     auto mock_owner = std::make_unique<MockTransport>();
     MockTransport* mock = mock_owner.get();
     Pkcs8Parser parser;
@@ -902,9 +904,161 @@ void testConfigureFailureReplaysOnNextCall() {
 
     mock->next_ret_a = 0u;
     assert(client.deleteAllKeys() == kKmErrorOk);
+    assert(mock->calls.size() == 2u);
+    assert(mock->calls[1].cmd == kCmdDeleteAllKeys);
+
+    assert(client.deleteAllKeys() == kKmErrorOk);
     assert(mock->calls.size() == 3u);
-    assert(mock->calls[1].cmd == kCmdConfigure);
     assert(mock->calls[2].cmd == kCmdDeleteAllKeys);
+}
+
+void testTransportRejectedConfigureIsNotLatched() {
+    auto mock_owner = std::make_unique<MockTransport>();
+    MockTransport* mock = mock_owner.get();
+    Pkcs8Parser parser;
+    KeyMintTaClient client(std::move(mock_owner), std::move(parser));
+
+    mock->fail_next_ta_origin = true;
+    assert(client.configure({KmParam::makeUint(kTagOsVersion, 170000u)}) ==
+           kKmErrorSecureHwCommunicationFailed);
+    assert(mock->calls.size() == 1u);
+    assert(mock->calls[0].cmd == kCmdConfigure);
+
+    mock->next_ret_a = 0u;
+    assert(client.deleteAllKeys() == kKmErrorOk);
+    assert(mock->calls.size() == 2u);
+    assert(mock->calls[1].cmd == kCmdDeleteAllKeys);
+}
+
+void testAcceptedConfigureIsReplayedAfterSessionDeath() {
+    auto mock_owner = std::make_unique<MockTransport>();
+    MockTransport* mock = mock_owner.get();
+    Pkcs8Parser parser;
+    KeyMintTaClient client(std::move(mock_owner), std::move(parser));
+
+    mock->next_ret_a = 0u;
+    assert(client.configure({KmParam::makeUint(kTagOsVersion, 170000u)}) == kKmErrorOk);
+    assert(mock->calls.size() == 1u);
+    assert(mock->calls[0].cmd == kCmdConfigure);
+
+    mock->fail_next_target_dead_ta_origin = true;
+    assert(client.deleteAllKeys() == kKmErrorOk);
+    assert(mock->calls.size() == 4u);
+    assert(mock->calls[1].cmd == kCmdDeleteAllKeys);
+    assert(mock->calls[2].cmd == kCmdConfigure);
+    assert(mock->calls[3].cmd == kCmdDeleteAllKeys);
+    assert(mock->calls[2].in == mock->calls[0].in);
+}
+
+void testRejectedReconfigureKeepsAcceptedConfig() {
+    auto mock_owner = std::make_unique<MockTransport>();
+    MockTransport* mock = mock_owner.get();
+    Pkcs8Parser parser;
+    KeyMintTaClient client(std::move(mock_owner), std::move(parser));
+
+    mock->next_ret_a = 0u;
+    assert(client.configure({KmParam::makeUint(kTagOsVersion, 170000u)}) == kKmErrorOk);
+    const std::vector<uint8_t> accepted = mock->calls[0].in;
+
+    mock->next_ret_a = static_cast<uint32_t>(kKmErrorUnknownError);
+    assert(client.configure({KmParam::makeUint(kTagOsVersion, 180000u)}) == kKmErrorUnknownError);
+    assert(mock->calls.size() == 2u);
+    assert(mock->calls[1].in != accepted);
+
+    mock->next_ret_a = 0u;
+    mock->fail_next_target_dead_ta_origin = true;
+    assert(client.deleteAllKeys() == kKmErrorOk);
+    assert(mock->calls.size() == 5u);
+    assert(mock->calls[3].cmd == kCmdConfigure);
+    assert(mock->calls[3].in == accepted);
+    assert(mock->calls[4].cmd == kCmdDeleteAllKeys);
+}
+
+void testOperationAbortOnError() {
+    constexpr uint64_t kHandle = 0x00c0ffee0badf00dull;
+
+    {
+        KeyMintOperationState state(kHandle);
+        assert(state.active() && state.handle() == kHandle);
+        const auto ok = state.onUpdate(kKmErrorOk, 32u, 32u);
+        assert(ok.error == kKmErrorOk && ok.abort_handle == 0u);
+        assert(state.active() && state.handle() == kHandle);
+    }
+    {
+        KeyMintOperationState state(kHandle);
+        const auto ok = state.onUpdate(kKmErrorOk, 0u, 0u);
+        assert(ok.error == kKmErrorOk && ok.abort_handle == 0u);
+        assert(state.active());
+    }
+    for (int32_t err : {kKmErrorUnknownError, kKmErrorSecureHwCommunicationFailed,
+                        kKmErrorMemoryAllocationFailed, kKmErrorInvalidOperationHandle}) {
+        KeyMintOperationState state(kHandle);
+        const auto failed = state.onUpdate(err, 0u, 16u);
+        assert(failed.error == err && failed.abort_handle == kHandle);
+        assert(!state.active() && state.handle() == 0u);
+
+        const auto again = state.onUpdate(err, 0u, 16u);
+        assert(again.error == err && again.abort_handle == 0u);
+        assert(!state.active());
+    }
+    for (int32_t err : {kKmErrorUnknownError, kKmErrorSecureHwCommunicationFailed}) {
+        KeyMintOperationState state(kHandle);
+        const auto failed = state.onUpdateAad(err);
+        assert(failed.error == err && failed.abort_handle == kHandle);
+        assert(!state.active() && state.handle() == 0u);
+
+        const auto again = state.onUpdateAad(err);
+        assert(again.error == err && again.abort_handle == 0u);
+    }
+    {
+        KeyMintOperationState state(kHandle);
+        const auto ok = state.onUpdateAad(kKmErrorOk);
+        assert(ok.error == kKmErrorOk && ok.abort_handle == 0u);
+        assert(state.active() && state.handle() == kHandle);
+    }
+    for (const auto& [consumed, size] : {std::pair<size_t, size_t>{7u, 8u},
+                                         std::pair<size_t, size_t>{0u, 1u},
+                                         std::pair<size_t, size_t>{9u, 8u},
+                                         std::pair<size_t, size_t>{1u, 0u}}) {
+        KeyMintOperationState state(kHandle);
+        const auto partial = state.onUpdate(kKmErrorOk, consumed, size);
+        assert(partial.error == kKmErrorInvalidInputLength && partial.abort_handle == kHandle);
+        assert(!state.active() && state.handle() == 0u);
+    }
+    {
+        KeyMintOperationState state;
+        assert(!state.active() && state.handle() == 0u);
+        const auto failed = state.onUpdate(kKmErrorUnknownError, 0u, 4u);
+        assert(failed.error == kKmErrorUnknownError && failed.abort_handle == 0u);
+        const auto partial = state.onUpdate(kKmErrorOk, 1u, 4u);
+        assert(partial.error == kKmErrorInvalidInputLength && partial.abort_handle == 0u);
+        assert(state.release() == 0u);
+    }
+    {
+        KeyMintOperationState state(kHandle);
+        assert(state.release() == kHandle);
+        assert(!state.active() && state.release() == 0u);
+    }
+}
+
+void testFailClosedWireBounds() {
+    std::vector<KmParam> too_many(4097u, KmParam::makeUint(kTagOsVersion, 1u));
+    assert(!validateParamSet(too_many));
+
+    std::vector<std::vector<uint8_t>> too_many_rkp(257u, {0x01u});
+    assert(!validateRkpCsrInputs(too_many_rkp, {0x02u}, {0x03u}));
+
+    auto mock_owner = std::make_unique<MockTransport>();
+    MockTransport* mock = mock_owner.get();
+    Pkcs8Parser parser;
+    KeyMintTaClient client(std::move(mock_owner), std::move(parser));
+
+    KmKeyCreationResult gen_out{};
+    assert(client.generateKey(too_many, std::nullopt, &gen_out) == kKmErrorInvalidArgument);
+    KmRkpCsrResult csr_out{};
+    assert(client.rkpGenerateCertificateRequest(false, too_many_rkp, {0x01u}, {0x02u}, &csr_out) ==
+           kKmErrorInvalidArgument);
+    assert(mock->calls.empty());
 }
 
 }
@@ -914,7 +1068,12 @@ int main() {
     testWireParamSetAndAuthToken();
     testPkcs8Parsing();
     testAll21TaCommandsAndReplay();
-    testConfigureFailureReplaysOnNextCall();
+    testRejectedConfigureIsNotLatched();
+    testTransportRejectedConfigureIsNotLatched();
+    testAcceptedConfigureIsReplayedAfterSessionDeath();
+    testRejectedReconfigureKeepsAcceptedConfig();
+    testFailClosedWireBounds();
+    testOperationAbortOnError();
     std::puts("keymint_test: PASS");
     return 0;
 }

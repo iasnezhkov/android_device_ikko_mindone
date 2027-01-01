@@ -234,6 +234,8 @@ ndk::ScopedAStatus SessionBridge::enroll(const HardwareAuthToken& hat, std::shar
     } else if (static_cast<hfp::RequestStatus>(ret) != hfp::RequestStatus::SYS_OK) {
         LOG(ERROR) << "enroll: HIDL status " << static_cast<int32_t>(static_cast<hfp::RequestStatus>(ret));
         cb_->onError(fp::Error::UNABLE_TO_PROCESS, 0);
+    } else if (hat.userId != 0) {
+        lockout_->bindSecureUserId(static_cast<uint64_t>(hat.userId));
     }
     *out = ndk::SharedRefBase::make<CancellationSignal>(hidl_);
     return ndk::ScopedAStatus::ok();
@@ -320,24 +322,36 @@ ndk::ScopedAStatus SessionBridge::invalidateAuthenticatorId() {
 }
 
 ndk::ScopedAStatus SessionBridge::resetLockout(const HardwareAuthToken& hat) {
+    const bool active = active_.load(std::memory_order_acquire);
     const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   ::android::base::boot_clock::now().time_since_epoch())
                                   .count();
     const bool requireTeeVerify =
-            ::android::base::GetBoolProperty("ro.vendor.mindone.fp.tee_hat_verify", false);
+            ::android::base::GetBoolProperty("ro.vendor.mindone.fp.tee_hat_verify", true);
+    const uint64_t expectedSecId = lockout_->boundSecureUserId();
     int32_t kmErr = 0;
-    const HatValidationResult validation = validateResetLockoutHat(
-            hat, nowMs, requireTeeVerify,
-            [this, &kmErr](const std::array<uint8_t, kHwAuthTokenSize>& hatBytes) {
-                std::lock_guard<std::mutex> guard(hatVerifierLock_);
-                if (!hatVerifier_) {
-                    hatVerifier_ = std::make_unique<TkKeyMintHatVerifier>();
-                }
-                return hatVerifier_->verify(hatBytes, &kmErr);
-            });
-    if (validation != HatValidationResult::kOk) {
-        LOG(ERROR) << "resetLockout: rejecting HAT (reason=" << static_cast<int>(validation)
-                   << ", kmErr=" << kmErr << ", timestamp=" << hat.timestamp.milliSeconds
+    HatValidationResult validation = HatValidationResult::kInvalidStructure;
+    bool secIdOk = false;
+    bool accepted = false;
+    if (active) {
+        validation = validateResetLockoutHat(
+                hat, nowMs, requireTeeVerify,
+                [this, &kmErr, expectedSecId](const std::array<uint8_t, kHwAuthTokenSize>& hatBytes) {
+                    std::lock_guard<std::mutex> guard(hatVerifierLock_);
+                    if (!hatVerifier_) {
+                        hatVerifier_ = std::make_unique<TkKeyMintHatVerifier>();
+                    }
+                    return hatVerifier_->verify(hatBytes, &kmErr, 0u, expectedSecId);
+                });
+        secIdOk = expectedSecId == 0u || static_cast<uint64_t>(hat.userId) == expectedSecId;
+        accepted = validation == HatValidationResult::kOk && secIdOk &&
+                   lockout_->acceptResetHatTimestamp(hat.timestamp.milliSeconds);
+    }
+    if (!accepted) {
+        LOG(ERROR) << "resetLockout: rejecting HAT (active=" << active
+                   << ", reason=" << static_cast<int>(validation)
+                   << ", kmErr=" << kmErr << ", secIdOk=" << secIdOk
+                   << ", timestamp=" << hat.timestamp.milliSeconds
                    << " ms, limit=" << kMaxResetLockoutHatAgeMs << " ms, userId=" << hat.userId
                    << ", authType=" << static_cast<uint32_t>(hat.authenticatorType)
                    << ", macLen=" << hat.mac.size() << ")";
@@ -349,6 +363,7 @@ ndk::ScopedAStatus SessionBridge::resetLockout(const HardwareAuthToken& hat) {
 }
 
 ndk::ScopedAStatus SessionBridge::close() {
+    active_.store(false, std::memory_order_release);
     hidlCb_->deactivate();
     if (!dead_.load(std::memory_order_relaxed)) {
         check(hidl_->cancel(), "cancel");

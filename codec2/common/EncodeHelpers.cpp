@@ -124,6 +124,7 @@ bool extractSPSPPS(const uint8_t* data, size_t length, std::vector<uint8_t>* sps
     bool foundPPS = false;
     H264NalParser parser(data, length);
     while (!(foundSPS && foundPPS) && parser.locateNextNal()) {
+        if (parser.length() == 0) continue;
         switch (parser.type()) {
         case H264NalParser::kSPSType:
             sps->resize(parser.length());
@@ -166,6 +167,7 @@ bool extractVPSSPSPPS(const uint8_t* data, size_t length, std::vector<uint8_t>* 
     bool foundPPS = false;
     HEVCNalParser parser(data, length);
     while (!(foundVPS && foundSPS && foundPPS) && parser.locateNextNal()) {
+        if (parser.length() == 0) continue;
         switch (parser.type()) {
         case HEVCNalParser::kVPSType:
             vps->resize(parser.length());
@@ -214,6 +216,7 @@ size_t prependSPSPPSToIDR(const uint8_t* src, size_t srcSize, uint8_t* dst, size
     size_t remainingDstSize = dstSize;
     H264NalParser parser(src, srcSize);
     while (parser.locateNextNal()) {
+        if (parser.length() == 0) continue;
         switch (parser.type()) {
         case H264NalParser::kSPSType:
 

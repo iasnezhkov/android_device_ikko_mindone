@@ -393,7 +393,13 @@ impl FrameDecoder {
         if self.buf.len() < AGENT_HDR_LEN {
             return Ok(None);
         }
-        let hdr = AgentHeader::decode(&self.buf)?;
+        let hdr = match AgentHeader::decode(&self.buf) {
+            Ok(hdr) => hdr,
+            Err(e) => {
+                self.buf.clear();
+                return Err(e);
+            }
+        };
         if hdr.pkt_data_len as usize > MAX_PKT_DATA_LEN {
             self.buf.clear();
             return Err(WireError::PacketTooLarge(hdr.pkt_data_len));

@@ -60,7 +60,7 @@ extern TEEC_Result mindone_teec_tui_initialize(TEEC_Session *session, TEEC_Share
 extern TEEC_Result mindone_teec_tui_finalize(TEEC_Session *session);
 
 int mindone_teec_sys_open(const char *path) {
-    return open(path, O_RDWR | O_CLOEXEC);
+    return open(path, O_RDONLY | O_CLOEXEC);
 }
 
 int mindone_teec_sys_close(int fd) {

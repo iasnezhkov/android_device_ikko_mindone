@@ -199,6 +199,49 @@ static void check_ge_alloc(void) {
     }
 
     ged_test_reset();
+    set_out_template(&alloc_out, sizeof(alloc_out));
+    assert(ged_ge_alloc(1, sizes) == 9);
+    assert(g.calls[0].in_size == 4 + GE_ALLOC_STRUCT_NUM * 4);
+    {
+        int32_t region_num = 0;
+        memcpy(&region_num, g.calls[0].in, sizeof(region_num));
+        assert(region_num == 1);
+        uint32_t first = 0;
+        memcpy(&first, g.calls[0].in + 4, sizeof(first));
+        assert(first == sizes[0]);
+        for (size_t i = 1; i < GE_ALLOC_STRUCT_NUM; ++i) {
+            uint32_t padding = 0xFFFFFFFFu;
+            memcpy(&padding, g.calls[0].in + 4 + i * 4, sizeof(padding));
+            assert(padding == 0);
+        }
+    }
+
+    ged_test_reset();
+    set_out_template(&alloc_out, sizeof(alloc_out));
+    assert(ged_ge_alloc(0, sizes) == 9);
+    assert(g.calls[0].in_size == 4 + GE_ALLOC_STRUCT_NUM * 4);
+    {
+        int32_t region_num = 0xFFu;
+        memcpy(&region_num, g.calls[0].in, sizeof(region_num));
+        assert(region_num == 0);
+        for (size_t i = 0; i < GE_ALLOC_STRUCT_NUM; ++i) {
+            uint32_t padding = 0xFFFFFFFFu;
+            memcpy(&padding, g.calls[0].in + 4 + i * 4, sizeof(padding));
+            assert(padding == 0);
+        }
+    }
+
+    ged_test_reset();
+    {
+        uint32_t wide[GE_ALLOC_STRUCT_NUM + 1];
+        for (size_t i = 0; i < sizeof(wide) / sizeof(wide[0]); ++i)
+            wide[i] = (uint32_t)(200 + i);
+        assert(ged_ge_alloc((int)(sizeof(wide) / sizeof(wide[0])), wide) == -1);
+        assert(g.ioctl_calls == 0);
+        assert(g.open_calls == 0);
+    }
+
+    ged_test_reset();
     assert(ged_ge_alloc(-1, sizes) == -1);
     assert(ged_ge_alloc(0x40000000, sizes) == -1);
     assert(ged_ge_alloc(4096, sizes) == -1);
@@ -431,25 +474,16 @@ static void check_dmabuf_set_name(void) {
 static void check_log_disconnect(void) {
     ged_test_reset();
     ged_log_disconnect(NULL);
+    ged_log_disconnect((void *)(uintptr_t)1u);
+    ged_log_disconnect((void *)(uintptr_t)0x7fffffffu);
+
+    int owned = 123;
+    ged_log_disconnect(&owned);
+
+    assert(owned == 123);
+    assert(g.open_calls == 0);
+    assert(g.ioctl_calls == 0);
     assert(g.close_calls == 0);
-
-    int negative = -1;
-    ged_log_disconnect(&negative);
-    assert(g.close_calls == 0);
-
-    int *handle = malloc(sizeof(int) * 4);
-    assert(handle != NULL);
-    handle[0] = 123;
-    ged_log_disconnect(handle);
-    assert(g.close_calls == 1);
-    assert(g.closed_fds[0] == 123);
-
-    int *zero_handle = malloc(sizeof(int));
-    assert(zero_handle != NULL);
-    zero_handle[0] = 0;
-    ged_log_disconnect(zero_handle);
-    assert(g.close_calls == 2);
-    assert(g.closed_fds[1] == 0);
 }
 
 static void check_frame_watchdog_noop(void) {
@@ -477,7 +511,8 @@ int main(void) {
     check_frame_watchdog_noop();
     printf("PASS libged ABI: 5 ioctls 0xc0286764/65/66/69/6b, struct sizes "
            "40/52/16, /proc/ged O_RDONLY|O_CLOEXEC opened once under 8 racing "
-           "threads, overflow and NULL guards, bounded NUL-terminated "
-           "dmabuf name, log handle teardown, no-op frame watchdog\n");
+           "threads, overflow and NULL guards, GE_ALLOC payload floored at 22 "
+           "regions with zeroed padding, bounded NUL-terminated dmabuf name, "
+           "no-op log disconnect, no-op frame watchdog\n");
     return 0;
 }

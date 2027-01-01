@@ -1167,8 +1167,8 @@ Status mergeHdrPlusBurst(const std::vector<const RawImage*>& burst, const Sensor
                                 }
                                 const TileShift& sh = fields[i].shifts[tile_idx];
                                 const auto& aplane = subplanes[i][ch];
-                                const float sdx = std::isfinite(sh.dx) ? sh.dx : 0.0f;
-                                const float sdy = std::isfinite(sh.dy) ? sh.dy : 0.0f;
+                                const float sdx = std::isfinite(sh.dx) ? std::round(sh.dx) : 0.0f;
+                                const float sdy = std::isfinite(sh.dy) ? std::round(sh.dy) : 0.0f;
                                 const float bx = static_cast<float>(tx) + sdx;
                                 const float by = static_cast<float>(ty) + sdy;
                                 if (bx >= 0.0f && by >= 0.0f &&
@@ -1226,7 +1226,8 @@ Status mergeHdrPlusBurst(const std::vector<const RawImage*>& burst, const Sensor
 
                                 dct2d16(alt_tile, alt_dct);
                                 const float dc_diff = alt_dct[0] - ref_dct[0];
-                                const float dc_d2 = dc_diff * dc_diff;
+                                const float dc_d2 = (dc_diff * dc_diff) /
+                                                    static_cast<float>(kDctN * kDctN);
                                 const float dc_gate = (c_sigma2 * 4.0f) / (dc_d2 + c_sigma2 * 4.0f);
 
                                 double tile_w_alt_sum = 0.0;

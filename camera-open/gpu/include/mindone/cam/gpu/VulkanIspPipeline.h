@@ -210,6 +210,7 @@ class VulkanIspPipeline : public IIspPipeline {
 
     VulkanDeviceInfo deviceInfo() const;
     VulkanPassTimings lastTimings() const;
+    float lastVideoAeGain() const;
     std::vector<SpirvShaderAsset> loadedShaders() const;
 
     static Status loadSpirvFile(const std::string& name, const std::string& path,
@@ -274,6 +275,7 @@ class VulkanIspPipeline : public IIspPipeline {
     mutable std::mutex timings_mu_;
     std::atomic<bool> initialized_{false};
     std::atomic<uint32_t> loaded_shader_count_{0};
+    std::atomic<float> video_ae_gain_{0.0f};
     std::atomic<bool> hdr_buffers_warm_{false};
     std::atomic<uint64_t> hdr_last_used_ns_{0ULL};
     std::atomic<bool> bokeh_buffers_warm_{false};

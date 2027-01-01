@@ -240,7 +240,7 @@ static bool bt_sleep_interruptible(uint32_t ms)
     struct timespec deadline = bt_deadline_from_now(ms);
     while (!g_bt.stopping) {
         int rc = pthread_cond_timedwait(&g_bt.cond, &g_bt.lock, &deadline);
-        if (rc == ETIMEDOUT)
+        if (rc != 0 && rc != EINTR)
             break;
     }
     bool keep_going = !g_bt.stopping;
@@ -326,9 +326,10 @@ static void bt_on_hci_cmd_complete(void *p_mem)
 
     if (p_mem != NULL) {
         const HC_BT_HDR *hdr = (const HC_BT_HDR *)p_mem;
-        if (hdr->len >= 6U && hdr->data[0] == HCI_EVT_COMMAND_COMPLETE) {
-            evt_op = (uint16_t)hdr->data[3] | ((uint16_t)hdr->data[4] << 8);
-            status = hdr->data[5];
+        const uint8_t *payload = hdr->data + hdr->offset;
+        if (hdr->len >= 6U && payload[0] == HCI_EVT_COMMAND_COMPLETE) {
+            evt_op = (uint16_t)payload[3] | ((uint16_t)payload[4] << 8);
+            status = payload[5];
             valid_evt = true;
         }
     }
@@ -395,7 +396,7 @@ static bool bt_send_hci_cmd_sync(uint16_t opcode, const uint8_t *params, uint8_t
     struct timespec deadline = bt_deadline_from_now(MINDONE_BT_CMD_TIMEOUT_MS);
     while (!g_bt.cmd_done && !g_bt.stopping) {
         int rc = pthread_cond_timedwait(&g_bt.cond, &g_bt.lock, &deadline);
-        if (rc == ETIMEDOUT)
+        if (rc != 0 && rc != EINTR)
             break;
     }
     bool ok = g_bt.cmd_done && !g_bt.stopping && g_bt.cmd_status == 0x00U;
@@ -508,7 +509,7 @@ static int bt_vendor_open_userial(int *fd_list)
 
     int fd = -1;
     for (unsigned int attempt = 0; attempt < 3U; attempt++) {
-        fd = bt_sys_open(MINDONE_BT_DEV_PATH, O_RDWR | O_NOCTTY | O_NONBLOCK);
+        fd = bt_sys_open(MINDONE_BT_DEV_PATH, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
         if (fd >= 0)
             break;
         ALOGW("open(%s) failed (attempt %u/3, errno=%d)", MINDONE_BT_DEV_PATH, attempt + 1U, errno);
@@ -626,16 +627,22 @@ static int bt_vendor_op(bt_vendor_opcode_t opcode, void *param)
             pthread_mutex_unlock(&g_bt.lock);
             if (fd < 0)
                 return -1;
-            int reason = (param != NULL) ? (int)(*(const uint8_t *)param) : 0;
-            return bt_sys_ioctl(fd, COMBO_IOCTL_FW_ASSERT, &reason) == 0 ? 0 : -EBUSY;
+            unsigned int reason = (param != NULL) ? (unsigned int)(*(const uint8_t *)param) : 0U;
+            return bt_sys_ioctl(fd, COMBO_IOCTL_FW_ASSERT, (void *)(uintptr_t)reason) == 0
+                       ? 0
+                       : -EBUSY;
         }
 
         case BT_VND_OP_SET_BTHOST: {
             pthread_mutex_lock(&g_bt.lock);
             int fd = g_bt.bt_fd;
             pthread_mutex_unlock(&g_bt.lock);
-            if (fd >= 0 && param != NULL)
-                (void)bt_sys_ioctl(fd, COMBO_IOCTL_BT_HOST_DEBUG, param);
+            if (fd >= 0 && param != NULL) {
+                uint8_t dbg[32] = {0};
+                const size_t len = strnlen((const char *)param, sizeof(dbg) - 1U);
+                memcpy(dbg, param, len);
+                (void)bt_sys_ioctl(fd, COMBO_IOCTL_BT_HOST_DEBUG, dbg);
+            }
             return 0;
         }
 

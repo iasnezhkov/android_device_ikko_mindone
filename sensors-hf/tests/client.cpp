@@ -59,8 +59,12 @@ struct Context {
     int pollResult = 1;
     int pollError = 0;
     short pollEvents = POLLIN;
+    short wakeEvents = 0;
+    int expectedWakeFd = -1;
+    int expectedTimeout = 100;
     size_t polls = 0;
     size_t reads = 0;
+    size_t wakeDrains = 0;
     bool continuous = false;
     bool interrupted = false;
     std::deque<Read> pending;
@@ -70,6 +74,7 @@ struct Context {
 
 Context context;
 constexpr int kOwnedFd = 713;
+constexpr int kWakeFd = 714;
 
 hf_manager_event event(uint8_t sensor, uint8_t action, int64_t stamp) {
     hf_manager_event value{};
@@ -192,16 +197,28 @@ ssize_t fixture_write(int fd, const void* input, size_t bytes) {
 }
 
 int fixture_poll(pollfd* descriptor, nfds_t count, int timeout) {
-    expect(context.owned && count == 1 && descriptor->fd == kOwnedFd &&
-                   descriptor->events == POLLIN && timeout == 100,
+    const nfds_t wanted = context.expectedWakeFd >= 0 ? 2 : 1;
+    expect(context.owned && count == wanted && descriptor[0].fd == kOwnedFd &&
+                   descriptor[0].events == POLLIN && timeout == context.expectedTimeout,
            "actual poll uses owned fd, timeout and readable mask");
+    if (wanted == 2) {
+        expect(descriptor[1].fd == context.expectedWakeFd && descriptor[1].events == POLLIN,
+               "actual poll also watches the caller wake fd for readability");
+        descriptor[1].revents = context.wakeEvents;
+    }
     ++context.polls;
-    descriptor->revents = context.pollEvents;
+    descriptor[0].revents = context.pollEvents;
     errno = context.pollError;
     return context.pollResult;
 }
 
 ssize_t fixture_read(int fd, void* output, size_t capacity) {
+    if (fd == kWakeFd) {
+        expect(context.expectedWakeFd == kWakeFd, "wake fd is only drained when it was polled");
+        ++context.wakeDrains;
+        errno = EAGAIN;
+        return -1;
+    }
     expect(context.owned && fd == kOwnedFd && capacity > 0 && capacity <= 64 * 76 &&
                    capacity % 76 == 0,
            "actual read uses owned fd and bounded complete-record capacity");
@@ -412,6 +429,33 @@ void failures() {
         expect(client.waitAndReadEvents(100, &output) && output.empty() && context.reads == 16,
                "persistent read EINTR has a finite budget");
         context.interrupted = false;
+
+        context.reads = 0;
+        context.wakeDrains = 0;
+        context.expectedWakeFd = kWakeFd;
+        context.expectedTimeout = -1;
+        context.wakeEvents = POLLIN;
+        context.pollEvents = 0;
+        expect(client.waitAndReadEvents(-1, &output, kWakeFd) && output.empty() &&
+                       context.wakeDrains == 1 && context.reads == 0,
+               "an indefinite wait woken only by the wake fd drains it and reads nothing");
+        context.wakeDrains = 0;
+        context.pollEvents = POLLIN;
+        context.pending.push_back(records(1));
+        expect(client.waitAndReadEvents(-1, &output, kWakeFd) && output.size() == 1 &&
+                       context.wakeDrains == 1 && context.reads == 1,
+               "a simultaneous wake and event wakeup drains the pipe and still delivers events");
+        context.wakeDrains = 0;
+        context.wakeEvents = POLLHUP;
+        context.pollEvents = 0;
+        expect(!client.waitAndReadEvents(-1, &output, kWakeFd) && output.empty() &&
+                       context.wakeDrains == 0,
+               "a broken wake pipe is a bounded failure instead of an indefinite spin");
+        context.wakeEvents = 0;
+        context.expectedWakeFd = -1;
+        context.expectedTimeout = 100;
+        context.pollEvents = POLLIN;
+        context.reads = 0;
 #if defined(MINDONE_HF_RUST_WIRE)
         size_t writes = context.writes.size();
         expect(!client.setEnable(0, true, 1, 2) && !client.setEnable(78, true, 1, 2) &&

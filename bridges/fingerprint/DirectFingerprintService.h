@@ -44,6 +44,7 @@ class DirectSession : public fp::BnSession {
                   std::shared_ptr<LockoutTracker> lockout);
     ~DirectSession() override;
 
+    void attach();
     void deactivate();
 
     ndk::ScopedAStatus generateChallenge() override;
@@ -87,6 +88,7 @@ class DirectSession : public fp::BnSession {
     void onBackendError(int32_t errorCode, int32_t vendorCode);
     void onBackendEnumerated(const std::vector<uint32_t>& fingerIds);
     void onBackendRemoved(const std::vector<uint32_t>& fingerIds);
+    void releaseSecureUserIdIfUnenrolled();
 
     std::shared_ptr<SileadBackend> backend_;
     int32_t userId_;

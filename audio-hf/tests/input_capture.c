@@ -115,7 +115,12 @@ struct mixer {
     unsigned int tx_mute_writes;
     char band_val[8];
     unsigned int band_writes;
+    int pga_val;
+    unsigned int pga_writes;
 };
+
+#define PGA_VOLUME_MIN 0
+#define PGA_VOLUME_MAX 4
 
 struct mixer_ctl {
     struct mixer *mixer;
@@ -125,6 +130,7 @@ struct mixer_ctl {
 static struct mixer g_mixer;
 static struct mixer_ctl g_ctl_band = { &g_mixer, "BTCVSD Band" };
 static struct mixer_ctl g_ctl_tx_mute = { &g_mixer, "BTCVSD Tx Mute Switch" };
+static struct mixer_ctl g_ctl_pga = { &g_mixer, "PGA Volume" };
 
 static struct mixer_ctl *mixer_get_ctl_by_name(struct mixer *mixer, const char *name)
 {
@@ -134,6 +140,8 @@ static struct mixer_ctl *mixer_get_ctl_by_name(struct mixer *mixer, const char *
         return &g_ctl_band;
     if (strcmp(name, "BTCVSD Tx Mute Switch") == 0)
         return &g_ctl_tx_mute;
+    if (strcmp(name, "PGA Volume") == 0)
+        return &g_ctl_pga;
     return NULL;
 }
 
@@ -151,8 +159,29 @@ static int mixer_ctl_set_value(struct mixer_ctl *ctl, unsigned int id, int value
     if (ctl == &g_ctl_tx_mute) {
         ctl->mixer->tx_mute_val = value;
         ctl->mixer->tx_mute_writes++;
+    } else if (ctl == &g_ctl_pga) {
+        ctl->mixer->pga_val = value;
+        ctl->mixer->pga_writes++;
     }
     return 0;
+}
+
+static int mixer_ctl_get_range_min(struct mixer_ctl *ctl)
+{
+    assert(ctl == &g_ctl_pga);
+    return PGA_VOLUME_MIN;
+}
+
+static int mixer_ctl_get_range_max(struct mixer_ctl *ctl)
+{
+    assert(ctl == &g_ctl_pga);
+    return PGA_VOLUME_MAX;
+}
+
+static unsigned int mixer_ctl_get_num_values(struct mixer_ctl *ctl)
+{
+    assert(ctl == &g_ctl_pga);
+    return 1U;
 }
 
 static int mixer_ctl_set_enum_by_string(struct mixer_ctl *ctl, const char *str)
@@ -504,12 +533,46 @@ static void prepare_sco_rx_sine(bool wb, size_t packets_60b)
     mindone_sco_tx_destroy(tx);
 }
 
+static float unprocessed_dsp_gain(void)
+{
+    struct mindone_mic_dsp *probe = mindone_mic_dsp_create(1, 48000);
+    assert(probe != NULL);
+    mindone_mic_dsp_configure(probe, MINDONE_MIC_DSP_UNPROCESSED, false);
+    const float gain = mindone_mic_dsp_last_gain(probe);
+    mindone_mic_dsp_destroy(probe);
+    assert(gain >= 1.0f);
+    return gain;
+}
+
+static int unprocessed_expect(int hw_sample, float gain)
+{
+    float scaled = (float)hw_sample * (1.0f / 32768.0f) * gain * 32767.0f;
+    if (scaled > 32767.0f)
+        scaled = 32767.0f;
+    else if (scaled < -32768.0f)
+        scaled = -32768.0f;
+    return (int)lrintf(scaled);
+}
+
+static int unprocessed_ramp_expect_s32(int hw_sample, size_t step, float gain)
+{
+    const int64_t wide = (int64_t)hw_sample * 65536;
+    const int32_t ramped = (int32_t)((wide * (int64_t)step) / (int64_t)IN_DMIC_RAMP_FRAMES);
+    float scaled = (float)ramped * (1.0f / 2147483648.0f) * gain * 32767.0f;
+    if (scaled > 32767.0f)
+        scaled = 32767.0f;
+    else if (scaled < -32768.0f)
+        scaled = -32768.0f;
+    return (int)lrintf(scaled);
+}
+
 int main(void)
 {
     struct mindone_audio_device adev;
     struct audio_route route;
     struct mindone_stream_in *in = NULL;
     struct audio_config cfg;
+    const float unp_gain = unprocessed_dsp_gain();
 
     reset_device(&adev, &route);
     cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_5POINT1, .format = AUDIO_FORMAT_PCM_16_BIT };
@@ -537,8 +600,10 @@ int main(void)
     for (size_t i = 0; i < IN_DMIC_MUTE_FRAMES; i++)
         assert(mono_settle[i] == 0);
     assert(mono_settle[IN_DMIC_MUTE_FRAMES] == 0);
-    assert(mono_settle[IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES / 2] == 4000);
-    assert(mono_settle[IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES - 1] > 7950);
+    assert(mono_settle[IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES / 2] ==
+           unprocessed_ramp_expect_s32(2000, IN_DMIC_RAMP_FRAMES / 2, unp_gain));
+    assert(mono_settle[IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES - 1] ==
+           unprocessed_ramp_expect_s32(2000, IN_DMIC_RAMP_FRAMES - 1, unp_gain));
 
     g_fake_pcm_samples[0] = 100;
     g_fake_pcm_samples[1] = 200;
@@ -548,8 +613,8 @@ int main(void)
 
     int16_t mono_out[2] = {0};
     assert(in_read(in, mono_out, sizeof(mono_out)) == (ssize_t)sizeof(mono_out));
-    assert(mono_out[0] == 800);
-    assert(mono_out[1] == 16000);
+    assert(mono_out[0] == unprocessed_expect(200, unp_gain));
+    assert(mono_out[1] == unprocessed_expect(4000, unp_gain));
     close_input_stream(in);
     assert(route.path_count == 2 && strcmp(route.last_paths[1], "mic-back-off") == 0);
     assert(adev.in_ep_users[IN_DEVICE_BACK_MIC] == 0);
@@ -575,8 +640,10 @@ int main(void)
     assert(route.path_count == 1 && strcmp(route.last_paths[0], "mic") == 0);
     for (size_t i = 0; i < IN_DMIC_MUTE_FRAMES * 2; i++)
         assert(stereo_settle[i] == 0);
-    assert(stereo_settle[(IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES / 2) * 2] == 2000);
-    assert(stereo_settle[(IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES / 2) * 2 + 1] == -4000);
+    assert(stereo_settle[(IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES / 2) * 2] ==
+           unprocessed_ramp_expect_s32(1000, IN_DMIC_RAMP_FRAMES / 2, unp_gain));
+    assert(stereo_settle[(IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES / 2) * 2 + 1] ==
+           unprocessed_ramp_expect_s32(-2000, IN_DMIC_RAMP_FRAMES / 2, unp_gain));
 
     g_fake_pcm_samples[0] = 100;
     g_fake_pcm_samples[1] = -250;
@@ -586,10 +653,10 @@ int main(void)
 
     int16_t stereo_out[4] = {0};
     assert(in_read(in, stereo_out, sizeof(stereo_out)) == (ssize_t)sizeof(stereo_out));
-    assert(stereo_out[0] == 400);
-    assert(stereo_out[1] == -1000);
-    assert(stereo_out[2] == 32767);
-    assert(stereo_out[3] == -32768);
+    assert(stereo_out[0] == unprocessed_expect(100, unp_gain));
+    assert(stereo_out[1] == unprocessed_expect(-250, unp_gain));
+    assert(stereo_out[2] == 32767 && unprocessed_expect(9000, unp_gain) == 32767);
+    assert(stereo_out[3] == -32768 && unprocessed_expect(-9000, unp_gain) == -32768);
     assert(in->read_frames == IN_DMIC_MUTE_FRAMES + IN_DMIC_RAMP_FRAMES + 2);
     close_input_stream(in);
     assert(route.path_count == 2 && strcmp(route.last_paths[1], "mic-off") == 0);
@@ -798,10 +865,84 @@ int main(void)
     int16_t dmic_mono[960] = {0};
     for (int k = 0; k < 4; k++)
         assert(in_read(in, dmic_mono, sizeof(dmic_mono)) == (ssize_t)sizeof(dmic_mono));
-    assert(abs((int)dmic_mono[959]) < 200);
+    assert(abs((int)dmic_mono[959]) * 15 < unprocessed_expect(1000, unp_gain));
     assert(mindone_audio_input_set_source(in, 9) == 0);
     assert(in_read(in, dmic_mono, sizeof(dmic_mono)) == (ssize_t)sizeof(dmic_mono));
-    assert(dmic_mono[959] == 4000);
+    assert(dmic_mono[959] == unprocessed_expect(1000, unp_gain));
+    assert(in->routed_device == IN_DEVICE_MAIN_MIC);
+    g_mixer.pga_writes = 0;
+    g_mixer.pga_val = -1;
+    assert(mindone_audio_input_gain(in, 1.0f) == 0);
+    assert(mindone_audio_input_gain(in, 0.0f) == 0);
+    assert(g_mixer.pga_writes == 0 && g_mixer.pga_val == -1);
+    close_input_stream(in);
+
+    reset_device(&adev, &route);
+    cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_MONO, .format = AUDIO_FORMAT_PCM_16_BIT };
+    assert(open_input_stream(&adev, 20, AUDIO_DEVICE_IN_WIRED_HEADSET, 0, &cfg, &in) == 0);
+    g_fake_pcm_len = 4096;
+    for (size_t i = 0; i < g_fake_pcm_len; i++)
+        g_fake_pcm_samples[i] = 1000;
+    int16_t pga_mono[960] = {0};
+    assert(in_read(in, pga_mono, sizeof(pga_mono)) == (ssize_t)sizeof(pga_mono));
+    assert(in->routed_device == IN_DEVICE_HEADSET_MIC);
+    g_mixer.pga_writes = 0;
+    g_mixer.pga_val = -1;
+    assert(mindone_audio_input_gain(in, 1.0f) == 0);
+    assert(g_mixer.pga_writes == 1 && g_mixer.pga_val == PGA_VOLUME_MAX);
+    assert(mindone_audio_input_gain(in, 0.0f) == 0);
+    assert(g_mixer.pga_writes == 2 && g_mixer.pga_val == PGA_VOLUME_MIN);
+    assert(mindone_audio_input_gain(in, 0.5f) == 0);
+    assert(g_mixer.pga_writes == 3 && g_mixer.pga_val == 2);
+    assert(mindone_audio_input_gain(in, -0.1f) == -EINVAL);
+    assert(mindone_audio_input_gain(NULL, 0.5f) == -EINVAL);
+    assert(g_mixer.pga_writes == 3);
+    close_input_stream(in);
+
+    reset_device(&adev, &route);
+    cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_MONO, .format = AUDIO_FORMAT_PCM_16_BIT };
+    assert(open_input_stream(&adev, 21, AUDIO_DEVICE_IN_WIRED_HEADSET, 0, &cfg, &in) == 0);
+    g_fake_pcm_len = 4096;
+    for (size_t i = 0; i < g_fake_pcm_len; i++)
+        g_fake_pcm_samples[i] = 1000;
+    g_mixer.pga_val = -1;
+    assert(in->standby && in->routed_device == IN_DEVICE_NONE);
+    assert(mindone_audio_input_gain(in, 0.75f) == 0);
+    assert(in->has_pending_gain && in->pending_gain == 0.75f);
+    assert(g_mixer.pga_writes == 0 && g_mixer.pga_val == -1);
+
+    int16_t cached_mono[960] = {0};
+    assert(in_read(in, cached_mono, sizeof(cached_mono)) == (ssize_t)sizeof(cached_mono));
+    assert(in->routed_device == IN_DEVICE_HEADSET_MIC);
+    assert(g_mixer.pga_writes == 1 && g_mixer.pga_val == 3);
+
+    assert(in_read(in, cached_mono, sizeof(cached_mono)) == (ssize_t)sizeof(cached_mono));
+    assert(g_mixer.pga_writes == 1 && g_mixer.pga_val == 3);
+
+    assert(in_standby(in) == 0);
+    assert(in->standby && in->routed_device == IN_DEVICE_NONE);
+    assert(in->has_pending_gain && in->pending_gain == 0.75f);
+    assert(mindone_audio_input_gain(in, 0.25f) == 0);
+    assert(g_mixer.pga_writes == 1 && g_mixer.pga_val == 3);
+    assert(in_read(in, cached_mono, sizeof(cached_mono)) == (ssize_t)sizeof(cached_mono));
+    assert(in->routed_device == IN_DEVICE_HEADSET_MIC);
+    assert(g_mixer.pga_writes == 2 && g_mixer.pga_val == 1);
+    close_input_stream(in);
+
+    reset_device(&adev, &route);
+    cfg = (struct audio_config){ .sample_rate = 48000, .channel_mask = AUDIO_CHANNEL_IN_MONO, .format = AUDIO_FORMAT_PCM_16_BIT };
+    assert(open_input_stream(&adev, 22, AUDIO_DEVICE_IN_BUILTIN_MIC, 0, &cfg, &in) == 0);
+    g_fake_pcm_len = 4096;
+    for (size_t i = 0; i < g_fake_pcm_len; i++)
+        g_fake_pcm_samples[i] = 1000;
+    g_mixer.pga_val = -1;
+    assert(in->standby && in->routed_device == IN_DEVICE_NONE);
+    assert(mindone_audio_input_gain(in, 0.75f) == 0);
+    assert(in->has_pending_gain && g_mixer.pga_writes == 0);
+    int16_t cached_dmic[960] = {0};
+    assert(in_read(in, cached_dmic, sizeof(cached_dmic)) == (ssize_t)sizeof(cached_dmic));
+    assert(in->routed_device == IN_DEVICE_MAIN_MIC);
+    assert(g_mixer.pga_writes == 0 && g_mixer.pga_val == -1);
     close_input_stream(in);
 
     reset_device(&adev, &route);
@@ -970,7 +1111,7 @@ int main(void)
 
         double err32 = 0.0, err16 = 0.0, sig_e = 0.0;
         for (size_t i = 0; i < 960; i++) {
-            double ref = amp_m66 * 4.0 * 32767.0 *
+            double ref = amp_m66 * (double)unp_gain * 32767.0 *
                          sin(2.0 * 3.14159265358979323846 * 1000.0 * (double)i / 48000.0);
             double d32 = (double)out_s32_sine[i] - ref;
             double d16 = (double)out_s16_sine[i] - ref;
@@ -983,6 +1124,6 @@ int main(void)
         assert(snr32 - snr16 >= 10.0);
     }
 
-    puts("PASS audio-hf input_capture_check: mono/stereo open, mic-back DMIC2 isolation, stereo camcorder dual-DMIC, headset unity gain vs DMIC boost, anti-pop-before-DSP impulse isolation, 24-bit S32_LE capture + S16_LE fallback, BT SCO & voice stereo expansion, SCO config/mute/standby-reopen recovery, SCO TX AIDL multi-burst EIO + drain/pause/flush/position recovery, capture position timestamps");
+    puts("PASS audio-hf input_capture_check: mono/stereo open, mic-back DMIC2 isolation, stereo camcorder dual-DMIC, headset unity gain vs DMIC boost, anti-pop-before-DSP impulse isolation, 24-bit S32_LE capture + S16_LE fallback, route-gated analog PGA Volume writes, standby-cached input gain replayed on headset-mic routing and never on DMIC, BT SCO & voice stereo expansion, SCO config/mute/standby-reopen recovery, SCO TX AIDL multi-burst EIO + drain/pause/flush/position recovery, capture position timestamps");
     return 0;
 }

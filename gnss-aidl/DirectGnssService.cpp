@@ -5,16 +5,58 @@
 
 #include "DirectGnssService.h"
 
-#include <android/log.h>
-
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <utility>
+
+#include "GnssSanitize.h"
 
 namespace mindone::gnss {
 
 namespace {
+
+static_assert(sanitize::kLocHasLatLong == A::GnssLocation::HAS_LAT_LONG);
+static_assert(sanitize::kLocHasAltitude == A::GnssLocation::HAS_ALTITUDE);
+static_assert(sanitize::kLocHasSpeed == A::GnssLocation::HAS_SPEED);
+static_assert(sanitize::kLocHasBearing == A::GnssLocation::HAS_BEARING);
+static_assert(sanitize::kLocHasHorizontalAccuracy == A::GnssLocation::HAS_HORIZONTAL_ACCURACY);
+static_assert(sanitize::kLocHasVerticalAccuracy == A::GnssLocation::HAS_VERTICAL_ACCURACY);
+static_assert(sanitize::kLocHasSpeedAccuracy == A::GnssLocation::HAS_SPEED_ACCURACY);
+static_assert(sanitize::kLocHasBearingAccuracy == A::GnssLocation::HAS_BEARING_ACCURACY);
+
+static_assert(sanitize::kSvHasEphemeris ==
+              static_cast<int32_t>(A::IGnssCallback::GnssSvFlags::HAS_EPHEMERIS_DATA));
+static_assert(sanitize::kSvHasAlmanac ==
+              static_cast<int32_t>(A::IGnssCallback::GnssSvFlags::HAS_ALMANAC_DATA));
+static_assert(sanitize::kSvUsedInFix ==
+              static_cast<int32_t>(A::IGnssCallback::GnssSvFlags::USED_IN_FIX));
+static_assert(sanitize::kSvHasCarrierFrequency ==
+              static_cast<int32_t>(A::IGnssCallback::GnssSvFlags::HAS_CARRIER_FREQUENCY));
+
+static_assert(sanitize::kClockHasLeapSecond == A::GnssClock::HAS_LEAP_SECOND);
+static_assert(sanitize::kClockHasTimeUncertainty == A::GnssClock::HAS_TIME_UNCERTAINTY);
+static_assert(sanitize::kClockHasFullBias == A::GnssClock::HAS_FULL_BIAS);
+static_assert(sanitize::kClockHasBias == A::GnssClock::HAS_BIAS);
+static_assert(sanitize::kClockHasBiasUncertainty == A::GnssClock::HAS_BIAS_UNCERTAINTY);
+static_assert(sanitize::kClockHasDrift == A::GnssClock::HAS_DRIFT);
+static_assert(sanitize::kClockHasDriftUncertainty == A::GnssClock::HAS_DRIFT_UNCERTAINTY);
+
+static_assert(sanitize::kMeasHasSnr == A::GnssMeasurement::HAS_SNR);
+static_assert(sanitize::kMeasHasCarrierFrequency == A::GnssMeasurement::HAS_CARRIER_FREQUENCY);
+static_assert(sanitize::kMeasHasCarrierCycles == A::GnssMeasurement::HAS_CARRIER_CYCLES);
+static_assert(sanitize::kMeasHasCarrierPhase == A::GnssMeasurement::HAS_CARRIER_PHASE);
+static_assert(sanitize::kMeasHasCarrierPhaseUncertainty ==
+              A::GnssMeasurement::HAS_CARRIER_PHASE_UNCERTAINTY);
+static_assert(sanitize::kMeasHasAutomaticGainControl ==
+              A::GnssMeasurement::HAS_AUTOMATIC_GAIN_CONTROL);
+static_assert(sanitize::kMeasHasFullIsb == A::GnssMeasurement::HAS_FULL_ISB);
+static_assert(sanitize::kMeasHasFullIsbUncertainty ==
+              A::GnssMeasurement::HAS_FULL_ISB_UNCERTAINTY);
+static_assert(sanitize::kMeasHasSatelliteIsb == A::GnssMeasurement::HAS_SATELLITE_ISB);
+static_assert(sanitize::kMeasHasSatelliteIsbUncertainty ==
+              A::GnssMeasurement::HAS_SATELLITE_ISB_UNCERTAINTY);
 
 bool validLocation(const A::GnssLocation& location) {
     return std::isfinite(location.latitudeDegrees) && std::isfinite(location.longitudeDegrees) &&
@@ -25,10 +67,10 @@ bool validLocation(const A::GnssLocation& location) {
 }
 
 bool inRange(double value, double low, double high) {
-    return std::isfinite(value) && value >= low && value <= high;
+    return sanitize::finiteInRange(value, low, high);
 }
 
-bool nonNegative(double value) { return std::isfinite(value) && value >= 0.0; }
+bool nonNegative(double value) { return sanitize::finiteNonNegative(value); }
 
 bool validPosition(double latitude, double longitude, double altitude) {
     return inRange(latitude, -90.0, 90.0) && inRange(longitude, -180.0, 180.0) &&
@@ -56,18 +98,22 @@ bool validSdkSvid(int32_t constellation, int32_t svid) {
     }
 }
 
-A::GnssLocation toAidlLocation(const mnl::MnlLocation& src) {
+std::optional<A::GnssLocation> toAidlLocation(const mnl::MnlLocation& src) {
+    const sanitize::Location clean = sanitize::location(src);
+    if (!clean.valid) {
+        return std::nullopt;
+    }
     A::GnssLocation dst;
-    dst.gnssLocationFlags = static_cast<int32_t>(src.flags & 0xffu);
-    dst.latitudeDegrees = src.latitudeDegrees;
-    dst.longitudeDegrees = src.longitudeDegrees;
-    dst.altitudeMeters = src.altitudeMeters;
-    dst.speedMetersPerSec = src.speedMetersPerSec;
-    dst.bearingDegrees = src.bearingDegrees;
-    dst.horizontalAccuracyMeters = src.horizontalAccuracyMeters;
-    dst.verticalAccuracyMeters = src.verticalAccuracyMeters;
-    dst.speedAccuracyMetersPerSecond = src.speedAccuracyMetersPerSecond;
-    dst.bearingAccuracyDegrees = src.bearingAccuracyDegrees;
+    dst.gnssLocationFlags = clean.flags;
+    dst.latitudeDegrees = clean.latitudeDegrees;
+    dst.longitudeDegrees = clean.longitudeDegrees;
+    dst.altitudeMeters = clean.altitudeMeters;
+    dst.speedMetersPerSec = clean.speedMetersPerSec;
+    dst.bearingDegrees = clean.bearingDegrees;
+    dst.horizontalAccuracyMeters = clean.horizontalAccuracyMeters;
+    dst.verticalAccuracyMeters = clean.verticalAccuracyMeters;
+    dst.speedAccuracyMetersPerSecond = clean.speedAccuracyMetersPerSecond;
+    dst.bearingAccuracyDegrees = clean.bearingAccuracyDegrees;
     dst.timestampMillis = src.timestampMs;
     if ((src.elapsedRealtimeFlags & A::ElapsedRealtime::HAS_TIMESTAMP_NS) != 0 &&
         src.elapsedRealtimeTimestampNs <=
@@ -91,22 +137,16 @@ std::vector<A::IGnssCallback::GnssSvInfo> toAidlSvList(const mnl::MnlSvStatus& s
     std::vector<A::IGnssCallback::GnssSvInfo> out;
     out.reserve(status.svs.size());
     for (const auto& sv : status.svs) {
+        const sanitize::SvInfo clean = sanitize::svInfo(sv);
         A::IGnssCallback::GnssSvInfo dst;
         dst.svid = sv.svid;
         dst.constellation = static_cast<A::GnssConstellationType>(sv.constellation);
-        dst.cN0Dbhz = sv.cN0Dbhz;
-        dst.basebandCN0DbHz = static_cast<float>(sv.basebandCN0DbHz);
-        dst.elevationDegrees = sv.elevationDegrees;
-        dst.azimuthDegrees = sv.azimuthDegrees;
-        dst.svFlag = static_cast<int32_t>(sv.flags);
-        double freq = sv.carrierFrequencyHz;
-        if (std::isfinite(freq) && freq >= 0.0 &&
-            freq < static_cast<double>(std::numeric_limits<int64_t>::max())) {
-            dst.carrierFrequencyHz = static_cast<int64_t>(freq);
-        } else {
-            dst.svFlag &=
-                    ~static_cast<int32_t>(A::IGnssCallback::GnssSvFlags::HAS_CARRIER_FREQUENCY);
-        }
+        dst.cN0Dbhz = clean.cN0Dbhz;
+        dst.basebandCN0DbHz = clean.basebandCN0DbHz;
+        dst.elevationDegrees = clean.elevationDegrees;
+        dst.azimuthDegrees = clean.azimuthDegrees;
+        dst.svFlag = clean.svFlag;
+        dst.carrierFrequencyHz = clean.carrierFrequencyHz;
         out.push_back(dst);
     }
     return out;
@@ -143,20 +183,21 @@ int32_t mapCapabilities(uint32_t rawGpsCaps, int32_t rawAidlCaps) {
 A::GnssData toAidlGnssData(const mnl::MnlGnssData& data,
                            const mnl::MnlPvtCorrelation* matchedPvt) {
     A::GnssData out;
-    out.clock.gnssClockFlags = data.clock.flags;
+    const sanitize::Clock cleanClock = sanitize::clock(data.clock);
+    out.clock.gnssClockFlags = cleanClock.flags;
     out.clock.leapSecond = data.clock.leapSecond;
     out.clock.timeNs = data.clock.timeNs;
-    out.clock.timeUncertaintyNs = data.clock.timeUncertaintyNs;
+    out.clock.timeUncertaintyNs = cleanClock.timeUncertaintyNs;
     out.clock.fullBiasNs = data.clock.fullBiasNs;
-    out.clock.biasNs = data.clock.biasNs;
-    out.clock.biasUncertaintyNs = data.clock.biasUncertaintyNs;
-    out.clock.driftNsps = data.clock.driftNsps;
-    out.clock.driftUncertaintyNsps = data.clock.driftUncertaintyNsps;
+    out.clock.biasNs = cleanClock.biasNs;
+    out.clock.biasUncertaintyNs = cleanClock.biasUncertaintyNs;
+    out.clock.driftNsps = cleanClock.driftNsps;
+    out.clock.driftUncertaintyNsps = cleanClock.driftUncertaintyNsps;
     out.clock.hwClockDiscontinuityCount =
             static_cast<int32_t>(data.clock.hwClockDiscontinuityCount);
     out.clock.referenceSignalTypeForIsb.constellation =
             static_cast<A::GnssConstellationType>(data.clock.refConstellation);
-    out.clock.referenceSignalTypeForIsb.carrierFrequencyHz = data.clock.refCarrierFrequencyHz;
+    out.clock.referenceSignalTypeForIsb.carrierFrequencyHz = cleanClock.refCarrierFrequencyHz;
     out.clock.referenceSignalTypeForIsb.codeType = data.clock.refCodeType;
 
     int64_t nowNs = DirectMnlBackend::bootTimeNs();
@@ -167,43 +208,52 @@ A::GnssData toAidlGnssData(const mnl::MnlGnssData& data,
     }
 
     using M = A::GnssMeasurement;
-    constexpr int32_t kBaseFlagMask =
-            M::HAS_SNR | M::HAS_CARRIER_FREQUENCY | M::HAS_CARRIER_CYCLES | M::HAS_CARRIER_PHASE |
-            M::HAS_CARRIER_PHASE_UNCERTAINTY | M::HAS_AUTOMATIC_GAIN_CONTROL | M::HAS_FULL_ISB |
-            M::HAS_FULL_ISB_UNCERTAINTY | M::HAS_SATELLITE_ISB | M::HAS_SATELLITE_ISB_UNCERTAINTY;
+    static_assert(sanitize::kMeasFlagMask ==
+                  (M::HAS_SNR | M::HAS_CARRIER_FREQUENCY | M::HAS_CARRIER_CYCLES |
+                   M::HAS_CARRIER_PHASE | M::HAS_CARRIER_PHASE_UNCERTAINTY |
+                   M::HAS_AUTOMATIC_GAIN_CONTROL | M::HAS_FULL_ISB | M::HAS_FULL_ISB_UNCERTAINTY |
+                   M::HAS_SATELLITE_ISB | M::HAS_SATELLITE_ISB_UNCERTAINTY));
+
+    const bool pairPvt = matchedPvt != nullptr &&
+                         sanitize::pvtEntriesPairable(matchedPvt->entries.size(),
+                                                      data.measurements.size());
 
     out.measurements.reserve(data.measurements.size());
     for (size_t i = 0; i < data.measurements.size(); ++i) {
         const auto& src = data.measurements[i];
+        const sanitize::Measurement clean = sanitize::measurement(src);
+        if (!clean.keep) {
+            continue;
+        }
         A::GnssMeasurement dst;
-        dst.flags = static_cast<int32_t>(src.flags) & kBaseFlagMask;
+        dst.flags = clean.flags;
         dst.svid = src.svid;
         dst.signalType.constellation = static_cast<A::GnssConstellationType>(src.constellation);
-        dst.signalType.carrierFrequencyHz = src.carrierFrequencyHz;
+        dst.signalType.carrierFrequencyHz = clean.carrierFrequencyHz;
         dst.signalType.codeType = src.codeType;
         dst.timeOffsetNs = src.timeOffsetNs;
         dst.state = static_cast<int32_t>(src.state);
         dst.receivedSvTimeInNs = src.receivedSvTimeInNs;
         dst.receivedSvTimeUncertaintyInNs = src.receivedSvTimeUncertaintyInNs;
-        dst.antennaCN0DbHz = src.cN0DbHz;
-        dst.basebandCN0DbHz = src.basebandCN0DbHz;
+        dst.antennaCN0DbHz = clean.antennaCN0DbHz;
+        dst.basebandCN0DbHz = clean.basebandCN0DbHz;
         dst.pseudorangeRateMps = src.pseudorangeRateMps;
         dst.pseudorangeRateUncertaintyMps = src.pseudorangeRateUncertaintyMps;
         dst.accumulatedDeltaRangeState = src.accumulatedDeltaRangeState;
         dst.accumulatedDeltaRangeM = src.accumulatedDeltaRangeM;
         dst.accumulatedDeltaRangeUncertaintyM = src.accumulatedDeltaRangeUncertaintyM;
         dst.carrierCycles = src.carrierCycles;
-        dst.carrierPhase = src.carrierPhase;
-        dst.carrierPhaseUncertainty = src.carrierPhaseUncertainty;
+        dst.carrierPhase = clean.carrierPhase;
+        dst.carrierPhaseUncertainty = clean.carrierPhaseUncertainty;
         dst.multipathIndicator = static_cast<A::GnssMultipathIndicator>(src.multipathIndicator);
-        dst.snrDb = src.snrDb;
-        dst.agcLevelDb = src.agcLevelDb;
-        dst.fullInterSignalBiasNs = src.fullInterSignalBiasNs;
-        dst.fullInterSignalBiasUncertaintyNs = src.fullInterSignalBiasUncertaintyNs;
-        dst.satelliteInterSignalBiasNs = src.satelliteInterSignalBiasNs;
-        dst.satelliteInterSignalBiasUncertaintyNs = src.satelliteInterSignalBiasUncertaintyNs;
+        dst.snrDb = clean.snrDb;
+        dst.agcLevelDb = clean.agcLevelDb;
+        dst.fullInterSignalBiasNs = clean.fullInterSignalBiasNs;
+        dst.fullInterSignalBiasUncertaintyNs = clean.fullInterSignalBiasUncertaintyNs;
+        dst.satelliteInterSignalBiasNs = clean.satelliteInterSignalBiasNs;
+        dst.satelliteInterSignalBiasUncertaintyNs = clean.satelliteInterSignalBiasUncertaintyNs;
 
-        if (matchedPvt != nullptr && i < matchedPvt->entries.size()) {
+        if (pairPvt) {
             const auto& pvt = matchedPvt->entries[i];
             int32_t pvtFlags = static_cast<int32_t>(pvt.satPvtFlags & 0x7u);
             if (pvtFlags != 0) {
@@ -440,17 +490,19 @@ ndk::ScopedAStatus DirectGnssDebug::getDebugData(DebugData* result) {
     }
     DebugDataSnapshot snap = backend_->getDebugSnapshot();
     DebugData out{};
-    out.position.valid = snap.position.valid;
-    out.position.latitudeDegrees = snap.position.latitudeDegrees;
-    out.position.longitudeDegrees = snap.position.longitudeDegrees;
-    out.position.altitudeMeters = snap.position.altitudeMeters;
-    out.position.speedMetersPerSec = snap.position.speedMetersPerSec;
-    out.position.bearingDegrees = snap.position.bearingDegrees;
-    out.position.horizontalAccuracyMeters = snap.position.horizontalAccuracyMeters;
-    out.position.verticalAccuracyMeters = snap.position.verticalAccuracyMeters;
-    out.position.speedAccuracyMetersPerSecond = snap.position.speedAccuracyMetersPerSecond;
-    out.position.bearingAccuracyDegrees = snap.position.bearingAccuracyDegrees;
-    out.position.ageSeconds = snap.position.ageSeconds;
+    if (sanitize::debugPositionUsable(snap.position)) {
+        out.position.valid = true;
+        out.position.latitudeDegrees = snap.position.latitudeDegrees;
+        out.position.longitudeDegrees = snap.position.longitudeDegrees;
+        out.position.altitudeMeters = snap.position.altitudeMeters;
+        out.position.speedMetersPerSec = snap.position.speedMetersPerSec;
+        out.position.bearingDegrees = snap.position.bearingDegrees;
+        out.position.horizontalAccuracyMeters = snap.position.horizontalAccuracyMeters;
+        out.position.verticalAccuracyMeters = snap.position.verticalAccuracyMeters;
+        out.position.speedAccuracyMetersPerSecond = snap.position.speedAccuracyMetersPerSecond;
+        out.position.bearingAccuracyDegrees = snap.position.bearingAccuracyDegrees;
+        out.position.ageSeconds = snap.position.ageSeconds;
+    }
     out.time.timeEstimateMs = snap.time.timeEstimateMs;
     out.time.timeUncertaintyNs = snap.time.timeUncertaintyNs;
     out.time.frequencyUncertaintyNsPerSec = snap.time.frequencyUncertaintyNsPerSec;
@@ -965,24 +1017,32 @@ ndk::ScopedAStatus DirectAGnssRil::setCallback(
 }
 
 ndk::ScopedAStatus DirectAGnssRil::setRefLocation(const AGnssRefLocation& location) {
+    static_assert(sanitize::kRefLocationGsmCellId ==
+                  static_cast<int32_t>(AGnssRefLocationType::GSM_CELLID));
+    static_assert(sanitize::kRefLocationUmtsCellId ==
+                  static_cast<int32_t>(AGnssRefLocationType::UMTS_CELLID));
+    static_assert(sanitize::kRefLocationLteCellId ==
+                  static_cast<int32_t>(AGnssRefLocationType::LTE_CELLID));
+    static_assert(sanitize::kRefLocationNrCellId ==
+                  static_cast<int32_t>(AGnssRefLocationType::NR_CELLID));
     const auto& cell = location.cellID;
-    if (location.type == AGnssRefLocationType::NR_CELLID) {
-        return directError();
-    }
-    int32_t type = static_cast<int32_t>(location.type);
-    auto fits16 = [](int32_t value) { return value >= 0 && value <= 65535; };
-    if ((type != 1 && type != 2 && type != 4) || cell.type != location.type || !fits16(cell.mcc) ||
-        !fits16(cell.mnc) || !fits16(cell.lac) || !fits16(cell.tac) || !fits16(cell.pcid) ||
-        cell.cid < 0 || cell.cid > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
-        return directError(A::IGnss::ERROR_INVALID_ARGUMENT);
-    }
-    if (type == 4) {
-        __android_log_print(ANDROID_LOG_WARN, "gnss-mindone-direct",
-                            "AGnssRil::setRefLocation LTE_CELLID unsupported by MNL protocol");
+    sanitize::RefLocationInput input;
+    input.type = static_cast<int32_t>(location.type);
+    input.cellType = static_cast<int32_t>(cell.type);
+    input.mcc = cell.mcc;
+    input.mnc = cell.mnc;
+    input.lac = cell.lac;
+    input.cid = cell.cid;
+    input.tac = cell.tac;
+    input.pcid = cell.pcid;
+    const sanitize::RefLocationWire wire = sanitize::refLocation(input);
+    if (wire.status == sanitize::RefLocationStatus::Unsupported) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
     }
-    return backend_->setRefLocation(type, cell.mcc, cell.mnc, cell.lac,
-                                    static_cast<int32_t>(cell.cid))
+    if (wire.status != sanitize::RefLocationStatus::Ok) {
+        return directError(A::IGnss::ERROR_INVALID_ARGUMENT);
+    }
+    return backend_->setRefLocation(wire.type, wire.mcc, wire.mnc, wire.lac, wire.cid)
                    ? ndk::ScopedAStatus::ok()
                    : directError();
 }
@@ -1126,8 +1186,12 @@ ndk::ScopedAStatus DirectGnss::setCallback(const std::shared_ptr<A::IGnssCallbac
     auto slot = std::make_shared<DirectCallbackSlot<A::IGnssCallback>>(callback);
     auto listener = std::make_shared<GnssEventListener>();
     listener->onLocation = [slot](const mnl::MnlLocation& loc) {
+        auto converted = toAidlLocation(loc);
+        if (!converted.has_value()) {
+            return;
+        }
         if (auto target = slot->get()) {
-            auto sent = target->gnssLocationCb(toAidlLocation(loc));
+            auto sent = target->gnssLocationCb(*converted);
             static_cast<void>(sent.isOk());
         }
     };
@@ -1213,10 +1277,11 @@ ndk::ScopedAStatus DirectGnss::resetLocked() {
     if (!slot_) {
         return ndk::ScopedAStatus::ok();
     }
+    const bool closed = backend_->closeSession();
     slot_->invalidate();
     slot_.reset();
     clientDeath_.reset();
-    return backend_->closeSession() ? ndk::ScopedAStatus::ok() : directError();
+    return closed ? ndk::ScopedAStatus::ok() : directError();
 }
 
 ndk::ScopedAStatus DirectGnss::closeSession(bool wait, const void* cookie) {

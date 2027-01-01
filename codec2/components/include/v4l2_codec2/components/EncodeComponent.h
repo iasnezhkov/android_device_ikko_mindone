@@ -76,6 +76,7 @@ protected:
     void startTask(bool* success, ::base::WaitableEvent* done);
 
     void stopTask(::base::WaitableEvent* done);
+    c2_status_t stopLocked();
 
     void queueTask(std::unique_ptr<C2Work> work);
 

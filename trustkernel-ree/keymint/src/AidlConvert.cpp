@@ -66,60 +66,99 @@ std::vector<uint8_t> strToBytes(const std::string& s) {
     return std::vector<uint8_t>(s.begin(), s.end());
 }
 
-KmParam aidlParamToKm(const KeyParameter& p) {
-    KmParam out;
-    out.tag = static_cast<uint32_t>(p.tag);
-    switch (p.value.getTag()) {
-        case KeyParameterValue::algorithm:
-            out.integer_value = static_cast<uint32_t>(p.value.get<KeyParameterValue::algorithm>());
-            break;
-        case KeyParameterValue::blockMode:
-            out.integer_value = static_cast<uint32_t>(p.value.get<KeyParameterValue::blockMode>());
-            break;
-        case KeyParameterValue::paddingMode:
-            out.integer_value =
-                static_cast<uint32_t>(p.value.get<KeyParameterValue::paddingMode>());
-            break;
-        case KeyParameterValue::digest:
-            out.integer_value = static_cast<uint32_t>(p.value.get<KeyParameterValue::digest>());
-            break;
-        case KeyParameterValue::ecCurve:
-            out.integer_value = static_cast<uint32_t>(p.value.get<KeyParameterValue::ecCurve>());
-            break;
-        case KeyParameterValue::origin:
-            out.integer_value = static_cast<uint32_t>(p.value.get<KeyParameterValue::origin>());
-            break;
-        case KeyParameterValue::keyPurpose:
-            out.integer_value = static_cast<uint32_t>(p.value.get<KeyParameterValue::keyPurpose>());
-            break;
-        case KeyParameterValue::hardwareAuthenticatorType:
-            out.integer_value = static_cast<uint32_t>(
-                p.value.get<KeyParameterValue::hardwareAuthenticatorType>());
-            break;
-        case KeyParameterValue::securityLevel:
-            out.integer_value =
-                static_cast<uint32_t>(p.value.get<KeyParameterValue::securityLevel>());
-            break;
-        case KeyParameterValue::boolValue:
-            out.integer_value = p.value.get<KeyParameterValue::boolValue>() ? 1u : 0u;
-            break;
-        case KeyParameterValue::integer:
-            out.integer_value = static_cast<uint32_t>(p.value.get<KeyParameterValue::integer>());
-            break;
-        case KeyParameterValue::longInteger:
-            out.integer_value =
-                static_cast<uint64_t>(p.value.get<KeyParameterValue::longInteger>());
-            break;
-        case KeyParameterValue::dateTime:
-            out.integer_value = static_cast<uint64_t>(p.value.get<KeyParameterValue::dateTime>());
-            break;
-        case KeyParameterValue::blob:
-            out.blob_value = p.value.get<KeyParameterValue::blob>();
-            break;
-        default:
-            break;
+bool aidlParamToKm(const KeyParameter& p, KmParam* out) {
+    if (out == nullptr || p.tag == Tag::INVALID) {
+        return false;
     }
-    return out;
+    const uint32_t raw_tag = static_cast<uint32_t>(p.tag);
+    const uint32_t type = raw_tag & kTagTypeMask;
+    KmParam km{};
+    km.tag = raw_tag;
+    const auto vtag = p.value.getTag();
+    if (type == kTagTypeBool) {
+        if (vtag != KeyParameterValue::boolValue) {
+            return false;
+        }
+        km.integer_value = p.value.get<KeyParameterValue::boolValue>() ? 1u : 0u;
+    } else if (type == kTagTypeUint || type == kTagTypeUintRep) {
+        if (vtag != KeyParameterValue::integer) {
+            return false;
+        }
+        km.integer_value = static_cast<uint32_t>(p.value.get<KeyParameterValue::integer>());
+    } else if (type == kTagTypeUlong || type == kTagTypeUlongRep) {
+        if (vtag != KeyParameterValue::longInteger) {
+            return false;
+        }
+        km.integer_value = static_cast<uint64_t>(p.value.get<KeyParameterValue::longInteger>());
+    } else if (type == kTagTypeDate) {
+        if (vtag != KeyParameterValue::dateTime) {
+            return false;
+        }
+        km.integer_value = static_cast<uint64_t>(p.value.get<KeyParameterValue::dateTime>());
+    } else if (type == kTagTypeBytes || type == kTagTypeBignum) {
+        if (vtag != KeyParameterValue::blob) {
+            return false;
+        }
+        km.blob_value = p.value.get<KeyParameterValue::blob>();
+    } else if (type == kTagTypeEnum || type == kTagTypeEnumRep) {
+        switch (p.tag) {
+            case Tag::ALGORITHM:
+                if (vtag != KeyParameterValue::algorithm) return false;
+                km.integer_value =
+                    static_cast<uint32_t>(p.value.get<KeyParameterValue::algorithm>());
+                break;
+            case Tag::BLOCK_MODE:
+                if (vtag != KeyParameterValue::blockMode) return false;
+                km.integer_value =
+                    static_cast<uint32_t>(p.value.get<KeyParameterValue::blockMode>());
+                break;
+            case Tag::PADDING:
+                if (vtag != KeyParameterValue::paddingMode) return false;
+                km.integer_value =
+                    static_cast<uint32_t>(p.value.get<KeyParameterValue::paddingMode>());
+                break;
+            case Tag::DIGEST:
+            case Tag::RSA_OAEP_MGF_DIGEST:
+                if (vtag != KeyParameterValue::digest) return false;
+                km.integer_value =
+                    static_cast<uint32_t>(p.value.get<KeyParameterValue::digest>());
+                break;
+            case Tag::EC_CURVE:
+                if (vtag != KeyParameterValue::ecCurve) return false;
+                km.integer_value =
+                    static_cast<uint32_t>(p.value.get<KeyParameterValue::ecCurve>());
+                break;
+            case Tag::ORIGIN:
+                if (vtag != KeyParameterValue::origin) return false;
+                km.integer_value =
+                    static_cast<uint32_t>(p.value.get<KeyParameterValue::origin>());
+                break;
+            case Tag::PURPOSE:
+                if (vtag != KeyParameterValue::keyPurpose) return false;
+                km.integer_value =
+                    static_cast<uint32_t>(p.value.get<KeyParameterValue::keyPurpose>());
+                break;
+            case Tag::USER_AUTH_TYPE:
+                if (vtag != KeyParameterValue::hardwareAuthenticatorType) return false;
+                km.integer_value = static_cast<uint32_t>(
+                    p.value.get<KeyParameterValue::hardwareAuthenticatorType>());
+                break;
+            case Tag::HARDWARE_TYPE:
+                if (vtag != KeyParameterValue::securityLevel) return false;
+                km.integer_value =
+                    static_cast<uint32_t>(p.value.get<KeyParameterValue::securityLevel>());
+                break;
+            default:
+                if (vtag != KeyParameterValue::integer) return false;
+                km.integer_value =
+                    static_cast<uint32_t>(p.value.get<KeyParameterValue::integer>());
+                break;
+        }
+    } else {
+        return false;
+    }
+    *out = std::move(km);
+    return true;
 }
 
 KeyParameter kmParamToAidl(const KmParam& p) {
@@ -195,13 +234,21 @@ KeyParameter kmParamToAidl(const KmParam& p) {
     return ::ndk::ScopedAStatus(AStatus_fromServiceSpecificError(err));
 }
 
-std::vector<KmParam> aidlParamsToKm(const std::vector<KeyParameter>& params) {
-    std::vector<KmParam> out;
-    out.reserve(params.size());
-    for (const auto& p : params) {
-        out.push_back(aidlParamToKm(p));
+bool aidlParamsToKm(const std::vector<KeyParameter>& params, std::vector<KmParam>* out) {
+    if (out == nullptr) {
+        return false;
     }
-    return out;
+    out->clear();
+    out->reserve(params.size());
+    for (const auto& p : params) {
+        KmParam km{};
+        if (!aidlParamToKm(p, &km)) {
+            out->clear();
+            return false;
+        }
+        out->push_back(std::move(km));
+    }
+    return true;
 }
 
 std::vector<KeyParameter> kmParamsToAidl(const std::vector<KmParam>& params) {
@@ -234,15 +281,25 @@ std::vector<KeyCharacteristics> kmCharacteristicsToAidl(
     return out;
 }
 
-std::optional<KmAttestationKey> aidlAttestationKeyToKm(const std::optional<AttestationKey>& att) {
-    if (!att.has_value()) {
-        return std::nullopt;
+bool aidlAttestationKeyToKm(
+    const std::optional<AttestationKey>& att,
+    std::optional<KmAttestationKey>* out) {
+    if (out == nullptr) {
+        return false;
     }
-    KmAttestationKey out;
-    out.key_blob = att->keyBlob;
-    out.attest_key_params = aidlParamsToKm(att->attestKeyParams);
-    out.issuer_subject_name = att->issuerSubjectName;
-    return out;
+    if (!att.has_value()) {
+        *out = std::nullopt;
+        return true;
+    }
+    KmAttestationKey km{};
+    km.key_blob = att->keyBlob;
+    if (!aidlParamsToKm(att->attestKeyParams, &km.attest_key_params)) {
+        *out = std::nullopt;
+        return false;
+    }
+    km.issuer_subject_name = att->issuerSubjectName;
+    *out = std::move(km);
+    return true;
 }
 
 std::optional<KmHwAuthToken> aidlAuthTokenToKm(const std::optional<HardwareAuthToken>& tok) {

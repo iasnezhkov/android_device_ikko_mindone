@@ -104,6 +104,7 @@ class SessionBridge : public fp::BnSession {
     std::unique_ptr<TkKeyMintHatVerifier> hatVerifier_;
     std::mutex hatVerifierLock_;
     ::android::sp<HidlCallback> hidlCb_;
+    std::atomic<bool> active_{true};
     std::atomic<bool> dead_{false};
     std::atomic<bool> hwUnavailableNotified_{false};
 };

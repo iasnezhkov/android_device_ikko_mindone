@@ -34,13 +34,12 @@ constexpr uint32_t kTagConfirmationToken = 0x900003EDu;
 MindOneKeyMintOperation::MindOneKeyMintOperation(
     std::shared_ptr<KeyMintTaClient> client,
     uint64_t op_handle)
-    : client_(std::move(client)), op_handle_(op_handle) {}
+    : client_(std::move(client)), op_(op_handle) {}
 
 MindOneKeyMintOperation::~MindOneKeyMintOperation() {
     std::lock_guard<std::mutex> lock(op_mutex_);
-    if (op_handle_ != 0u && client_) {
-        client_->abort(op_handle_);
-        op_handle_ = 0u;
+    if (op_.active() && client_) {
+        client_->abort(op_.release());
     }
 }
 
@@ -49,18 +48,19 @@ MindOneKeyMintOperation::~MindOneKeyMintOperation() {
     const std::optional<HardwareAuthToken>& authToken,
     const std::optional<TimeStampToken>&) {
     std::lock_guard<std::mutex> lock(op_mutex_);
-    if (op_handle_ == 0u || !client_) {
+    if (!op_.active() || !client_) {
         return kmErrorToStatus(kKmErrorInvalidOperationHandle);
     }
     std::vector<KmParam> params;
     params.push_back(KmParam::makeBytes(kTagAssociatedData, input));
     KmUpdateResult res{};
     const int32_t err =
-        client_->update(op_handle_, params, {}, aidlAuthTokenToKm(authToken), &res);
-    if (err != kKmErrorOk) {
-        op_handle_ = 0u;
+        client_->update(op_.handle(), params, {}, aidlAuthTokenToKm(authToken), &res);
+    const KeyMintUpdateOutcome outcome = op_.onUpdateAad(err);
+    if (outcome.abort_handle != 0u) {
+        client_->abort(outcome.abort_handle);
     }
-    return kmErrorToStatus(err);
+    return kmErrorToStatus(outcome.error);
 }
 
 ::ndk::ScopedAStatus MindOneKeyMintOperation::update(
@@ -72,20 +72,18 @@ MindOneKeyMintOperation::~MindOneKeyMintOperation() {
         return kmErrorToStatus(kKmErrorOutputParameterNull);
     }
     std::lock_guard<std::mutex> lock(op_mutex_);
-    if (op_handle_ == 0u || !client_) {
+    if (!op_.active() || !client_) {
         return kmErrorToStatus(kKmErrorInvalidOperationHandle);
     }
     KmUpdateResult res{};
     const int32_t err =
-        client_->update(op_handle_, {}, input, aidlAuthTokenToKm(authToken), &res);
-    if (err != kKmErrorOk) {
-        op_handle_ = 0u;
-        return kmErrorToStatus(err);
+        client_->update(op_.handle(), {}, input, aidlAuthTokenToKm(authToken), &res);
+    const KeyMintUpdateOutcome outcome = op_.onUpdate(err, res.input_consumed, input.size());
+    if (outcome.abort_handle != 0u) {
+        client_->abort(outcome.abort_handle);
     }
-    if (res.input_consumed != input.size()) {
-        client_->abort(op_handle_);
-        op_handle_ = 0u;
-        return kmErrorToStatus(kKmErrorInvalidInputLength);
+    if (outcome.error != kKmErrorOk) {
+        return kmErrorToStatus(outcome.error);
     }
     *out = std::move(res.output);
     return ::ndk::ScopedAStatus::ok();
@@ -102,7 +100,7 @@ MindOneKeyMintOperation::~MindOneKeyMintOperation() {
         return kmErrorToStatus(kKmErrorOutputParameterNull);
     }
     std::lock_guard<std::mutex> lock(op_mutex_);
-    if (op_handle_ == 0u || !client_) {
+    if (!op_.active() || !client_) {
         return kmErrorToStatus(kKmErrorInvalidOperationHandle);
     }
     std::vector<KmParam> params;
@@ -115,13 +113,12 @@ MindOneKeyMintOperation::~MindOneKeyMintOperation() {
 
     KmFinishResult res{};
     const int32_t err = client_->finish(
-        op_handle_,
+        op_.release(),
         params,
         in_bytes,
         sig_bytes,
         aidlAuthTokenToKm(authToken),
         &res);
-    op_handle_ = 0u;
     if (err != kKmErrorOk) {
         return kmErrorToStatus(err);
     }
@@ -131,8 +128,7 @@ MindOneKeyMintOperation::~MindOneKeyMintOperation() {
 
 ::ndk::ScopedAStatus MindOneKeyMintOperation::abort() {
     std::lock_guard<std::mutex> lock(op_mutex_);
-    const uint64_t handle = op_handle_;
-    op_handle_ = 0u;
+    const uint64_t handle = op_.release();
     if (handle == 0u || !client_) {
         return ::ndk::ScopedAStatus::ok();
     }
@@ -195,11 +191,13 @@ bool MindOneKeyMintDevice::ensureConfigured(unsigned int max_attempts, unsigned 
     if (creationResult == nullptr) {
         return kmErrorToStatus(kKmErrorOutputParameterNull);
     }
+    std::vector<KmParam> km_params;
+    std::optional<KmAttestationKey> km_att;
+    if (!aidlParamsToKm(keyParams, &km_params) || !aidlAttestationKeyToKm(attestationKey, &km_att)) {
+        return kmErrorToStatus(kKmErrorInvalidArgument);
+    }
     KmKeyCreationResult res{};
-    const int32_t err = client_->generateKey(
-        aidlParamsToKm(keyParams),
-        aidlAttestationKeyToKm(attestationKey),
-        &res);
+    const int32_t err = client_->generateKey(km_params, km_att, &res);
     if (err != kKmErrorOk) {
         return kmErrorToStatus(err);
     }
@@ -219,12 +217,17 @@ bool MindOneKeyMintDevice::ensureConfigured(unsigned int max_attempts, unsigned 
     if (creationResult == nullptr) {
         return kmErrorToStatus(kKmErrorOutputParameterNull);
     }
+    std::vector<KmParam> km_params;
+    std::optional<KmAttestationKey> km_att;
+    if (!aidlParamsToKm(keyParams, &km_params) || !aidlAttestationKeyToKm(attestationKey, &km_att)) {
+        return kmErrorToStatus(kKmErrorInvalidArgument);
+    }
     KmKeyCreationResult res{};
     const int32_t err = client_->importKey(
-        aidlParamsToKm(keyParams),
+        km_params,
         static_cast<uint32_t>(keyFormat),
         keyData,
-        aidlAttestationKeyToKm(attestationKey),
+        km_att,
         &res);
     if (err != kKmErrorOk) {
         return kmErrorToStatus(err);
@@ -247,12 +250,16 @@ bool MindOneKeyMintDevice::ensureConfigured(unsigned int max_attempts, unsigned 
     if (creationResult == nullptr) {
         return kmErrorToStatus(kKmErrorOutputParameterNull);
     }
+    std::vector<KmParam> km_params;
+    if (!aidlParamsToKm(unwrappingParams, &km_params)) {
+        return kmErrorToStatus(kKmErrorInvalidArgument);
+    }
     KmKeyCreationResult res{};
     const int32_t err = client_->importWrappedKey(
         wrappedKeyData,
         wrappingKeyBlob,
         maskingKey,
-        aidlParamsToKm(unwrappingParams),
+        km_params,
         static_cast<uint64_t>(passwordSid),
         static_cast<uint64_t>(biometricSid),
         &res);
@@ -273,8 +280,11 @@ bool MindOneKeyMintDevice::ensureConfigured(unsigned int max_attempts, unsigned 
     if (keyBlob == nullptr) {
         return kmErrorToStatus(kKmErrorOutputParameterNull);
     }
-    return kmErrorToStatus(
-        client_->upgradeKey(keyBlobToUpgrade, aidlParamsToKm(upgradeParams), keyBlob));
+    std::vector<KmParam> km_params;
+    if (!aidlParamsToKm(upgradeParams, &km_params)) {
+        return kmErrorToStatus(kKmErrorInvalidArgument);
+    }
+    return kmErrorToStatus(client_->upgradeKey(keyBlobToUpgrade, km_params, keyBlob));
 }
 
 ::ndk::ScopedAStatus MindOneKeyMintDevice::deleteKey(const std::vector<uint8_t>& keyBlob) {
@@ -298,11 +308,15 @@ bool MindOneKeyMintDevice::ensureConfigured(unsigned int max_attempts, unsigned 
     if (result == nullptr) {
         return kmErrorToStatus(kKmErrorOutputParameterNull);
     }
+    std::vector<KmParam> km_params;
+    if (!aidlParamsToKm(params, &km_params)) {
+        return kmErrorToStatus(kKmErrorInvalidArgument);
+    }
     KmBeginResult res{};
     const int32_t err = client_->begin(
         static_cast<uint32_t>(purpose),
         keyBlob,
-        aidlParamsToKm(params),
+        km_params,
         aidlAuthTokenToKm(authToken),
         &res);
     if (err != kKmErrorOk) {

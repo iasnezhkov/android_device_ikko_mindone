@@ -3,7 +3,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::time::{Duration, Instant};
 
 use crate::wire::{
@@ -16,6 +16,7 @@ use crate::wire::{
 #[derive(Debug, Clone, Copy)]
 pub struct ChannelConfig {
     pub uicc_bind_ip: Ipv4Addr,
+    pub allow_private_destinations: bool,
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
 }
@@ -23,9 +24,41 @@ pub struct ChannelConfig {
 impl Default for ChannelConfig {
     fn default() -> Self {
         Self {
-            uicc_bind_ip: Ipv4Addr::UNSPECIFIED,
+            uicc_bind_ip: Ipv4Addr::LOCALHOST,
+            allow_private_destinations: false,
             connect_timeout: Duration::from_secs(10),
             io_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+fn is_allowed_ipv4_destination(v4: Ipv4Addr, allow_private: bool) -> bool {
+    if v4.octets()[0] == 0 || v4.is_multicast() || v4.is_broadcast() {
+        return false;
+    }
+    if !allow_private && (v4.is_loopback() || v4.is_link_local() || v4.is_private()) {
+        return false;
+    }
+    true
+}
+
+fn is_allowed_client_destination(addr: IpAddr, allow_private: bool) -> bool {
+    match addr {
+        IpAddr::V4(v4) => is_allowed_ipv4_destination(v4, allow_private),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_allowed_ipv4_destination(v4, allow_private);
+            }
+            if v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            if !allow_private && (v6.is_loopback() || is_link_local || is_ula) {
+                return false;
+            }
+            true
         }
     }
 }
@@ -100,7 +133,11 @@ impl ChannelManager {
             Err(_) => return (STATUS_ERR_PARAM, LINK_STATUS_CLOSED),
         };
         let slot = &mut self.slots[s][c];
-        if protocol != IPPROTO_TCP_U32 || port == 0 || slot.status >= 1 {
+        if protocol != IPPROTO_TCP_U32
+            || port < 1024
+            || !self.config.uicc_bind_ip.is_loopback()
+            || slot.status >= 1
+        {
             return (STATUS_ERR_PARAM, slot.link_status);
         }
         let bind_addr = SocketAddr::new(IpAddr::V4(self.config.uicc_bind_ip), port);
@@ -208,7 +245,9 @@ impl ChannelManager {
             Ok(idx) => idx,
             Err(_) => return (STATUS_ERR_PARAM, LINK_STATUS_CLOSED),
         };
-        if port == 0 {
+        if port == 0
+            || !is_allowed_client_destination(addr, self.config.allow_private_destinations)
+        {
             return (STATUS_ERR_PARAM, LINK_STATUS_CLOSED);
         }
         let slot = &mut self.slots[s][c];
@@ -319,6 +358,39 @@ impl ChannelManager {
         }
     }
 
+    pub fn pollable_fds(&self) -> Vec<RawFd> {
+        let mut fds = Vec::new();
+        for per_sim in &self.slots {
+            for slot in per_sim {
+                match &slot.mode {
+                    SlotMode::Idle => {}
+                    SlotMode::UiccServer {
+                        listener, client, ..
+                    } => {
+                        if client.is_none() {
+                            fds.push(listener.as_raw_fd());
+                        } else if !slot.rx_pending_cnf {
+                            if let Some(stream) = client.as_ref() {
+                                fds.push(stream.as_raw_fd());
+                            }
+                        }
+                    }
+                    SlotMode::ClientTcp { stream } => {
+                        if !slot.rx_pending_cnf {
+                            fds.push(stream.as_raw_fd());
+                        }
+                    }
+                    SlotMode::ClientUdp { socket } => {
+                        if !slot.rx_pending_cnf {
+                            fds.push(socket.as_raw_fd());
+                        }
+                    }
+                }
+            }
+        }
+        fds
+    }
+
     pub fn poll_events(&mut self) -> Vec<BipMessage> {
         let mut events = Vec::new();
         let mut rx_buf = [0u8; MAX_BIP_DATA_LEN];
@@ -334,8 +406,10 @@ impl ChannelManager {
                     } => {
                         if client.is_none() {
                             match listener.accept() {
-                                Ok((stream, _)) => {
-                                    if stream.set_nonblocking(true).is_ok() {
+                                Ok((stream, peer_addr)) => {
+                                    if peer_addr.ip().is_loopback()
+                                        && stream.set_nonblocking(true).is_ok()
+                                    {
                                         *client = Some(stream);
                                         slot.status = STATUS_ESTABLISHED;
                                         slot.link_status = LINK_STATUS_ESTABLISHED;

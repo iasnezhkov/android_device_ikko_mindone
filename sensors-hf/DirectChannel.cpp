@@ -10,6 +10,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef __ANDROID__
+#include <cutils/ashmem.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -139,13 +143,35 @@ DirectChannelManager::RegisterResult DirectChannelManager::registerAshmemChannel
     if (::fstat(fd, &st) != 0) {
         return RegisterResult::InvalidArgument;
     }
-    if (!S_ISREG(st.st_mode) && !S_ISCHR(st.st_mode)) {
+#ifdef __ANDROID__
+    bool validAshmem = ashmem_valid(fd) > 0;
+    if (validAshmem) {
+        const int regionSize = ashmem_get_size_region(fd);
+        if (regionSize < 0 || static_cast<size_t>(regionSize) < size) {
+            return RegisterResult::InvalidArgument;
+        }
+    } else if (S_ISREG(st.st_mode)) {
+        const int seals = ::fcntl(fd, F_GET_SEALS);
+        if (seals < 0 || (seals & F_SEAL_SHRINK) == 0) {
+            return RegisterResult::InvalidArgument;
+        }
+        struct stat postSealSt{};
+        if (::fstat(fd, &postSealSt) != 0 || !S_ISREG(postSealSt.st_mode) ||
+            postSealSt.st_size < 0 ||
+            static_cast<uint64_t>(postSealSt.st_size) < static_cast<uint64_t>(size)) {
+            return RegisterResult::InvalidArgument;
+        }
+    } else {
         return RegisterResult::InvalidArgument;
     }
-    if (S_ISREG(st.st_mode) &&
-        (st.st_size < 0 || static_cast<uint64_t>(st.st_size) < static_cast<uint64_t>(size))) {
+#else
+    if (!S_ISREG(st.st_mode)) {
         return RegisterResult::InvalidArgument;
     }
+    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) < static_cast<uint64_t>(size)) {
+        return RegisterResult::InvalidArgument;
+    }
+#endif
 
     {
         std::lock_guard<std::mutex> guard(controlLock_);
@@ -171,6 +197,7 @@ DirectChannelManager::RegisterResult DirectChannelManager::registerAshmemChannel
         ::close(dupFd);
         return RegisterResult::NoMemory;
     }
+    std::memset(base, 0, size);
 
     bool inserted = false;
     {
@@ -182,7 +209,6 @@ DirectChannelManager::RegisterResult DirectChannelManager::registerAshmemChannel
                 if (handle <= 0) {
                     break;
                 }
-                std::memset(base, 0, size);
                 slot.handle = handle;
                 slot.fd = dupFd;
                 slot.base = base;

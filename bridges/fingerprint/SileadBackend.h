@@ -15,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -66,6 +67,9 @@ class SileadBackend {
     bool isInitialized() const { return initialized_.load(std::memory_order_acquire); }
 
     void setCallbacks(BackendCallbacks callbacks);
+    void detachCallbacks();
+    uint64_t getEnrolledUserSecureId();
+    std::optional<size_t> enrolledTemplateCount();
     int32_t setActiveGroup(uint32_t gid, const std::string& storePath);
 
     uint64_t preEnroll();

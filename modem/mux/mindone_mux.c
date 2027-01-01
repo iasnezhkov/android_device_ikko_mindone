@@ -6,6 +6,7 @@
 #include <android/log.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
@@ -707,13 +708,16 @@ static int modem_handshake(void)
 
 static void drop_root(void)
 {
-	if (getuid() != 0)
+	if (getuid() != 0 && geteuid() != 0)
 		return;
-	prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0);
-	if (setuid(AID_RADIO))
-		LOGE("setuid radio: %s", strerror(errno));
-	else
-		LOGI("switched to user radio");
+	if (prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0) || setgroups(0, NULL) ||
+	    setgid(AID_RADIO) || setuid(AID_RADIO) ||
+	    getuid() != AID_RADIO || geteuid() != AID_RADIO ||
+	    getgid() != AID_RADIO || getegid() != AID_RADIO) {
+		LOGE("drop_root failed: %s", strerror(errno));
+		_exit(1);
+	}
+	LOGI("switched to user radio");
 }
 
 static void setup_complete(void)
@@ -1381,7 +1385,7 @@ int main(int argc, char **argv)
 	signal(SIGHUP, SIG_IGN);
 	signal(SIGUSR1, SIG_IGN);
 	signal(SIGUSR2, SIG_IGN);
-	umask(0);
+	umask(0077);
 
 	prop_set("vendor.ril.muxreport.run", "0");
 	prop_set("vendor.ril.mux.ee.md1", "0");

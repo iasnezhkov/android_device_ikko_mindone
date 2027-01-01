@@ -18,7 +18,7 @@ diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/sr
 index bfae3b7..45f12b2 100644
 --- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
 +++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
-@@ -657,6 +657,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -658,6 +658,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                      tapY,
                      maxResViewFinder.width,
                      maxResViewFinder.height,
@@ -26,7 +26,7 @@ index bfae3b7..45f12b2 100644
                  )
                  viewFinderFocus.x = tapX - (viewFinderFocus.width / 2f)
                  viewFinderFocus.y = tapY - (viewFinderFocus.height / 2f)
-@@ -2144,6 +2145,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -2150,6 +2151,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
      private fun captureMaxResPhoto(request: MindOneMaxResCapturer.Request) {
          lifecycleScope.launch {
              if (maxResSession.isActiveFor(request.cameraId, request.outputMode)) {
@@ -35,7 +35,7 @@ index bfae3b7..45f12b2 100644
                  try {
                      if (request.outputMode == MindOneMaxResCapturer.OutputMode.JPEG) {
                          val jpegBytes = maxResSession.captureBytes(
-@@ -2152,23 +2155,69 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -2158,23 +2161,69 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                          )
                          viewModel.saveMaxResJpegAsync(request, jpegBytes)
                      } else {
@@ -1294,7 +1294,7 @@ diff --git a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel
 index d9db1b4..3814144 100644
 --- a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
 +++ b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
-@@ -1151,6 +1151,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1162,6 +1162,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                  PhotoOutputFormat.RAW_JPEG -> MindOneMaxResCapturer.OutputMode.RAW_JPEG
                  else -> MindOneMaxResCapturer.OutputMode.JPEG
              }
@@ -1302,7 +1302,7 @@ index d9db1b4..3814144 100644
              cameraState.value = CameraState.TAKING_PHOTO
              val evIndex = Int.mapToRange(
                  activeConfig.camera.exposureCompensationRange,
-@@ -1177,6 +1178,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1188,6 +1189,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
              return
          }
  
@@ -1310,7 +1310,7 @@ index d9db1b4..3814144 100644
          cameraState.value = CameraState.TAKING_PHOTO
  
          val photoOutputStream = if (inSingleCaptureMode.value) {
-@@ -1692,6 +1694,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1706,6 +1708,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                  mediaRepository.broadcastNewPicture(it)
              }
          }
@@ -1318,7 +1318,7 @@ index d9db1b4..3814144 100644
          cameraState.value = CameraState.IDLE
          emitEvent(
              Event.PhotoCaptureStatus.MaxResImageSaved(
-@@ -1703,21 +1706,82 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1717,21 +1720,82 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
  
      fun onMaxResPhotoFailed(error: Throwable) {
          Log.e(LOG_TAG, "50MP photo capture failed", error)
@@ -1402,7 +1402,7 @@ index d9db1b4..3814144 100644
                      }.onSuccess { result ->
                          onMaxResPhotoSaved(result)
                      }.onFailure { err ->
-@@ -1727,16 +1791,17 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1741,16 +1805,17 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
              }
              return
          }
@@ -1426,7 +1426,7 @@ index d9db1b4..3814144 100644
                      }.onSuccess { result ->
                          result.savedUri?.let {
                              mediaRepository.broadcastNewPicture(it)
-@@ -1752,9 +1817,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1766,9 +1831,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                      }
                  }
              } finally {

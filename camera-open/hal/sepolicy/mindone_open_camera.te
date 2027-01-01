@@ -21,8 +21,8 @@ allow mtk_hal_camera hf_manager_device:chr_file rw_file_perms;
 allow mtk_hal_camera mindone_open_camera_data_file:dir create_dir_perms;
 allow mtk_hal_camera mindone_open_camera_data_file:file { create_file_perms map };
 get_prop({
-    priv_app
-    platform_app
+    appdomain
+    -isolated_app_all
     mtk_hal_camera
 }, vendor_mindone_open_camera_prop)
 set_prop(vendor_init, vendor_mindone_open_camera_prop)

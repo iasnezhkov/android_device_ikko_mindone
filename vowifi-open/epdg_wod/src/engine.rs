@@ -14,7 +14,9 @@ use crate::vici::{
 use crate::wire::{
     ChannelTarget, SimField, WifiField, WoaCommand, WoaFrame, WoaIndication, WoaResponse,
 };
-use crate::xfrm_netlink::{PolicyRuleSpec, XfrmNetdevOps, AF_INET6_U8, AF_INET_U8};
+use crate::xfrm_netlink::{
+    is_valid_epdg_ifname, NetlinkError, PolicyRuleSpec, XfrmNetdevOps, AF_INET6_U8, AF_INET_U8,
+};
 
 pub const EPDG_ERR_GENERAL: u32 = 1001;
 pub const EPDG_ERR_VICI_FAILED: u32 = 1002;
@@ -35,6 +37,8 @@ pub const VICI_INITIATE_ASYNC_TIMEOUT_MS: i32 = -1;
 pub const DEFAULT_ATTACH_TIMEOUT_SECS: u64 = 30;
 pub const SUSTAINED_HEALTHY_SECS: u64 = 60;
 const MAX_PENDING_EAUTH: usize = 32;
+const MAX_SIM_ID: u32 = 4;
+const MAX_CID: u32 = 16;
 
 pub trait ViciBackend {
     fn register_events(&mut self) -> Result<(), ViciError>;
@@ -297,7 +301,13 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
     ) -> Vec<OutboundFrame> {
         match frame {
             WoaFrame::Command(cmd) => self.handle_command(source, sim_peer_id, cmd, now_secs),
-            WoaFrame::Response(rsp) => self.handle_response(rsp),
+            WoaFrame::Response(rsp) => {
+                if source == ChannelTarget::CcciWoa {
+                    self.handle_response(rsp)
+                } else {
+                    Vec::new()
+                }
+            }
             WoaFrame::Indication(_) => Vec::new(),
         }
     }
@@ -321,6 +331,31 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
             out.extend(self.handle_vici_event(ev, now_secs));
         }
         out
+    }
+
+    pub fn next_deadline_secs(&self) -> Option<u64> {
+        let mut next: Option<u64> = None;
+        for sess in self.sessions.values() {
+            let deadline = match sess.state {
+                SessionState::Established => {
+                    if sess.backoff_cleared {
+                        continue;
+                    }
+                    match sess.established_at {
+                        Some(est_at) => est_at.saturating_add(SUSTAINED_HEALTHY_SECS),
+                        None => continue,
+                    }
+                }
+                SessionState::Attaching => {
+                    sess.attach_started_at.saturating_add(self.attach_timeout_secs)
+                }
+            };
+            next = Some(match next {
+                Some(current) if current <= deadline => current,
+                _ => deadline,
+            });
+        }
+        next
     }
 
     pub fn tick(&mut self, now_secs: u64) -> Vec<OutboundFrame> {
@@ -448,6 +483,24 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
         cmd: WoaCommand,
         now_secs: u64,
     ) -> Vec<OutboundFrame> {
+        match source {
+            ChannelTarget::SimSocket | ChannelTarget::IpsecSocket => {
+                if !matches!(
+                    cmd,
+                    WoaCommand::IpsecEauth { .. } | WoaCommand::IpsecFastReauth { .. }
+                ) {
+                    return Vec::new();
+                }
+            }
+            ChannelTarget::CcciWoa | ChannelTarget::ActionSocket => {
+                if matches!(
+                    cmd,
+                    WoaCommand::IpsecEauth { .. } | WoaCommand::IpsecFastReauth { .. }
+                ) {
+                    return Vec::new();
+                }
+            }
+        }
         match cmd {
             WoaCommand::WoStatusGet { flag } => {
                 self.md_synced = true;
@@ -896,6 +949,70 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
         ho_v6: Option<String>,
         now_secs: u64,
     ) -> Vec<OutboundFrame> {
+        let Some(slot_offset) = checked_slot_offset(sim_id, cid) else {
+            return vec![
+                OutboundFrame::ccci(WoaFrame::Response(if is_handover {
+                    WoaResponse::WoHol {
+                        sim_id,
+                        apn: apn.clone(),
+                        cid,
+                        status: -1,
+                    }
+                } else {
+                    WoaResponse::WoAttach {
+                        sim_id,
+                        apn: apn.clone(),
+                        cid,
+                        status: -1,
+                    }
+                })),
+                OutboundFrame::ccci(WoaFrame::Indication(make_attach_fail(
+                    is_handover,
+                    sim_id,
+                    apn,
+                    cid,
+                    EPDG_ERR_XFRM_FAILED,
+                    0,
+                    0,
+                ))),
+            ];
+        };
+
+        let xfrm_ifname = if ifname.is_empty() {
+            format!("epdg{cid}")
+        } else {
+            ifname
+        };
+
+        if !is_valid_apn(&apn) || !is_valid_epdg_ifname(&xfrm_ifname) {
+            return vec![
+                OutboundFrame::ccci(WoaFrame::Response(if is_handover {
+                    WoaResponse::WoHol {
+                        sim_id,
+                        apn: apn.clone(),
+                        cid,
+                        status: -1,
+                    }
+                } else {
+                    WoaResponse::WoAttach {
+                        sim_id,
+                        apn: apn.clone(),
+                        cid,
+                        status: -1,
+                    }
+                })),
+                OutboundFrame::ccci(WoaFrame::Indication(make_attach_fail(
+                    is_handover,
+                    sim_id,
+                    apn,
+                    cid,
+                    EPDG_ERR_XFRM_FAILED,
+                    0,
+                    0,
+                ))),
+            ];
+        }
+
         let mut out = vec![OutboundFrame::ccci(WoaFrame::Response(if is_handover {
             WoaResponse::WoHol {
                 sim_id,
@@ -931,12 +1048,7 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
 
         let conn_name = format!("epdg_sim{sim_id}_cid{cid}");
         let child_name = format!("child_sim{sim_id}_cid{cid}");
-        let xfrm_ifname = if ifname.is_empty() {
-            format!("epdg{cid}")
-        } else {
-            ifname
-        };
-        let xfrm_if_id = XFRM_IF_ID_BASE + sim_id * 16 + cid;
+        let xfrm_if_id = XFRM_IF_ID_BASE + slot_offset;
 
         let sim = self.sims.get(&sim_id).cloned().unwrap_or_default();
         let remote_fqdn = self.derive_epdg_fqdn(sim_id);
@@ -1172,58 +1284,89 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
         let mut installed_rules: Vec<PolicyRuleSpec> = Vec::new();
         let mut ipv4 = String::new();
         let mut ipv6 = String::new();
-        let table = XFRM_ROUTE_TABLE_BASE + sim_id * 16 + cid;
-        let prio = XFRM_RULE_PRIORITY_BASE + sim_id * 16 + cid;
+        let Some(slot_offset) = checked_slot_offset(sim_id, cid) else {
+            self.sessions.remove(&key);
+            let _ = self.xfrm.delete_xfrm_link(&ifname);
+            let _ = self.vici.terminate(Some(&conn_name), None, true);
+            let _ = self.vici.unload_conn(&conn_name);
+            let backoff_sec = self.backoff.record_failure(
+                sim_id,
+                &apn,
+                &plmn,
+                FailureKind::Other,
+                now_secs,
+            );
+            return vec![OutboundFrame::ccci(WoaFrame::Indication(make_attach_fail(
+                is_ho,
+                sim_id,
+                apn,
+                cid,
+                EPDG_ERR_XFRM_FAILED,
+                0,
+                backoff_sec,
+            )))];
+        };
+        let table = XFRM_ROUTE_TABLE_BASE + slot_offset;
+        let prio = XFRM_RULE_PRIORITY_BASE + slot_offset;
         let mut has_v4_rule = false;
         let mut has_v6_rule = false;
 
         let setup_res = (|| -> Result<(), crate::xfrm_netlink::NetlinkError> {
             self.xfrm.set_link_up_mtu(ifindex, mtu)?;
             for vip in local_vips {
-                if let Ok(ip) = vip.parse::<IpAddr>() {
-                    match ip {
-                        IpAddr::V4(_) => {
-                            if ipv4.is_empty() {
-                                ipv4 = vip.clone();
-                            }
-                            self.xfrm.add_address(ifindex, ip, 32)?;
-                            self.xfrm.add_default_route(ifindex, table, AF_INET_U8)?;
-                            if !has_v4_rule {
-                                let rule = PolicyRuleSpec {
-                                    add: true,
-                                    family: AF_INET_U8,
-                                    priority: prio,
-                                    table,
-                                    fwmark: Some((xfrm_if_id, 0xffff_ffff)),
-                                    iifname: None,
-                                };
-                                self.xfrm.add_policy_rule(&rule)?;
-                                installed_rules.push(rule);
-                                has_v4_rule = true;
-                            }
+                let Ok(ip) = vip.parse::<IpAddr>() else {
+                    continue;
+                };
+                if !is_valid_epdg_vip(ip) {
+                    continue;
+                }
+                match ip {
+                    IpAddr::V4(_) => {
+                        if !ipv4.is_empty() {
+                            continue;
                         }
-                        IpAddr::V6(_) => {
-                            if ipv6.is_empty() {
-                                ipv6 = vip.clone();
-                            }
-                            self.xfrm.add_address(ifindex, ip, 128)?;
-                            self.xfrm.add_default_route(ifindex, table, AF_INET6_U8)?;
-                            if !has_v6_rule {
-                                let rule = PolicyRuleSpec {
-                                    add: true,
-                                    family: AF_INET6_U8,
-                                    priority: prio,
-                                    table,
-                                    fwmark: Some((xfrm_if_id, 0xffff_ffff)),
-                                    iifname: None,
-                                };
-                                self.xfrm.add_policy_rule(&rule)?;
-                                installed_rules.push(rule);
-                                has_v6_rule = true;
-                            }
+                        ipv4 = vip.clone();
+                        self.xfrm.add_address(ifindex, ip, 32)?;
+                        self.xfrm.add_default_route(ifindex, table, AF_INET_U8)?;
+                        if !has_v4_rule {
+                            let rule = PolicyRuleSpec {
+                                add: true,
+                                family: AF_INET_U8,
+                                priority: prio,
+                                table,
+                                fwmark: Some((xfrm_if_id, 0xffff_ffff)),
+                                iifname: None,
+                            };
+                            self.xfrm.add_policy_rule(&rule)?;
+                            installed_rules.push(rule);
+                            has_v4_rule = true;
+                        }
+                    }
+                    IpAddr::V6(_) => {
+                        if !ipv6.is_empty() {
+                            continue;
+                        }
+                        ipv6 = vip.clone();
+                        self.xfrm.add_address(ifindex, ip, 128)?;
+                        self.xfrm.add_default_route(ifindex, table, AF_INET6_U8)?;
+                        if !has_v6_rule {
+                            let rule = PolicyRuleSpec {
+                                add: true,
+                                family: AF_INET6_U8,
+                                priority: prio,
+                                table,
+                                fwmark: Some((xfrm_if_id, 0xffff_ffff)),
+                                iifname: None,
+                            };
+                            self.xfrm.add_policy_rule(&rule)?;
+                            installed_rules.push(rule);
+                            has_v6_rule = true;
                         }
                     }
                 }
+            }
+            if !local_vips.is_empty() && ipv4.is_empty() && ipv6.is_empty() {
+                return Err(NetlinkError::FamilyMismatch);
             }
             Ok(())
         })();
@@ -1343,7 +1486,9 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
             del.add = false;
             let _ = self.xfrm.delete_policy_rule(&del);
         }
-        let _ = self.xfrm.delete_xfrm_link(&sess.xfrm_ifname);
+        if sess.xfrm_ifindex.is_some() {
+            let _ = self.xfrm.delete_xfrm_link(&sess.xfrm_ifname);
+        }
     }
 
     fn handle_ike_down(
@@ -1360,7 +1505,9 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
             del.add = false;
             let _ = self.xfrm.delete_policy_rule(&del);
         }
-        let _ = self.xfrm.delete_xfrm_link(&sess.xfrm_ifname);
+        if sess.xfrm_ifindex.is_some() {
+            let _ = self.xfrm.delete_xfrm_link(&sess.xfrm_ifname);
+        }
         let _ = self.vici.unload_conn(&sess.conn_name);
 
         let plmn = self
@@ -1422,6 +1569,16 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
         cid: u32,
         now_secs: u64,
     ) -> Vec<OutboundFrame> {
+        if checked_slot_offset(sim_id, cid).is_none() {
+            return vec![OutboundFrame::ccci(WoaFrame::Response(
+                WoaResponse::WoDetach {
+                    sim_id,
+                    apn,
+                    cid,
+                    status: -1,
+                },
+            ))];
+        }
         let mut out = vec![OutboundFrame::ccci(WoaFrame::Response(
             WoaResponse::WoDetach {
                 sim_id,
@@ -1455,6 +1612,13 @@ impl<V: ViciBackend, X: XfrmNetdevOps> EpdgWodEngine<V, X> {
     }
 
     fn handle_dpd(&mut self, sim_id: u32, cid: u32, now_secs: u64) -> Vec<OutboundFrame> {
+        if checked_slot_offset(sim_id, cid).is_none() {
+            return vec![OutboundFrame::ccci(WoaFrame::Response(WoaResponse::WoDpd {
+                sim_id,
+                cid,
+                status: -1,
+            }))];
+        }
         let Some(sess) = self.sessions.get(&(sim_id, cid)).cloned() else {
             return vec![OutboundFrame::ccci(WoaFrame::Response(WoaResponse::WoDpd {
                 sim_id,
@@ -1568,14 +1732,56 @@ fn non_empty(s: String) -> Option<String> {
     }
 }
 
+fn checked_slot_offset(sim_id: u32, cid: u32) -> Option<u32> {
+    if sim_id >= MAX_SIM_ID || cid >= MAX_CID {
+        return None;
+    }
+    sim_id.checked_mul(MAX_CID)?.checked_add(cid)
+}
+
+fn is_valid_apn(apn: &str) -> bool {
+    !apn.is_empty()
+        && apn.len() <= 100
+        && !apn.starts_with('.')
+        && !apn.ends_with('.')
+        && !apn.contains("..")
+        && apn
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
+fn is_valid_epdg_vip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.octets()[0] != 0
+                && !v4.is_loopback()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            if v6.to_ipv4_mapped().is_some() {
+                return false;
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !v6.is_unspecified() && !v6.is_loopback() && !v6.is_multicast() && !is_link_local
+        }
+    }
+}
+
 fn extract_mcc_mnc(sim: &SimState) -> (String, String) {
-    if !sim.mcc.is_empty() && !sim.mnc.is_empty() {
+    if !sim.mcc.is_empty()
+        && !sim.mnc.is_empty()
+        && sim.mcc.bytes().all(|b| b.is_ascii_digit())
+        && sim.mnc.bytes().all(|b| b.is_ascii_digit())
+    {
         return (sim.mcc.clone(), sim.mnc.clone());
     }
-    if sim.plmn.len() >= 5 {
+    if sim.plmn.is_ascii() && sim.plmn.len() >= 5 && sim.plmn.bytes().all(|b| b.is_ascii_digit()) {
         return (sim.plmn[..3].to_string(), sim.plmn[3..].to_string());
     }
-    if sim.imsi.len() >= 5 {
+    if sim.imsi.is_ascii() && sim.imsi.len() >= 5 && sim.imsi.bytes().all(|b| b.is_ascii_digit()) {
         return (sim.imsi[..3].to_string(), sim.imsi[3..5].to_string());
     }
     ("000".to_string(), "000".to_string())

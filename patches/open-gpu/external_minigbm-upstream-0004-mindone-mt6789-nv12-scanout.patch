@@ -1,0 +1,41 @@
+From 9dcd0b62d1e154a196ce29812b988ce7ff224d31 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Fri, 1 Jan 2027 11:26:30 +0700
+Subject: [PATCH] mindone: keep BO_USE_HW_VIDEO_DECODER on the MT6789 linear
+ NV12 scanout combination
+
+Record the full linear NV12 use-flag set the device needs - BO_USE_SCANOUT,
+BO_USE_CAMERA_READ, BO_USE_CAMERA_WRITE, BO_USE_HW_VIDEO_DECODER,
+BO_USE_HW_VIDEO_ENCODER and BO_USE_SW_MASK - inside the MTK_MT6789 block,
+next to the other MT6789 scanout combinations, so hardware-decoded NV12
+video frames and camera preview buffers stay eligible for direct MDP/OVL
+overlay composition instead of falling back to a GPU YUV-to-RGB blit.
+
+drv_modify_combination() ORs into the existing combination keyed by format,
+tiling and modifier, so this does not widen the linear NV12 combination on
+its own: the two generic calls earlier in mediatek_init(), both guarded by
+#ifndef MTK_MT8173, already contribute BO_USE_HW_VIDEO_DECODER and the
+scanout/encoder/camera/SW set to it. Keeping the MT6789 requirement stated
+where the rest of the MT6789 format policy lives is what keeps it from
+being dropped when those shared MediaTek blocks are rebased.
+---
+ mediatek.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/mediatek.c b/mediatek.c
+index fb02798..8b559b8 100644
+--- a/mediatek.c
++++ b/mediatek.c
+@@ -374,6 +374,9 @@ static int mediatek_init(struct driver *drv)
+ 			       BO_USE_RENDER_MASK | BO_USE_SCANOUT);
+ 	drv_modify_combination(drv, DRM_FORMAT_ABGR16161616F, &metadata,
+ 			       BO_USE_RENDER_MASK | BO_USE_SCANOUT);
++	drv_modify_combination(drv, DRM_FORMAT_NV12, &metadata,
++			       BO_USE_SCANOUT | BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE |
++			       BO_USE_HW_VIDEO_DECODER | BO_USE_HW_VIDEO_ENCODER | BO_USE_SW_MASK);
+ 	drv_modify_combination(drv, DRM_FORMAT_NV21, &metadata,
+ 			       BO_USE_SCANOUT | BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE |
+ 				   BO_USE_SW_MASK);
+-- 
+2.54.0 (Apple Git-157)
+

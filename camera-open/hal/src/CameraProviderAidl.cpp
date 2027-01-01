@@ -937,6 +937,10 @@ bool OpenCameraProviderService::isCameraPresent(const std::string& aidl_name) co
     return core_->isCameraPresent(fromAidlDeviceName(aidl_name));
 }
 
+std::vector<SessionParamKey> OpenCameraProviderService::availableSessionParamKeys() {
+    return {SessionParamKey::AeTargetFpsRange, SessionParamKey::VideoStabilizationMode};
+}
+
 #if defined(MINDONE_ANDROID_SOONG_BUILD)
 
 namespace ap = ::aidl::android::hardware::camera::provider;
@@ -1716,8 +1720,18 @@ void serializeCharacteristics(const StaticCameraCharacteristics& chars, ad::Came
 
     putEntry(ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, req_keys.data(), req_keys.size());
     putEntry(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, res_keys.data(), res_keys.size());
-    int32_t session_keys[] = {ANDROID_CONTROL_AE_TARGET_FPS_RANGE};
-    putEntry(ANDROID_REQUEST_AVAILABLE_SESSION_KEYS, session_keys, 1);
+    std::vector<int32_t> session_keys;
+    for (SessionParamKey key : OpenCameraProviderService::availableSessionParamKeys()) {
+        switch (key) {
+            case SessionParamKey::AeTargetFpsRange:
+                session_keys.push_back(ANDROID_CONTROL_AE_TARGET_FPS_RANGE);
+                break;
+            case SessionParamKey::VideoStabilizationMode:
+                session_keys.push_back(ANDROID_CONTROL_VIDEO_STABILIZATION_MODE);
+                break;
+        }
+    }
+    putEntry(ANDROID_REQUEST_AVAILABLE_SESSION_KEYS, session_keys.data(), session_keys.size());
     char_keys.push_back(static_cast<int32_t>(ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS));
     add_camera_metadata_entry(meta, ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS, char_keys.data(),
                               char_keys.size());
@@ -2173,6 +2187,7 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                 }
                 session_max_fps = all_720p_or_smaller ? 120U : 60U;
             }
+            bool session_video_eis = false;
             if (config.sessionParams.metadata.size() >= 16U) {
                 const camera_metadata_t* sp = reinterpret_cast<const camera_metadata_t*>(
                     config.sessionParams.metadata.data());
@@ -2184,6 +2199,12 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                         fps_e.type == TYPE_INT32 && fps_e.count >= 2 && fps_e.data.i32[1] > 0) {
                         session_max_fps =
                             static_cast<uint32_t>(std::min(fps_e.data.i32[1], 240));
+                    }
+                    camera_metadata_ro_entry_t stab_e{};
+                    if (find_camera_metadata_ro_entry(
+                            sp, ANDROID_CONTROL_VIDEO_STABILIZATION_MODE, &stab_e) == 0 &&
+                        stab_e.type == TYPE_BYTE && stab_e.count >= 1 && stab_e.data.u8[0] != 0U) {
+                        session_video_eis = true;
                     }
                 }
             }
@@ -2206,6 +2227,7 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                 sc.max_resolution = isAidlStreamMaxResolution(s, chars_);
                 sc.dynamic_range_hlg10 = (static_cast<uint64_t>(s.dynamicRangeProfile) > 1ULL);
                 sc.target_max_fps = session_max_fps;
+                sc.video_stabilization = session_video_eis;
                 internal.push_back(sc);
 
                 ad::HalStream hs;

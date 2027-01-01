@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include <openssl/err.h>
+#include <openssl/mem.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -154,6 +155,78 @@ static void bind_socket_network(int fd, uint32_t netid) {
 #endif
 }
 
+static int is_allowed_ipv4_bytes(const uint8_t b[4], uint32_t netid) {
+    if (b[0] == 0 || b[0] == 127 || (b[0] & 0xf0) == 0xe0) {
+        return 0;
+    }
+    if (b[0] == 255 && b[1] == 255 && b[2] == 255 && b[3] == 255) {
+        return 0;
+    }
+    if (b[0] == 169 && b[1] == 254) {
+        return 0;
+    }
+    if (netid == 0) {
+        if (b[0] == 10 || (b[0] == 172 && (b[1] & 0xf0) == 16) ||
+            (b[0] == 192 && b[1] == 168)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int is_allowed_xcap_sockaddr(const struct sockaddr *sa, uint32_t netid) {
+    if (sa == NULL) {
+        return 0;
+    }
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *v4 = (const struct sockaddr_in *)sa;
+        uint8_t b[4];
+        memcpy(b, &v4->sin_addr.s_addr, 4);
+        return is_allowed_ipv4_bytes(b, netid);
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)sa;
+        const uint8_t *b = v6->sin6_addr.s6_addr;
+        static const uint8_t V4_MAPPED_PREFIX[12] = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff
+        };
+        if (memcmp(b, V4_MAPPED_PREFIX, 12) == 0) {
+            return is_allowed_ipv4_bytes(b + 12, netid);
+        }
+        int all_zero = 1;
+        for (int i = 0; i < 16; ++i) {
+            if (b[i] != 0) {
+                all_zero = 0;
+                break;
+            }
+        }
+        if (all_zero) {
+            return 0;
+        }
+        int is_loopback = 1;
+        for (int i = 0; i < 15; ++i) {
+            if (b[i] != 0) {
+                is_loopback = 0;
+                break;
+            }
+        }
+        if (is_loopback && b[15] == 1) {
+            return 0;
+        }
+        if (b[0] == 0xff) {
+            return 0;
+        }
+        if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) {
+            return 0;
+        }
+        if (netid == 0 && (b[0] & 0xfe) == 0xfc) {
+            return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static int connect_tcp(
     const char *host,
     uint16_t port,
@@ -198,6 +271,9 @@ static int connect_tcp(
     uint32_t last_err = MINDONE_TLS_ERR_CONNECT;
 
     for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next, --remaining_addrs) {
+        if (!is_allowed_xcap_sockaddr(ai->ai_addr, netid)) {
+            continue;
+        }
         int rem_total = remaining_ms(deadline_ms);
         if (rem_total <= 0) {
             last_err = MINDONE_TLS_ERR_TIMEOUT;
@@ -790,6 +866,8 @@ int mindone_xcap_tls_exchange(
                 err_code = MINDONE_TLS_ERR_HANDSHAKE;
             }
         }
+        OPENSSL_cleanse(resp->master_key, sizeof(resp->master_key));
+        resp->master_key_len = 0;
         SSL_free(ssl);
         SSL_CTX_free(ctx);
         close(fd);
@@ -817,6 +895,8 @@ int mindone_xcap_tls_exchange(
         if (step == 0) {
             err_code = MINDONE_TLS_ERR_SEND;
         }
+        OPENSSL_cleanse(resp->master_key, sizeof(resp->master_key));
+        resp->master_key_len = 0;
         SSL_free(ssl);
         SSL_CTX_free(ctx);
         close(fd);
@@ -877,6 +957,10 @@ int mindone_xcap_tls_exchange(
 
     resp->response_len = total_read;
     resp->error_code = err_code;
+    if (err_code != MINDONE_TLS_OK) {
+        OPENSSL_cleanse(resp->master_key, sizeof(resp->master_key));
+        resp->master_key_len = 0;
+    }
     (void)SSL_shutdown(ssl);
     SSL_free(ssl);
     SSL_CTX_free(ctx);

@@ -508,8 +508,10 @@ mediump vec3 shadeVideoRgb(mediump vec3 cam, mediump float sm_raw, mediump float
     mediump vec3 sat_c = max(vec3(y_lin) + (c - vec3(y_lin)) * u.lsc_white.z, vec3(0.0));
     mediump float c_max = max(sat_c.r, max(sat_c.g, sat_c.b));
     mediump float c_min = min(sat_c.r, min(sat_c.g, sat_c.b));
+    mediump float c_mid = max(min(sat_c.r, sat_c.g), min(max(sat_c.r, sat_c.g), sat_c.b));
     mediump float hi_sh =
-        smoothstep(0.92, 1.38, c_max) * smoothstep(0.45, 0.85, max(c_min, y_lin * 0.85));
+        smoothstep(0.92, 1.38, c_max) *
+        max(smoothstep(0.45, 0.85, c_min), smoothstep(1.00, 1.38, c_mid));
     mediump float sm = max(sm_raw, hi_sh);
     if (sm > 0.0) {
         mediump float neu = max(y_lin, max(sat_c.g, c_min));
@@ -519,15 +521,19 @@ mediump vec3 shadeVideoRgb(mediump vec3 cam, mediump float sm_raw, mediump float
         mediump float y_post = dot(sat_c, vec3(0.2126, 0.7152, 0.0722));
         if (min(sat_c.r, sat_c.b) > sat_c.g && y_post > u.ae_params.w) {
             mediump float srgb_l = srgbOetfScalarFast(y_post);
-            if (srgb_l > u.ae_params.z) {
+            mediump float luma_lo = max(u.ae_params.z - 0.13, 0.10);
+            if (srgb_l > luma_lo) {
                 mediump vec3 sc = srgbOetfFast(sat_c);
                 mediump float smax = max(sc.r, max(sc.g, max(sc.b, 1e-4)));
                 mediump float smin = min(sc.r, min(sc.g, sc.b));
                 mediump float chroma = (smax - smin) / smax;
-                mediump float luma_hi = max(0.83, u.ae_params.z + 0.02);
                 mediump float clip_mag = smoothstep(0.95, 1.30, min(sat_c.r, sat_c.b));
+                mediump float rb_asym = abs(sc.r - sc.b) / max(min(sc.r, sc.b) - sc.g, 1e-4);
+                mediump float led_w = max(max(1.0 - smoothstep(0.10, 0.34, rb_asym), clip_mag),
+                                          clamp(sm_raw, 0.0, 1.0));
                 mediump float neutral_w = max(1.0 - smoothstep(0.22, 0.38, chroma), clip_mag);
-                mediump float w = smoothstep(u.ae_params.z, luma_hi, srgb_l) * neutral_w * 0.92;
+                mediump float w =
+                    smoothstep(luma_lo, u.ae_params.z, srgb_l) * neutral_w * led_w * 0.92;
                 sat_c = mix(sat_c, vec3(y_post), w);
             }
         }
@@ -1209,17 +1215,20 @@ void main() {
         uint oy1 = min(oy0 + 1u, out_h - 1u);
         uint s_idx0 = min(uint(float(oy0 * num_slices) * inv_out_h), num_slices - 1u);
         uint s_idx1 = min(uint(float(oy1 * num_slices) * inv_out_h), num_slices - 1u);
-        vec2 sp_mid = projectSlice(s_idx0, float(min(ox0 + 1u, out_w - 1u)) + 0.5, float(oy0) + 0.5);
-        vec4 lg = sampleLscQuad((float(u.crop_full.z) + sp_mid.x) * u.precomp1.x,
-                                (float(u.crop_full.w) + sp_mid.y) * u.precomp1.y) *
-                  u.inv_bl_span;
+        bool exact_lsc = (u.flags.x != 0u && (out_w < 256u || out_h < 256u));
         float ev = u.wb_ev.w;
-        if (kMode == 4u) {
-            lg *= vec4(u.wb_ev.x, u.wb_ev.y, u.wb_ev.y, u.wb_ev.z) * ev;
-        } else {
-            lg *= vec4(u.wb_ev.x, 0.5 * u.wb_ev.y, 0.5 * u.wb_ev.y, u.wb_ev.z) * ev;
+        vec4 wb_mul = (kMode == 4u)
+                          ? (vec4(u.wb_ev.x, u.wb_ev.y, u.wb_ev.y, u.wb_ev.z) * ev)
+                          : (vec4(u.wb_ev.x, 0.5 * u.wb_ev.y, 0.5 * u.wb_ev.y, u.wb_ev.z) * ev);
+        vec4 base_mul = u.inv_bl_span * wb_mul;
+        mediump vec4 lsc_scale = base_mul;
+        if (!exact_lsc) {
+            vec2 sp_mid =
+                projectSlice(s_idx0, float(min(ox0 + 1u, out_w - 1u)) + 0.5, float(oy0) + 0.5);
+            lsc_scale = sampleLscQuad((float(u.crop_full.z) + sp_mid.x) * u.precomp1.x,
+                                      (float(u.crop_full.w) + sp_mid.y) * u.precomp1.y) *
+                        base_mul;
         }
-        mediump vec4 lsc_scale = lg;
         float wl_safe = max(u.lsc_white.x, 1.0);
         float inv_wl = 1.0 / wl_safe;
         float sat_lo_raw = u.ae_params.x * wl_safe;
@@ -1267,6 +1276,12 @@ void main() {
                 }
                 mediump float sm_raw = 0.0;
                 mediump vec3 cam = vec3(0.0);
+                mediump vec4 px_lsc_scale =
+                    exact_lsc
+                        ? (sampleLscQuad((float(u.crop_full.z) + sp.x) * u.precomp1.x,
+                                         (float(u.crop_full.w) + sp.y) * u.precomp1.y) *
+                           base_mul)
+                        : lsc_scale;
                 if (u.dims.x > 0u && u.dims.y > 0u) {
                     if (kMode == 4u) {
                         bool sp_in_tile =
@@ -1277,10 +1292,10 @@ void main() {
                             (tile_y_max == max_yi_t || sp.y <= float(tile_y_max - 2));
                         cam = sp_in_tile
                                   ? sampleBilinCamTile(sp, tile_x_min, tile_y_min, tile_w,
-                                                       lsc_scale, sat_lo_raw, inv_wl, sm_raw)
-                                  : sampleBilinCam(sp, lsc_scale, sat_lo_raw, inv_wl, sm_raw);
+                                                       px_lsc_scale, sat_lo_raw, inv_wl, sm_raw)
+                                  : sampleBilinCam(sp, px_lsc_scale, sat_lo_raw, inv_wl, sm_raw);
                     } else {
-                        cam = sampleQuadCam(sp, lsc_scale, sat_lo_raw, inv_wl, sm_raw);
+                        cam = sampleQuadCam(sp, px_lsc_scale, sat_lo_raw, inv_wl, sm_raw);
                     }
                 }
                 mediump vec3 rgb = shadeVideoRgb(cam, sm_raw, ae_gain, backlit_k);
@@ -1357,20 +1372,27 @@ void main() {
     uint num_slices = max(u.meta.x, 1u);
     uint s_idx = min(uint(float(oy_c * num_slices) / float(max(u.dims.w, 1u))), num_slices - 1u);
     vec2 sp = projectSlice(s_idx, float(ox_c), float(oy_c));
+    bool exact_lsc_wg = (u.flags.x != 0u && (out_w < 256u || out_h < 256u));
     if ((gl_LocalInvocationID.x == 0u || gl_LocalInvocationID.x == 15u) &&
         (gl_LocalInvocationID.y == 0u || gl_LocalInvocationID.y == 15u)) {
-        vec4 lg = sampleLscQuad((float(u.crop_full.z) + sp.x) * u.precomp1.x,
-                                (float(u.crop_full.w) + sp.y) * u.precomp1.y) *
-                  u.inv_bl_span;
         uint ci =
             ((gl_LocalInvocationID.y != 0u) ? 2u : 0u) | ((gl_LocalInvocationID.x != 0u) ? 1u : 0u);
-        s_lsc[ci] = lg;
+        if (!exact_lsc_wg) {
+            s_lsc[ci] = sampleLscQuad((float(u.crop_full.z) + sp.x) * u.precomp1.x,
+                                      (float(u.crop_full.w) + sp.y) * u.precomp1.y) *
+                        u.inv_bl_span;
+        }
         s_sp[ci] = sp;
     }
     barrier();
-    mediump vec4 lsc_scale = mix(mix(s_lsc[0], s_lsc[1], float(gl_LocalInvocationID.x) * (1.0 / 15.0)),
-                                 mix(s_lsc[2], s_lsc[3], float(gl_LocalInvocationID.x) * (1.0 / 15.0)),
-                                 float(gl_LocalInvocationID.y) * (1.0 / 15.0));
+    mediump vec4 lsc_scale =
+        exact_lsc_wg
+            ? (sampleLscQuad((float(u.crop_full.z) + sp.x) * u.precomp1.x,
+                             (float(u.crop_full.w) + sp.y) * u.precomp1.y) *
+               u.inv_bl_span)
+            : mix(mix(s_lsc[0], s_lsc[1], float(gl_LocalInvocationID.x) * (1.0 / 15.0)),
+                  mix(s_lsc[2], s_lsc[3], float(gl_LocalInvocationID.x) * (1.0 / 15.0)),
+                  float(gl_LocalInvocationID.y) * (1.0 / 15.0));
 
     mediump vec3 cam = vec3(0.0);
     mediump float sm_raw = 0.0;

@@ -20,7 +20,7 @@ mod tests {
     use crate::fsd::{
         encode_request_stream, encode_utf16le_nul, fragment_request_stream, parse_response_stream,
         run_fsd_loop, CmptReadWire, CmptWriteWire, FsCharDevice, FsDeviceError, FsHeader,
-        FsReassembler, FsService, FsWireError, OtpBackend, SandboxConfig, ValidatedPath,
+        FsReassembler, FsService, FsWireError, OtpBackend, PosixReadOnlyOtp, SandboxConfig, ValidatedPath,
         CMPT_OP_CLOSE, CMPT_OP_GET_SIZE, CMPT_OP_OPEN, CMPT_OP_READ, CMPT_OP_SEEK, CMPT_OP_WRITE,
         FS_ACCESS_DENIED, FS_ATTR_DIR, FS_ATTR_READ_ONLY, FS_CCCI_OP_BIN_REGION_ACCESS,
         FS_CCCI_OP_CLOSE, FS_CCCI_OP_CLOSE_ALL, FS_CCCI_OP_CMPT_READ, FS_CCCI_OP_CMPT_WRITE,
@@ -726,6 +726,141 @@ mod tests {
         assert_eq!(stats.transient_errors, 2);
         assert_eq!(port.tz_calls, vec![-540, -540, -540]);
         assert_eq!(port.time_calls, vec![-540, -540, -540]);
+        assert_eq!(stats.tz_updates_suppressed, 0);
+    }
+
+    #[test]
+    fn time_sync_suppresses_redundant_timezone_ipcs_but_always_pushes_time() {
+        struct TrackingPort {
+            events: VecDeque<Result<(), TimeSyncError>>,
+            tz_calls: Vec<i32>,
+            time_calls: Vec<i32>,
+            tracked_tz: Option<i32>,
+        }
+
+        impl TimeSyncPort for TrackingPort {
+            fn update_timezone(&mut self, tz_minutes_west: i32) -> Result<(), TimeSyncError> {
+                self.tz_calls.push(tz_minutes_west);
+                self.tracked_tz = Some(tz_minutes_west);
+                Ok(())
+            }
+            fn update_time(&mut self, tz_minutes_west: i32) -> Result<(), TimeSyncError> {
+                self.time_calls.push(tz_minutes_west);
+                self.tracked_tz = Some(tz_minutes_west);
+                Ok(())
+            }
+            fn wait_time_update(&mut self) -> Result<(), TimeSyncError> {
+                self.events
+                    .pop_front()
+                    .unwrap_or(Err(TimeSyncError::Os(libc::ENODEV)))
+            }
+            fn last_tz(&self) -> Option<i32> {
+                self.tracked_tz
+            }
+        }
+
+        struct CellTz<'a>(&'a std::cell::Cell<i32>);
+        impl TimezoneProvider for CellTz<'_> {
+            fn current_tz_minutes_west(&self) -> i32 {
+                self.0.get()
+            }
+        }
+
+        let mut port = TrackingPort {
+            events: VecDeque::from([Ok(()), Ok(()), Ok(())]),
+            tz_calls: Vec::new(),
+            time_calls: Vec::new(),
+            tracked_tz: None,
+        };
+        let tz = std::cell::Cell::new(-540i32);
+        let mut calls = 0usize;
+        let stats = run_time_sync_loop(
+            &mut port,
+            &CellTz(&tz),
+            || {
+                calls += 1;
+                if calls == 5 {
+                    tz.set(-480);
+                }
+                calls > 5
+            },
+            2,
+        );
+
+        assert!(stats.initial_tz_sent);
+        assert!(stats.initial_time_sent);
+        assert_eq!(stats.updates_sent, 3);
+        assert_eq!(stats.transient_errors, 0);
+        assert_eq!(stats.tz_updates_suppressed, 2);
+        assert_eq!(port.tz_calls, vec![-540, -480]);
+        assert_eq!(port.time_calls, vec![-540, -540, -540, -480]);
+    }
+
+    #[test]
+    fn time_sync_retries_timezone_after_failed_push_even_when_time_succeeds() {
+        struct PushTrackingPort {
+            events: VecDeque<Result<(), TimeSyncError>>,
+            tz_results: VecDeque<Result<(), TimeSyncError>>,
+            tz_calls: Vec<i32>,
+            time_calls: Vec<i32>,
+            last_tz: i32,
+            last_tz_pushed: Option<i32>,
+        }
+
+        impl TimeSyncPort for PushTrackingPort {
+            fn update_timezone(&mut self, tz_minutes_west: i32) -> Result<(), TimeSyncError> {
+                self.tz_calls.push(tz_minutes_west);
+                match self.tz_results.pop_front().unwrap_or(Ok(())) {
+                    Ok(()) => {
+                        self.last_tz = tz_minutes_west;
+                        self.last_tz_pushed = Some(tz_minutes_west);
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            fn update_time(&mut self, tz_minutes_west: i32) -> Result<(), TimeSyncError> {
+                self.time_calls.push(tz_minutes_west);
+                self.last_tz = tz_minutes_west;
+                Ok(())
+            }
+            fn wait_time_update(&mut self) -> Result<(), TimeSyncError> {
+                self.events
+                    .pop_front()
+                    .unwrap_or(Err(TimeSyncError::Os(libc::ENODEV)))
+            }
+            fn last_tz(&self) -> Option<i32> {
+                self.last_tz_pushed
+            }
+        }
+
+        let mut port = PushTrackingPort {
+            events: VecDeque::from([Ok(()), Ok(())]),
+            tz_results: VecDeque::from([Err(TimeSyncError::Os(libc::EIO))]),
+            tz_calls: Vec::new(),
+            time_calls: Vec::new(),
+            last_tz: -540,
+            last_tz_pushed: None,
+        };
+        let mut calls = 0usize;
+        let stats = run_time_sync_loop(
+            &mut port,
+            &FixedTz(-540),
+            || {
+                calls += 1;
+                calls > 4
+            },
+            2,
+        );
+
+        assert!(!stats.initial_tz_sent);
+        assert!(stats.initial_time_sent);
+        assert_eq!(stats.updates_sent, 2);
+        assert_eq!(stats.tz_updates_suppressed, 1);
+        assert_eq!(port.tz_calls, vec![-540, -540]);
+        assert_eq!(port.time_calls, vec![-540, -540, -540]);
+        assert_eq!(port.last_tz, -540);
+        assert_eq!(port.last_tz_pushed, Some(-540));
     }
 
     #[test]
@@ -1644,5 +1779,24 @@ mod tests {
             port.calls,
             vec!["wait_md_ready", "wait_md_ready", "update_timezone", "update_time"]
         );
+    }
+
+    #[test]
+    fn posix_otp_rejects_overflow_and_cross_md_reads() {
+        let dir = TempDirGuard::new("otp");
+        let blk = dir.path().join("otp_blk");
+        fs::write(&blk, [0x11u8, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
+        let otp0 = PosixReadOnlyOtp::with_paths(dir.path().join("no_legacy"), blk.clone(), 0);
+        assert_eq!(otp0.query_length(0), Ok(4));
+        let mut buf = [0u8; 4];
+        assert_eq!(otp0.read_bytes(0, 0, &mut buf), Ok(4));
+        assert_eq!(buf, [0x11, 0x22, 0x33, 0x44]);
+        let mut small = [0u8; 2];
+        assert_eq!(otp0.read_bytes(0, 3, &mut small), Err(FS_PARAM_ERROR));
+        assert_eq!(otp0.read_bytes(0, u32::MAX, &mut small), Err(FS_PARAM_ERROR));
+        let otp1 = PosixReadOnlyOtp::with_paths(dir.path().join("no_legacy"), blk, 1);
+        assert_eq!(otp1.read_bytes(0, 0, &mut buf), Ok(4));
+        assert_eq!(buf, [0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(otp1.read_bytes(0, 4, &mut small), Err(FS_PARAM_ERROR));
     }
 }

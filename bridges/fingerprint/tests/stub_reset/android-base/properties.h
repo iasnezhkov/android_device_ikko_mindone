@@ -6,7 +6,7 @@
 #include <string>
 namespace android::base {
 inline bool gFakeTeeHatVerifyProp = false;
-inline bool GetBoolProperty(const std::string&, bool def) {
-    return gFakeTeeHatVerifyProp || def;
+inline bool GetBoolProperty(const std::string&, bool) {
+    return gFakeTeeHatVerifyProp;
 }
 }

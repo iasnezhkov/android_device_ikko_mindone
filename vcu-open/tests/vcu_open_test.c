@@ -873,7 +873,61 @@ static void test_rate_control(void) {
     {
         bool idr_inv = false;
         uint32_t q_inv = venc_rc_select_qp(&rc, &idr_inv);
-        TEST_ASSERT(q_inv >= 10U && q_inv <= 51U);
+        TEST_ASSERT(q_inv >= 8U && q_inv <= 51U);
+    }
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.mode = VENC_RC_MODE_VBR;
+    cfg.width = 1920U;
+    cfg.height = 1080U;
+    cfg.bitrate_bps = 20000000U;
+    cfg.fps = 30U;
+    cfg.gop_size = 30U;
+    cfg.min_qp = 0U;
+    cfg.max_qp = 0U;
+    TEST_ASSERT(venc_rc_init(&rc, &cfg) == 0);
+    TEST_ASSERT(rc.cfg.min_qp == 10U);
+    TEST_ASSERT(rc.cfg.max_qp == 48U);
+
+    venc_rc_set_qp_bounds(&rc, 0U, 48U);
+    TEST_ASSERT(rc.cfg.min_qp == 8U);
+    TEST_ASSERT(rc.cfg.max_qp == 48U);
+    TEST_ASSERT(rc.cfg.min_qp <= rc.cfg.max_qp);
+    TEST_ASSERT(rc.cur_qp >= 8.0 && rc.cur_qp <= 48.0);
+
+    venc_rc_set_qp_bounds(&rc, 0U, 0U);
+    TEST_ASSERT(rc.cfg.min_qp == 8U);
+    TEST_ASSERT(rc.cfg.max_qp == 48U);
+
+    venc_rc_set_qp_bounds(&rc, 8U, 30U);
+    TEST_ASSERT(rc.cfg.min_qp == 8U && rc.cfg.max_qp == 30U);
+
+    venc_rc_set_qp_bounds(&rc, 0xFFFFFFFFU, 30U);
+    TEST_ASSERT(rc.cfg.min_qp == 8U && rc.cfg.max_qp == 30U);
+
+    venc_rc_set_qp_bounds(&rc, 0U, 4U);
+    TEST_ASSERT(rc.cfg.min_qp == 8U && rc.cfg.max_qp == 8U);
+    TEST_ASSERT(rc.cfg.min_qp <= rc.cfg.max_qp);
+
+    {
+        struct venc_rc_config hq_cfg;
+        struct venc_rc_state hq;
+        bool hq_idr = false;
+        uint32_t hq_qp;
+
+        memset(&hq_cfg, 0, sizeof(hq_cfg));
+        hq_cfg.mode = VENC_RC_MODE_VBR;
+        hq_cfg.width = 2560U;
+        hq_cfg.height = 1440U;
+        hq_cfg.bitrate_bps = 120000000U;
+        hq_cfg.fps = 30U;
+        hq_cfg.gop_size = 30U;
+        hq_cfg.min_qp = 0U;
+        hq_cfg.max_qp = 0U;
+        TEST_ASSERT(venc_rc_init(&hq, &hq_cfg) == 0);
+        TEST_ASSERT(hq.cfg.min_qp == 10U);
+        hq_qp = venc_rc_select_qp(&hq, &hq_idr);
+        TEST_ASSERT(hq_qp >= hq.cfg.min_qp && hq_qp < 14U);
     }
 
     printf("[PASS] test_rate_control (steady CBR mean=%.2f Mbps)\n", mean_bps / 1e6);
@@ -1991,7 +2045,7 @@ static void test_regression_final_review_s1s(void) {
     cfg.p_qp = 51U;
     cfg.b_qp = 51U;
     TEST_ASSERT(venc_mt6789_configure(&enc_h264, &cfg, NULL) == 0);
-    TEST_ASSERT(enc_h264.rc.cfg.min_qp == 14U);
+    TEST_ASSERT(enc_h264.rc.cfg.min_qp == 10U);
     TEST_ASSERT(enc_h264.rc.cfg.max_qp == 48U);
     TEST_ASSERT(enc_h264.rc.cfg.ip_qp_delta == 2);
 
@@ -2018,12 +2072,29 @@ static void test_regression_final_review_s1s(void) {
         TEST_ASSERT(venc_mt6789_set_param(&enc_h264, VENC_SET_PARAM_ADJUST_MIN_QP, &oob, 1U, NULL) == 0);
         TEST_ASSERT(venc_mt6789_set_param(&enc_h264, VENC_SET_PARAM_ADJUST_MAX_QP, &oob, 1U, NULL) == 0);
         TEST_ASSERT(venc_mt6789_set_param(&enc_h264, VENC_SET_PARAM_ADJUST_FRAME_LEVEL_QP, &oob, 1U, NULL) == 0);
-        TEST_ASSERT(enc_h264.rc.cfg.min_qp == 14U);
+        TEST_ASSERT(enc_h264.rc.cfg.min_qp == 10U);
         TEST_ASSERT(enc_h264.rc.cfg.max_qp == 48U);
         TEST_ASSERT(enc_h264.rc.cfg.ip_qp_delta == 2);
         TEST_ASSERT(!enc_h264.rc.frame_qp_override_pending);
         TEST_ASSERT(venc_mt6789_set_param(&enc_h264, VENC_SET_PARAM_ADJUST_I_P_QP_DELTA, &zero, 1U, NULL) == 0);
         TEST_ASSERT(enc_h264.rc.cfg.ip_qp_delta == 0);
+        TEST_ASSERT(venc_mt6789_set_param(&enc_h264, VENC_SET_PARAM_ADJUST_MIN_QP, &zero, 1U, NULL) == 0);
+        TEST_ASSERT(enc_h264.rc.cfg.min_qp == 8U);
+        TEST_ASSERT(enc_h264.rc.cfg.max_qp == 48U);
+        {
+            uint32_t in_range = 20U;
+
+            TEST_ASSERT(venc_mt6789_set_param(&enc_h264, VENC_SET_PARAM_ADJUST_MIN_QP,
+                                              &in_range, 1U, NULL) == 0);
+            TEST_ASSERT(enc_h264.rc.cfg.min_qp == 20U);
+            TEST_ASSERT(enc_h264.rc.cfg.max_qp == 48U);
+            TEST_ASSERT(venc_mt6789_set_param(&enc_h264, VENC_SET_PARAM_ADJUST_MIN_QP,
+                                              &neg1, 1U, NULL) == 0);
+            TEST_ASSERT(enc_h264.rc.cfg.min_qp == 20U);
+            TEST_ASSERT(venc_mt6789_set_param(&enc_h264, VENC_SET_PARAM_ADJUST_MAX_QP,
+                                              &zero, 1U, NULL) == 0);
+            TEST_ASSERT(enc_h264.rc.cfg.max_qp == 48U);
+        }
     }
 
     cfg.bitratemode = VCU_V4L2_BITRATE_MODE_VBR;
@@ -3068,6 +3139,22 @@ static void test_vdec_uapi_and_parser(void) {
             TEST_ASSERT(fmts[c].fourcc == want_fourccs[c] && fmts[c].type == MTK_FMT_DEC);
             TEST_ASSERT(fsizes[c].fourcc == want_fourccs[c]);
         }
+
+        static const struct vcu_mtk_video_fmt want_frames[5] = {
+            { VCU_PIX_FMT_NV12, MTK_FMT_FRAME, 1U, 0U },
+            { VCU_PIX_FMT_YVU420, MTK_FMT_FRAME, 1U, 0U },
+            { VCU_PIX_FMT_MM21, MTK_FMT_FRAME, 2U, 0U },
+            { VCU_PIX_FMT_MTST, MTK_FMT_FRAME, 1U, 0U },
+            { VCU_PIX_FMT_MTSR, MTK_FMT_FRAME, 1U, 0U }
+        };
+
+        for (uint32_t c = 0U; c < 5U; c++) {
+            TEST_ASSERT(fmts[6U + c].fourcc == want_frames[c].fourcc);
+            TEST_ASSERT(fmts[6U + c].type == want_frames[c].type);
+            TEST_ASSERT(fmts[6U + c].num_planes == want_frames[c].num_planes);
+        }
+        TEST_ASSERT(fmts[11].fourcc == 0U && fmts[11].type == 0U &&
+                    fmts[11].num_planes == 1U);
     }
 
     {
@@ -3281,6 +3368,7 @@ static void test_vdec_h264_hw_lifecycle(void) {
                     fmts[0].num_planes == 1U);
         TEST_ASSERT(fmts[1].fourcc == VCU_PIX_FMT_NV12 && fmts[1].type == MTK_FMT_FRAME &&
                     fmts[1].num_planes == 1U);
+        TEST_ASSERT(fmts[6].fourcc == 0U && fmts[6].type == 0U && fmts[6].num_planes == 1U);
     }
 
     qreq.id = GET_PARAM_VDEC_CAP_FRAME_SIZES;

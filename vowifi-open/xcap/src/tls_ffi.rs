@@ -115,6 +115,11 @@ impl TlsHttpClient for BoringSslHttpClient {
 
         let rc = unsafe { mindone_xcap_tls_exchange(&raw const ffi_req, &raw mut ffi_resp) };
         if rc != 0 || ffi_resp.error_code != 0 {
+            for b in &mut ffi_resp.master_key {
+                unsafe {
+                    std::ptr::write_volatile(b, 0);
+                }
+            }
             let code = if ffi_resp.error_code != 0 {
                 ffi_resp.error_code
             } else {
@@ -124,12 +129,28 @@ impl TlsHttpClient for BoringSslHttpClient {
         }
 
         let resp_slice = &raw_resp[..ffi_resp.response_len.min(raw_resp.len())];
-        let parsed = parse_http_response(resp_slice, self.max_body_len)?;
+        let parsed = match parse_http_response(resp_slice, self.max_body_len) {
+            Ok(p) => p,
+            Err(e) => {
+                for b in &mut ffi_resp.master_key {
+                    unsafe {
+                        std::ptr::write_volatile(b, 0);
+                    }
+                }
+                return Err(e);
+            }
+        };
         let headers = truncate_headers_for_wire(parsed.headers, XCAP_BUF_HTTP_HDR_SIZE - 1);
 
         let mk_len = (ffi_resp.master_key_len as usize).min(ffi_resp.master_key.len());
         let sid_len = (ffi_resp.session_id_len as usize).min(ffi_resp.session_id.len());
         let cr_len = (ffi_resp.client_random_len as usize).min(ffi_resp.client_random.len());
+        let master_key = ffi_resp.master_key[..mk_len].to_vec();
+        for b in &mut ffi_resp.master_key {
+            unsafe {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
 
         Ok(HttpExchangeOutput {
             status_code: parsed.status_code,
@@ -138,7 +159,7 @@ impl TlsHttpClient for BoringSslHttpClient {
             body: parsed.body,
             tls: TlsSessionMeta {
                 tls_cipher_id: ffi_resp.tls_cipher_id,
-                master_key: ffi_resp.master_key[..mk_len].to_vec(),
+                master_key,
                 session_id: ffi_resp.session_id[..sid_len].to_vec(),
                 client_random: ffi_resp.client_random[..cr_len].to_vec(),
             },

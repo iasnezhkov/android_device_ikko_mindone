@@ -15,6 +15,16 @@
 #include <time.h>
 #include <unistd.h>
 
+static void wipe_bytes(void *ptr, size_t len)
+{
+	volatile uint8_t *p = (volatile uint8_t *)ptr;
+
+	while (len--)
+	{
+		*p++ = 0;
+	}
+}
+
 static void encode_hex_upper(const uint8_t *src, size_t len, char *dst)
 {
 	static const char hex[] = "0123456789ABCDEF";
@@ -204,13 +214,16 @@ static bool parse_eauth_envelope(const char *reply, int *status_out,
 	memcpy(hex_buf, p, hlen);
 	hex_buf[hlen] = '\0';
 	decoded = decode_hex(hex_buf, raw_out, raw_cap);
+	wipe_bytes(hex_buf, sizeof(hex_buf));
 	if (decoded <= 0)
 	{
+		wipe_bytes(raw_out, raw_cap);
 		return false;
 	}
 	if (dlen != 0 && dlen != (unsigned long)decoded &&
 		dlen != (unsigned long)hlen)
 	{
+		wipe_bytes(raw_out, raw_cap);
 		return false;
 	}
 	*status_out = (int)st;
@@ -228,12 +241,13 @@ wod_sim_result_t wod_sim_parse_aka_response(const char *reply,
 {
 	int status = -1;
 	uint32_t decl_len = 0;
-	uint8_t raw[256];
+	uint8_t raw[256] = {0};
 	int raw_len = 0;
 	size_t pos;
 	uint8_t rlen;
 	uint8_t cklen;
 	uint8_t iklen;
+	wod_sim_result_t ret = WOD_SIM_ERR;
 
 	if (!ck || !ik || !res || !res_len || !auts)
 	{
@@ -242,31 +256,32 @@ wod_sim_result_t wod_sim_parse_aka_response(const char *reply,
 	if (!parse_eauth_envelope(reply, &status, &decl_len, raw, sizeof(raw),
 							  &raw_len))
 	{
-		return WOD_SIM_ERR;
+		goto out;
 	}
 	if (raw[0] == 0xDC)
 	{
 		if (raw_len < 2 + WOD_SIM_AUTS_LEN || raw[1] != WOD_SIM_AUTS_LEN)
 		{
-			return WOD_SIM_ERR;
+			goto out;
 		}
 		memcpy(auts, raw + 2, WOD_SIM_AUTS_LEN);
-		return WOD_SIM_RESYNC;
+		ret = WOD_SIM_RESYNC;
+		goto out;
 	}
 	if (status != 0)
 	{
-		return WOD_SIM_ERR;
+		goto out;
 	}
 	if (raw[0] != 0xDB || raw_len < 4)
 	{
-		return WOD_SIM_ERR;
+		goto out;
 	}
 	pos = 1;
 	rlen = raw[pos++];
 	if (rlen < 4 || rlen > WOD_SIM_RES_MAX ||
 		pos + rlen + 1 > (size_t)raw_len)
 	{
-		return WOD_SIM_ERR;
+		goto out;
 	}
 	memcpy(res, raw + pos, rlen);
 	*res_len = (int)rlen;
@@ -275,7 +290,9 @@ wod_sim_result_t wod_sim_parse_aka_response(const char *reply,
 	cklen = raw[pos++];
 	if (cklen != WOD_SIM_CK_LEN || pos + cklen + 1 > (size_t)raw_len)
 	{
-		return WOD_SIM_ERR;
+		wipe_bytes(res, WOD_SIM_RES_MAX);
+		*res_len = 0;
+		goto out;
 	}
 	memcpy(ck, raw + pos, WOD_SIM_CK_LEN);
 	pos += cklen;
@@ -283,10 +300,17 @@ wod_sim_result_t wod_sim_parse_aka_response(const char *reply,
 	iklen = raw[pos++];
 	if (iklen != WOD_SIM_IK_LEN || pos + iklen > (size_t)raw_len)
 	{
-		return WOD_SIM_ERR;
+		wipe_bytes(res, WOD_SIM_RES_MAX);
+		wipe_bytes(ck, WOD_SIM_CK_LEN);
+		*res_len = 0;
+		goto out;
 	}
 	memcpy(ik, raw + pos, WOD_SIM_IK_LEN);
-	return WOD_SIM_OK;
+	ret = WOD_SIM_OK;
+
+out:
+	wipe_bytes(raw, sizeof(raw));
+	return ret;
 }
 
 wod_sim_result_t wod_sim_parse_sim_response(const char *reply,
@@ -295,8 +319,9 @@ wod_sim_result_t wod_sim_parse_sim_response(const char *reply,
 {
 	int status = -1;
 	uint32_t decl_len = 0;
-	uint8_t raw[256];
+	uint8_t raw[256] = {0};
 	int raw_len = 0;
+	wod_sim_result_t ret = WOD_SIM_ERR;
 
 	if (!sres || !kc)
 	{
@@ -305,26 +330,31 @@ wod_sim_result_t wod_sim_parse_sim_response(const char *reply,
 	if (!parse_eauth_envelope(reply, &status, &decl_len, raw, sizeof(raw),
 							  &raw_len))
 	{
-		return WOD_SIM_ERR;
+		goto out;
 	}
 	if (status != 0)
 	{
-		return WOD_SIM_ERR;
+		goto out;
 	}
 	if (raw_len >= 14 && raw[0] == WOD_SIM_SRES_LEN &&
 		raw[5] == WOD_SIM_KC_LEN)
 	{
 		memcpy(sres, raw + 1, WOD_SIM_SRES_LEN);
 		memcpy(kc, raw + 6, WOD_SIM_KC_LEN);
-		return WOD_SIM_OK;
+		ret = WOD_SIM_OK;
+		goto out;
 	}
 	if (raw_len == WOD_SIM_SRES_LEN + WOD_SIM_KC_LEN)
 	{
 		memcpy(sres, raw, WOD_SIM_SRES_LEN);
 		memcpy(kc, raw + WOD_SIM_SRES_LEN, WOD_SIM_KC_LEN);
-		return WOD_SIM_OK;
+		ret = WOD_SIM_OK;
+		goto out;
 	}
-	return WOD_SIM_ERR;
+
+out:
+	wipe_bytes(raw, sizeof(raw));
+	return ret;
 }
 
 static int64_t monotonic_ms(void)

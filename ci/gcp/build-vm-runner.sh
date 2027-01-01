@@ -2021,14 +2021,14 @@ PY
     done
     python3 "$BUILD_ROOT/tools/tf-elf-align-check.py" "$SIGNED_TF" "${ELF_ALIGN_PREBUILTS[@]}" --quiet
   fi
-  if [ -f "$BUILD_ROOT/tools/tf-community-check.py" ]; then
-    python3 "$BUILD_ROOT/tools/tf-community-check.py" "$SIGNED_TF" --updater-uri "$CUR_UPDATER_URI"
+  if [ ! -f "$BUILD_ROOT/tools/tf-community-check.py" ]; then
+    echo "FATAL: missing $BUILD_ROOT/tools/tf-community-check.py" >&2
+    exit 1
   fi
+  python3 "$BUILD_ROOT/tools/tf-community-check.py" "$SIGNED_TF" --updater-uri "$CUR_UPDATER_URI"
 
   PATH="$SIGN_PATH" out/host/linux-x86/bin/add_img_to_target_files -a --path out/host/linux-x86 "$SIGNED_TF"
-  if [ -f "$BUILD_ROOT/tools/tf-community-check.py" ]; then
-    python3 "$BUILD_ROOT/tools/tf-community-check.py" "$SIGNED_TF" --updater-uri "$CUR_UPDATER_URI"
-  fi
+  python3 "$BUILD_ROOT/tools/tf-community-check.py" "$SIGNED_TF" --updater-uri "$CUR_UPDATER_URI"
   PATH="$SIGN_PATH" out/host/linux-x86/bin/check_target_files_vintf --path out/host/linux-x86 "$SIGNED_TF"
 
   PATH="$SIGN_PATH" out/host/linux-x86/bin/ota_from_target_files \

@@ -8,19 +8,24 @@ wire RAW and RAW+JPEG modes into MindOneMaxResCapturer with zero-copy
 DngCreator streaming and in-place MindOneDngFixup before IS_PENDING=0,
 request STATISTICS_LENS_SHADING_MAP_MODE_ON on RAW stills, and fall back
 cleanly to 12.5MP RAW if 50MP RAW session configuration fails.
+
+maxResRawDisabled records that fallback, so it is cleared again whenever the
+user changes camera facing or the RAW preference behind photoOutputFormat.
+It used to survive until the process was killed, which hid the 50MP button
+for the rest of the session after a single transient RAW session failure.
 ---
  .../org/lineageos/aperture/CameraActivity.kt  |  69 ++-
  .../org/lineageos/aperture/MindOneDngFixup.kt |   9 +
  .../aperture/MindOneMaxResCapturer.kt         | 459 ++++++++++++++++--
  .../org/lineageos/aperture/models/Camera.kt   |  47 +-
- .../aperture/viewmodels/CameraViewModel.kt    |  96 +++-
- 5 files changed, 571 insertions(+), 109 deletions(-)
+ .../aperture/viewmodels/CameraViewModel.kt    | 106 +++-
+ 5 files changed, 581 insertions(+), 109 deletions(-)
 
 diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
 index e468b9d..7154df2 100644
 --- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
 +++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
-@@ -1074,12 +1074,13 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -1075,12 +1075,13 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                  combine(
                      viewModel.cameraConfiguration,
                      viewModel.photoMaxResolutionPreference,
@@ -36,7 +41,7 @@ index e468b9d..7154df2 100644
                          nonce,
                      )
                  }.distinctUntilChanged { old, new ->
-@@ -1089,19 +1090,22 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -1090,19 +1091,22 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                          val oldPhoto = old.first as? CameraConfiguration.Photo
                          val newPhoto = new.first as? CameraConfiguration.Photo
                          if (old.second && new.second && oldPhoto != null && newPhoto != null &&
@@ -63,7 +68,7 @@ index e468b9d..7154df2 100644
                      if (useMaxRes && photoConfig != null && maxResSize != null) {
                          bindMaxResSession(photoConfig, maxResSize)
                      } else {
-@@ -1997,6 +2001,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -1998,6 +2002,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
          applyMaxResViewFinderTransform(maxResViewFinder.width, maxResViewFinder.height)
  
          val evIndex = viewModel.currentExposureCompensationIndex
@@ -75,7 +80,7 @@ index e468b9d..7154df2 100644
          try {
              maxResSession.open(
                  context = this@CameraActivity,
-@@ -2025,15 +2034,21 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -2027,15 +2036,21 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                          }
                      }
                  },
@@ -99,7 +104,7 @@ index e468b9d..7154df2 100644
                  viewModel.cameraState.value == CameraState.IDLE
              ) {
                  bindCameraUseCases(photoConfig)
-@@ -2065,13 +2080,22 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -2071,13 +2086,22 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
  
      private fun captureMaxResPhoto(request: MindOneMaxResCapturer.Request) {
          lifecycleScope.launch {
@@ -128,7 +133,7 @@ index e468b9d..7154df2 100644
                  } catch (e: CancellationException) {
                      viewModel.onMaxResPhotoFailed(e)
                      throw e
-@@ -2087,6 +2111,21 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -2093,6 +2117,21 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                  return@launch
              }
  
@@ -150,7 +155,7 @@ index e468b9d..7154df2 100644
              if (maxResSession.isActive || maxResViewFinder.isVisible) {
                  previewBlurView.freezeBitmap(maxResViewFinder.bitmap)
                  maxResSession.close()
-@@ -2120,7 +2159,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -2126,7 +2165,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                  if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                      viewModel.currentCameraConfiguration?.let { config ->
                          val photoCfg = config as? CameraConfiguration.Photo
@@ -703,13 +708,13 @@ index 51d0da7..5a12028 100644
                          }
                          set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
 -                        set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY)
--                        set(CaptureRequest.JPEG_THUMBNAIL_SIZE, Size(0, 0))
+-                        set(CaptureRequest.JPEG_THUMBNAIL_SIZE, Size(320, 240))
 -                        set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
 -                        if (!request.inSingleCaptureMode && request.location != null) {
 -                            set(CaptureRequest.JPEG_GPS_LOCATION, request.location)
 +                        if (wantJpeg) {
 +                            set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY)
-+                            set(CaptureRequest.JPEG_THUMBNAIL_SIZE, Size(0, 0))
++                            set(CaptureRequest.JPEG_THUMBNAIL_SIZE, Size(320, 240))
 +                            set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
 +                            if (!request.inSingleCaptureMode && request.location != null) {
 +                                set(CaptureRequest.JPEG_GPS_LOCATION, request.location)
@@ -1034,7 +1039,7 @@ index ce69bf7..a592d57 100644
  import kotlinx.coroutines.flow.callbackFlow
  import kotlinx.coroutines.flow.collectLatest
  import kotlinx.coroutines.flow.combine
-@@ -677,11 +679,45 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -678,11 +680,45 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
              )
          } ?: 0
  
@@ -1085,7 +1090,7 @@ index ce69bf7..a592d57 100644
  
      val photoMaxResolutionPreference = preferencesRepository.photoMaxResolution
          .stateIn(
-@@ -690,11 +726,12 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -691,11 +727,12 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
              initialValue = preferencesRepository.photoMaxResolution.value,
          )
  
@@ -1103,7 +1108,7 @@ index ce69bf7..a592d57 100644
          .stateIn(
              scope = viewModelScope,
              started = SharingStarted.Eagerly,
-@@ -704,7 +741,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -705,7 +742,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      @OptIn(ExperimentalCoroutinesApi::class)
      val photoMaxResolutionSize = cameraConfiguration
          .mapLatest { cameraConfiguration ->
@@ -1112,7 +1117,7 @@ index ce69bf7..a592d57 100644
          }
          .stateIn(
              scope = viewModelScope,
-@@ -715,8 +752,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -716,8 +753,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      val photoMaxResolution = combine(
          cameraConfiguration,
          photoMaxResolutionPreference,
@@ -1124,7 +1129,7 @@ index ce69bf7..a592d57 100644
      }
          .stateIn(
              scope = viewModelScope,
-@@ -963,13 +1001,19 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -964,13 +1002,19 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                                  IslandItem.PhotoJpegUltraHdr
                              )
  
@@ -1150,7 +1155,24 @@ index ce69bf7..a592d57 100644
                          }
                      }
  
-@@ -1100,8 +1144,13 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1033,6 +1077,16 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+                     }
+                 }
+             }
++
++            launch {
++                combine<Any?, _>(
++                    cameraFacing,
++                    preferencesRepository.enableRawImageCapture,
++                    preferencesRepository.disableJpegWithRaw,
++                ) { }.drop(1).collectLatest {
++                    _maxResRawDisabled.value = false
++                }
++            }
+         }
+     }
+ 
+@@ -1101,8 +1155,13 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
          }
  
          val activeConfig = _cameraConfiguration.value as? CameraConfiguration.Photo
@@ -1165,7 +1187,7 @@ index ce69bf7..a592d57 100644
              cameraState.value = CameraState.TAKING_PHOTO
              val evIndex = Int.mapToRange(
                  activeConfig.camera.exposureCompensationRange,
-@@ -1120,6 +1169,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1121,6 +1180,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                          evIndex = evIndex,
                          location = location.value.takeUnless { inSingleCaptureMode.value },
                          inSingleCaptureMode = inSingleCaptureMode.value,
@@ -1174,7 +1196,7 @@ index ce69bf7..a592d57 100644
                      )
                  )
              )
-@@ -1632,6 +1683,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1636,6 +1697,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
  
      fun onMaxResPhotoSaved(result: MindOneMaxResCapturer.Result) {
          if (!inSingleCaptureMode.value) {

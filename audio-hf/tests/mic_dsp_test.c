@@ -18,6 +18,13 @@
 
 #define TEST_PI 3.14159265358979323846
 #define TEST_SR 48000U
+#define TEST_VOICE_RNN_PREGAIN 4.0
+#define TEST_AGC_LEGACY_RELEASE_RMS_GATE 0.008
+#define TEST_VOICE_POST_NOM 3.00
+#define TEST_VOICE_POST_MAX 5.00
+#define TEST_CAM_POST_NOM 2.50
+#define TEST_CAM_POST_MAX 4.00
+#define TEST_AGC_POST_NOM_OVERSHOOT 0.15
 
 static double rms_dbfs_mono(const int16_t *buf, size_t start, size_t count)
 {
@@ -174,9 +181,11 @@ static void test_soft_limiter_zero_hard_clip_and_vad_agc(void)
 
     double noise_in_db = rms_dbfs_mono(hw, 4800, 9600);
     double noise_out_db = rms_dbfs_mono(out, 24000, 9600);
-    printf("NOISE TEST: in=%.2f dBFS, out=%.2f dBFS, vad=%.3f, gain_start=%.2f, gain_end=%.2f\n",
-           noise_in_db, noise_out_db, mindone_mic_dsp_last_vad(dsp), gain_start, gain_end);
-    assert(noise_out_db < noise_in_db + 5.0);
+    double noise_path_gain_db = 20.0 * log10((double)gain_end);
+    printf("NOISE TEST: in=%.2f dBFS, out=%.2f dBFS, path_gain=%.2f dB, vad=%.3f, gain_start=%.2f, gain_end=%.2f\n",
+           noise_in_db, noise_out_db, noise_path_gain_db, mindone_mic_dsp_last_vad(dsp),
+           gain_start, gain_end);
+    assert(noise_out_db - noise_path_gain_db < noise_in_db - 4.0);
 
     mindone_mic_dsp_destroy(dsp);
     free(hw);
@@ -392,7 +401,8 @@ static void test_camcorder_music_and_wind(void)
 
     double mus_cam_db = rms_dbfs_strided(out_cam, TEST_SR, TEST_SR * 2U, 2U, 0U);
     double mus_unp_db = rms_dbfs_strided(out_unp, TEST_SR, TEST_SR * 2U, 2U, 0U);
-    double cam_gain_db = 20.0 * log10((double)mindone_mic_dsp_last_gain(dcam) / 4.0);
+    double cam_gain_db = 20.0 * log10((double)mindone_mic_dsp_last_gain(dcam) /
+                                      (double)mindone_mic_dsp_last_gain(dunp));
     double mus_loss_db = (mus_cam_db - mus_unp_db) - cam_gain_db;
     assert(mus_loss_db > -3.5);
 
@@ -405,7 +415,8 @@ static void test_camcorder_music_and_wind(void)
     }
     double wind_cam_db = rms_dbfs_strided(out_cam, TEST_SR, TEST_SR * 2U, 2U, 0U);
     double wind_unp_db = rms_dbfs_strided(out_unp, TEST_SR, TEST_SR * 2U, 2U, 0U);
-    double wind_gain_db = 20.0 * log10((double)mindone_mic_dsp_last_gain(dcam) / 4.0);
+    double wind_gain_db = 20.0 * log10((double)mindone_mic_dsp_last_gain(dcam) /
+                                      (double)mindone_mic_dsp_last_gain(dunp));
     double wind_rej_db = (wind_unp_db - wind_cam_db) + wind_gain_db;
     assert(wind_rej_db >= 7.5);
 
@@ -520,13 +531,14 @@ static void test_dual_mic_spatial_and_24bit_s32(void)
     }
 
     mindone_mic_dsp_configure(dsp, MINDONE_MIC_DSP_UNPROCESSED, false);
+    const double unp_gain = (double)mindone_mic_dsp_last_gain(dsp);
     mindone_mic_dsp_process_s32(dsp, hw_s32, out_s32, n24);
     mindone_mic_dsp_reset(dsp);
     mindone_mic_dsp_process(dsp, hw_s16, out_s16, n24);
 
     double err_s32 = 0.0, err_s16 = 0.0, sig_e = 0.0;
     for (size_t i = 4800; i < n24; i++) {
-        double ref = amp_m66 * 4.0 * 32767.0 *
+        double ref = amp_m66 * unp_gain * 32767.0 *
                      sin(2.0 * TEST_PI * 1000.0 * (double)i / (double)TEST_SR);
         double d32 = (double)out_s32[i] - ref;
         double d16 = (double)out_s16[i] - ref;
@@ -612,6 +624,148 @@ static void test_gain_ramp_no_onset_click(void)
     mindone_mic_dsp_destroy(dsp);
     free(hw);
     free(out);
+}
+
+static void fill_voice_harmonics(int16_t *hw, size_t total, double amplitude, double base_hz)
+{
+    for (size_t i = 0; i < total; i++) {
+        double t = (double)i / (double)TEST_SR;
+        double env = 0.55 + 0.45 * sin(2.0 * TEST_PI * 3.5 * t);
+        double sig = env * (0.50 * sin(2.0 * TEST_PI * base_hz * t) +
+                            0.35 * sin(2.0 * TEST_PI * base_hz * 2.0 * t) +
+                            0.25 * sin(2.0 * TEST_PI * base_hz * 4.0 * t) +
+                            0.15 * sin(2.0 * TEST_PI * base_hz * 6.0 * t));
+        double s = sig * amplitude;
+        if (s > 32767.0)
+            s = 32767.0;
+        else if (s < -32768.0)
+            s = -32768.0;
+        hw[i * 2U + 0U] = (int16_t)lrint(s);
+        hw[i * 2U + 1U] = (int16_t)lrint(s);
+    }
+}
+
+static void agc_release_case(enum mindone_mic_dsp_mode mode, const char *label,
+                             double post_nom, double post_max)
+{
+    const size_t loud_total = 12U * MINDONE_MIC_DSP_FRAME_SIZE;
+    const size_t quiet_total = 400U * MINDONE_MIC_DSP_FRAME_SIZE;
+    int16_t *hw_loud = (int16_t *)calloc(loud_total * 2U, sizeof(int16_t));
+    int16_t *hw_quiet = (int16_t *)calloc(quiet_total * 2U, sizeof(int16_t));
+    int16_t *out_loud = (int16_t *)calloc(loud_total, sizeof(int16_t));
+    int16_t *out_quiet = (int16_t *)calloc(quiet_total, sizeof(int16_t));
+    assert(hw_loud && hw_quiet && out_loud && out_quiet);
+
+    fill_voice_harmonics(hw_loud, loud_total, 26000.0, 240.0);
+    fill_voice_harmonics(hw_quiet, quiet_total, 26.0, 240.0);
+
+    struct mindone_mic_dsp *dsp = mindone_mic_dsp_create(1, TEST_SR);
+    assert(dsp != NULL);
+    mindone_mic_dsp_configure(dsp, mode, false);
+
+    const float gain_nominal = mindone_mic_dsp_last_gain(dsp);
+    assert(fabs((double)gain_nominal - post_nom * TEST_VOICE_RNN_PREGAIN) < 1e-3);
+
+    for (size_t off = 0U; off < loud_total; off += MINDONE_MIC_DSP_FRAME_SIZE)
+        mindone_mic_dsp_process(dsp, hw_loud + off * 2U, out_loud + off,
+                                MINDONE_MIC_DSP_FRAME_SIZE);
+    const float gain_after_transient = mindone_mic_dsp_last_gain(dsp);
+    assert(gain_after_transient < gain_nominal * 0.5f);
+
+    float max_quiet_vad = 0.0f;
+    for (size_t off = 0U; off < quiet_total; off += MINDONE_MIC_DSP_FRAME_SIZE) {
+        mindone_mic_dsp_process(dsp, hw_quiet + off * 2U, out_quiet + off,
+                                MINDONE_MIC_DSP_FRAME_SIZE);
+        const float vad = mindone_mic_dsp_last_vad(dsp);
+        if (vad > max_quiet_vad)
+            max_quiet_vad = vad;
+    }
+    const float gain_recovered = mindone_mic_dsp_last_gain(dsp);
+
+    const size_t tail = quiet_total / 4U;
+    const double quiet_out_rms =
+            pow(10.0, rms_dbfs_mono(out_quiet, quiet_total - tail, tail) / 20.0);
+    const double agc_post_recovered = (double)gain_recovered / TEST_VOICE_RNN_PREGAIN;
+    const double quiet_block_rms = quiet_out_rms / agc_post_recovered;
+
+    printf("AGC RELEASE TEST [%s]: gain nominal=%.2f after_transient=%.2f recovered=%.2f | "
+           "quiet vad=%.3f block_rms=%.5f (legacy gate=%.3f) | "
+           "agc_post=%.3f nom=%.2f max=%.2f\n",
+           label, gain_nominal, gain_after_transient, gain_recovered, max_quiet_vad,
+           quiet_block_rms, TEST_AGC_LEGACY_RELEASE_RMS_GATE,
+           agc_post_recovered, post_nom, post_max);
+
+    assert(max_quiet_vad > 0.45f);
+    assert(quiet_block_rms < TEST_AGC_LEGACY_RELEASE_RMS_GATE);
+    assert(gain_recovered > gain_after_transient * 2.0f);
+    assert(gain_recovered >= gain_nominal);
+    assert(agc_post_recovered >= post_nom);
+    assert(agc_post_recovered <= post_nom + TEST_AGC_POST_NOM_OVERSHOOT);
+    assert(agc_post_recovered < post_max);
+
+    mindone_mic_dsp_destroy(dsp);
+    free(hw_loud);
+    free(hw_quiet);
+    free(out_loud);
+    free(out_quiet);
+}
+
+static void agc_quiet_ambience_case(enum mindone_mic_dsp_mode mode, const char *label,
+                                    double post_nom, double post_max)
+{
+    const size_t quiet_total = 400U * MINDONE_MIC_DSP_FRAME_SIZE;
+    int16_t *hw_quiet = (int16_t *)calloc(quiet_total * 2U, sizeof(int16_t));
+    int16_t *out_quiet = (int16_t *)calloc(quiet_total, sizeof(int16_t));
+    assert(hw_quiet && out_quiet);
+
+    fill_voice_harmonics(hw_quiet, quiet_total, 26.0, 240.0);
+
+    struct mindone_mic_dsp *dsp = mindone_mic_dsp_create(1, TEST_SR);
+    assert(dsp != NULL);
+    mindone_mic_dsp_configure(dsp, mode, false);
+
+    const float gain_nominal = mindone_mic_dsp_last_gain(dsp);
+    float max_quiet_vad = 0.0f;
+    for (size_t off = 0U; off < quiet_total; off += MINDONE_MIC_DSP_FRAME_SIZE) {
+        mindone_mic_dsp_process(dsp, hw_quiet + off * 2U, out_quiet + off,
+                                MINDONE_MIC_DSP_FRAME_SIZE);
+        const float vad = mindone_mic_dsp_last_vad(dsp);
+        if (vad > max_quiet_vad)
+            max_quiet_vad = vad;
+    }
+    const float gain_end = mindone_mic_dsp_last_gain(dsp);
+
+    const size_t tail = quiet_total / 4U;
+    const double quiet_out_rms =
+            pow(10.0, rms_dbfs_mono(out_quiet, quiet_total - tail, tail) / 20.0);
+    const double agc_post_end = (double)gain_end / TEST_VOICE_RNN_PREGAIN;
+    const double quiet_block_rms = quiet_out_rms / agc_post_end;
+
+    printf("AGC AMBIENCE TEST [%s]: gain nominal=%.2f end=%.2f | quiet vad=%.3f "
+           "block_rms=%.5f (gate=%.3f) | agc_post=%.3f nom=%.2f max=%.2f\n",
+           label, gain_nominal, gain_end, max_quiet_vad, quiet_block_rms,
+           TEST_AGC_LEGACY_RELEASE_RMS_GATE, agc_post_end, post_nom, post_max);
+
+    assert(max_quiet_vad > 0.45f);
+    assert(quiet_block_rms < TEST_AGC_LEGACY_RELEASE_RMS_GATE);
+    assert(agc_post_end <= post_nom + 1e-3);
+    assert(agc_post_end < post_max);
+
+    mindone_mic_dsp_destroy(dsp);
+    free(hw_quiet);
+    free(out_quiet);
+}
+
+static void test_agc_release_recovers_after_loud_transient(void)
+{
+    agc_release_case(MINDONE_MIC_DSP_VOICE, "voice",
+                     TEST_VOICE_POST_NOM, TEST_VOICE_POST_MAX);
+    agc_release_case(MINDONE_MIC_DSP_CAMCORDER, "camcorder",
+                     TEST_CAM_POST_NOM, TEST_CAM_POST_MAX);
+    agc_quiet_ambience_case(MINDONE_MIC_DSP_CAMCORDER, "camcorder",
+                            TEST_CAM_POST_NOM, TEST_CAM_POST_MAX);
+    agc_quiet_ambience_case(MINDONE_MIC_DSP_VOICE, "voice",
+                            TEST_VOICE_POST_NOM, TEST_VOICE_POST_MAX);
 }
 
 static void test_burst_size_change_zero_splice(void)
@@ -705,9 +859,10 @@ int main(int argc, char **argv)
     test_camcorder_music_and_wind();
     test_dual_mic_spatial_and_24bit_s32();
     test_gain_ramp_no_onset_click();
+    test_agc_release_recovers_after_loud_transient();
     test_burst_size_change_zero_splice();
     for (int i = 1; i < argc; i++)
         benchmark_wav_file(argv[i]);
-    puts("PASS audio-hf mic_dsp_check: modes, comb-filter recovery, 40Hz/20kHz rejection, soft-limiter 0-clip, VAD-AGC no-pump, stereo camcorder music/wind, dual-mic spatial PLD/CDR/wind/bypass, 24-bit S32_LE precision, onset gain ramp, burst-size-invariant ring, odd chunks");
+    puts("PASS audio-hf mic_dsp_check: modes, comb-filter recovery, 40Hz/20kHz rejection, soft-limiter 0-clip, VAD-AGC no-pump, voice+camcorder AGC release after loud transient, voice+camcorder quiet-ambience no-pump above post_nom, stereo camcorder music/wind, dual-mic spatial PLD/CDR/wind/bypass, 24-bit S32_LE precision, onset gain ramp, burst-size-invariant ring, odd chunks");
     return 0;
 }

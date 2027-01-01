@@ -89,6 +89,7 @@ protected:
     bool reportWork(std::unique_ptr<C2Work> work);
 
     void reportError(c2_status_t error);
+    c2_status_t stopLocked();
 
     uint32_t mDebugStreamId;
 

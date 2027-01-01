@@ -1,11 +1,11 @@
-From a19461fcd8065084e427dfdb767088e1a23cebf4 Mon Sep 17 00:00:00 2001
+From 995fcd92fda8b0f704e4456e25da94ce4de9e02a Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Fri, 1 Jan 2027 04:11:01 +0700
 Subject: [PATCH] mediatek: RGB solid-color dim offload, opaque occlusion, RSZ0
  plane-0 fix, safe idle flattening, and wake fence wait
 
 ---
- backend/MediatekBackend.cpp         | 202 ++++++++++++++++++++++++----
+ backend/MediatekBackend.cpp         | 203 ++++++++++++++++++++++++----
  compositor/CompositionPlanner.h     |   1 +
  compositor/FlatteningController.cpp |   2 +
  drm/DrmAtomicStateManager.cpp       |  10 ++
@@ -16,13 +16,21 @@ Subject: [PATCH] mediatek: RGB solid-color dim offload, opaque occlusion, RSZ0
  hwc/HwcLayer.cpp                    |  89 +++++++++++-
  hwc/HwcLayer.h                      |  22 ++-
  hwc3/ComposerClient.cpp             |  55 ++++++++
- 11 files changed, 447 insertions(+), 68 deletions(-)
+ 11 files changed, 447 insertions(+), 69 deletions(-)
 
 diff --git a/backend/MediatekBackend.cpp b/backend/MediatekBackend.cpp
-index 5974d96..ce526fd 100644
+index 5974d96..a162d64 100644
 --- a/backend/MediatekBackend.cpp
 +++ b/backend/MediatekBackend.cpp
-@@ -316,15 +316,8 @@ bool IsMediatekTransparentSolidLayer(const HwcLayer* layer) {
+@@ -83,7 +83,6 @@ bool IsMtkAfbcFormat(uint32_t format) {
+   switch (format) {
+     case DRM_FORMAT_ABGR8888:
+     case DRM_FORMAT_XBGR8888:
+-    case DRM_FORMAT_BGR888:
+     case DRM_FORMAT_ABGR2101010:
+       return true;
+     default:
+@@ -316,15 +315,8 @@ bool IsMediatekTransparentSolidLayer(const HwcLayer* layer) {
           layer->IsTransparentSolidColor();
  }
  
@@ -40,7 +48,7 @@ index 5974d96..ce526fd 100644
    const auto [disp_w, disp_h] = display->GetSize();
    if (disp_w == 0 || disp_h == 0) {
      return false;
-@@ -335,9 +328,63 @@ bool IsMediatekDimLayer(const ICompositorDisplay* display,
+@@ -335,9 +327,63 @@ bool IsMediatekDimLayer(const ICompositorDisplay* display,
    if (df.has_value()) {
      dst = *df;
    }
@@ -107,7 +115,7 @@ index 5974d96..ce526fd 100644
  }
  
  bool IsMediatekClientLayer(const ICompositorDisplay* display, const HwcLayer* layer,
-@@ -476,13 +523,17 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+@@ -476,13 +522,17 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
      bool allow_rsz0, bool allow_mdp, bool allow_dim, bool& using_rsz0,
      std::set<const HwcLayer*>& mdp_layers,
      std::set<const HwcLayer*>& dim_layers,
@@ -126,7 +134,7 @@ index 5974d96..ce526fd 100644
    solid_bg_count = 0;
  
    size_t layers_size = layers.size();
-@@ -498,6 +549,29 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+@@ -498,6 +548,29 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
      solid_bg_count = 0;
    }
  
@@ -156,7 +164,7 @@ index 5974d96..ce526fd 100644
    const LayerPreprocessor* preprocessor =
        allow_mdp ? display->GetLayerPreprocessor() : nullptr;
  
-@@ -506,21 +580,55 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+@@ -506,21 +579,55 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
    size_t forced_min = layers_size;
    size_t forced_max = 0;
    bool has_forced_client = false;
@@ -215,7 +223,7 @@ index 5974d96..ce526fd 100644
        }
        continue;
      }
-@@ -653,7 +761,7 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+@@ -653,7 +760,7 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
    if (using_rsz0) {
      if (avail_planes > 0) {
        avail_planes = std::min(avail_planes, kMtkRszMaxPlanes);
@@ -224,7 +232,7 @@ index 5974d96..ce526fd 100644
      } else {
        using_rsz0 = false;
      }
-@@ -666,7 +774,8 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+@@ -666,7 +773,8 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
        if (c_size > 0 && z >= c_start && z < c_start + c_size) {
          continue;
        }
@@ -234,7 +242,7 @@ index 5974d96..ce526fd 100644
          ++count;
        }
      }
-@@ -674,8 +783,11 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+@@ -674,8 +782,11 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
    };
  
    size_t non_skip_total = count_device_planes(0, 0, layers_size);
@@ -247,7 +255,7 @@ index 5974d96..ce526fd 100644
      solid_bg_count = 0;
      return std::make_tuple(static_cast<size_t>(0), layers_size);
    }
-@@ -695,12 +807,15 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+@@ -695,12 +806,15 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
  
    if (initial_total_planes > avail_planes) {
      const size_t max_device_planes = avail_planes > 0 ? avail_planes - 1U : 0U;
@@ -266,7 +274,7 @@ index 5974d96..ce526fd 100644
                                     solid_bg_count);
      }
  
-@@ -749,6 +864,8 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+@@ -749,6 +863,8 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
        mdp_layers.erase(layers[z_order]);
        dim_layers.erase(layers[z_order]);
        skip_solid_layers.erase(layers[z_order]);
@@ -275,7 +283,7 @@ index 5974d96..ce526fd 100644
      }
    }
  
-@@ -809,6 +926,8 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+@@ -809,6 +925,8 @@ auto MediatekCompositionPlanner::ValidateDisplay(
    auto validate_and_test = [&](const std::set<const HwcLayer*>& mdp_set,
                                 const std::set<const HwcLayer*>& dim_set,
                                 const std::set<const HwcLayer*>& skip_solid_set,
@@ -284,7 +292,7 @@ index 5974d96..ce526fd 100644
                                 size_t solid_bg) -> bool {
      validated_composition.composition_types =
          GetCompositionTypes(layers, client_start, client_size, use_cursor_plane);
-@@ -819,11 +938,22 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+@@ -819,11 +937,22 @@ auto MediatekCompositionPlanner::ValidateDisplay(
          it->second = CompositionType::kSolidColor;
        }
      }
@@ -307,7 +315,7 @@ index 5974d96..ce526fd 100644
        }
      }
      validated_composition.dim_layers.clear();
-@@ -867,12 +997,16 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+@@ -867,12 +996,16 @@ auto MediatekCompositionPlanner::ValidateDisplay(
    std::set<const HwcLayer*> mdp_layers;
    std::set<const HwcLayer*> dim_layers;
    std::set<const HwcLayer*> skip_solid_layers;
@@ -325,7 +333,7 @@ index 5974d96..ce526fd 100644
                                     solid_bg_count);
  
    bool retry_had_mdp = false;
-@@ -880,10 +1014,12 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+@@ -880,10 +1013,12 @@ auto MediatekCompositionPlanner::ValidateDisplay(
      bool retry_rsz0 = false;
      std::tie(client_start, client_size) = ComputeMediatekClientRange(
          display, layers, use_cursor_plane, false, true, supports_dim,
@@ -339,7 +347,7 @@ index 5974d96..ce526fd 100644
                                  solid_bg_count);
    }
  
-@@ -893,9 +1029,10 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+@@ -893,9 +1028,10 @@ auto MediatekCompositionPlanner::ValidateDisplay(
        std::tie(client_start, client_size) = ComputeMediatekClientRange(
            display, layers, use_cursor_plane, true, false, supports_dim,
            retry_rsz0, mdp_layers, dim_layers, skip_solid_layers,
@@ -351,7 +359,7 @@ index 5974d96..ce526fd 100644
                                    solid_bg_count);
      }
      if (!success && (!initial_had_mdp || retry_rsz0)) {
-@@ -903,9 +1040,12 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+@@ -903,9 +1039,12 @@ auto MediatekCompositionPlanner::ValidateDisplay(
        std::tie(client_start, client_size) =
            ComputeMediatekClientRange(display, layers, use_cursor_plane, false,
                                  false, supports_dim, retry2_rsz0, mdp_layers,
@@ -365,7 +373,7 @@ index 5974d96..ce526fd 100644
                                    solid_bg_count);
      }
    }
-@@ -914,15 +1054,19 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+@@ -914,15 +1053,19 @@ auto MediatekCompositionPlanner::ValidateDisplay(
      bool retry_rsz0 = false;
      std::tie(client_start, client_size) = ComputeMediatekClientRange(
          display, layers, use_cursor_plane, true, true, false, retry_rsz0,
@@ -387,7 +395,7 @@ index 5974d96..ce526fd 100644
                                    solid_bg_count);
      }
    }
-@@ -933,7 +1077,7 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+@@ -933,7 +1076,7 @@ auto MediatekCompositionPlanner::ValidateDisplay(
      } else {
        client_start = 0;
        client_size = layers.size() - 1;
@@ -423,24 +431,24 @@ index 5062876..ef167c3 100644
  
      if (state_ != State::kActive) {
 diff --git a/drm/DrmAtomicStateManager.cpp b/drm/DrmAtomicStateManager.cpp
-index 5c2ca86..576f198 100644
+index c60a449..438022a 100644
 --- a/drm/DrmAtomicStateManager.cpp
 +++ b/drm/DrmAtomicStateManager.cpp
-@@ -219,6 +219,13 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+@@ -250,6 +250,13 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
        !args.teardown && !args.display_mode && !args.composition &&
        !args.writeback_fb;
    bool nonblock = !args.blocking && (!args.power_mode || wake_only_on);
 +  if (pending_wake_fence_) {
-+    if (nonblock && !wake_only_on) {
-+      ATRACE_NAME("WaitPendingWakeFence");
-+      (void)sync_wait(*pending_wake_fence_, 200);
++    ATRACE_NAME("PollPendingWakeFence");
++    if (!nonblock || wake_only_on ||
++        sync_wait(*pending_wake_fence_, 0) == 0) {
++      pending_wake_fence_.reset();
 +    }
-+    pending_wake_fence_.reset();
 +  }
  
    flags |= nonblock ? DRM_MODE_ATOMIC_NONBLOCK : 0U;
    int err = 0;
-@@ -309,6 +316,9 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+@@ -353,6 +360,9 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
      }
      cv_.notify_one();
    } else {
@@ -451,10 +459,10 @@ index 5c2ca86..576f198 100644
      last_present_fence_ = {};
      frame_objects_ = {};
 diff --git a/drm/DrmAtomicStateManager.h b/drm/DrmAtomicStateManager.h
-index b963233..46cf3a7 100644
+index 56e371b..eb92236 100644
 --- a/drm/DrmAtomicStateManager.h
 +++ b/drm/DrmAtomicStateManager.h
-@@ -164,6 +164,7 @@ class DrmAtomicStateManager : public DrmAtomicCommitSink {
+@@ -168,6 +168,7 @@ class DrmAtomicStateManager : public DrmAtomicCommitSink {
    std::optional<HalColorTransforMatrix> cached_ctm_matrix_;
    DrmModeUserPropertyBlobUnique cached_ctm_blob_;
    uint32_t non_mdp_frames_ = 0;
@@ -463,7 +471,7 @@ index b963233..46cf3a7 100644
    // Cached gamut mappings
    std::map<std::tuple<Colorspace, Colorspace>, const mat3> color_transform_map_;
 diff --git a/drm/VSyncWorker.cpp b/drm/VSyncWorker.cpp
-index e0a1a25..ad68918 100644
+index a97b7d7..716a205 100644
 --- a/drm/VSyncWorker.cpp
 +++ b/drm/VSyncWorker.cpp
 @@ -264,7 +264,7 @@ void VSyncWorker::ThreadFn() {
@@ -471,12 +479,12 @@ index e0a1a25..ad68918 100644
      if (wake_fence) {
        bool cancelled = false;
 -      for (int slice = 0; slice < 6; ++slice) {
-+      for (int slice = 0; slice < 20; ++slice) {
++      for (int slice = 0; slice < 2; ++slice) {
          const int wret = sync_wait(*wake_fence, 10);
          if (wret == 0 || (wret < 0 && errno != ETIME && errno != EINTR)) {
            break;
 diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
-index a8d767f..fe1d5a2 100644
+index a8d767f..d6b9f0e 100644
 --- a/hwc/HwcDisplay.cpp
 +++ b/hwc/HwcDisplay.cpp
 @@ -320,14 +320,15 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
@@ -519,7 +527,7 @@ index a8d767f..fe1d5a2 100644
 +  if (has_client) {
 +    ++active_planes;
 +  }
-+  if (flatcon_ && !flattened_for_idle_ && active_planes <= 1) {
++  if (flatcon_ && (flattened_for_idle_ || active_planes <= 1)) {
 +    flatcon_->DisableFlattening();
 +  }
  
@@ -694,7 +702,7 @@ index a8d767f..fe1d5a2 100644
    if (IsInHeadlessMode() || validated_composition_.has_value()) {
      return false;
    }
-+  if (flattened_for_idle_ || (flatcon_ && flatcon_->ShouldFlatten())) {
++  if (flattened_for_idle_) {
 +    return true;
 +  }
    const auto [disp_w, disp_h] = GetSize();
@@ -1008,3 +1016,6 @@ index fd17730..d103d72 100644
  
    layer->SetLayerProperties(properties);
  
+-- 
+2.54.0 (Apple Git-157)
+

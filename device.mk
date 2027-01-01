@@ -178,6 +178,9 @@ PRODUCT_PACKAGES += \
     mindone_camera_extensions_impl \
     mindone_camera_extensions_impl_xml
 
+PRODUCT_VENDOR_PROPERTIES += \
+    persist.vendor.camera.stack=open
+
 $(call inherit-product-if-exists, vendor/ikko/mindone/camera-ai/camera-ai.mk)
 else
 PRODUCT_PACKAGES += \
@@ -418,9 +421,7 @@ PRODUCT_PACKAGES += \
     init.sensor_2_0.rc \
     ueventd.mt6789.rc \
     init.connsys_drv.rc \
-    init.gauge_learned.rc \
     init.mindone-system_ext.rc \
-    gauge-learned.sh \
     mindone-fast-insmod.sh
 
 MINDONE_OPEN_MODEM_PLUMBING ?= false

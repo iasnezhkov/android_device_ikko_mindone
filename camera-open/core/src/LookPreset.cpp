@@ -352,7 +352,34 @@ Status saveCubeLutFile(const std::string& path, const std::string& title, const 
     return Status::Ok();
 }
 
-void applyLookPresetToConfig(const LookPreset& look, LinearIspConfig* cfg) {
+void applyWarmthShiftToConfig(const LookPreset& look, const SensorProfile& profile,
+                              LinearIspConfig* cfg) {
+    if (!cfg) return;
+    const float shift = std::isfinite(look.warmth_shift_k) ? look.warmth_shift_k : 0.0f;
+    const float base_cct =
+        std::clamp(std::isfinite(cfg->cct_kelvin) ? cfg->cct_kelvin : 5200.0f, 2300.0f, 9000.0f);
+    const float shifted_cct = std::clamp(base_cct + shift, 2300.0f, 9000.0f);
+    cfg->cct_kelvin = shifted_cct;
+    if (shift == 0.0f || cfg->awb_manual || shifted_cct == base_cct) {
+        return;
+    }
+    const std::array<float, 3> base_gains = profile.interpolateWbGains(base_cct);
+    const std::array<float, 3> shifted_gains = profile.interpolateWbGains(shifted_cct);
+    if (base_gains[0] <= 1e-3f || base_gains[2] <= 1e-3f) {
+        return;
+    }
+    const float kr = std::clamp(shifted_gains[0] / base_gains[0], 0.72f, 1.38f);
+    const float kb = std::clamp(shifted_gains[2] / base_gains[2], 0.72f, 1.38f);
+    if (std::isfinite(cfg->wb_gains[0])) {
+        cfg->wb_gains[0] = std::clamp(cfg->wb_gains[0] * kr, 0.1f, 16.0f);
+    }
+    if (std::isfinite(cfg->wb_gains[2])) {
+        cfg->wb_gains[2] = std::clamp(cfg->wb_gains[2] * kb, 0.1f, 16.0f);
+    }
+}
+
+void applyLookPresetToConfig(const LookPreset& look, const SensorProfile& profile,
+                             LinearIspConfig* cfg) {
     if (!cfg) return;
     cfg->saturation = look.saturation;
     cfg->shadow_lift = look.shadow_lift;
@@ -360,7 +387,7 @@ void applyLookPresetToConfig(const LookPreset& look, LinearIspConfig* cfg) {
     cfg->local_contrast_fine = look.local_contrast_fine;
     cfg->local_contrast_mid = look.local_contrast_mid;
     cfg->rl_strength = look.rl_strength;
-    cfg->cct_kelvin = std::clamp(cfg->cct_kelvin + look.warmth_shift_k, 2300.0f, 9000.0f);
+    applyWarmthShiftToConfig(look, profile, cfg);
     if (look.lut.valid()) {
         cfg->enable_lut = true;
         cfg->lut = look.lut;

@@ -19,7 +19,6 @@ on property:vendor.ril.md_status_from_ccci=exception
 service vendor.bip_ap /vendor/bin/bip_ap
     class core
     user system
-    group system log inet radio net_admin
-    capabilities NET_RAW NET_ADMIN
+    group system log inet radio
     oneshot
     disabled

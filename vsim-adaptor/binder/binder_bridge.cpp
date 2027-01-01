@@ -14,6 +14,7 @@
 #include <android/binder_stability.h>
 #include <android/log.h>
 
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -75,7 +76,10 @@ bool readRadioResponseInfo(const AParcel* in, int32_t* type, int32_t* serial, in
     if (AParcel_readInt32(in, &non_null) != STATUS_OK || non_null == 0) return false;
     int32_t start = AParcel_getDataPosition(in);
     int32_t size = 0;
-    if (AParcel_readInt32(in, &size) != STATUS_OK || size < 4) return false;
+    if (start < 0 || AParcel_readInt32(in, &size) != STATUS_OK || size < 4 ||
+        size > INT32_MAX - start) {
+        return false;
+    }
     if (AParcel_getDataPosition(in) - start < size) {
         if (AParcel_readInt32(in, type) != STATUS_OK) return false;
     }
@@ -112,7 +116,10 @@ bool readVsimOperationEvent(const AParcel* in, int32_t* tx_id, int32_t* event_id
     if (AParcel_readInt32(in, &non_null) != STATUS_OK || non_null == 0) return false;
     int32_t start = AParcel_getDataPosition(in);
     int32_t size = 0;
-    if (AParcel_readInt32(in, &size) != STATUS_OK || size < 4) return false;
+    if (start < 0 || AParcel_readInt32(in, &size) != STATUS_OK || size < 4 ||
+        size > INT32_MAX - start) {
+        return false;
+    }
     if (AParcel_getDataPosition(in) - start < size) {
         if (AParcel_readInt32(in, tx_id) != STATUS_OK) return false;
     }

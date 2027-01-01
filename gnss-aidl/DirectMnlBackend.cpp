@@ -5,6 +5,8 @@
 
 #include "DirectMnlBackend.h"
 
+#include "GnssSanitize.h"
+
 #include <algorithm>
 #include <cmath>
 #include <ctime>
@@ -106,6 +108,7 @@ bool DirectMnlBackend::start() {
 }
 
 void DirectMnlBackend::stop() {
+    releaseWakelockIfHeld();
     std::lock_guard lifecycleLock(lifecycleMutex_);
     {
         std::lock_guard lock(stateMutex_);
@@ -118,6 +121,7 @@ void DirectMnlBackend::stop() {
         svStatusEnabled_ = false;
         nmeaEnabled_ = false;
         dutyCyclePaused_ = false;
+        wakelockHeld_ = false;
         measActive_ = false;
         navActive_ = false;
         ++sessionGen_;
@@ -402,6 +406,7 @@ bool DirectMnlBackend::openSessionNoCallbacks(std::shared_ptr<GnssEventListener>
             }
             gnssListener_ = listener;
             sessionOpen_ = true;
+            wakelockHeld_ = false;
             locationActive_ = false;
             svStatusEnabled_ = false;
             nmeaEnabled_ = false;
@@ -409,6 +414,7 @@ bool DirectMnlBackend::openSessionNoCallbacks(std::shared_ptr<GnssEventListener>
             reportIntervalSec_ = 1.0f;
             positionIntervalMs_ = 1000;
             fixDecimationCounter_ = 0;
+            fixDecimationModulus_ = 1;
             ++sessionGen_;
             cancelScheduleTimerLocked();
             info.gnssName = gnssName_;
@@ -448,6 +454,7 @@ bool DirectMnlBackend::openSession(std::shared_ptr<GnssEventListener> listener) 
 
 bool DirectMnlBackend::closeSession() {
     bool ok = true;
+    std::shared_ptr<GnssEventListener> wakeListener;
     {
         std::lock_guard cmdLock(cmdMutex_);
         bool wasOpen = false;
@@ -468,11 +475,16 @@ bool DirectMnlBackend::closeSession() {
             reportIntervalSec_ = 1.0f;
             positionIntervalMs_ = 1000;
             fixDecimationCounter_ = 0;
+            fixDecimationModulus_ = 1;
             measActive_ = false;
             navActive_ = false;
             ++sessionGen_;
             cachedPvt_.reset();
             cancelScheduleTimerLocked();
+            if (wakelockHeld_) {
+                wakeListener = std::move(gnssListener_);
+                wakelockHeld_ = false;
+            }
             gnssListener_.reset();
             measurementListener_.reset();
             navigationListener_.reset();
@@ -494,6 +506,13 @@ bool DirectMnlBackend::closeSession() {
             }
             ok = sendEncoded(mnl::encodeGpsCleanup()) && ok;
         }
+    }
+    if (wakeListener) {
+        dispatch(wakeListener, [](const GnssEventListener& cb) {
+            if (cb.onReleaseWakelock) {
+                cb.onReleaseWakelock();
+            }
+        });
     }
     std::unique_lock lock(stateMutex_);
     waitForCallbacksDrainedLocked(lock);
@@ -541,6 +560,7 @@ bool DirectMnlBackend::stopLocation() {
         reportIntervalSec_ = 1.0f;
         positionIntervalMs_ = 1000;
         fixDecimationCounter_ = 0;
+        fixDecimationModulus_ = 1;
         ++sessionGen_;
         if (locationActive_) {
             locationActive_ = false;
@@ -608,7 +628,12 @@ bool DirectMnlBackend::setPositionMode(int32_t mode, int32_t recurrence, int32_t
                                        bool lowPowerMode) {
     std::lock_guard cmdLock(cmdMutex_);
     bool shouldResumeFromDutyCycle = false;
-    float newIntervalSec = minIntervalMs < 1001 ? 1.0f : static_cast<float>(minIntervalMs) / 1000.0f;
+    float newIntervalSec =
+            minIntervalMs <= 1000 ? 1.0f : static_cast<float>(minIntervalMs) / 1000.0f;
+    int32_t newModulus = 1;
+    if (minIntervalMs > 1000) {
+        newModulus = minIntervalMs / 1000 + (minIntervalMs % 1000 != 0 ? 1 : 0);
+    }
     {
         std::lock_guard lock(stateMutex_);
         if (!started_ || !sessionOpen_) {
@@ -624,6 +649,7 @@ bool DirectMnlBackend::setPositionMode(int32_t mode, int32_t recurrence, int32_t
         reportIntervalSec_ = newIntervalSec;
         positionIntervalMs_ = clampIntervalMs(minIntervalMs);
         fixDecimationCounter_ = 0;
+        fixDecimationModulus_ = newModulus;
         if (locationActive_ && oldIntervalSec >= 10.0f && minIntervalMs < 10000) {
             cancelScheduleTimerLocked();
             ++sessionGen_;
@@ -850,7 +876,7 @@ bool DirectMnlBackend::setEmergencySuplPdn(bool enable) {
 
 bool DirectMnlBackend::setEsExtensionSec(int32_t seconds) {
     return sendConfigUpdate("emergencyExtensionSeconds",
-                            "emergencyExtensionSeconds=" + std::to_string(seconds));
+                            "emergencyExtensionSeconds=" + std::to_string(seconds) + "\n");
 }
 
 bool DirectMnlBackend::setBlocklist(std::span<const std::pair<uint8_t, int16_t>> sources) {
@@ -983,6 +1009,9 @@ void DirectMnlBackend::handlePacket(std::span<const uint8_t> datagram) {
             {
                 std::lock_guard lock(stateMutex_);
                 cb = gnssListener_;
+                if (cb) {
+                    wakelockHeld_ = true;
+                }
             }
             dispatch(cb, [](const GnssEventListener& l) {
                 if (l.onAcquireWakelock) {
@@ -996,6 +1025,7 @@ void DirectMnlBackend::handlePacket(std::span<const uint8_t> datagram) {
             {
                 std::lock_guard lock(stateMutex_);
                 cb = gnssListener_;
+                wakelockHeld_ = false;
             }
             dispatch(cb, [](const GnssEventListener& l) {
                 if (l.onReleaseWakelock) {
@@ -1136,8 +1166,26 @@ void DirectMnlBackend::handlePacket(std::span<const uint8_t> datagram) {
     }
 }
 
+void DirectMnlBackend::releaseWakelockIfHeld() {
+    std::shared_ptr<GnssEventListener> cb;
+    {
+        std::lock_guard lock(stateMutex_);
+        if (!wakelockHeld_) {
+            return;
+        }
+        wakelockHeld_ = false;
+        cb = gnssListener_;
+    }
+    dispatch(cb, [](const GnssEventListener& l) {
+        if (l.onReleaseWakelock) {
+            l.onReleaseWakelock();
+        }
+    });
+}
+
 void DirectMnlBackend::handleMnldReboot() {
     mnldReboots_.fetch_add(1, std::memory_order_relaxed);
+    releaseWakelockIfHeld();
     std::lock_guard cmdLock(cmdMutex_);
     std::optional<std::string> nfwApps;
     std::optional<std::array<uint64_t, mnl::kMaxBlacklistConstellations>> blacklist;
@@ -1212,17 +1260,18 @@ void DirectMnlBackend::handleMnldReboot() {
 
 void DirectMnlBackend::handleLocation(const mnl::MnlLocation& location) {
     {
+        const sanitize::Location clean = sanitize::location(location);
         std::lock_guard dlock(debugMutex_);
-        debugPos_.valid = (location.flags & 0x01u) != 0;
-        debugPos_.latitudeDegrees = location.latitudeDegrees;
-        debugPos_.longitudeDegrees = location.longitudeDegrees;
-        debugPos_.altitudeMeters = location.altitudeMeters;
-        debugPos_.speedMetersPerSec = location.speedMetersPerSec;
-        debugPos_.bearingDegrees = location.bearingDegrees;
-        debugPos_.horizontalAccuracyMeters = location.horizontalAccuracyMeters;
-        debugPos_.verticalAccuracyMeters = location.verticalAccuracyMeters;
-        debugPos_.speedAccuracyMetersPerSecond = location.speedAccuracyMetersPerSecond;
-        debugPos_.bearingAccuracyDegrees = location.bearingAccuracyDegrees;
+        debugPos_.valid = clean.valid && (clean.flags & sanitize::kLocHasLatLong) != 0;
+        debugPos_.latitudeDegrees = clean.latitudeDegrees;
+        debugPos_.longitudeDegrees = clean.longitudeDegrees;
+        debugPos_.altitudeMeters = clean.altitudeMeters;
+        debugPos_.speedMetersPerSec = clean.speedMetersPerSec;
+        debugPos_.bearingDegrees = clean.bearingDegrees;
+        debugPos_.horizontalAccuracyMeters = clean.horizontalAccuracyMeters;
+        debugPos_.verticalAccuracyMeters = clean.verticalAccuracyMeters;
+        debugPos_.speedAccuracyMetersPerSecond = clean.speedAccuracyMetersPerSecond;
+        debugPos_.bearingAccuracyDegrees = clean.bearingAccuracyDegrees;
         debugPos_.ageSeconds = 0.0f;
         debugPosUpdatedAt_ = std::chrono::steady_clock::now();
     }
@@ -1248,8 +1297,8 @@ void DirectMnlBackend::handleLocation(const mnl::MnlLocation& location) {
                         std::max<int64_t>(1, static_cast<int64_t>(std::llround(delayMs)));
                 sleepDelay = std::chrono::milliseconds(clampedMs);
             }
-        } else if (reportIntervalSec_ > 1.0f) {
-            int32_t modulus = std::max<int32_t>(1, static_cast<int32_t>(reportIntervalSec_));
+        } else if (fixDecimationModulus_ > 1) {
+            int32_t modulus = std::max<int32_t>(1, fixDecimationModulus_);
             if (fixDecimationCounter_ == 0) {
                 shouldDeliver = true;
             }

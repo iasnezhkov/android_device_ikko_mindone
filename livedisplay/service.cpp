@@ -149,10 +149,23 @@ class DisplayColorCalibration final
             message.msg_control = control;
             message.msg_controllen = sizeof(control);
             const ssize_t count = recvmsg(events_.get(), &message, 0);
-            if (count < 0 && errno == EINTR) continue;
-            if (count <= 0 || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
-                LOG(FATAL) << "Display event stream failed; restarting for RGB resynchronization";
-                return;
+            if (count < 0) {
+                const int error = errno;
+                if (error == EINTR) continue;
+                if (!isTransientEventError(error)) {
+                    PLOG(FATAL) << "Display event stream unusable";
+                }
+                PLOG(WARNING) << "Display event dropped; resynchronizing RGB";
+                std::lock_guard<std::mutex> lock(mutex_);
+                apply();
+                continue;
+            }
+            if (count == 0) continue;
+            if (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+                LOG(WARNING) << "Display event truncated; resynchronizing RGB";
+                std::lock_guard<std::mutex> lock(mutex_);
+                apply();
+                continue;
             }
             if (message.msg_namelen != sizeof(sender) || sender.nl_family != AF_NETLINK ||
                 sender.nl_pid != 0) continue;

@@ -683,8 +683,8 @@ def check_sepolicy(errors):
 def check_patches_and_ci(errors):
     minigbm_patches = sorted(OPEN_GPU_PATCHES.glob('external_minigbm-upstream-*.patch'))
     mesa_patches = sorted(OPEN_GPU_PATCHES.glob('external_mesa-*.patch'))
-    if len(minigbm_patches) != 3:
-        errors.append(f'expected 3 minigbm-upstream patches in patches/open-gpu/, got {len(minigbm_patches)}')
+    if len(minigbm_patches) != 4:
+        errors.append(f'expected 4 minigbm-upstream patches in patches/open-gpu/, got {len(minigbm_patches)}')
     else:
         txt = minigbm_patches[0].read_text(encoding='utf-8')
         for marker in ('-DMTK_MT6789', 'MTK_MT6789_AFBC_MOD', 'SYSTEM_DMA_HEAP_PATH',
@@ -705,11 +705,18 @@ def check_patches_and_ci(errors):
                        'AFBC_FORMAT_MOD_SC', 'mtk_mt6789_compute_afbc_16x16_tiled_metadata'):
             if marker not in txt3:
                 errors.append(f'{minigbm_patches[2].name} missing {marker}')
+        txt4 = minigbm_patches[3].read_text(encoding='utf-8')
+        for marker in ('drv_modify_combination(drv, DRM_FORMAT_NV12, &metadata,',
+                       'BO_USE_SCANOUT', 'BO_USE_HW_VIDEO_DECODER'):
+            if marker not in txt4:
+                errors.append(f'{minigbm_patches[3].name} missing {marker}')
+        if 'enable BO_USE_SCANOUT for MT6789 DRM_FORMAT_NV12' in txt4:
+            errors.append(f'{minigbm_patches[3].name} must not claim it enables BO_USE_SCANOUT for NV12; the generic #ifndef MTK_MT8173 calls in mediatek_init already contribute BO_USE_SCANOUT and BO_USE_HW_VIDEO_DECODER to the linear NV12 combination')
     expected_mesa = {
         'external_mesa-0001-': ('AFBC_FORMAT_MOD_BLOCK_SIZE_32x8', 'align < 1024u ? 1024u : align'),
         'external_mesa-0002-': ('VA_MEMORY_ACCESS_FORCE', 'panlib_v9_draw_indirect_patch', 'index_max_count', 'bi_emit_shift64'),
         'external_mesa-0003-': ('jm_archs = [6, 7, 9]', 'MALI_JOB_TYPE_MALLOC_VERTEX', 'PANFROST_JD_REQ_CYCLE_COUNT', 'v9_emit_malloc_vertex_job', 'need_cycle_count', 'render_target_mask = rt_written | rt_read', 'index_max_count', 'if (PAN_ARCH >= 9)'),
-        'external_mesa-0004-': ('PANVK_POOL_CACHE_MAX_MB', 'DEBUG_GET_ONCE_NUM_OPTION(pool_cache_max_mb', 'pool_cached_bytes', 'panvk_pool_return_bos'),
+        'external_mesa-0004-': ('PANVK_POOL_CACHE_MAX_MB', 'DEBUG_GET_ONCE_NUM_OPTION(pool_cache_max_mb', 'pool_cached_bytes', 'panvk_pool_return_bos', 'bool evictable', '!pooled_bo->evictable'),
         'external_mesa-0005-': ('MESON_GEN_PKGCONFIGS += ui libzstd:1.5.7',),
         'external_mesa-0006-': ('batch->resources[stage]', 'PAN_BO_CACHE_MAX_MAPPED_BYTES', 'push_staging[PAN_MAX_PUSH]', 'pan_fau_emit_const(fau, 0)', 'bi_imm_f32(-0.5f)', '-O2 -Os'),
         'external_mesa-0007-': ('st_link_pipe_shaders', 'panfrost_preprocess_shader_nir', 'nir_preprocessed', 'res.info.varyings.formats', '262144'),
@@ -720,11 +727,15 @@ def check_patches_and_ci(errors):
         'external_mesa-0012-': ('panfrost_v9_draw_const_only_fast', 'fast_const_only', 'fau_cb0_runs', 'need_sysval_ubo'),
         'external_mesa-0013-': ('transient_offset', 'can_reuse', 'PAN_BO_CACHE_MAX_MAPPED_BYTES (8 * 1024 * 1024)'),
         'external_mesa-0014-': ('supports_rw_split', 'M_PURGE', '_mesa_is_gles', 'bool alpha_one'),
-        'external_mesa-0015-': ('panfrost_invalidate_surface_level', 'filter_vtc_only', 'PAN_BO_CACHE_MAX_BYTES', 'nr_vtc_write_bos', 'alpha_one_store'),
+        'external_mesa-0015-': ('panfrost_invalidate_surface_level', 'filter_vtc_only', 'PAN_BO_CACHE_MAX_BYTES', 'nr_vtc_write_bos', 'alpha_one_store', 'fb->draw_extent.maxx > orig_maxx'),
         'external_mesa-0016-': ('disk_cache_enabled_for_gpu', 'disk_cache_is_active', '/data/misc/surfaceflinger', 'panvk_v9_can_keep_compute_barrier', 'dispatch_copy_buffer_chunks', 'ssbo_writable_mask', 'compute_barrier_dep', 'zero_tls_gpu'),
         'external_mesa-0017-': ('.KHR_robustness2 = PAN_ARCH >= 9,', '.EXT_robustness2 = PAN_ARCH >= 9,', '.EXT_rasterization_order_attachment_access = PAN_ARCH >= 9,', '.ARM_rasterization_order_attachment_access = PAN_ARCH >= 9,', '.nullDescriptor = PAN_ARCH >= 9,', '.rasterizationOrderColorAttachmentAccess = PAN_ARCH >= 9,'),
         'external_mesa-0018-': ('last_tls_wls_job', 'VK_PIPELINE_STAGE_2_TRANSFER_BIT', 'VK_IMAGE_LAYOUT_UNDEFINED', 'batch->vtc_jc.job_index >= 256', 'if (cs->info.wls_size)', '.prealloc = false,', 'nir_remove_dead_variables, nir_var_mem_shared', 'panvk_v9_dep_is_noop', 'panvk_v9_barrier_is_noop', 'explicit_ro_l1_access'),
-        'external_mesa-0019-': ('memory_read : BI_NUM_SLOTS', 'memory_write : BI_NUM_SLOTS', 'bi_is_memory_read', 'bi_is_memory_write', 'bi_is_scheduling_barrier(I)', 'struct bi_vectorize_ctx', '.cb_data = &vec_ctx', 'pending_loads', 'add_pending_load_deps', 'cmd_desc_state_bind_sets', 'dyn_buf_count > 0', 'vs_valid'),
+        'external_mesa-0019-': ('memory_read : BI_NUM_SLOTS', 'memory_write : BI_NUM_SLOTS', 'bi_is_memory_read', 'bi_is_memory_write', 'bi_is_scheduling_barrier(I)', 'struct bi_vectorize_ctx', '.cb_data = &vec_ctx', 'pending_loads', 'add_pending_load_deps', 'cmd_desc_state_bind_sets', 'dyn_buf_offsets[set_idx][b] != offset', 'return combined_align >= util_next_power_of_two(bytes);', 'vs_valid'),
+        'external_mesa-0020-': ('DRM_PANFROST_PARAM_SUBMIT_CAPS_EXT', 'PANFROST_SUBMIT_CAP_L2_HINT  (1ULL << 1)', 'PANFROST_JD_REQ_END_NO_FLUSH (1 << 3)', 'PANFROST_JD_REQ_START_NO_INV (1 << 4)', 'panvk_query_submit_caps', 'supports_l2_hint', 'nr_job_batches', 'l2_chain_end', '!PANVK_DEBUG(SYNC) && !PANVK_DEBUG(DUMP);'),
+        'external_mesa-0021-': ('uint32_t afbc_align_w = 0, afbc_align_h = 0;', 'pan_image_view_get_color_plane(&iview->pview)', 'pan_afbc_renderblock_size(mod)', 'afbc_align_w = MAX2(afbc_align_w, rb.width);', 'afbc_align_h = MAX2(afbc_align_h, rb.height);', 'render->fb.layout.tiling_area_px = pan_fb_bbox_align(', 'render->fb.layout.tiling_area_px = pan_fb_bbox_clamp('),
+        'external_mesa-0022-': ('panvk_non_coherent_atom_size(void)', 'granularity < 64 ? 64 : granularity', '.nonCoherentAtomSize = panvk_non_coherent_atom_size(),', '!PANVK_DEBUG(NO_WB_MMAP) && !PANVK_DEBUG(DUMP) &&', 'PAN_KMOD_BO_FLAG_WB_MMAP'),
+        'external_mesa-0023-': ('bi_takes_fabs(unsigned arch, bi_instr *I, bi_index repl, unsigned s)', 'bi_takes_fneg(unsigned arch, bi_instr *I, unsigned s)', 'case BI_OPCODE_FREXPM_F32:', 'case BI_OPCODE_FREXPM_V2F16:', 'case BI_OPCODE_FREXPE_F32:', 'case BI_OPCODE_FREXPE_V2F16:', 'return arch <= 8;', '+   case BI_OPCODE_FREXPE_V2F16:\n+      return false;\n+   case BI_OPCODE_FREXPM_F32:'),
     }
     if len(mesa_patches) != len(expected_mesa):
         errors.append(f'expected {len(expected_mesa)} mesa patches in patches/open-gpu/, got {len(mesa_patches)}')
@@ -741,6 +752,25 @@ def check_patches_and_ci(errors):
             errors.append(f'{matched[0].name} must not override Valhall SINCOS_BIAS with SINCOS_BIAS_V9 (0x48C00000 breaks FSIN_TABLE.u6)')
         if prefix in ('external_mesa-0002-', 'external_mesa-0003-') and 'no_tiler_chain' in txt:
             errors.append(f'{matched[0].name} must not disable JM tiler chaining via no_tiler_chain')
+        if prefix in ('external_mesa-0015-', 'external_mesa-0021-') and (
+                'MAX2(rb.width, pan_afbc_superblock_width(mod))' in txt or
+                'MAX2(rb.height, pan_afbc_superblock_height(mod))' in txt):
+            errors.append(f'{matched[0].name} must use pan_afbc_renderblock_size() directly; it already keeps the superblock width and rounds the superblock height up to the 16-pixel render tile, so the MAX2 against the superblock extent is dead')
+        if prefix == 'external_mesa-0019-' and (
+                'return combined_align >= 4;' in txt or
+                'return combined_align >= 2;' in txt):
+            errors.append(f'{matched[0].name} must not vectorize Valhall memory accesses below next-power-of-two natural alignment; bi_optimize_late() runs after nir_lower_mem_access_bit_sizes(), so an under-aligned access straddles a 16-byte line on Mali-G57 with nothing left to split it')
+        if prefix == 'external_mesa-0019-' and 'if (set->layout->dyn_buf_count > 0)' in txt:
+            errors.append(f'{matched[0].name} must not mark the descriptor state dirty for every set that owns dynamic buffers; the per-offset comparison loop is what deduplicates unchanged dynamic offsets')
+        if prefix == 'external_mesa-0020-' and 'PANFROST_JD_REQ_END_NO_FLUSH;' in txt and 'if (l2_hint) {' not in txt:
+            errors.append(f'{matched[0].name} must emit the L2 hints only when the kernel advertises PANFROST_SUBMIT_CAP_L2_HINT')
+        if prefix == 'external_mesa-0020-':
+            event_ops_at = txt.find('struct panvk_cmd_event_op) != 0')
+            skip_jobless_at = txt.find('!batch->vtc_jc.first_job && !batch->frag_jc.first_job')
+            if event_ops_at < 0 or skip_jobless_at < 0 or event_ops_at > skip_jobless_at:
+                errors.append(f'{matched[0].name} must test batch->event_ops before skipping job-less batches, so a batch whose whole content is vkCmdSetEvent still ends the L2 hint chain and vkGetEventStatus cannot observe stale GPU L2 data')
+        if prefix == 'external_mesa-0021-' and ('afbc_mods' in txt or 'needs_load = false' in txt):
+            errors.append(f'{matched[0].name} must not drop loadOp=CLEAR by switching the batch to spill loads; grow tiling_area_px and let border_load preload the superblock remainder')
 
     ap = APPLY_PATCHES.read_text(encoding='utf-8')
     if '"$PATCHDIR/open-gpu"/*.patch' not in ap or '"optional"' not in ap or 'missing_optional' not in ap:

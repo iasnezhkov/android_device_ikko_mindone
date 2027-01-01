@@ -20,11 +20,16 @@ recovery because withTimeout() threw TimeoutCancellationException
   IllegalStateException so timeout recovery runs and does not submit
   repeating requests onto a failed capture session.
 - Add recoverMaxResSession() awaiting camera availability and triggering
-  rebind via maxResRebindNonce after disconnect or capture failure.
+  rebind via maxResRebindNonce after disconnect or capture failure, bounded
+  to MAX_RES_RECOVERY_ATTEMPTS consecutive tries. A first frame clears the
+  counter, so only a streak of recoveries that never reached preview counts;
+  once the streak is spent the viewfinder falls back to CameraX instead of
+  reopening the wedged session every five seconds for the rest of the
+  process's life.
 ---
- .../org/lineageos/aperture/CameraActivity.kt  |  77 ++++--
+ .../org/lineageos/aperture/CameraActivity.kt  |  87 ++++--
  .../aperture/MindOneMaxResCapturer.kt         | 242 +++++++++++-------
- 2 files changed, 204 insertions(+), 115 deletions(-)
+ 2 files changed, 214 insertions(+), 115 deletions(-)
 
 diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
 index 9e03704..e468b9d 100644
@@ -38,15 +43,16 @@ index 9e03704..e468b9d 100644
  import kotlinx.coroutines.flow.collect
  import kotlinx.coroutines.flow.collectLatest
  import kotlinx.coroutines.flow.combine
-@@ -227,6 +228,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -227,6 +228,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
      private val zoomLevel by lazy { findViewById<HorizontalSlider>(R.id.zoomLevel) }
  
      private val maxResSession = MindOneMaxResCapturer.Session()
 +    private val maxResRebindNonce = MutableStateFlow(0)
++    private var maxResRecoveryAttempts = 0
      @Volatile
      private var maxResSurfaceTexture: SurfaceTexture? = null
      private var maxResSurfaceReady = CompletableDeferred<SurfaceTexture>()
-@@ -1072,23 +1074,32 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -1072,23 +1075,32 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                  combine(
                      viewModel.cameraConfiguration,
                      viewModel.photoMaxResolutionPreference,
@@ -93,7 +99,15 @@ index 9e03704..e468b9d 100644
                      val photoConfig = cameraConfiguration as? CameraConfiguration.Photo
                      val maxResSize = photoConfig?.camera?.maxResolutionPhotoSize
                      if (useMaxRes && photoConfig != null && maxResSize != null) {
-@@ -2009,15 +2020,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -1996,6 +2008,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                 evIndex = evIndex,
+                 onFirstFrame = {
+                     runOnUiThread {
++                        maxResRecoveryAttempts = 0
+                         gridView.alpha = 1f
+                         gridView.previewView = null
+                         gridView.customSurfaceView = maxResViewFinder
+@@ -2009,15 +2022,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                  },
                  onDisconnected = {
                      lifecycleScope.launch {
@@ -111,7 +125,7 @@ index 9e03704..e468b9d 100644
                          }
                      }
                  },
-@@ -2029,12 +2033,36 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -2029,12 +2035,40 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
              maxResSession.close()
              gridView.customSurfaceView = null
              maxResViewFinder.isVisible = false
@@ -139,9 +153,13 @@ index 9e03704..e468b9d 100644
 +            return
 +        }
 +        val config = viewModel.currentCameraConfiguration ?: return
-+        if (available && config.camera.cameraId == cameraId) {
++        if (available && config.camera.cameraId == cameraId &&
++            maxResRecoveryAttempts < MAX_RES_RECOVERY_ATTEMPTS
++        ) {
++            maxResRecoveryAttempts++
 +            maxResRebindNonce.value++
 +        } else {
++            maxResRecoveryAttempts = 0
 +            bindCameraUseCases(config)
 +        }
 +    }
@@ -149,7 +167,7 @@ index 9e03704..e468b9d 100644
      private fun captureMaxResPhoto(request: MindOneMaxResCapturer.Request) {
          lifecycleScope.launch {
              if (maxResSession.isActiveFor(request.cameraId)) {
-@@ -2054,6 +2082,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+@@ -2054,6 +2088,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                          R.string.error_other_recoverable_error,
                          Toast.LENGTH_SHORT,
                      ).show()
@@ -157,6 +175,15 @@ index 9e03704..e468b9d 100644
                  }
                  return@launch
              }
+@@ -2761,6 +2796,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         // https://developer.android.com/guide/components/activities/parcelables-and-bundles#sdbp
+         private const val SINGLE_CAPTURE_INLINE_MAX_SIDE_LEN_PIXELS = 256
+ 
++        private const val MAX_RES_RECOVERY_ATTEMPTS = 3
++
+         private val EXPOSURE_LEVEL_FORMATTER = DecimalFormat("+#;-#")
+     }
+ }
 diff --git a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt b/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt
 index 4768339..2d04fae 100644
 --- a/app/src/main/java/org/lineageos/aperture/MindOneMaxResCapturer.kt

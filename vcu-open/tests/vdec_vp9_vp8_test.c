@@ -1781,6 +1781,85 @@ static void test_vp9_real_streams_and_hw(void) {
     unlink("/tmp/vdec_test_vp9_pass-0.log");
 }
 
+struct vp9_cs_expect {
+    const char *ff_colorspace;
+    const char *path;
+    uint32_t primaries;
+    uint32_t transfer;
+    uint32_t matrix;
+};
+
+static void test_vp9_color_aspects(void) {
+    {
+        static const uint8_t srgb_key_hdr[] = { 0x82U, 0x49U, 0x83U, 0x42U, 0xE0U };
+        struct vdec_vp9_lf_state lf;
+        struct vdec_vp9_seg_state seg;
+        struct vdec_vp9_frame_hdr hdr;
+
+        vdec_vp9_reset_lf_state(&lf);
+        vdec_vp9_reset_seg_state(&seg);
+        TEST_ASSERT(vdec_vp9_parse_uncompressed(srgb_key_hdr, sizeof(srgb_key_hdr),
+                                                NULL, NULL, &lf, &seg, &hdr) == -ENOTSUP);
+        TEST_ASSERT(hdr.profile == 0U);
+        TEST_ASSERT(hdr.frame_type == VDEC_VP9_KEY_FRAME);
+        TEST_ASSERT(hdr.color_space == 7U);
+    }
+
+    static const struct vp9_cs_expect cases[] = {
+        { "bt470bg", "/tmp/vdec_test_vp9_cs_bt601.ivf", 6U, 6U, 6U },
+        { "bt709", "/tmp/vdec_test_vp9_cs_bt709.ivf", 1U, 1U, 1U },
+        { "smpte170m", "/tmp/vdec_test_vp9_cs_170.ivf", 6U, 6U, 6U },
+        { "smpte240m", "/tmp/vdec_test_vp9_cs_240.ivf", 7U, 7U, 7U },
+        { "bt2020nc", "/tmp/vdec_test_vp9_cs_2020.ivf", 9U, 14U, 9U }
+    };
+
+    for (uint32_t c = 0U; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        struct ivf_stream s;
+        struct mock_hw m;
+        struct vdec_hw_ops hw_ops;
+        struct vdec_vsi vsi;
+        void *priv = NULL;
+        char cmd[768];
+        uint64_t bs0;
+        uint32_t data[6];
+
+        snprintf(cmd, sizeof(cmd),
+                 "ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=320x240:r=30:d=0.2 "
+                 "-c:v libvpx-vp9 -pix_fmt yuv420p -colorspace %s -b:v 200k "
+                 "-frames:v 2 %s",
+                 cases[c].ff_colorspace, cases[c].path);
+        run_ffmpeg(cmd);
+        ivf_load(cases[c].path, &s);
+
+        mock_hw_init(&m, &hw_ops);
+        TEST_ASSERT(vdec_vp9_codec_ops.init(&priv, &hw_ops, 0x9000ULL, 9U) == 0);
+
+        memset(&vsi, 0, sizeof(vsi));
+        bs0 = mock_register_ext_buf(&m, s.frames[0].data, s.frames[0].size);
+        data[0] = s.frames[0].size;
+        data[1] = 0U;
+        data[2] = 0U;
+        data[3] = 0U;
+        data[4] = 0U;
+        data[5] = 0U;
+        vsi.dec.bs_dma = bs0;
+        vsi.dec.vdec_bs_va = 0x9100ULL;
+        vsi.dec.vdec_fb_va = 0ULL;
+
+        TEST_ASSERT(vdec_vp9_codec_ops.start(priv, &vsi, data) == 0);
+        TEST_ASSERT(vsi.dec.vdec_changed_info == VDEC_RES_CHANGE);
+        TEST_ASSERT(vsi.color_desc.color_primaries == cases[c].primaries);
+        TEST_ASSERT(vsi.color_desc.transform_character == cases[c].transfer);
+        TEST_ASSERT(vsi.color_desc.matrix_coeffs == cases[c].matrix);
+
+        mock_release_ext_buf(&m, bs0);
+        vdec_vp9_codec_ops.deinit(priv);
+        mock_hw_destroy(&m);
+        ivf_free(&s);
+        unlink(cases[c].path);
+    }
+}
+
 static void test_vp8_real_stream_and_hw(void) {
     const char *vp8_path = "/tmp/vdec_test_vp8.ivf";
     struct ivf_stream s_vp8;
@@ -1825,6 +1904,10 @@ static void test_vp8_real_stream_and_hw(void) {
         TEST_ASSERT(vsi.pic.fb_sz[0] == 320U * 256U * 3U / 2U);
         TEST_ASSERT(vsi.dec.dpb_sz == 4U);
         TEST_ASSERT(vsi.dec.fb_num_planes == 1U);
+        TEST_ASSERT(vsi.color_desc.color_primaries == 6U);
+        TEST_ASSERT(vsi.color_desc.transform_character == 6U);
+        TEST_ASSERT(vsi.color_desc.matrix_coeffs == 6U);
+        TEST_ASSERT(vsi.color_desc.full_range == 0U);
         mock_release_ext_buf(&m, bs0);
     }
 
@@ -2003,6 +2086,8 @@ int main(int argc, char **argv) {
     if (run_ffmpeg_suites) {
         test_vp9_real_streams_and_hw();
         printf("PASS: test_vp9_real_streams_and_hw\n");
+        test_vp9_color_aspects();
+        printf("PASS: test_vp9_color_aspects\n");
         test_vp8_real_stream_and_hw();
         printf("PASS: test_vp8_real_stream_and_hw\n");
     }

@@ -3,20 +3,19 @@ From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Wed, 30 Dec 2026 22:49:53 +0700
 Subject: [PATCH] drm_hwcomposer: bottom black solid-color offload, scroll-safe
  MDP blitter, bounded MDP pool reaping, nonblock wake config drop, seamless
- VFP applied_ts fix, and inline-reaped nice -4 hwc-atomic
+ VFP applied_ts fix, and inline prior-frame reaping
 
 ---
  backend/MediatekBackend.cpp    |  72 +++++++++----
  backend/MediatekMdpBlitter.cpp | 192 ++++++++++++++++++++++-----------
  compositor/LayerData.h         |   7 ++
- drm/DrmAtomicStateManager.cpp  | 124 ++++++++++++++++-----
- drm/DrmAtomicStateManager.h    |   5 +
- drm/VSyncWorker.cpp            |   2 +-
+ drm/DrmAtomicStateManager.cpp  |  65 ++++++++---
+ drm/DrmAtomicStateManager.h    |   4 +
  hwc/HwcDisplay.cpp             |  27 ++++-
  hwc/HwcLayer.cpp               |  25 +++++
  hwc/HwcLayer.h                 |   5 +
  hwc3/ComposerClient.cpp        |  28 +++++
- 10 files changed, 375 insertions(+), 112 deletions(-)
+ 9 files changed, 324 insertions(+), 101 deletions(-)
 
 diff --git a/backend/MediatekBackend.cpp b/backend/MediatekBackend.cpp
 index 9767992..009c166 100644
@@ -549,13 +548,12 @@ index 5caa9fe..bf6b688 100644
      std::vector<std::pair<size_t, LayerPreprocessor::PendingBlit>> pending_blits;
      bool submit_failed = false;
      bool waited_last_frame = false;
-@@ -300,14 +331,32 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+@@ -300,14 +331,27 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
      whole_display_rect_.i_rect = {0, 0, raw_mode.hdisplay, raw_mode.vdisplay};
    }
- 
+
 -  if (nonblock && result.present_fence) {
 +  if (nonblock && result.present_fence && !wake_only_on) {
-+    bool notify_worker = false;
 +    const bool already_signaled = sync_wait(*result.present_fence, 0) == 0;
      {
        const std::lock_guard lock(mutex_);
@@ -572,13 +570,9 @@ index 5caa9fe..bf6b688 100644
 +        last_present_fence_ = result.present_fence;
 +        frame_objects_.emplace(std::move(atomic_request->used_kms_objects));
 +        frames_staged_++;
-+        if (!cleanup_armed_ || frame_objects_.size() > 2U) {
-+          cleanup_armed_ = true;
-+          notify_worker = true;
-+        }
 +      }
 +    }
-+    if (!notify_worker) {
++    if (already_signaled) {
 +      UpdateMdpIdleReap(args, used_mdp_this_frame);
 +      return result;
      }
@@ -587,7 +581,7 @@ index 5caa9fe..bf6b688 100644
    } else {
      const std::lock_guard lock(mutex_);
      last_present_fence_ = {};
-@@ -316,16 +365,7 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+@@ -316,16 +360,7 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
      frames_tracked_ = frames_staged_;
    }
  
@@ -605,123 +599,25 @@ index 5caa9fe..bf6b688 100644
  
    return result;
  }
-@@ -745,30 +785,58 @@ void DrmAtomicStateManager::StopThread() {
- void DrmAtomicStateManager::ThreadFn() {
-   pthread_setname_np(pthread_self(), "hwc-atomic");
-   struct sched_param sp {};
--  sp.sched_priority = 2;
--  if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0) {
--    setpriority(PRIO_PROCESS, 0, -8);
--  }
-+  sp.sched_priority = 0;
-+  (void)pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
-+  setpriority(PRIO_PROCESS, 0, -4);
- 
--  int tracking_at_the_moment = -1;
-+  constexpr auto kIdleReapDelay = std::chrono::milliseconds(80);
- 
-   for (;;) {
-     SharedFd present_fence;
-+    int tracking_at_the_moment = -1;
- 
-     {
-       std::unique_lock lk(mutex_);
-       base::ScopedLockAssertion lock_assertion(mutex_);
--      cv_.wait(lk, [this, tracking_at_the_moment]() {
-+      cv_.wait(lk, [this]() {
-         base::ScopedLockAssertion lock_assertion(mutex_);
--        return exit_thread_ || frames_staged_ > tracking_at_the_moment;
-+        return exit_thread_ || cleanup_armed_;
-       });
- 
-       if (exit_thread_)
-         break;
- 
--      tracking_at_the_moment = frames_staged_;
-+      while (!exit_thread_) {
-+        if (!last_present_fence_) {
-+          cleanup_armed_ = false;
-+          break;
-+        }
-+        if (frame_objects_.size() > 2U) {
-+          tracking_at_the_moment = frames_staged_;
-+          present_fence = last_present_fence_;
-+          break;
-+        }
-+        const int observed_staged = frames_staged_;
-+        cv_.wait_for(lk, kIdleReapDelay, [this]() {
-+          base::ScopedLockAssertion lock_assertion(mutex_);
-+          return exit_thread_ || !last_present_fence_ ||
-+                 frame_objects_.size() > 2U;
-+        });
-+        if (exit_thread_)
-+          break;
-+        if (!last_present_fence_) {
-+          cleanup_armed_ = false;
-+          break;
-+        }
-+        if (frames_staged_ == observed_staged || frame_objects_.size() > 2U) {
-+          tracking_at_the_moment = frames_staged_;
-+          present_fence = last_present_fence_;
-+          break;
-+        }
-+      }
- 
--      present_fence = last_present_fence_;
-+      if (exit_thread_)
-+        break;
-       if (!present_fence)
-         continue;
-     }
-@@ -790,8 +858,14 @@ void DrmAtomicStateManager::ThreadFn() {
-         break;
- 
-       /* If resources is already cleaned-up by main thread, skip */
--      if (tracking_at_the_moment > frames_tracked_)
-+      if (tracking_at_the_moment == frames_staged_ &&
-+          frames_staged_ != frames_tracked_ &&
-+          last_present_fence_ == present_fence) {
-         CleanupPriorFrameResources();
-+      }
-+      if (!last_present_fence_) {
-+        cleanup_armed_ = false;
-+      }
-     }
-   }
- 
 diff --git a/drm/DrmAtomicStateManager.h b/drm/DrmAtomicStateManager.h
 index b963233..28d83ca 100644
 --- a/drm/DrmAtomicStateManager.h
 +++ b/drm/DrmAtomicStateManager.h
-@@ -150,10 +150,15 @@ class DrmAtomicStateManager : public DrmAtomicCommitSink {
+@@ -150,10 +150,14 @@ class DrmAtomicStateManager : public DrmAtomicCommitSink {
    std::condition_variable cv_;
    std::mutex mutex_;
- 
+
 +  void TryCleanupSignaledPriorFrame();
 +  void UpdateMdpIdleReap(const AtomicCommitArgs &args,
 +                         bool used_mdp_this_frame);
 +
    // Accessed from both threads.
    void CleanupPriorFrameResources() REQUIRES(mutex_);
- 
+
    bool exit_thread_ GUARDED_BY(mutex_){};
-+  bool cleanup_armed_ GUARDED_BY(mutex_){};
    // Front of the queue is the objects for the currently presented frame.
    // Objects for nonblocking frames are pushed to the back of the queue.
    std::queue<KmsObjects> frame_objects_ GUARDED_BY(mutex_);
-diff --git a/drm/VSyncWorker.cpp b/drm/VSyncWorker.cpp
-index 8f9d068..530d1a1 100644
---- a/drm/VSyncWorker.cpp
-+++ b/drm/VSyncWorker.cpp
-@@ -221,7 +221,7 @@ int VSyncWorker::SyntheticWaitVBlank(int64_t *timestamp) {
- void VSyncWorker::ThreadFn() {
-   pthread_setname_np(pthread_self(), "hwc-vsync");
-   struct sched_param sp {};
--  sp.sched_priority = 2;
-+  sp.sched_priority = 1;
-   if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0) {
-     setpriority(PRIO_PROCESS, 0, -8);
-   }
 diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
 index 52f4371..790dd99 100644
 --- a/hwc/HwcDisplay.cpp

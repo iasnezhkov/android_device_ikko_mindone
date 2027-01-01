@@ -17,6 +17,10 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <time.h>
@@ -78,6 +82,7 @@ enum {
 
 #define MAX_FILTERS 16
 #define MAX_PDN 16
+#define MAX_PING_THREADS 4
 
 #define RDS_STATUS_EMPTY 255
 #define RDS_STATUS_FRESH 1
@@ -153,6 +158,9 @@ static imsa_ctx_t g_imsa = {.fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER};
 static relay_queue_t g_ul_queue = {.cap = RELAY_UL_CAP, .lock = PTHREAD_MUTEX_INITIALIZER};
 static relay_queue_t g_dl_queue = {.cap = RELAY_DL_CAP, .lock = PTHREAD_MUTEX_INITIALIZER};
 static mdm_ctrl_ctx_t g_mdm = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static pthread_mutex_t g_ping_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_ping_active;
 
 static int g_wake_lock_fd = -1;
 static int g_wake_unlock_fd = -1;
@@ -493,6 +501,72 @@ static int socket_find_free(const struct sockaddr_storage *addr)
     return -1;
 }
 
+static void set_socket_timeouts(int fd, int secs)
+{
+    struct timeval tv = {.tv_sec = secs, .tv_usec = 0};
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+static int wfca_mdm_tap_allowed(void)
+{
+#ifdef __ANDROID__
+    char val[PROP_VALUE_MAX] = {0};
+    if (__system_property_get("ro.debuggable", val) > 0 && strcmp(val, "1") == 0)
+        return 1;
+#endif
+    return 0;
+}
+
+static int peer_is_privileged_uid(int fd)
+{
+#ifdef SO_PEERCRED
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0 || len != sizeof(cred))
+        return 0;
+    return cred.uid == 0 || cred.uid == 1001;
+#else
+    (void)fd;
+    return 0;
+#endif
+}
+
+static int is_allowed_ipv4_remote(const uint8_t b[4])
+{
+    if (b[0] == 0 || b[0] == 127 || (b[0] & 0xF0u) == 0xE0u)
+        return 0;
+    if (b[0] == 255 && b[1] == 255 && b[2] == 255 && b[3] == 255)
+        return 0;
+    if (b[0] == 169 && b[1] == 254)
+        return 0;
+    return 1;
+}
+
+static int is_allowed_remote_addr(const struct sockaddr_storage *addr)
+{
+    if (addr->ss_family == AF_INET) {
+        const struct sockaddr_in *v4 = (const struct sockaddr_in *)addr;
+        uint8_t b[4];
+        memcpy(b, &v4->sin_addr.s_addr, 4);
+        return is_allowed_ipv4_remote(b);
+    }
+    if (addr->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)addr;
+        const uint8_t *b = v6->sin6_addr.s6_addr;
+        static const uint8_t v4_mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        if (memcmp(b, v4_mapped, 12) == 0)
+            return is_allowed_ipv4_remote(b + 12);
+        if (IN6_IS_ADDR_UNSPECIFIED(&v6->sin6_addr) ||
+            IN6_IS_ADDR_LOOPBACK(&v6->sin6_addr) ||
+            IN6_IS_ADDR_MULTICAST(&v6->sin6_addr) ||
+            IN6_IS_ADDR_LINKLOCAL(&v6->sin6_addr))
+            return 0;
+        return 1;
+    }
+    return 0;
+}
+
 static void socket_configure(int sid, const uint8_t *body)
 {
     int fd = g_sockets[sid].fd;
@@ -501,8 +575,10 @@ static void socket_configure(int sid, const uint8_t *body)
     int priority = body[47];
 
     memcpy(&mark, body + 48, sizeof(mark));
-    mark |= 0xF0000;
-    setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark));
+    if ((mark & 0xFFFFu) != 0) {
+        mark |= 0xF0000;
+        setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark));
+    }
     if (body[9] == 1)
         setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
     else
@@ -637,9 +713,22 @@ static void handle_imsa_filter_deregister(const uint8_t *body, size_t len)
     pthread_mutex_lock(&g_filters_lock);
     int slot = filter_find_by_id(id);
     if (slot >= 0) {
-        socket_release(g_filters[slot].socket_id);
+        int old_sid = g_filters[slot].socket_id;
         memset(&g_filters[slot], 0, sizeof(g_filters[slot]));
         g_filters[slot].socket_id = -1;
+        if (old_sid >= 0) {
+            int remaining = -1;
+            for (int i = 0; i < MAX_FILTERS; i++) {
+                if (g_filters[i].in_use && g_filters[i].socket_id == old_sid) {
+                    remaining = i;
+                    break;
+                }
+            }
+            if (remaining < 0)
+                socket_release(old_sid);
+            else if (g_sockets[old_sid].filter_id == slot)
+                g_sockets[old_sid].filter_id = remaining;
+        }
         filters_changed_locked();
     }
     pthread_mutex_unlock(&g_filters_lock);
@@ -728,7 +817,8 @@ static void handle_imsa_send(const uint8_t *body, size_t len)
     }
     struct sockaddr_storage peer;
     socklen_t peer_len;
-    if (filter_addr(ip_ver, body + 26, body + 44, &peer, &peer_len) < 0) {
+    if (filter_addr(ip_ver, body + 26, body + 44, &peer, &peer_len) < 0 ||
+        !is_allowed_remote_addr(&peer)) {
         close(send_fd);
         return;
     }
@@ -775,16 +865,22 @@ static int ping_probe(const ping_job_t *job)
     int received = 0;
 
     if (filter_addr(version, job->filter + 10, zero_port, &local, &local_len) < 0 ||
-        filter_addr(version, job->request + 4, zero_port, &peer, &peer_len) < 0)
+        filter_addr(version, job->request + 4, zero_port, &peer, &peer_len) < 0 ||
+        !is_allowed_remote_addr(&peer))
         return -1;
     int protocol = version == 1 ? IPPROTO_ICMP : IPPROTO_ICMPV6;
     int fd = socket(local.ss_family, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, protocol);
     if (fd < 0)
         return -1;
     memcpy(&mark, job->filter + 48, sizeof(mark));
-    mark |= 0xf0000;
-    if (setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) < 0 ||
-        bind(fd, (struct sockaddr *)&local, local_len) < 0) {
+    if ((mark & 0xFFFFu) != 0) {
+        mark |= 0xf0000;
+        if (setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) < 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    if (bind(fd, (struct sockaddr *)&local, local_len) < 0) {
         close(fd);
         return -1;
     }
@@ -872,6 +968,10 @@ static void *ping_thread(void *arg)
     LOGD("P-CSCF probe result:%d", result);
     imsa_send(IMSA_MSG_PING_PCSCF_TRIGGER, job->request, sizeof(job->request));
     free(job);
+    pthread_mutex_lock(&g_ping_lock);
+    if (g_ping_active > 0)
+        g_ping_active--;
+    pthread_mutex_unlock(&g_ping_lock);
     return NULL;
 }
 
@@ -881,10 +981,21 @@ static void handle_imsa_ping(const uint8_t *body, size_t len)
     pthread_t tid;
     if (len != IMSA_BODY_PING_PCSCF)
         return;
+    pthread_mutex_lock(&g_ping_lock);
+    if (g_ping_active >= MAX_PING_THREADS) {
+        pthread_mutex_unlock(&g_ping_lock);
+        return;
+    }
+    g_ping_active++;
+    pthread_mutex_unlock(&g_ping_lock);
     memcpy(&id, body, sizeof(id));
     ping_job_t *job = malloc(sizeof(*job));
-    if (!job)
+    if (!job) {
+        pthread_mutex_lock(&g_ping_lock);
+        g_ping_active--;
+        pthread_mutex_unlock(&g_ping_lock);
         return;
+    }
     pthread_mutex_lock(&g_filters_lock);
     int slot = filter_find_by_id(id);
     if (slot >= 0)
@@ -892,6 +1003,9 @@ static void handle_imsa_ping(const uint8_t *body, size_t len)
     pthread_mutex_unlock(&g_filters_lock);
     if (slot < 0) {
         free(job);
+        pthread_mutex_lock(&g_ping_lock);
+        g_ping_active--;
+        pthread_mutex_unlock(&g_ping_lock);
         return;
     }
     memcpy(job->request, body, sizeof(job->request));
@@ -899,6 +1013,9 @@ static void handle_imsa_ping(const uint8_t *body, size_t len)
     if (error) {
         LOGE("P-CSCF thread: %s", strerror(error));
         free(job);
+        pthread_mutex_lock(&g_ping_lock);
+        g_ping_active--;
+        pthread_mutex_unlock(&g_ping_lock);
         return;
     }
     pthread_detach(tid);
@@ -1110,8 +1227,17 @@ static int filter_insert_socket(int sock_fd)
 {
     struct sockaddr_storage local;
     socklen_t local_len = sizeof(local);
+    int sock_type = 0;
+    socklen_t type_len = sizeof(sock_type);
 
-    if (getsockname(sock_fd, (struct sockaddr *)&local, &local_len) < 0) {
+    if (getsockopt(sock_fd, SOL_SOCKET, SO_TYPE, &sock_type, &type_len) < 0 ||
+        sock_type != SOCK_DGRAM) {
+        close(sock_fd);
+        LOGE("[%s]:fail", "wfc_socket_insert");
+        return -1;
+    }
+    if (getsockname(sock_fd, (struct sockaddr *)&local, &local_len) < 0 ||
+        (local.ss_family != AF_INET && local.ss_family != AF_INET6)) {
         LOGE("get local socket %s", strerror(errno));
         close(sock_fd);
         LOGE("[%s]:fail", "wfc_socket_insert");
@@ -1188,6 +1314,7 @@ static void *rds_listener_thread(void *arg)
             LOGE("[rds default] domain_socket accept error:%s", strerror(errno));
             continue;
         }
+        set_socket_timeouts(conn, 2);
         if (read_full(conn, hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) {
             LOGE("[rds default] read basic:%s", strerror(errno));
             close(conn);
@@ -1312,11 +1439,13 @@ static void *mdm_data_thread(void *arg)
         memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
         snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "%s", MDM_DATA_SOCK_NAME);
-        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
+            !peer_is_privileged_uid(fd)) {
             close(fd);
             sleep(3);
             continue;
         }
+        set_socket_timeouts(fd, 2);
         LOGD("[MDM data]connect to MDM successfully!!");
 
         for (;;) {
@@ -1419,6 +1548,11 @@ static void *mdm_ctrl_listener_thread(void *arg)
 
         if (conn < 0)
             continue;
+        if (!peer_is_privileged_uid(conn)) {
+            close(conn);
+            continue;
+        }
+        set_socket_timeouts(conn, 2);
         if (read_full(conn, hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) {
             close(conn);
             continue;
@@ -1610,13 +1744,15 @@ int main(void)
     }
 
     static int mdm_ctrl_fd_store;
-    int mdm_ctrl_fd = bind_local_abstract_stream(MDM_CTRL_SOCK_NAME);
-    if (mdm_ctrl_fd >= 0) {
-        mdm_ctrl_fd_store = mdm_ctrl_fd;
-        if (pthread_create(&tid, NULL, mdm_ctrl_listener_thread, &mdm_ctrl_fd_store) != 0)
-            LOGE("MDM ctrl thread create fail:%s", strerror(errno));
-        else
-            pthread_detach(tid);
+    if (wfca_mdm_tap_allowed()) {
+        int mdm_ctrl_fd = bind_local_abstract_stream(MDM_CTRL_SOCK_NAME);
+        if (mdm_ctrl_fd >= 0) {
+            mdm_ctrl_fd_store = mdm_ctrl_fd;
+            if (pthread_create(&tid, NULL, mdm_ctrl_listener_thread, &mdm_ctrl_fd_store) != 0)
+                LOGE("MDM ctrl thread create fail:%s", strerror(errno));
+            else
+                pthread_detach(tid);
+        }
     }
 
     g_imsa.fd = ccci_imsa_open_and_wait_ready();

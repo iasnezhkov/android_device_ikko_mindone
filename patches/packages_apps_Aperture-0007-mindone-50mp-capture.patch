@@ -2107,16 +2107,17 @@ index c758c65..b32d937 100644
  import kotlinx.coroutines.channels.awaitClose
  import kotlinx.coroutines.delay
  import kotlinx.coroutines.flow.MutableSharedFlow
-@@ -58,6 +59,8 @@ import kotlinx.coroutines.flow.shareIn
+@@ -58,7 +59,9 @@ import kotlinx.coroutines.flow.shareIn
  import kotlinx.coroutines.flow.stateIn
  import kotlinx.coroutines.launch
  import kotlinx.coroutines.sync.Mutex
 +import kotlinx.coroutines.sync.withLock
+ import kotlinx.coroutines.withContext
 +import org.lineageos.aperture.MindOneMaxResCapturer
  import org.lineageos.aperture.ext.applicationContext
  import org.lineageos.aperture.ext.broadcastReceiverFlow
  import org.lineageos.aperture.ext.flashMode
-@@ -660,6 +663,57 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -661,6 +664,57 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
              initialValue = preferencesRepository.photoEffect.value,
          )
  
@@ -2174,7 +2175,7 @@ index c758c65..b32d937 100644
      /**
       * Whether the user should be able to select a photo effect.
       */
-@@ -850,7 +904,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -851,7 +905,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
          videoMicMode,
          batteryIntent,
          thermalStatus,
@@ -2184,7 +2185,7 @@ index c758c65..b32d937 100644
          buildList {
              when (thermalStatus) {
                  ThermalStatus.NONE,
-@@ -888,7 +943,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -889,7 +944,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                  when (cameraConfiguration) {
                      is CameraConfiguration.Photo -> {
                          when (cameraConfiguration.photoOutputFormat) {
@@ -2197,7 +2198,7 @@ index c758c65..b32d937 100644
  
                              PhotoOutputFormat.JPEG_ULTRA_HDR -> add(
                                  IslandItem.PhotoJpegUltraHdr
-@@ -1030,6 +1089,33 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1031,6 +1090,33 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
              return
          }
  
@@ -2231,7 +2232,7 @@ index c758c65..b32d937 100644
          cameraState.value = CameraState.TAKING_PHOTO
  
          val photoOutputStream = if (inSingleCaptureMode.value) {
-@@ -1459,6 +1545,103 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+@@ -1462,6 +1548,103 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
              )
          }
  

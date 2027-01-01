@@ -8,6 +8,7 @@
 
 #include <inttypes.h>
 
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -65,8 +66,12 @@ ImplDefinedToRGBXMap::~ImplDefinedToRGBXMap() {
 
 std::unique_ptr<ImplDefinedToRGBXMap> ImplDefinedToRGBXMap::create(
         const C2ConstGraphicBlock& block) {
-    uint32_t width, height, format, stride, igbpSlot, generation;
-    uint64_t usage, igbpId;
+    if (!block.handle()) {
+        ALOGE("Missing native handle for IMPLEMENTATION_DEFINED block");
+        return nullptr;
+    }
+    uint32_t width = 0, height = 0, format = 0, stride = 0, igbpSlot = 0, generation = 0;
+    uint64_t usage = 0, igbpId = 0;
     android::_UnwrapNativeCodec2GrallocMetadata(block.handle(), &width, &height, &format, &usage,
                                                 &stride, &generation, &igbpId, &igbpSlot);
 
@@ -74,15 +79,29 @@ std::unique_ptr<ImplDefinedToRGBXMap> ImplDefinedToRGBXMap::create(
         ALOGE("The original format (=%u) is not IMPLEMENTATION_DEFINED", format);
         return nullptr;
     }
+    if (width == 0 || height == 0 || width < block.width() || height < block.height() ||
+        stride < width || stride > static_cast<uint32_t>(std::numeric_limits<int>::max() / 4)) {
+        ALOGE("Invalid IMPLEMENTATION_DEFINED geometry: %ux%u stride=%u", width, height, stride);
+        return nullptr;
+    }
 
     native_handle_t* grallocHandle = android::UnwrapNativeCodec2GrallocHandle(block.handle());
+    if (!grallocHandle) {
+        ALOGE("Failed to unwrap gralloc handle for IMPLEMENTATION_DEFINED block");
+        return nullptr;
+    }
     sp<GraphicBuffer> buf = new GraphicBuffer(grallocHandle, GraphicBuffer::CLONE_HANDLE, width,
                                               height, format, 1, usage, stride);
     native_handle_delete(grallocHandle);
+    if (!buf || buf->initCheck() != OK) {
+        ALOGE("Failed to create GraphicBuffer for IMPLEMENTATION_DEFINED block");
+        return nullptr;
+    }
 
     void* pointer = nullptr;
     int32_t status = buf->lock(GRALLOC_USAGE_SW_READ_OFTEN, &pointer);
-    if (status != OK) {
+    if (status != OK || !pointer) {
+        if (status == OK) buf->unlock();
         ALOGE("Failed to lock buffer as IMPLEMENTATION_DEFINED format");
         return nullptr;
     }

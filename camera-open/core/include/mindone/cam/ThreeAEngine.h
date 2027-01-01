@@ -232,6 +232,11 @@ class OpenThreeAEngine : public IThreeAEngine {
     bool ettr_initialized_ = false;
     float smooth_gyro_omega_ = 0.0f;
     bool gyro_initialized_ = false;
+    Vec3f smooth_grav_unit_ = {0.0f, 0.0f, 0.0f};
+    bool grav_initialized_ = false;
+    uint16_t last_grav_comp_vcm_code_ = 240;
+    uint16_t last_grav_comp_horiz_code_ = 240;
+    bool last_grav_comp_valid_ = false;
     bool ae_initialized_ = false;
     bool ae_warm_seeded_ = false;
     bool ae_converged_ = false;

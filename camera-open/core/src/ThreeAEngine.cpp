@@ -107,16 +107,30 @@ float estimateCctFromWb(const SensorProfile& profile, float rg, float bg) {
     return std::clamp(best_cct, 2300.0f, 9000.0f);
 }
 
-float distanceToPlanckianSq(const SensorProfile& profile, float rg, float bg) {
+float nearestPlanckianPointSq(const SensorProfile& profile, float rg, float bg, float* out_rg,
+                              float* out_bg) {
+    if (out_rg) {
+        *out_rg = rg;
+    }
+    if (out_bg) {
+        *out_bg = bg;
+    }
     if (profile.illuminants.empty()) {
         return 0.0f;
     }
     float best2 = std::numeric_limits<float>::max();
+    float best_rg = rg;
+    float best_bg = bg;
     for (size_t i = 0; i < profile.illuminants.size(); ++i) {
         const auto& a = profile.illuminants[i];
         float dr = rg - a.wb_rg;
         float db = bg - a.wb_bg;
-        best2 = std::min(best2, dr * dr + db * db);
+        float d2 = dr * dr + db * db;
+        if (d2 < best2) {
+            best2 = d2;
+            best_rg = a.wb_rg;
+            best_bg = a.wb_bg;
+        }
         if (i + 1U < profile.illuminants.size()) {
             const auto& b = profile.illuminants[i + 1U];
             float vx = b.wb_rg - a.wb_rg;
@@ -129,11 +143,26 @@ float distanceToPlanckianSq(const SensorProfile& profile, float rg, float bg) {
                 float py = a.wb_bg + t * vy;
                 float er = rg - px;
                 float eb = bg - py;
-                best2 = std::min(best2, er * er + eb * eb);
+                float e2 = er * er + eb * eb;
+                if (e2 < best2) {
+                    best2 = e2;
+                    best_rg = px;
+                    best_bg = py;
+                }
             }
         }
     }
+    if (out_rg) {
+        *out_rg = best_rg;
+    }
+    if (out_bg) {
+        *out_bg = best_bg;
+    }
     return best2;
+}
+
+float distanceToPlanckianSq(const SensorProfile& profile, float rg, float bg) {
+    return nearestPlanckianPointSq(profile, rg, bg, nullptr, nullptr);
 }
 
 }
@@ -470,6 +499,11 @@ void OpenThreeAEngine::reset(const SensorProfile& profile) {
     ettr_initialized_ = false;
     smooth_gyro_omega_ = 0.0f;
     gyro_initialized_ = false;
+    smooth_grav_unit_ = {0.0f, 0.0f, 0.0f};
+    grav_initialized_ = false;
+    last_grav_comp_vcm_code_ = horiz_vcm_code_;
+    last_grav_comp_horiz_code_ = horiz_vcm_code_;
+    last_grav_comp_valid_ = false;
     ae_initialized_ = false;
     ae_warm_seeded_ = false;
     ae_converged_ = false;
@@ -537,7 +571,7 @@ uint32_t OpenThreeAEngine::detectFlickerHzFromRaw(const RawImage& raw, uint64_t 
     (void)exposure_ns;
     const uint32_t cell = raw.is_quad_bayer ? 4U : 2U;
     if (!raw.valid() || raw.width < cell * 16U || raw.height < cell * 32U ||
-        readout_time_ns < 15000000ULL) {
+        readout_time_ns < 6000000ULL) {
         return 0U;
     }
     const bool use_packed_mtk = raw.pixels.empty() && raw.hasPackedMtkRaw10();
@@ -943,7 +977,7 @@ PdafResult OpenThreeAEngine::solvePdafPhase(const PdafRoiSamples& samples, int32
 
 ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
     ThreeAOutput out;
-    Vec3f grav_unit = normalizeGravity(input.accel_mps2);
+    Vec3f raw_grav_unit = normalizeGravity(input.accel_mps2);
     float raw_omega = gyroNorm(input.gyro_rps);
     double frame_dt_s = 1.0 / 30.0;
     if (input.sof_boottime_ns > last_sof_ns_ && last_sof_ns_ > 0ULL) {
@@ -953,6 +987,19 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
     if (input.sof_boottime_ns > 0ULL) {
         last_sof_ns_ = input.sof_boottime_ns;
     }
+    if (!grav_initialized_) {
+        smooth_grav_unit_ = raw_grav_unit;
+        grav_initialized_ = true;
+    } else {
+        const float grav_alpha = scaleAlphaForDt(0.10f, frame_dt_s);
+        Vec3f blended{
+            (1.0f - grav_alpha) * smooth_grav_unit_.x + grav_alpha * raw_grav_unit.x,
+            (1.0f - grav_alpha) * smooth_grav_unit_.y + grav_alpha * raw_grav_unit.y,
+            (1.0f - grav_alpha) * smooth_grav_unit_.z + grav_alpha * raw_grav_unit.z,
+        };
+        smooth_grav_unit_ = normalizeGravity(blended);
+    }
+    const Vec3f grav_unit = smooth_grav_unit_;
     if (!gyro_initialized_) {
         smooth_gyro_omega_ = raw_omega;
         gyro_initialized_ = true;
@@ -1189,7 +1236,8 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
                 auto_flash_mode && (gain >= 4.0f || median_y < flash_ref_y * 0.4f);
             if (ae_precapture_active_) {
                 ++ae_precapture_frames_;
-                if (converged || railed_dark || ae_precapture_frames_ >= 6U) {
+                if (ae_precapture_frames_ >= 2U &&
+                    (converged || railed_dark || ae_precapture_frames_ >= 6U)) {
                     ae_precapture_active_ = false;
                     ae_precapture_frames_ = 0;
                     return flash_needed ? AeState::FlashRequired : AeState::Converged;
@@ -1205,8 +1253,8 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
         float err_ev = std::clamp(std::log2(target_y / std::max(median_y, 1e-5f)), -4.0f, 4.0f);
         const float hold_deadband_ev = input.video_mode ? 0.18f : 0.16f;
         const bool can_hold_deadband =
-            ae_initialized_ && ae_converged_ && !was_locked && !user_ev_changed &&
-            !antiflicker_changed && std::abs(err_ev) < hold_deadband_ev &&
+            ae_initialized_ && ae_converged_ && !was_locked && !ae_precapture_active_ &&
+            !user_ev_changed && !antiflicker_changed && std::abs(err_ev) < hold_deadband_ev &&
             ae_last_exp_ns_ >= min_shutter_ns && ae_last_exp_ns_ <= max_shutter_ns;
         if (can_hold_settle) {
             --ae_settle_skip_;
@@ -1216,10 +1264,6 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
         } else if (can_hold_deadband) {
             out.target_exposure_ns = ae_last_exp_ns_;
             out.target_analog_gain = ae_last_gain_;
-            if (ae_precapture_active_) {
-                ae_precapture_active_ = false;
-                ae_precapture_frames_ = 0;
-            }
             const bool flash_needed =
                 auto_flash_mode && (ae_last_gain_ >= 4.0f || median_y < flash_ref_y * 0.4f);
             out.ae_state = flash_needed ? AeState::FlashRequired : AeState::Converged;
@@ -2009,10 +2053,25 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
 
     out.af_state = af_state_;
     out.uncompensated_vcm_code = horiz_vcm_code_;
-    out.target_vcm_code =
-        (input.af_mode == AfMode::Off)
-            ? horiz_vcm_code_
-            : profile_.vcm_gravity.compensateCode(horiz_vcm_code_, grav_unit, input.flipped_front);
+    if (input.af_mode == AfMode::Off) {
+        out.target_vcm_code = horiz_vcm_code_;
+        last_grav_comp_valid_ = false;
+    } else {
+        const uint16_t raw_comp_code =
+            profile_.vcm_gravity.compensateCode(horiz_vcm_code_, grav_unit, input.flipped_front);
+        const bool af_locked =
+            (af_state_ == AfState::FocusedLocked || af_state_ == AfState::NotFocusedLocked);
+        if (!last_grav_comp_valid_ || horiz_vcm_code_ != last_grav_comp_horiz_code_) {
+            last_grav_comp_vcm_code_ = raw_comp_code;
+            last_grav_comp_horiz_code_ = horiz_vcm_code_;
+            last_grav_comp_valid_ = true;
+        } else if (!af_locked &&
+                   std::abs(static_cast<int32_t>(raw_comp_code) -
+                            static_cast<int32_t>(last_grav_comp_vcm_code_)) > 2) {
+            last_grav_comp_vcm_code_ = raw_comp_code;
+        }
+        out.target_vcm_code = last_grav_comp_vcm_code_;
+    }
 
     if (input.awb_lock) {
         out.awb_state = AwbState::Locked;
@@ -2041,7 +2100,7 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
             float bz = std::max(c.z, 1e-4f);
             float rg = rx / c.y;
             float bg = bz / c.y;
-            if (rg < 0.18f || rg > 1.60f || bg < 0.12f || bg > 1.60f) {
+            if (rg < 0.24f || rg > 1.25f || bg < 0.16f || bg > 1.25f) {
                 continue;
             }
             float luma_w = std::clamp(c.y * 4.0f, 0.1f, 1.0f);
@@ -2049,7 +2108,7 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
             gw_g += static_cast<double>(c.y) * luma_w;
             gw_b += static_cast<double>(bz) * luma_w;
             float dist2_planck = distanceToPlanckianSq(profile_, rg, bg);
-            float w = std::exp(-dist2_planck / (2.0f * 0.15f * 0.15f)) * luma_w;
+            float w = std::exp(-dist2_planck / (2.0f * 0.08f * 0.08f)) * luma_w;
             sum_r += static_cast<double>(rx) * w;
             sum_g += static_cast<double>(c.y) * w;
             sum_b += static_cast<double>(bz) * w;
@@ -2070,6 +2129,15 @@ ThreeAOutput OpenThreeAEngine::process(const ThreeAInput& input) {
             luma_cnt_awb > 0U ? static_cast<float>(luma_acc_awb / static_cast<double>(luma_cnt_awb))
                               : 0.0f;
         if (have_est) {
+            float locus_rg = avg_rg;
+            float locus_bg = avg_bg;
+            const float locus_d =
+                std::sqrt(nearestPlanckianPointSq(profile_, avg_rg, avg_bg, &locus_rg, &locus_bg));
+            if (locus_d > 0.06f) {
+                const float pull = std::clamp((locus_d - 0.06f) / locus_d, 0.0f, 0.50f);
+                avg_rg += (locus_rg - avg_rg) * pull;
+                avg_bg += (locus_bg - avg_bg) * pull;
+            }
             float log_gain_r = std::log(std::clamp(1.0f / std::max(avg_rg, 0.15f), 0.85f, 4.8f));
             float log_gain_b = std::log(std::clamp(1.0f / std::max(avg_bg, 0.12f), 0.85f, 4.8f));
             if (!awb_initialized_) {

@@ -110,6 +110,15 @@ bool UnixDgramMnlTransport::openRxSocket(int& outFd) {
         ::close(fd);
         return false;
     }
+#ifdef __linux__
+    {
+        int one = 1;
+        if (::setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)) < 0) {
+            ::close(fd);
+            return false;
+        }
+    }
+#endif
     tuneSocketBuffers(fd);
     if (!config_.useAbstractNamespace) {
         static_cast<void>(::unlink(config_.rxEndpoint.c_str()));
@@ -131,6 +140,15 @@ bool UnixDgramMnlTransport::openTxSocket(int& outFd) {
         ::close(fd);
         return false;
     }
+#ifdef __linux__
+    {
+        int one = 1;
+        if (::setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)) < 0) {
+            ::close(fd);
+            return false;
+        }
+    }
+#endif
     tuneSocketBuffers(fd);
     outFd = fd;
     return true;
@@ -375,6 +393,12 @@ void UnixDgramMnlTransport::rxLoop() {
             struct msghdr msg {};
             msg.msg_iov = &iov;
             msg.msg_iovlen = 1;
+#ifdef __linux__
+            alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(struct ucred))];
+            std::memset(cbuf, 0, sizeof(cbuf));
+            msg.msg_control = cbuf;
+            msg.msg_controllen = sizeof(cbuf);
+#endif
             int recvFlags = 0;
 #ifdef __linux__
             recvFlags = MSG_TRUNC;
@@ -397,6 +421,27 @@ void UnixDgramMnlTransport::rxLoop() {
                 break;
             }
             consecutiveRecvErrors = 0;
+#ifdef __linux__
+            bool peerAllowed = false;
+            for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+                 cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+                if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_CREDENTIALS &&
+                    cmsg->cmsg_len >= CMSG_LEN(sizeof(struct ucred))) {
+                    struct ucred cred {};
+                    std::memcpy(&cred, CMSG_DATA(cmsg), sizeof(cred));
+#ifdef __ANDROID__
+                    constexpr uid_t kAidGps = 1021;
+                    peerAllowed = (cred.uid == kAidGps || cred.uid == 0);
+#else
+                    peerAllowed = (cred.uid == ::geteuid() || cred.uid == 0);
+#endif
+                    break;
+                }
+            }
+            if (!peerAllowed) {
+                continue;
+            }
+#endif
             bool truncated = (msg.msg_flags & MSG_TRUNC) != 0 ||
                              static_cast<size_t>(received) > buffer.size();
             if (truncated || received == 0) {
