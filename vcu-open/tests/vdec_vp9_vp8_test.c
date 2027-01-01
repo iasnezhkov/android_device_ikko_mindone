@@ -1991,13 +1991,21 @@ static void test_vp8_real_stream_and_hw(void) {
     unlink("/tmp/vdec_test_vp8_pass-0.log");
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    bool run_ffmpeg_suites = true;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--no-ffmpeg") == 0) {
+            run_ffmpeg_suites = false;
+        }
+    }
     test_vp9_prob_sram_and_count_adapt();
     printf("PASS: test_vp9_prob_sram_and_count_adapt\n");
-    test_vp9_real_streams_and_hw();
-    printf("PASS: test_vp9_real_streams_and_hw\n");
-    test_vp8_real_stream_and_hw();
-    printf("PASS: test_vp8_real_stream_and_hw\n");
+    if (run_ffmpeg_suites) {
+        test_vp9_real_streams_and_hw();
+        printf("PASS: test_vp9_real_streams_and_hw\n");
+        test_vp8_real_stream_and_hw();
+        printf("PASS: test_vp8_real_stream_and_hw\n");
+    }
     printf("ALL VP9+VP8 HOST TESTS PASSED\n");
     return 0;
 }

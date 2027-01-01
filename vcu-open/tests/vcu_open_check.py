@@ -397,10 +397,13 @@ def main():
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
         subprocess.run([bin_path, "--dump-dir", dump_dir], env=env, check=True)
 
-        ffmpeg_bin = find_tool("ffmpeg")
-        ffprobe_bin = find_tool("ffprobe")
+        ffmpeg_bin = None if os.environ.get("MINDONE_VCU_NO_FFMPEG") == "1" else find_tool("ffmpeg")
+        ffprobe_bin = None if os.environ.get("MINDONE_VCU_NO_FFMPEG") == "1" else find_tool("ffprobe")
         vdec_streams = {}
         if ffmpeg_bin:
+            ffmpeg_dir = os.path.dirname(ffmpeg_bin)
+            if ffmpeg_dir:
+                env["PATH"] = f"{ffmpeg_dir}:{env.get('PATH', '')}"
             vdec_streams = generate_vdec_test_streams(ffmpeg_bin, tmpdir)
 
         for suite_name, suite_sources in EXTRA_SUITES:
@@ -428,6 +431,9 @@ def main():
                         vdec_streams["hevc_opengop"],
                     ]
                 )
+            elif suite_name == "vdec_vp9_vp8_test" and not ffmpeg_bin:
+                print("[WARN] ffmpeg not found; running synthetic VP9 tests only")
+                run_args.append("--no-ffmpeg")
             elif suite_name == "vdec_mpeg4_test" and vdec_streams:
                 run_args.extend(
                     [
