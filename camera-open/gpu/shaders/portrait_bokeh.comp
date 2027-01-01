@@ -1,0 +1,287 @@
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint kMode = 0u;
+
+layout(std430, set = 0, binding = 0) buffer ImgRgbaBuf {
+    uint img_rgba[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer MaskBuf {
+    vec2 mask_fd[];
+};
+
+layout(std430, set = 0, binding = 2) buffer BlurABuf {
+    vec4 buf_a[];
+};
+
+layout(std430, set = 0, binding = 3) buffer BlurBBuf {
+    vec4 buf_b[];
+};
+
+layout(push_constant) uniform PushParams {
+    uint w;
+    uint h;
+    uint bw;
+    uint bh;
+    uint ds;
+    uint radius;
+    uint use_dilation;
+    uint src_w;
+    uint src_h;
+    uint dst_w;
+    uint dst_h;
+    uint src_off;
+    uint dst_off;
+    uint src_in_b;
+    float edge_lo;
+    float edge_hi;
+} pc;
+
+float srgbEotf(float c) {
+    return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
+}
+
+vec3 unpackRgbaToLinear(uint p) {
+    float r = float(p & 0xFFu) * (1.0 / 255.0);
+    float g = float((p >> 8u) & 0xFFu) * (1.0 / 255.0);
+    float b = float((p >> 16u) & 0xFFu) * (1.0 / 255.0);
+    return vec3(srgbEotf(r), srgbEotf(g), srgbEotf(b));
+}
+
+float srgbOetf(float lin) {
+    float c = clamp(lin, 0.0, 1.0);
+    if (c <= 0.0031308) {
+        return 12.92 * c;
+    }
+    return clamp(1.055 * pow(c, 1.0 / 2.4) - 0.055, 0.0, 1.0);
+}
+
+uint packLinearToRgba(vec3 lin) {
+    uint r = uint(clamp(srgbOetf(lin.r) * 255.0 + 0.5, 0.0, 255.0));
+    uint g = uint(clamp(srgbOetf(lin.g) * 255.0 + 0.5, 0.0, 255.0));
+    uint b = uint(clamp(srgbOetf(lin.b) * 255.0 + 0.5, 0.0, 255.0));
+    return r | (g << 8u) | (b << 16u) | 0xFF000000u;
+}
+
+vec2 sampleMaskFd(float fx, float fy) {
+    float cx = clamp(fx, 0.0, 255.0);
+    float cy = clamp(fy, 0.0, 255.0);
+    uint x0 = uint(cx);
+    uint y0 = uint(cy);
+    uint x1 = min(x0 + 1u, 255u);
+    uint y1 = min(y0 + 1u, 255u);
+    float tx = cx - float(x0);
+    float ty = cy - float(y0);
+    uint r0 = y0 * 256u;
+    uint r1 = y1 * 256u;
+    vec2 top = mix(mask_fd[r0 + x0], mask_fd[r0 + x1], tx);
+    vec2 bot = mix(mask_fd[r1 + x0], mask_fd[r1 + x1], tx);
+    return mix(top, bot, ty);
+}
+
+float smoothstep01(float e0, float e1, float x) {
+    if (e1 <= e0) {
+        return (x >= e1) ? 1.0 : 0.0;
+    }
+    float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+
+    if (kMode == 0u) {
+        if (x >= pc.bw || y >= pc.bh) {
+            return;
+        }
+        uint sy0 = min(y * pc.ds, pc.h - 1u);
+        uint sy1 = min(sy0 + pc.ds, pc.h);
+        uint sx0 = min(x * pc.ds, pc.w - 1u);
+        uint sx1 = min(sx0 + pc.ds, pc.w);
+        float mx = (0.5 * float(sx0 + sx1) / float(pc.w)) * 256.0 - 0.5;
+        float my = (0.5 * float(sy0 + sy1) / float(pc.h)) * 256.0 - 0.5;
+        vec2 mf = sampleMaskFd(mx, my);
+        float m_guard = (pc.use_dilation != 0u) ? max(mf.x, mf.y) : mf.x;
+        float fg_s = smoothstep01(pc.edge_lo, pc.edge_hi, m_guard);
+        float w_bg = max(1.0 - fg_s, 0.0);
+        uint dst_i = y * pc.bw + x;
+        if (w_bg <= 1e-4) {
+            buf_a[dst_i] = vec4(0.0);
+            return;
+        }
+        vec3 acc = vec3(0.0);
+        uint cnt = 0u;
+        for (uint sy = sy0; sy < sy1; ++sy) {
+            uint row = sy * pc.w;
+            for (uint sx = sx0; sx < sx1; ++sx) {
+                acc += unpackRgbaToLinear(img_rgba[row + sx]);
+                ++cnt;
+            }
+        }
+        float sc = (cnt > 0u) ? (w_bg / float(cnt)) : 0.0;
+        buf_a[dst_i] = vec4(acc * sc, w_bg);
+        return;
+    }
+
+    if (kMode == 1u) {
+        if (x >= pc.bw || y >= pc.bh) {
+            return;
+        }
+        int rad = int(pc.radius);
+        int max_x = int(pc.bw) - 1;
+        uint row = y * pc.bw;
+        vec4 acc = vec4(0.0);
+        for (int dx = -rad; dx <= rad; ++dx) {
+            uint sx = uint(clamp(int(x) + dx, 0, max_x));
+            acc += buf_a[row + sx];
+        }
+        buf_b[row + x] = acc / float(2 * rad + 1);
+        return;
+    }
+
+    if (kMode == 2u) {
+        if (x >= pc.bw || y >= pc.bh) {
+            return;
+        }
+        int rad = int(pc.radius);
+        int max_y = int(pc.bh) - 1;
+        vec4 acc = vec4(0.0);
+        for (int dy = -rad; dy <= rad; ++dy) {
+            uint sy = uint(clamp(int(y) + dy, 0, max_y));
+            acc += buf_b[sy * pc.bw + x];
+        }
+        buf_a[y * pc.bw + x] = acc / float(2 * rad + 1);
+        return;
+    }
+
+    if (kMode == 3u) {
+        if (x >= pc.bw || y >= pc.bh) {
+            return;
+        }
+        uint idx = y * pc.bw + x;
+        vec4 v = buf_a[idx];
+        if (v.w > 0.02) {
+            buf_b[idx] = vec4(clamp(v.rgb / v.w, 0.0, 1.0), 1.0);
+        } else {
+            buf_b[idx] = vec4(0.0);
+        }
+        return;
+    }
+
+    if (kMode == 4u) {
+        if (x >= pc.dst_w || y >= pc.dst_h) {
+            return;
+        }
+        uint sx0 = min(x * 2u, pc.src_w - 1u);
+        uint sx1 = min(sx0 + 1u, pc.src_w - 1u);
+        uint sy0 = min(y * 2u, pc.src_h - 1u);
+        uint sy1 = min(sy0 + 1u, pc.src_h - 1u);
+        uint r0 = sy0 * pc.src_w;
+        uint r1 = sy1 * pc.src_w;
+        vec4 p00;
+        vec4 p10;
+        vec4 p01;
+        vec4 p11;
+        if (pc.src_in_b != 0u) {
+            p00 = buf_b[r0 + sx0];
+            p10 = buf_b[r0 + sx1];
+            p01 = buf_b[r1 + sx0];
+            p11 = buf_b[r1 + sx1];
+        } else {
+            p00 = buf_a[pc.src_off + r0 + sx0];
+            p10 = buf_a[pc.src_off + r0 + sx1];
+            p01 = buf_a[pc.src_off + r1 + sx0];
+            p11 = buf_a[pc.src_off + r1 + sx1];
+        }
+        float sw = p00.w + p10.w + p01.w + p11.w;
+        vec4 out_v = vec4(0.0);
+        if (sw > 1e-4) {
+            vec3 rgb = (p00.rgb * p00.w + p10.rgb * p10.w + p01.rgb * p01.w + p11.rgb * p11.w) / sw;
+            out_v = vec4(rgb, 1.0);
+        }
+        buf_a[pc.dst_off + y * pc.dst_w + x] = out_v;
+        return;
+    }
+
+    if (kMode == 5u) {
+        if (x >= pc.dst_w || y >= pc.dst_h) {
+            return;
+        }
+        uint dst_i = y * pc.dst_w + x;
+        vec4 cur = (pc.src_in_b != 0u) ? buf_b[dst_i] : buf_a[pc.dst_off + dst_i];
+        if (cur.w > 0.02) {
+            return;
+        }
+        float fx = clamp((float(x) + 0.5) * 0.5 - 0.5, 0.0, float(pc.src_w - 1u));
+        float fy = clamp((float(y) + 0.5) * 0.5 - 0.5, 0.0, float(pc.src_h - 1u));
+        uint px0 = uint(fx);
+        uint py0 = uint(fy);
+        uint px1 = min(px0 + 1u, pc.src_w - 1u);
+        uint py1 = min(py0 + 1u, pc.src_h - 1u);
+        float tx = fx - float(px0);
+        float ty = fy - float(py0);
+        float itx = 1.0 - tx;
+        float ity = 1.0 - ty;
+        uint pr0 = pc.src_off + py0 * pc.src_w;
+        uint pr1 = pc.src_off + py1 * pc.src_w;
+        vec4 p00 = buf_a[pr0 + px0];
+        vec4 p10 = buf_a[pr0 + px1];
+        vec4 p01 = buf_a[pr1 + px0];
+        vec4 p11 = buf_a[pr1 + px1];
+        float w00 = itx * ity * p00.w;
+        float w10 = tx * ity * p10.w;
+        float w01 = itx * ty * p01.w;
+        float w11 = tx * ty * p11.w;
+        float sw = w00 + w10 + w01 + w11;
+        if (sw > 1e-4) {
+            vec3 rgb = (p00.rgb * w00 + p10.rgb * w10 + p01.rgb * w01 + p11.rgb * w11) / sw;
+            vec4 filled = vec4(rgb, 1.0);
+            if (pc.src_in_b != 0u) {
+                buf_b[dst_i] = filled;
+            } else {
+                buf_a[pc.dst_off + dst_i] = filled;
+            }
+        }
+        return;
+    }
+
+    if (kMode == 6u) {
+        if (x >= pc.w || y >= pc.h) {
+            return;
+        }
+        float u = (float(x) + 0.5) / float(pc.w);
+        float v = (float(y) + 0.5) / float(pc.h);
+        float m_val = sampleMaskFd(u * 256.0 - 0.5, v * 256.0 - 0.5).x;
+        float fg = smoothstep01(pc.edge_lo, pc.edge_hi, m_val);
+        float bg_alpha = 1.0 - fg;
+        if (bg_alpha <= 1e-4) {
+            return;
+        }
+        float inv_ds = 1.0 / float(pc.ds);
+        float bfx = clamp((float(x) + 0.5) * inv_ds - 0.5, 0.0, float(pc.bw - 1u));
+        float bfy = clamp((float(y) + 0.5) * inv_ds - 0.5, 0.0, float(pc.bh - 1u));
+        uint bx0 = uint(bfx);
+        uint by0 = uint(bfy);
+        uint bx1 = min(bx0 + 1u, pc.bw - 1u);
+        uint by1 = min(by0 + 1u, pc.bh - 1u);
+        float btx = bfx - float(bx0);
+        float bty = bfy - float(by0);
+        uint br0 = by0 * pc.bw;
+        uint br1 = by1 * pc.bw;
+        vec4 top = mix(buf_b[br0 + bx0], buf_b[br0 + bx1], btx);
+        vec4 bot = mix(buf_b[br1 + bx0], buf_b[br1 + bx1], btx);
+        vec4 blur = mix(top, bot, bty);
+        if (blur.w < 0.5) {
+            return;
+        }
+        uint pidx = y * pc.w + x;
+        vec3 src_lin = unpackRgbaToLinear(img_rgba[pidx]);
+        vec3 mixed = src_lin * fg + blur.rgb * bg_alpha;
+        img_rgba[pidx] = packLinearToRgba(mixed);
+    }
+}

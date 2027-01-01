@@ -5,6 +5,7 @@
 layout(local_size_x_id = 1, local_size_y_id = 2, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint kMode = 0u;
+layout(constant_id = 3) const uint kPackedMtk = 0u;
 
 layout(std430, set = 0, binding = 0) buffer RefPlaneBuf {
     float ref_plane[];
@@ -74,7 +75,21 @@ layout(push_constant) uniform PushParams {
     uint shift_dst_base;
     uint prev_grid_w;
     uint prev_grid_h;
+    uint raw_row_u32;
+    uint raw_frame_u32;
 } pc;
+
+uint loadHdrMtkRaw10Pair(uint frame_base, uint row_y, uint x_even) {
+    uint row_u32 = frame_base + row_y * pc.raw_row_u32;
+    uint bit_in_row = x_even * 10u;
+    uint w_idx = row_u32 + (bit_in_row >> 5u);
+    uint bit_off = bit_in_row & 31u;
+    uint v = raw_in[w_idx] >> bit_off;
+    if (bit_off > 12u) {
+        v |= raw_in[w_idx + 1u] << (32u - bit_off);
+    }
+    return (v & 0x3FFu) | (((v >> 10u) & 0x3FFu) << 16u);
+}
 
 const int kMaxSearchRad = 8;
 
@@ -372,15 +387,17 @@ void main() {
         if (x >= pc.width || y >= pc.height || f > pc.num_alts) {
             return;
         }
-        uint f_stride = pc.width * pc.height * 2u;
+        uint f_stride = (kPackedMtk != 0u) ? pc.raw_frame_u32 : (pc.width * pc.height * 2u);
         uint base = f * f_stride;
         uint ch = pc.level;
         float ev_sc = (f < 16u) ? b.frame_ev_scale[f >> 2u][f & 3u] : 1.0;
         bool apply_ev = abs(ev_sc - 1.0) > 1e-4;
         float val;
         if (ch == 4u) {
-            uint w0 = raw_in[base + (y * 2u) * pc.width + x];
-            uint w1 = raw_in[base + (y * 2u + 1u) * pc.width + x];
+            uint w0 = (kPackedMtk != 0u) ? loadHdrMtkRaw10Pair(base, y * 2u, x * 2u)
+                                         : raw_in[base + (y * 2u) * pc.width + x];
+            uint w1 = (kPackedMtk != 0u) ? loadHdrMtkRaw10Pair(base, y * 2u + 1u, x * 2u)
+                                         : raw_in[base + (y * 2u + 1u) * pc.width + x];
             float v0 = (float(w0 & 0xFFFFu) - b.bl_arr.x) * b.inv_span.x;
             float v1 = (float(w0 >> 16u) - b.bl_arr.y) * b.inv_span.y;
             float v2 = (float(w1 & 0xFFFFu) - b.bl_arr.z) * b.inv_span.z;
@@ -394,7 +411,8 @@ void main() {
             val = 0.25 * (v0 + v1 + v2 + v3);
         } else {
             uint row = (ch < 2u) ? (y * 2u) : (y * 2u + 1u);
-            uint w = raw_in[base + row * pc.width + x];
+            uint w = (kPackedMtk != 0u) ? loadHdrMtkRaw10Pair(base, row, x * 2u)
+                                        : raw_in[base + row * pc.width + x];
             float raw_v = float(((ch & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u));
             float bl = (ch == 0u) ? b.bl_arr.x
                                   : ((ch == 1u) ? b.bl_arr.y : ((ch == 2u) ? b.bl_arr.z : b.bl_arr.w));

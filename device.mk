@@ -204,7 +204,8 @@ PRODUCT_PACKAGES_DEBUG += \
     mindone_isp_shader_rl_deconv \
     mindone_isp_shader_hdr_align_merge \
     mindone_isp_shader_video_isp_eis \
-    mindone_isp_shader_nv12_scale_convert
+    mindone_isp_shader_nv12_scale_convert \
+    mindone_isp_shader_portrait_bokeh
 
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/camcolor/color.conf:$(TARGET_COPY_OUT_VENDOR)/etc/camera/color.conf

@@ -70,6 +70,7 @@ REQUIRED_OPEN_PROPS = {
     'vendor.hwc.drm.device': '/dev/dri/card0',
     'ro.vendor.hwc.use_overlay_planes': '1',
     'vendor.hwc.drm.scale_with_gpu': '0',
+    'vendor.hwc.drm.flattening': '1',
     'ro.vendor.hwc.drm.present_fence_not_reliable': '0',
     'debug.mediatek.disp_decompress': '1',
     'debug.sf.treat_170m_as_sRGB': '1',
@@ -258,6 +259,28 @@ def check_files(errors):
         ):
             if marker not in patch4_text:
                 errors.append(f'{patch4[0].name} missing required fix: {marker}')
+    patch5 = sorted((DEVICE_DIR / 'patches').glob('external_drm_hwcomposer-0005-*.patch'))
+    if not patch5:
+        errors.append('missing patches/external_drm_hwcomposer-0005-*.patch for RGB solid-color, occlusion, RSZ0 and wake fence fixes')
+    else:
+        patch5_text = patch5[0].read_text(encoding='utf-8')
+        for marker in (
+            'GetSolidDimParams',
+            'IsOpaqueSolidColor',
+            'IsZeroAlphaDeviceLayer',
+            'IsOpaqueOccluder',
+            'AcceptTypeChange',
+            'AidlIsSolidDataspaceSupported',
+            'AidlHasNonIdentityColorTransform',
+            'occluded_solid_layers',
+            'lock.unlock();',
+            'pending_wake_fence_',
+            'WaitPendingWakeFence',
+            'flattened_for_idle_',
+            'kFlatteningTimeout * 3',
+        ):
+            if marker not in patch5_text:
+                errors.append(f'{patch5[0].name} missing required fix: {marker}')
 
 
 def check_guards(errors, board_text, device_text):

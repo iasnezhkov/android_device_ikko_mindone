@@ -7,6 +7,7 @@
 
 #include "mindone/cam/BurstAlignMerge.h"
 #include "mindone/cam/IspPipeline.h"
+#include "mindone/cam/PortraitBokeh.h"
 #include "mindone/cam/ThreeAEngine.h"
 #include "mindone/cam/VideoEisPipeline.h"
 #include "mindone/cam/WronskiMfsr.h"
@@ -110,6 +111,13 @@ struct DualVideoOutputSpec {
     bool* out_zero_copy_dmabuf = nullptr;
 };
 
+struct PreimportDmabufSpec {
+    uint64_t key = 0ULL;
+    int dmabuf_fd = -1;
+    uint64_t buf_size = 0ULL;
+    uint64_t req_bytes = 0ULL;
+};
+
 struct VideoGpuTimings {
     double upload_ms = 0.0;
     double gpu_kernel_ms = 0.0;
@@ -161,11 +169,17 @@ class VulkanIspPipeline : public IIspPipeline {
 
     void invalidateImportedBuffer(AHardwareBuffer* raw_ahb);
     void invalidateImportedDmabuf(uint64_t key);
+    size_t preimportDmabufs(const std::vector<PreimportDmabufSpec>& specs);
     void clearImportedBuffers();
     void clearImportedDmabufs();
     void releaseVideoBuffers();
     void releaseStillBuffers();
+    void reclaimIdleStillBuffers(uint64_t idle_ms = 15000ULL);
     size_t importedBufferCount() const;
+
+    bool applyPortraitBokeh(RgbImageU8* srgb, const std::vector<float>& mask_256,
+                            float strength = 1.0f, const PortraitBokehConfig* cfg = nullptr,
+                            const std::atomic<bool>* abort_flag = nullptr);
 
     Status mergeHdrPlusBurstRaw(const std::vector<const RawImage*>& burst,
                                 const SensorProfile& profile, const BurstAlignConfig& burst_cfg,
@@ -246,6 +260,9 @@ class VulkanIspPipeline : public IIspPipeline {
                                     bool readback_raw = true,
                                     const std::atomic<bool>* abort_flag = nullptr,
                                     bool* out_aborted = nullptr);
+    bool applyPortraitBokehGpu(RgbImageU8* srgb, const std::vector<float>& mask_256,
+                               float strength, const PortraitBokehConfig& eff,
+                               const std::atomic<bool>* abort_flag, bool* out_aborted);
 
     VulkanIspConfig cfg_;
     VulkanDeviceInfo info_;
@@ -257,6 +274,10 @@ class VulkanIspPipeline : public IIspPipeline {
     mutable std::mutex timings_mu_;
     std::atomic<bool> initialized_{false};
     std::atomic<uint32_t> loaded_shader_count_{0};
+    std::atomic<bool> hdr_buffers_warm_{false};
+    std::atomic<uint64_t> hdr_last_used_ns_{0ULL};
+    std::atomic<bool> bokeh_buffers_warm_{false};
+    std::atomic<uint64_t> bokeh_last_used_ns_{0ULL};
 };
 
 }

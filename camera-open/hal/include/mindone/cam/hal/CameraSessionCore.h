@@ -45,7 +45,7 @@ enum class SessionState : uint8_t {
 
 class ZslRingBuffer {
   public:
-    explicit ZslRingBuffer(size_t capacity = 4);
+    explicit ZslRingBuffer(size_t capacity = 3);
 
     void push(CapturedFrame frame);
     void push(std::shared_ptr<const CapturedFrame> frame);
@@ -53,6 +53,7 @@ class ZslRingBuffer {
     std::shared_ptr<const CapturedFrame> latestShared() const;
     std::vector<CapturedFrame> snapshotBurst(size_t max_frames) const;
     std::vector<std::shared_ptr<const CapturedFrame>> snapshotBurstShared(size_t max_frames) const;
+    std::vector<uint64_t> borrowedDmabufKeys(bool exclude_oldest_if_full = false) const;
     void clear();
     size_t size() const { return ring_.size(); }
     size_t capacity() const { return capacity_; }
@@ -81,6 +82,7 @@ struct DeferredStillTask {
     uint32_t frame_number = 0;
     uint64_t sensor_timestamp_ns = 0;
     SensorProfile profile;
+    std::shared_ptr<void> borrowed_budget_token;
     std::shared_ptr<const CapturedFrame> trigger_frame;
     std::vector<std::shared_ptr<const CapturedFrame>> burst_holders;
     std::vector<float> burst_scales;
@@ -110,11 +112,13 @@ class CameraSessionCore {
                       std::shared_ptr<ICaptureBackend> backend,
                       std::shared_ptr<IIspPipeline> isp = nullptr,
                       std::shared_ptr<IVideoEncoderBridge> video_bridge = nullptr,
-                      size_t zsl_capacity = 4);
+                      size_t zsl_capacity = 3);
     ~CameraSessionCore();
 
     Status open();
     Status configureStreams(const std::vector<StreamConfig>& streams);
+    void setAsyncStillDrainSafe(bool safe);
+    bool requestNeedsMaxResModeSwitch(const CaptureRequest& request) const;
     Status processCaptureRequest(const CaptureRequest& request, CaptureResult* out_result);
     Status processCaptureRequestSplit(const CaptureRequest& request,
                                       CaptureResult* out_immediate_result,
@@ -199,11 +203,14 @@ class CameraSessionCore {
                                            bool max_res) const;
     Status processCaptureRequestInternal(const CaptureRequest& request, CaptureResult* out_result,
                                          std::unique_ptr<DeferredStillTask>* out_deferred_still);
-    void startImuPollingLocked();
+    void startImuPollingLocked(uint32_t target_hz = 200U);
     void stopImuPollingLocked();
     void startOisPollingLocked();
     void stopOisPollingLocked();
     void resetEisStateLocked();
+    void waitForDeferredBorrowedRelease();
+    void stopC5Worker();
+    void c5WorkerLoop();
 
     std::shared_ptr<CapturedFrame> acquireFrame();
 
@@ -215,6 +222,12 @@ class CameraSessionCore {
             std::lock_guard<std::mutex> lock(mu);
             free_list.clear();
         }
+    };
+
+    struct DeferredBorrowedState {
+        std::mutex mu;
+        std::condition_variable empty_cv;
+        std::unordered_map<uint64_t, uint32_t> counts;
     };
 
     SensorProfile profile_;
@@ -239,6 +252,7 @@ class CameraSessionCore {
     std::unordered_map<int32_t, StreamConfig> streams_;
     bool has_video_stream_ = false;
     bool imu_polling_owned_ = false;
+    uint32_t imu_polling_hz_ = 0U;
     bool ois_polling_owned_ = false;
     bool eis_active_ = false;
     bool flipped_front_ = false;
@@ -254,9 +268,17 @@ class CameraSessionCore {
     bool gpu_prev_stats_has_sharpness_ = false;
     bool last_3a_converged_ = false;
     AeState last_ae_state_ = AeState::Inactive;
+    AfState last_af_state_ = AfState::Inactive;
+    uint32_t pdaf_skip_ctr_ = 0U;
+    PdafResult last_pdaf_res_{};
+    uint32_t gpu_3a_dispatch_ctr_ = 0U;
+    uint32_t flicker_frame_ctr_ = 0U;
+    float smooth_video_backlit_k_ = 0.0f;
+    std::vector<float> backlit_luma_scratch_;
     bool has_3a_state_ = false;
     std::array<float, 3> last_wb_gains_ = {1.96f, 1.0f, 1.56f};
     float last_estimated_cct_ = 5200.0f;
+    uint32_t last_active_antiflicker_hz_ = 50U;
     WarmThreeASeed warm_seed_;
     bool pending_warm_exposure_apply_ = false;
     bool default_look_loaded_ = false;
@@ -264,11 +286,34 @@ class CameraSessionCore {
     LookPreset default_look_;
     uint32_t video_stats_skip_ctr_ = 0U;
     uint64_t c5_last_seq_ = 0;
+    uint64_t c5_last_dispatch_seq_ = 0;
     bool c5_has_cached_ = false;
+    bool c5_dispatched_once_ = false;
     std::array<float, 3> c5_cached_wb_ = {1.96f, 1.0f, 1.56f};
     float c5_cached_cct_ = 5200.0f;
+    bool c5_smooth_init_ = false;
+    float c5_smooth_log_rg_ = 0.67f;
+    float c5_smooth_log_bg_ = 0.44f;
+    float c5_smooth_cct_ = 5200.0f;
+    std::mutex c5_worker_mu_;
+    std::condition_variable c5_worker_cv_;
+    std::thread c5_worker_thread_;
+    bool c5_worker_stop_ = false;
+    bool c5_worker_pending_ = false;
+    bool c5_worker_busy_ = false;
+    RawImage c5_job_raw_;
+    SensorProfile c5_job_profile_;
+    std::shared_ptr<AiPhotoEngine> c5_job_ai_;
+    uint64_t c5_job_seq_ = 0ULL;
+    bool c5_result_ready_ = false;
+    std::array<float, 3> c5_result_wb_ = {1.96f, 1.0f, 1.56f};
+    float c5_result_cct_ = 5200.0f;
+    uint64_t c5_result_seq_ = 0ULL;
     std::shared_ptr<std::atomic<bool>> flush_flag_ = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<FramePoolState> frame_pool_ = std::make_shared<FramePoolState>();
+    std::shared_ptr<DeferredBorrowedState> deferred_borrowed_ =
+        std::make_shared<DeferredBorrowedState>();
+    bool async_still_drain_safe_ = false;
     std::atomic<bool> has_external_imu_{false};
     mutable std::mutex eis_mu_;
     mutable std::mutex mu_;
@@ -321,6 +366,7 @@ class CameraProviderCore {
     void flushWarmStandby();
     bool isWarmStandby() const;
     void prewarmEeprom();
+    void prewarmDefaultLook();
     bool isCameraPresent(const std::string& camera_id) const;
     std::string activeHallCameraId() const;
     Status setTorchMode(const std::string& camera_id, bool enable);
@@ -349,6 +395,8 @@ class CameraProviderCore {
     std::shared_ptr<IIspPipeline> isp_;
     std::shared_ptr<AiPhotoEngine> ai_engine_;
     std::atomic<bool> ai_prewarm_started_{false};
+    std::atomic<bool> look_prewarm_started_{false};
+    std::thread look_prewarm_thread_;
     std::atomic<uint64_t> chars_version_{1ULL};
     bool default_look_loaded_ = false;
     bool default_look_explicit_ = false;

@@ -1,19 +1,21 @@
-From a550a495e0d3c39fa8aaa604e87452d865802113 Mon Sep 17 00:00:00 2001
+From 54dd8d37a57c7bc2e1127de08ba03b3154f399c7 Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Thu, 31 Dec 2026 22:08:54 +0700
 Subject: [PATCH] mesa/panvk: coalesce v9 compute barriers and WLS batches,
- defer desc_pool prealloc, and DCE dead shared memory
+ defer desc_pool prealloc, DCE dead shared memory, and elide no-op barriers
 
 ---
- src/panfrost/vulkan/jm/panvk_cmd_buffer.h     |  3 +
- src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c  | 86 ++++++++++++++++---
- .../vulkan/jm/panvk_vX_cmd_dispatch.c         | 83 +++++++++++++++---
- src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c | 43 ++++++++--
- src/panfrost/vulkan/panvk_vX_shader.c         | 26 ++++++
- 5 files changed, 210 insertions(+), 31 deletions(-)
+ src/panfrost/vulkan/jm/panvk_cmd_buffer.h     |   3 +
+ src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c  | 229 ++++++++++++++++--
+ .../vulkan/jm/panvk_vX_cmd_dispatch.c         | 108 ++++++++-
+ src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c |  43 +++-
+ src/panfrost/vulkan/panvk_cmd_dispatch.h      |   1 +
+ src/panfrost/vulkan/panvk_shader.h            |   1 +
+ src/panfrost/vulkan/panvk_vX_shader.c         |  45 ++++
+ 7 files changed, 398 insertions(+), 32 deletions(-)
 
 diff --git a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
-index df9dc10..4116ce3 100644
+index df9dc10..eca17d6 100644
 --- a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
 +++ b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
 @@ -42,6 +42,9 @@ struct panvk_batch {
@@ -22,15 +24,15 @@ index df9dc10..4116ce3 100644
     unsigned compute_barrier_dep;
 +   unsigned last_tls_wls_job;
 +   uint64_t zero_tls_gpu;
-+   bool has_tex_read;
++   bool has_img_write;
  #endif
     struct util_dynarray event_ops;
     struct pan_jc vtc_jc;
 diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
-index 52c44b0..434c7ac 100644
+index 52c44b0..91e18e9 100644
 --- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
 +++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
-@@ -412,50 +412,104 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
+@@ -412,50 +412,226 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
  }
  
  #if PAN_ARCH == 9
@@ -50,6 +52,114 @@ index 52c44b0..434c7ac 100644
 +   }
 +}
 +
++static bool
++panvk_v9_barrier_is_noop(struct panvk_batch *batch,
++                         VkPipelineStageFlags2 src_stage,
++                         VkAccessFlags2 src_access,
++                         VkPipelineStageFlags2 dst_stage,
++                         VkAccessFlags2 dst_access,
++                         bool is_image,
++                         bool is_undef_layout)
++{
++   const VkPipelineStageFlags2 top_only =
++      VK_PIPELINE_STAGE_2_NONE | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
++   const VkPipelineStageFlags2 bottom_only =
++      VK_PIPELINE_STAGE_2_NONE | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
++   const VkAccessFlags2 read_only_access =
++      VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
++      VK_ACCESS_2_INDEX_READ_BIT |
++      VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
++      VK_ACCESS_2_UNIFORM_READ_BIT |
++      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
++      VK_ACCESS_2_SHADER_READ_BIT |
++      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
++      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
++      VK_ACCESS_2_TRANSFER_READ_BIT |
++      VK_ACCESS_2_MEMORY_READ_BIT |
++      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
++      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
++      VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT;
++   const VkAccessFlags2 ro_l1_access =
++      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
++      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
++      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
++      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
++      VK_ACCESS_2_TRANSFER_READ_BIT |
++      VK_ACCESS_2_SHADER_READ_BIT |
++      VK_ACCESS_2_MEMORY_READ_BIT;
++   const VkAccessFlags2 explicit_ro_l1_access =
++      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
++      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
++
++   bool needs_ro_l1_flush =
++      is_image ? (!is_undef_layout && (dst_access & ro_l1_access))
++               : ((dst_access & explicit_ro_l1_access) ||
++                  (batch->has_img_write && (dst_access & ro_l1_access)));
++
++   if ((src_stage & ~top_only) == 0 && src_access == 0)
++      return !needs_ro_l1_flush;
++
++   if ((dst_stage & ~bottom_only) == 0 && dst_access == 0)
++      return true;
++
++   if (src_access != 0 && dst_access != 0 &&
++       !needs_ro_l1_flush &&
++       !(src_stage & VK_PIPELINE_STAGE_2_HOST_BIT) &&
++       !(dst_stage & VK_PIPELINE_STAGE_2_HOST_BIT) &&
++       !(src_access & ~read_only_access) &&
++       !(dst_access & ~read_only_access))
++      return true;
++
++   return false;
++}
++
++static bool
++panvk_v9_dep_is_noop(struct panvk_cmd_buffer *cmdbuf,
++                     struct panvk_batch *batch,
++                     const VkDependencyInfo *dep)
++{
++   if (!dep || dep->pNext != NULL)
++      return false;
++
++   if (batch->fb.desc.gpu || batch->vtc_jc.first_tiler ||
++       batch->tiler.ctx_descs.gpu || batch->frag_jc.first_job ||
++       batch->blit.src || batch->blit.dst ||
++       (cmdbuf->state.gfx.render.flags & VK_RENDERING_SUSPENDING_BIT))
++      return false;
++
++   for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
++      const VkMemoryBarrier2 *mb = &dep->pMemoryBarriers[i];
++      if (mb->pNext != NULL ||
++          !panvk_v9_barrier_is_noop(batch, mb->srcStageMask, mb->srcAccessMask,
++                                    mb->dstStageMask, mb->dstAccessMask,
++                                    false, false))
++         return false;
++   }
++
++   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
++      const VkBufferMemoryBarrier2 *bb = &dep->pBufferMemoryBarriers[i];
++      if (bb->pNext != NULL ||
++          bb->srcQueueFamilyIndex != bb->dstQueueFamilyIndex ||
++          !panvk_v9_barrier_is_noop(batch, bb->srcStageMask, bb->srcAccessMask,
++                                    bb->dstStageMask, bb->dstAccessMask,
++                                    false, false))
++         return false;
++   }
++
++   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
++      const VkImageMemoryBarrier2 *ib = &dep->pImageMemoryBarriers[i];
++      if (ib->pNext != NULL ||
++          ib->srcQueueFamilyIndex != ib->dstQueueFamilyIndex ||
++          !panvk_v9_barrier_is_noop(
++             batch, ib->srcStageMask, ib->srcAccessMask, ib->dstStageMask,
++             ib->dstAccessMask, true,
++             ib->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED))
++         return false;
++   }
++
++   return true;
++}
++
  static bool
  panvk_v9_can_keep_compute_barrier(struct panvk_cmd_buffer *cmdbuf,
                                    struct panvk_batch *batch,
@@ -60,13 +170,18 @@ index 52c44b0..434c7ac 100644
 +   if (!dep || dep->pNext != NULL)
        return false;
  
++   unsigned fan_in =
++      batch->vtc_jc.job_index > batch->compute_barrier_dep + 1
++         ? batch->vtc_jc.job_index - batch->compute_barrier_dep - 1
++         : 0;
++
     if (batch->fb.desc.gpu || batch->vtc_jc.first_tiler ||
         batch->tiler.ctx_descs.gpu || batch->frag_jc.first_job ||
         batch->blit.src || batch->blit.dst ||
 -       batch->tlsinfo.tls.size || batch->tlsinfo.wls.size ||
 -       batch->vtc_jc.job_index == 0 || batch->vtc_jc.job_index >= 64 ||
 +       batch->vtc_jc.job_index == 0 || batch->vtc_jc.job_index >= 256 ||
-+       batch->vtc_jc.job_index > batch->compute_barrier_dep + 1 ||
++       batch->vtc_jc.job_index + fan_in >= 256 ||
         (cmdbuf->state.gfx.render.flags & VK_RENDERING_SUSPENDING_BIT) ||
         util_dynarray_num_elements(&batch->event_ops,
                                    struct panvk_cmd_event_op) != 0)
@@ -99,10 +214,16 @@ index 52c44b0..434c7ac 100644
 -      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
 -      VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
 +   const VkAccessFlags2 ro_l1_access =
++      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
++      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
++      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
 +      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
 +      VK_ACCESS_2_TRANSFER_READ_BIT |
 +      VK_ACCESS_2_SHADER_READ_BIT |
 +      VK_ACCESS_2_MEMORY_READ_BIT;
++   const VkAccessFlags2 explicit_ro_l1_access =
++      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
++      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
 +
 +   for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
 +      const VkMemoryBarrier2 *mb = &dep->pMemoryBarriers[i];
@@ -111,7 +232,8 @@ index 52c44b0..434c7ac 100644
 +          (mb->dstStageMask & ~allowed_stages) ||
 +          (mb->srcAccessMask & ~allowed_access) ||
 +          (mb->dstAccessMask & ~allowed_access) ||
-+          (batch->has_tex_read && (mb->dstAccessMask & ro_l1_access)))
++          (mb->dstAccessMask & explicit_ro_l1_access) ||
++          (batch->has_img_write && (mb->dstAccessMask & ro_l1_access)))
 +         return false;
 +   }
  
@@ -125,7 +247,8 @@ index 52c44b0..434c7ac 100644
 -          (bb->dstAccessMask & ~allowed_dst_access) ||
 +          (bb->srcAccessMask & ~allowed_access) ||
 +          (bb->dstAccessMask & ~allowed_access) ||
-+          (batch->has_tex_read && (bb->dstAccessMask & ro_l1_access)) ||
++          (bb->dstAccessMask & explicit_ro_l1_access) ||
++          (batch->has_img_write && (bb->dstAccessMask & ro_l1_access)) ||
            bb->srcQueueFamilyIndex != bb->dstQueueFamilyIndex)
           return false;
     }
@@ -137,7 +260,8 @@ index 52c44b0..434c7ac 100644
 +          (ib->dstStageMask & ~allowed_stages) ||
 +          (ib->srcAccessMask & ~allowed_access) ||
 +          (ib->dstAccessMask & ~allowed_access) ||
-+          (batch->has_tex_read && (ib->dstAccessMask & ro_l1_access)) ||
++          (ib->oldLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
++           (ib->dstAccessMask & ro_l1_access)) ||
 +          ib->srcQueueFamilyIndex != ib->dstQueueFamilyIndex ||
 +          !panvk_v9_layout_is_compute_safe(ib->oldLayout) ||
 +          !panvk_v9_layout_is_compute_safe(ib->newLayout))
@@ -147,7 +271,7 @@ index 52c44b0..434c7ac 100644
     return true;
  }
  #endif
-@@ -470,6 +524,12 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+@@ -470,6 +646,12 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
     if (!batch)
        return;
  
@@ -160,7 +284,36 @@ index 52c44b0..434c7ac 100644
     if (!batch->fb.desc.gpu && !batch->vtc_jc.first_job &&
         !batch->frag_jc.first_job &&
         util_dynarray_num_elements(&batch->event_ops,
-@@ -583,7 +643,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
+@@ -477,8 +659,27 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+       return;
+ 
+ #if PAN_ARCH == 9
++   if (panvk_v9_dep_is_noop(cmdbuf, batch, pDependencyInfo))
++      return;
++
+    if (panvk_v9_can_keep_compute_barrier(cmdbuf, batch, pDependencyInfo)) {
+-      batch->compute_barrier_dep = batch->vtc_jc.job_index;
++      unsigned prev = batch->compute_barrier_dep;
++      unsigned last = batch->vtc_jc.job_index;
++      if (last > prev + 1) {
++         unsigned acc = prev + 1;
++         for (unsigned j = prev + 2; j <= last; j++) {
++            struct pan_ptr barrier_job =
++               panvk_cmd_alloc_desc(cmdbuf, JOB_HEADER);
++            if (!barrier_job.gpu)
++               return;
++            util_dynarray_append(&batch->jobs, barrier_job.cpu);
++            acc = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NULL, true,
++                                 false, acc, j, &barrier_job, false);
++         }
++         batch->compute_barrier_dep = acc;
++      } else {
++         batch->compute_barrier_dep = last;
++      }
+       return;
+    }
+ #endif
+@@ -583,7 +784,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
           panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
        .slab_size = 64 * 1024,
        .label = "Command buffer descriptor pool",
@@ -170,7 +323,7 @@ index 52c44b0..434c7ac 100644
        .needs_locking = false,
     };
 diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c
-index 6de3f55..1ff8fa4 100644
+index 6de3f55..0f65b78 100644
 --- a/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c
 +++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c
 @@ -39,6 +39,20 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
@@ -203,7 +356,39 @@ index 6de3f55..1ff8fa4 100644
        unsigned core_id_range =
           pan_query_core_id_range(&phys_dev->kmod.dev->props);
        unsigned wls_instances = pan_calc_wls_instances(
-@@ -116,21 +130,51 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+@@ -77,6 +91,31 @@ prepare_driver_set(struct panvk_cmd_buffer *cmdbuf)
+       &cmdbuf->state.compute.desc_state;
+    struct panvk_shader_desc_state *cs_desc_state =
+       &cmdbuf->state.compute.cs.desc;
++
++   if (cs_desc_info->dyn_bufs.count == 0) {
++      if (!cmdbuf->state.compute.dummy_sampler_gpu) {
++         struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
++            cmdbuf, desc, PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
++         if (!driver_set.gpu)
++            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++         pan_cast_and_pack(driver_set.cpu, SAMPLER, cfg) {
++            cfg.clamp_integer_array_indices = false;
++         }
++         cmdbuf->state.compute.dummy_sampler_gpu = driver_set.gpu;
++      }
++
++      if (cs_desc_state->driver_set.dev_addr !=
++             cmdbuf->state.compute.dummy_sampler_gpu ||
++          cs_desc_state->driver_set.size != PANVK_DESCRIPTOR_SIZE) {
++         cs_desc_state->driver_set.dev_addr =
++            cmdbuf->state.compute.dummy_sampler_gpu;
++         cs_desc_state->driver_set.size = PANVK_DESCRIPTOR_SIZE;
++         compute_state_set_dirty(cmdbuf, DESC_STATE);
++      }
++      return VK_SUCCESS;
++   }
++
+    uint32_t desc_count = cs_desc_info->dyn_bufs.count + 1;
+    struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
+       cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
+@@ -116,21 +155,51 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
     bool indirect = info->indirect.buffer_dev_addr != 0;
     struct panvk_batch *batch = cmdbuf->cur_batch;
     bool can_reuse =
@@ -261,7 +446,7 @@ index 6de3f55..1ff8fa4 100644
     if (!can_reuse) {
        panvk_per_arch(cmd_close_batch)(cmdbuf);
        batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
-@@ -344,17 +388,30 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+@@ -344,17 +413,30 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
     unsigned local_dep = 0;
     bool job_barrier = indirect;
  #if PAN_ARCH == 9
@@ -286,8 +471,8 @@ index 6de3f55..1ff8fa4 100644
 +#if PAN_ARCH == 9
 +   if (uses_tls_wls)
 +      batch->last_tls_wls_job = job_idx;
-+   if (cs->info.texture_count)
-+      batch->has_tex_read = true;
++   if (cs->cs.writes_image)
++      batch->has_img_write = true;
 +#else
 +   (void)job_idx;
 +#endif
@@ -299,7 +484,7 @@ index 6de3f55..1ff8fa4 100644
        panvk_per_arch(cmd_close_batch)(cmdbuf);
  #else
 diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c
-index 6e6fc8c..d546b76 100644
+index 6e6fc8c..bc1433b 100644
 --- a/src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c
 +++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c
 @@ -111,13 +111,46 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
@@ -318,21 +503,21 @@ index 6e6fc8c..d546b76 100644
 +   unsigned dep = batch->compute_barrier_dep;
 +   if (uses_tls_wls && batch->last_tls_wls_job > dep)
 +      dep = batch->last_tls_wls_job;
-+   if (dep && dep != local_dep && dep != global_dep) {
-+      if (!local_dep) {
-+         local_dep = dep;
-+         job_barrier = true;
-+      } else if (!global_dep) {
-+         global_dep = dep;
-+         job_barrier = true;
-+      } else {
-+         struct pan_ptr barrier_job = panvk_cmd_alloc_desc(cmdbuf, JOB_HEADER);
-+         if (!barrier_job.gpu)
-+            return;
-+         util_dynarray_append(&batch->jobs, barrier_job.cpu);
-+         local_dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NULL, true,
-+                                    false, local_dep, dep, &barrier_job, false);
-+         job_barrier = true;
++   if (dep) {
++      job_barrier = true;
++      if (dep != local_dep && dep != global_dep) {
++         if (!local_dep) {
++            local_dep = dep;
++         } else if (!global_dep) {
++            global_dep = dep;
++         } else {
++            struct pan_ptr barrier_job = panvk_cmd_alloc_desc(cmdbuf, JOB_HEADER);
++            if (!barrier_job.gpu)
++               return;
++            util_dynarray_append(&batch->jobs, barrier_job.cpu);
++            local_dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NULL, true,
++                                       false, local_dep, dep, &barrier_job, false);
++         }
 +      }
 +   }
 +#endif
@@ -348,14 +533,38 @@ index 6e6fc8c..d546b76 100644
 +#if PAN_ARCH == 9
 +   if (uses_tls_wls)
 +      batch->last_tls_wls_job = job_idx;
-+   if (shader->info.texture_count)
-+      batch->has_tex_read = true;
++   if (shader->cs.writes_image)
++      batch->has_img_write = true;
 +#else
 +   (void)job_idx;
 +#endif
  }
+diff --git a/src/panfrost/vulkan/panvk_cmd_dispatch.h b/src/panfrost/vulkan/panvk_cmd_dispatch.h
+index e0905e2..ef30ca5 100644
+--- a/src/panfrost/vulkan/panvk_cmd_dispatch.h
++++ b/src/panfrost/vulkan/panvk_cmd_dispatch.h
+@@ -24,6 +24,7 @@ struct panvk_cmd_compute_state {
+    const struct panvk_shader *shader;
+    struct panvk_compute_sysvals sysvals;
+    uint64_t push_uniforms;
++   uint64_t dummy_sampler_gpu;
+    struct {
+       struct panvk_shader_desc_state desc;
+    } cs;
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index b4163b3..eb99c8f 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -390,6 +390,7 @@ struct panvk_shader_variant {
+    union {
+       struct {
+          struct pan_compute_dim local_size;
++         bool writes_image;
+       } cs;
+ 
+       struct {
 diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
-index 9b459bd..6ce3317 100644
+index 9b459bd..631a3c9 100644
 --- a/src/panfrost/vulkan/panvk_vX_shader.c
 +++ b/src/panfrost/vulkan/panvk_vX_shader.c
 @@ -923,6 +923,7 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
@@ -366,19 +575,33 @@ index 9b459bd..6ce3317 100644
        NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
                 shared_type_info);
  
-@@ -973,6 +974,22 @@ panvk_lower_nir_io(nir_shader *nir)
+@@ -973,6 +974,36 @@ panvk_lower_nir_io(nir_shader *nir)
     NIR_PASS(_, nir, nir_opt_constant_folding);
  }
  
 +#if PAN_ARCH == 9
 +static bool
-+panvk_nir_uses_tex(nir_shader *nir)
++panvk_nir_writes_image(nir_shader *nir)
 +{
 +   nir_foreach_function_impl(impl, nir) {
 +      nir_foreach_block(block, impl) {
 +         nir_foreach_instr(instr, block) {
-+            if (instr->type == nir_instr_type_tex)
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++            case nir_intrinsic_image_store:
++            case nir_intrinsic_image_atomic:
++            case nir_intrinsic_image_atomic_swap:
++            case nir_intrinsic_image_deref_store:
++            case nir_intrinsic_image_deref_atomic:
++            case nir_intrinsic_image_deref_atomic_swap:
++            case nir_intrinsic_bindless_image_store:
++            case nir_intrinsic_bindless_image_atomic:
++            case nir_intrinsic_bindless_image_atomic_swap:
 +               return true;
++            default:
++               break;
++            }
 +         }
 +      }
 +   }
@@ -389,29 +612,48 @@ index 9b459bd..6ce3317 100644
  static VkResult
  panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
                    VkShaderCreateFlagsEXT shader_flags,
-@@ -987,6 +1004,10 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
+@@ -987,6 +1018,12 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
  
     /* We're going to modify this so make our own copy to be nicer to callers */
     struct pan_compile_inputs input = *compile_input;
 +#if PAN_ARCH == 9
-+   bool uses_tex =
-+      nir->info.stage == MESA_SHADER_COMPUTE && panvk_nir_uses_tex(nir);
++   bool writes_image =
++      (nir->info.stage == MESA_SHADER_COMPUTE ||
++       nir->info.stage == MESA_SHADER_KERNEL) &&
++      panvk_nir_writes_image(nir);
 +#endif
  
     if (nir->info.stage == MESA_SHADER_VERTEX)
        NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_lower_load_vs_input,
-@@ -1070,6 +1091,11 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
+@@ -1070,6 +1107,12 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
      */
     shader->info.fau.count = shader->fau.total_count * 2;
  
 +#if PAN_ARCH == 9
-+   if (uses_tex && !shader->info.texture_count)
-+      shader->info.texture_count = 1;
++   if (nir->info.stage == MESA_SHADER_COMPUTE ||
++       nir->info.stage == MESA_SHADER_KERNEL)
++      shader->cs.writes_image = writes_image;
 +#endif
 +
  #if PAN_ARCH < 9
     /* Patch the descriptor count */
     shader->info.ubo_count =
+@@ -1813,6 +1856,7 @@ panvk_deserialize_shader_variant(struct vk_device *vk_dev,
+    case MESA_SHADER_KERNEL:
+       blob_copy_bytes(blob, &shader->cs.local_size,
+                       sizeof(shader->cs.local_size));
++      shader->cs.writes_image = blob_read_uint8(blob) != 0;
+       break;
+ 
+    case MESA_SHADER_FRAGMENT:
+@@ -1962,6 +2006,7 @@ panvk_shader_serialize_variant(struct vk_device *vk_dev,
+    case MESA_SHADER_KERNEL:
+       blob_write_bytes(blob, &shader->cs.local_size,
+                        sizeof(shader->cs.local_size));
++      blob_write_uint8(blob, shader->cs.writes_image ? 1 : 0);
+       break;
+ 
+    case MESA_SHADER_FRAGMENT:
 -- 
 2.54.0 (Apple Git-157)
 

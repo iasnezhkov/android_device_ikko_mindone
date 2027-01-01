@@ -158,6 +158,7 @@ cc_binary {
         "mindone_isp_shader_hdr_align_merge",
         "mindone_isp_shader_video_isp_eis",
         "mindone_isp_shader_nv12_scale_convert",
+        "mindone_isp_shader_portrait_bokeh",
         "mindone_camera_profile_imx766",
         "mindone_camera_look_natural_json",
         "mindone_camera_look_natural_cube",
@@ -232,6 +233,7 @@ genrule {
         "gpu/shaders/hdr_align_merge.comp",
         "gpu/shaders/video_isp_eis.comp",
         "gpu/shaders/nv12_scale_convert.comp",
+        "gpu/shaders/portrait_bokeh.comp",
     ],
     out: [
         "black_lsc.spv",
@@ -242,6 +244,7 @@ genrule {
         "hdr_align_merge.spv",
         "video_isp_eis.spv",
         "nv12_scale_convert.spv",
+        "portrait_bokeh.spv",
     ],
     cmd: "set -e; for f in $(in); do base=$$(basename $$f .comp); $(location glslangValidator) -V --target-env vulkan1.1 $$f -o $(genDir)/$$base.spv; done",
 }
@@ -308,6 +311,14 @@ prebuilt_etc {
     sub_dir: "camera/mindone/shaders",
     src: ":mindone_isp_shaders_spv{nv12_scale_convert.spv}",
     filename: "nv12_scale_convert.spv",
+}
+
+prebuilt_etc {
+    name: "mindone_isp_shader_portrait_bokeh",
+    vendor: true,
+    sub_dir: "camera/mindone/shaders",
+    src: ":mindone_isp_shaders_spv{portrait_bokeh.spv}",
+    filename: "portrait_bokeh.spv",
 }
 
 prebuilt_etc {

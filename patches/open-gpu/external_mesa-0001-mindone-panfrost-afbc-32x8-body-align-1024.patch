@@ -1,8 +1,8 @@
-From d8bcc902e00b2b4711b0e390fa59cafe139e62b4 Mon Sep 17 00:00:00 2001
+From db9e9cac1ba764b072ee4d242b75e522cd191c1e Mon Sep 17 00:00:00 2001
 From: Ilia Snezhkov <iasnezhkov@gmail.com>
 Date: Sun, 20 Dec 2026 22:49:33 +1000
-Subject: [PATCH] panfrost: align AFBC 32x8 body offset to 1024 bytes for
- MT6789 OVL
+Subject: [PATCH] panfrost: align AFBC 32x8 body offset to 1024 bytes and
+ height blocks to renderblock for MT6789 OVL
 
 MediaTek MT6789 DISP_OVL AFBC v1.2 aligns the compressed payload base
 address (OVL_LX_ADDR) to AFBC_V1_2_HEADER_ALIGN_BYTES (1024 bytes)
@@ -11,15 +11,18 @@ header), 128-byte alignment places the payload at 0x14B80 whereas OVL
 expects 0x14C00.
 
 Return 1024 from pan_afbc_body_align() for 32x8 wide superblocks (which
-Panfrost restricts to WSI scanout images) so Mali-G57 AFBC writes,
-minigbm allocations, open HWC validation, and MT6789 OVL scanout agree
-on the exact body offset.
+Panfrost restricts to WSI scanout images) and align pan_afbc_height_blocks()
+to pan_afbc_renderblock_size(modifier).height (16 px for 32x8, matching
+pan_mod_afbc_init_slice_layout(), minigbm, mtk_drm_fb, and mtk_drm_plane)
+so Mali-G57 AFBC writes, Gallium AFBC pack/size shaders, minigbm
+allocations, open HWC validation, and MT6789 OVL scanout agree on the
+exact superblock row count and body offset.
 ---
- src/panfrost/lib/pan_afbc.h | 6 +++++-
- 1 file changed, 5 insertions(+), 1 deletion(-)
+ src/panfrost/lib/pan_afbc.h | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
 
 diff --git a/src/panfrost/lib/pan_afbc.h b/src/panfrost/lib/pan_afbc.h
-index 393b590..6edc69d 100644
+index 393b590..0949006 100644
 --- a/src/panfrost/lib/pan_afbc.h
 +++ b/src/panfrost/lib/pan_afbc.h
 @@ -377,8 +377,12 @@ pan_afbc_header_align(unsigned arch, uint64_t modifier)
@@ -36,6 +39,19 @@ index 393b590..6edc69d 100644
  }
  
  /* Get the body offset for a given AFBC header size. */
+@@ -437,8 +441,11 @@ pan_afbc_stride_blocks(enum pipe_format format, uint64_t modifier, uint32_t row_
+ static inline uint32_t
+ pan_afbc_height_blocks(enum pipe_format format, uint64_t modifier, uint32_t height_px)
+ {
++   uint32_t align_px = pan_afbc_renderblock_size(modifier).height;
++   uint32_t sb_height = pan_afbc_superblock_height(modifier);
++
+    return ALIGN_POT(
+-      DIV_ROUND_UP(height_px, pan_afbc_superblock_height(modifier)),
++      ALIGN_POT(height_px, align_px) / sb_height,
+       pan_afbc_tile_size(format, modifier));
+ }
+ 
 -- 
 2.54.0 (Apple Git-157)
 

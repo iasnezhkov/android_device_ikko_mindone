@@ -587,7 +587,7 @@ void testVulkanRuntimeAndSpirvAssets() {
     if (!expected_shader_dir.empty()) {
         std::error_code ec;
         if (fs::exists(fs::path(expected_shader_dir) / "black_lsc.spv", ec) && !ec) {
-            CHECK(vk_pipe.loadedShaders().size() == 8);
+            CHECK(vk_pipe.loadedShaders().size() == 9);
             for (const auto& s : vk_pipe.loadedShaders()) {
                 CHECK(s.valid());
             }
@@ -2143,6 +2143,215 @@ void testWronskiCroppedRoiBayerPhaseLscParityAndFallback() {
               << " single_rmse=" << single_rmse << "\n";
 }
 
+void testPackedMtkRaw10StillHdrMfsrAndBokehParity() {
+    auto profile = createImx766MindOneProfile();
+    constexpr uint32_t kW = 128U;
+    constexpr uint32_t kH = 96U;
+
+    auto makePackedCopy = [](const RawImage& src, uint32_t pad_bytes) -> RawImage {
+        RawImage dst;
+        dst.width = src.width;
+        dst.height = src.height;
+        dst.sensor_full_width = src.sensor_full_width;
+        dst.sensor_full_height = src.sensor_full_height;
+        dst.sensor_crop_x = src.sensor_crop_x;
+        dst.sensor_crop_y = src.sensor_crop_y;
+        dst.bit_depth = src.bit_depth;
+        dst.cfa = src.cfa;
+        dst.is_quad_bayer = src.is_quad_bayer;
+        dst.black_level = src.black_level;
+        dst.white_level = src.white_level;
+        std::vector<uint8_t> tight;
+        CHECK(packMtkRaw10(src.pixels.data(), src.width, src.height, &tight).ok());
+        const uint32_t row_bytes = (src.width / 4U) * 5U;
+        const uint32_t stride = row_bytes + pad_bytes;
+        dst.packed_stride_bytes = stride;
+        dst.packed_is_mtk_raw10 = true;
+        dst.packed_raw10.assign(static_cast<size_t>(stride) * src.height, 0U);
+        for (uint32_t y = 0; y < src.height; ++y) {
+            std::memcpy(dst.packed_raw10.data() + static_cast<size_t>(y) * stride,
+                        tight.data() + static_cast<size_t>(y) * row_bytes, row_bytes);
+        }
+        CHECK(!dst.hasUnpackedRaw16());
+        CHECK(dst.hasPackedMtkRaw10());
+        return dst;
+    };
+
+    RawImage base_raw;
+    base_raw.width = kW;
+    base_raw.height = kH;
+    base_raw.sensor_full_width = 4096U;
+    base_raw.sensor_full_height = 3072U;
+    base_raw.sensor_crop_x = 64U;
+    base_raw.sensor_crop_y = 48U;
+    base_raw.bit_depth = 10U;
+    base_raw.cfa = CfaPattern::Rggb;
+    base_raw.black_level = profile.black_level;
+    base_raw.white_level = 1023.0f;
+    base_raw.pixels.resize(static_cast<size_t>(kW) * kH);
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const uint8_t ch = cfaChannelAt(base_raw.cfa, x, y);
+            const float pat =
+                0.22f + 0.14f * std::sin(static_cast<float>(x) * 0.21f) *
+                            std::cos(static_cast<float>(y) * 0.17f) +
+                ((x >= 44U && x < 84U && y >= 28U && y < 68U) ? 0.20f : 0.0f);
+            const float ch_scale = (ch == 0U) ? 1.05f : ((ch == 3U) ? 0.85f : 1.0f);
+            const float dn = base_raw.black_level[ch] +
+                             pat * ch_scale * (base_raw.white_level - base_raw.black_level[ch]);
+            base_raw.pixels[static_cast<size_t>(y) * kW + x] =
+                static_cast<uint16_t>(std::clamp(std::lround(dn), 0L, 1023L));
+        }
+    }
+
+    const RawImage packed_raw = makePackedCopy(base_raw, 16U);
+
+    VulkanIspConfig vk_cfg;
+#if defined(MINDONE_SHADER_BUILD_DIR)
+    vk_cfg.shader_search_dirs.insert(vk_cfg.shader_search_dirs.begin(), MINDONE_SHADER_BUILD_DIR);
+#endif
+    VulkanIspPipeline vk_pipe(vk_cfg);
+    CHECK(vk_pipe.initialize().ok());
+
+    LinearIspConfig icfg;
+    icfg.analog_gain = 2.0f;
+    RgbImageF32 lin_unpacked;
+    RgbImageF32 lin_packed;
+    RgbImageU8 srgb_unpacked;
+    RgbImageU8 srgb_packed;
+    CHECK(vk_pipe.processWithAbort(base_raw, profile, icfg, &lin_unpacked, &srgb_unpacked, nullptr)
+              .ok());
+    CHECK(vk_pipe.processWithAbort(packed_raw, profile, icfg, &lin_packed, &srgb_packed, nullptr)
+              .ok());
+    CHECK(srgb_packed.valid() && srgb_unpacked.valid());
+    CHECK(computeRgbPsnrDb(srgb_packed, srgb_unpacked) > 48.0);
+    float max_lin_diff = 0.0f;
+    for (size_t i = 0; i < lin_unpacked.rgb.size(); ++i) {
+        max_lin_diff = std::max(max_lin_diff, std::fabs(lin_packed.rgb[i] - lin_unpacked.rgb[i]));
+    }
+    CHECK(max_lin_diff < 1e-3f);
+
+    std::mt19937 rng(20261231U);
+    std::normal_distribution<float> noise(0.0f, 9.0f);
+    std::vector<RawImage> burst_unpacked;
+    std::vector<RawImage> burst_packed;
+    burst_unpacked.reserve(4U);
+    burst_packed.reserve(4U);
+    for (size_t f = 0; f < 4U; ++f) {
+        RawImage fr = base_raw;
+        for (size_t p = 0; p < fr.pixels.size(); ++p) {
+            const float v = static_cast<float>(fr.pixels[p]) + noise(rng);
+            fr.pixels[p] = static_cast<uint16_t>(std::clamp(std::lround(v), 0L, 1023L));
+        }
+        burst_packed.push_back(makePackedCopy(fr, (f & 1U) ? 16U : 0U));
+        burst_unpacked.push_back(std::move(fr));
+    }
+
+    BurstAlignConfig bcfg;
+    bcfg.analog_gain = 4.0f;
+    bcfg.ref_frame_index = 0;
+    BurstMergeResult merge_unpacked;
+    BurstMergeResult merge_packed;
+    RgbImageU8 hdr_unpacked;
+    RgbImageU8 hdr_packed_1;
+    RgbImageU8 hdr_packed_2;
+    CHECK(vk_pipe.processHdrPlusBurst(burst_unpacked, profile, bcfg, icfg, nullptr, &hdr_unpacked,
+                                      &merge_unpacked)
+              .ok());
+    CHECK(vk_pipe.processHdrPlusBurst(burst_packed, profile, bcfg, icfg, nullptr, &hdr_packed_1,
+                                      &merge_packed)
+              .ok());
+    CHECK(merge_packed.merged_raw.valid());
+    CHECK(merge_packed.estimated_snr_gain_db > 1.5f);
+    CHECK(computeRgbPsnrDb(hdr_packed_1, hdr_unpacked) > 45.0);
+
+    CHECK(vk_pipe.processHdrPlusBurst(burst_packed, profile, bcfg, icfg, nullptr, &hdr_packed_2,
+                                      nullptr)
+              .ok());
+    CHECK(computeRgbPsnrDb(hdr_packed_2, hdr_packed_1) > 48.0);
+    vk_pipe.reclaimIdleStillBuffers(0ULL);
+    RgbImageU8 hdr_after_reclaim;
+    CHECK(vk_pipe.processHdrPlusBurst(burst_packed, profile, bcfg, icfg, nullptr,
+                                      &hdr_after_reclaim, nullptr)
+              .ok());
+    CHECK(computeRgbPsnrDb(hdr_after_reclaim, hdr_packed_1) > 48.0);
+
+    for (CfaPattern pat :
+         {CfaPattern::Rggb, CfaPattern::Grbg, CfaPattern::Gbrg, CfaPattern::Bggr}) {
+        RawImage src_u = base_raw;
+        src_u.cfa = pat;
+        RawImage src_p = makePackedCopy(src_u, 16U);
+        RawImage crop_u;
+        RawImage crop_p;
+        CHECK(cropBayerRawRoi(src_u, {14U, 10U, 64U, 48U}, &crop_u).ok());
+        CHECK(cropBayerRawRoi(src_p, {14U, 10U, 64U, 48U}, &crop_p).ok());
+        CHECK(crop_p.cfa == pat);
+        CHECK(crop_p.sensor_crop_x == crop_u.sensor_crop_x);
+        CHECK(crop_p.sensor_crop_y == crop_u.sensor_crop_y);
+        CHECK(crop_p.pixels == crop_u.pixels);
+    }
+
+    constexpr uint32_t kBw = 256U;
+    constexpr uint32_t kBh = 192U;
+    RgbImageU8 bokeh_src;
+    bokeh_src.width = kBw;
+    bokeh_src.height = kBh;
+    bokeh_src.rgb.resize(static_cast<size_t>(kBw) * kBh * 3U);
+    std::vector<float> bokeh_mask(256U * 256U, 0.0f);
+    for (uint32_t y = 0; y < 256U; ++y) {
+        const float dy = (static_cast<float>(y) - 128.0f) / 80.0f;
+        for (uint32_t x = 0; x < 256U; ++x) {
+            const float dx = (static_cast<float>(x) - 128.0f) / 64.0f;
+            bokeh_mask[static_cast<size_t>(y) * 256U + x] = (dx * dx + dy * dy <= 1.0f) ? 1.0f : 0.0f;
+        }
+    }
+    for (uint32_t y = 0; y < kBh; ++y) {
+        const float dy = (static_cast<float>(y) - 96.0f) / 60.0f;
+        for (uint32_t x = 0; x < kBw; ++x) {
+            const float dx = (static_cast<float>(x) - 128.0f) / 64.0f;
+            const bool fg = (dx * dx + dy * dy <= 1.0f);
+            const size_t o = (static_cast<size_t>(y) * kBw + x) * 3U;
+            const uint8_t v = fg ? (((x / 4U + y / 4U) & 1U) ? 200U : 100U)
+                                 : (((x / 3U + y / 3U) & 1U) ? 225U : 30U);
+            bokeh_src.rgb[o + 0U] = v;
+            bokeh_src.rgb[o + 1U] = static_cast<uint8_t>(std::max<int>(0, static_cast<int>(v) - 12));
+            bokeh_src.rgb[o + 2U] = static_cast<uint8_t>(std::min<int>(255, static_cast<int>(v) + 8));
+        }
+    }
+
+    RgbImageU8 cpu_bokeh = bokeh_src;
+    CHECK(applyPortraitBokeh(&cpu_bokeh, bokeh_mask, 1.0f));
+    RgbImageU8 vk_bokeh = bokeh_src;
+    CHECK(vk_pipe.applyPortraitBokeh(&vk_bokeh, bokeh_mask, 1.0f));
+    CHECK(computeRgbPsnrDb(vk_bokeh, cpu_bokeh) > 45.0);
+
+    uint32_t fg_diff = 0U;
+    for (uint32_t y = 76U; y < 116U; ++y) {
+        for (uint32_t x = 108U; x < 148U; ++x) {
+            const size_t o = (static_cast<size_t>(y) * kBw + x) * 3U;
+            for (size_t c = 0; c < 3U; ++c) {
+                fg_diff = std::max<uint32_t>(
+                    fg_diff, static_cast<uint32_t>(std::abs(static_cast<int>(vk_bokeh.rgb[o + c]) -
+                                                            static_cast<int>(bokeh_src.rgb[o + c]))));
+            }
+        }
+    }
+    CHECK(fg_diff == 0U);
+
+    std::atomic<bool> abort_bokeh{true};
+    RgbImageU8 bokeh_aborted = bokeh_src;
+    CHECK(!vk_pipe.applyPortraitBokeh(&bokeh_aborted, bokeh_mask, 1.0f, nullptr, &abort_bokeh));
+    CHECK(bokeh_aborted.rgb == bokeh_src.rgb);
+
+    std::vector<float> empty_mask(256U * 256U, 0.0f);
+    RgbImageU8 bokeh_empty = bokeh_src;
+    CHECK(!vk_pipe.applyPortraitBokeh(&bokeh_empty, empty_mask, 1.0f));
+    CHECK(bokeh_empty.rgb == bokeh_src.rgb);
+
+    vk_pipe.shutdown();
+    std::cout << "Packed MTK RAW10 still/HDR+/ROI-crop + Vulkan PortraitBokeh parity: PASS\n";
+}
+
 }
 
 int main() {
@@ -2163,6 +2372,7 @@ int main() {
     testDefaultLookPresetWiringAndManualBypass();
     testPortraitBokehSubjectSharpnessBackgroundBlurAndGuards();
     testWronskiCroppedRoiBayerPhaseLscParityAndFallback();
+    testPackedMtkRaw10StillHdrMfsrAndBokehParity();
     std::cout << "test_comp_photo: ALL PASSED\n";
     return 0;
 }

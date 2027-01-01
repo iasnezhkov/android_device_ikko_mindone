@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 iKKO MindOne Open VCU Project
 
-service v3avpud-64b /vendor/bin/v3avpud_open --mode=hybrid --hw-backend=gce
+service v3avpud-64b /vendor/bin/v3avpud_open --mode=open-only --hw-backend=gce
     class main
     user media
     group system media drmrpc

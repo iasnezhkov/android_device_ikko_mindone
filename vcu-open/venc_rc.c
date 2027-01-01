@@ -125,7 +125,7 @@ int venc_rc_init(struct venc_rc_state *rc, const struct venc_rc_config *cfg) {
     }
 
     rc->avg_qp = rc->cur_qp;
-    rc->complexity_ema = rc->target_bits_per_frame * pow(2.0, (rc->cur_qp - 26.0) / 6.0);
+    rc->complexity_ema = rc->target_bits_per_frame * exp2((rc->cur_qp - 26.0) / 6.0);
     rc->force_idr_pending = true;
     return 0;
 }
@@ -312,7 +312,7 @@ void venc_rc_post_encode(struct venc_rc_state *rc, uint32_t encoded_bytes,
     }
 
     if (bits > 0.0) {
-        complexity = (bits / expected_idr_mult) * pow(2.0, ((double)used_qp - 26.0) / 6.0);
+        complexity = (bits / expected_idr_mult) * exp2(((double)used_qp - 26.0) / 6.0);
         if (isfinite(complexity) && complexity > 1.0) {
             rc->complexity_ema = 0.85 * rc->complexity_ema + 0.15 * complexity;
         }

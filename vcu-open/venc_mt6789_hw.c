@@ -27,6 +27,39 @@ static uint32_t align_up_u32(uint32_t v, uint32_t align) {
     return (v + mask) & ~mask;
 }
 
+static inline void venc_wc_barrier(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#elif defined(__arm__)
+    __asm__ volatile("dsb" ::: "memory");
+#else
+    __asm__ volatile("" ::: "memory");
+#endif
+}
+
+static int ensure_prepend_scratch(struct venc_mt6789_enc *enc, uint32_t min_bytes) {
+    uint32_t need;
+    uint8_t *nbuf;
+
+    if (min_bytes == 0U) {
+        return 0;
+    }
+    if (enc->prepend_scratch && enc->prepend_scratch_cap >= min_bytes) {
+        return 0;
+    }
+    need = align_up_u32(min_bytes, VENC_PAGE_SIZE);
+    if (need < min_bytes) {
+        return -ENOMEM;
+    }
+    nbuf = (uint8_t *)realloc(enc->prepend_scratch, need);
+    if (!nbuf) {
+        return -ENOMEM;
+    }
+    enc->prepend_scratch = nbuf;
+    enc->prepend_scratch_cap = need;
+    return 0;
+}
+
 static bool is_rgb_format(uint32_t yuv_fmt) {
     return yuv_fmt >= VENC_YUV_FORMAT_24bitRGB888 &&
            yuv_fmt <= VENC_YUV_FORMAT_32bitABGR8888;
@@ -457,7 +490,7 @@ static void hw_program_h264_frame(struct hw_cmd_stream *s,
     enc_info_0 = (qp_clamped << 26) | (intra_per << 14) | idr_per;
     enc_info_2 = (24U << 26) | (2U << 24) | (3U << 21) | 0x000e0000U |
                  (qp_clamped << 10) | (3U << 8) | 0x00a0U | 0x000eU;
-    enc_info_3 = 0x924f8000U;
+    enc_info_3 = enc->h264_transform_8x8 ? 0x924f8000U : 0x0c4f8000U;
 
     if (enc->h264_profile_idc == VENC_H264_PROFILE_BASELINE) {
         prof_code = 0U;
@@ -890,6 +923,8 @@ int venc_mt6789_configure(struct venc_mt6789_enc *enc,
     enc->idr_frame_num = 0U;
     enc->idr_id = 0U;
     enc->encoded_frames = 0ULL;
+    enc->hdr_valid = false;
+    enc->cached_hdr_len = 0U;
     enc->configured = true;
 
     if (out_sizeimage) {
@@ -924,7 +959,10 @@ int venc_mt6789_set_param(struct venc_mt6789_enc *enc,
         return 0;
     case VENC_SET_PARAM_ADJUST_FRAMERATE:
         if (data_item >= 1U && data && data[0] > 0U && data[0] <= 240U) {
-            enc->framerate = data[0];
+            if (enc->framerate != data[0]) {
+                enc->framerate = data[0];
+                enc->hdr_valid = false;
+            }
             venc_rc_set_framerate(&enc->rc, data[0]);
         }
         return 0;
@@ -962,6 +1000,7 @@ int venc_mt6789_set_param(struct venc_mt6789_enc *enc,
         if (cfg) {
             enc->color_desc = cfg->color_desc;
             enc->has_color_desc = true;
+            enc->hdr_valid = false;
         }
         return 0;
     case VENC_SET_PARAM_ADJUST_MAX_QP:
@@ -1131,11 +1170,28 @@ static int validate_src_planes(const struct venc_mt6789_enc *enc,
     return -EINVAL;
 }
 
+static int get_sequence_headers(struct venc_mt6789_enc *enc,
+                                const uint8_t **out_hdr,
+                                size_t *out_len) {
+    if (!enc->hdr_valid) {
+        size_t len = 0U;
+        int rc = build_sequence_headers(enc, enc->cached_hdr, sizeof(enc->cached_hdr), &len);
+        if (rc != 0) {
+            return rc;
+        }
+        enc->cached_hdr_len = len;
+        enc->hdr_valid = true;
+    }
+    *out_hdr = enc->cached_hdr;
+    *out_len = enc->cached_hdr_len;
+    return 0;
+}
+
 int venc_mt6789_encode_header(struct venc_mt6789_enc *enc,
                               uint64_t bs_dma,
                               uint32_t bs_capacity,
                               uint32_t *out_bytes) {
-    uint8_t hdr[256];
+    const uint8_t *hdr = NULL;
     size_t hdr_len = 0U;
     void *bs_va;
     int rc;
@@ -1145,7 +1201,7 @@ int venc_mt6789_encode_header(struct venc_mt6789_enc *enc,
         return -EINVAL;
     }
 
-    rc = build_sequence_headers(enc, hdr, sizeof(hdr), &hdr_len);
+    rc = get_sequence_headers(enc, &hdr, &hdr_len);
     if (rc != 0) {
         return rc;
     }
@@ -1153,16 +1209,14 @@ int venc_mt6789_encode_header(struct venc_mt6789_enc *enc,
         return -ENOSPC;
     }
 
-    bs_va = enc->ops->map_io_iova(enc->ops->ctx, bs_dma, bs_capacity, true);
+    bs_va = enc->ops->map_io_iova(enc->ops->ctx, bs_dma, (uint32_t)hdr_len, false);
     if (!bs_va) {
         return -EIO;
     }
     memcpy(bs_va, hdr, hdr_len);
-    if (enc->ops->cache_flush) {
-        (void)enc->ops->cache_flush(enc->ops->ctx, bs_dma, (uint32_t)hdr_len);
-    }
+    venc_wc_barrier();
     if (enc->ops->unmap_io_iova) {
-        enc->ops->unmap_io_iova(enc->ops->ctx, bs_va, bs_capacity);
+        enc->ops->unmap_io_iova(enc->ops->ctx, bs_va, (uint32_t)hdr_len);
     }
 
     *out_bytes = (uint32_t)hdr_len;
@@ -1174,7 +1228,7 @@ int venc_mt6789_encode_frame(struct venc_mt6789_enc *enc,
                              struct venc_frame_result *res) {
     bool is_idr = false;
     uint32_t qp;
-    uint8_t hdr[256];
+    const uint8_t *hdr = NULL;
     size_t hdr_len = 0U;
     uint64_t hw_bs_dma;
     uint32_t hw_bs_cap;
@@ -1212,7 +1266,7 @@ int venc_mt6789_encode_frame(struct venc_mt6789_enc *enc,
         if (!enc->ops->map_io_iova) {
             return -EINVAL;
         }
-        rc = build_sequence_headers(enc, hdr, sizeof(hdr), &hdr_len);
+        rc = get_sequence_headers(enc, &hdr, &hdr_len);
         if (rc != 0) {
             return rc;
         }
@@ -1325,25 +1379,31 @@ int venc_mt6789_encode_frame(struct venc_mt6789_enc *enc,
     }
 
     if (is_idr && enc->prepend_header && hdr_len > 0U) {
-        void *bs_va = enc->ops->map_io_iova(enc->ops->ctx, io->bs_dma, io->bs_capacity, true);
+        uint32_t total_bytes = (uint32_t)hdr_len + hw_bytes;
+        void *bs_va;
+
+        if (hw_bytes > 0U) {
+            rc = ensure_prepend_scratch(enc, hw_bytes);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+        bs_va = enc->ops->map_io_iova(enc->ops->ctx, io->bs_dma, total_bytes, false);
         if (!bs_va) {
             return -EIO;
         }
-        if (enc->ops->cache_invalidate && hw_bytes > 0U) {
-            (void)enc->ops->cache_invalidate(enc->ops->ctx, io->bs_dma, hw_bytes);
-        }
         if (hw_bytes > 0U) {
-            memmove((uint8_t *)bs_va + hdr_len, (uint8_t *)bs_va, hw_bytes);
+            memcpy(enc->prepend_scratch, bs_va, hw_bytes);
+            memcpy(bs_va, hdr, hdr_len);
+            memcpy((uint8_t *)bs_va + hdr_len, enc->prepend_scratch, hw_bytes);
+        } else {
+            memcpy(bs_va, hdr, hdr_len);
         }
-        memcpy(bs_va, hdr, hdr_len);
-        if (enc->ops->cache_flush) {
-            (void)enc->ops->cache_flush(enc->ops->ctx, io->bs_dma,
-                                        (uint32_t)hdr_len + hw_bytes);
-        }
+        venc_wc_barrier();
         if (enc->ops->unmap_io_iova) {
-            enc->ops->unmap_io_iova(enc->ops->ctx, bs_va, io->bs_capacity);
+            enc->ops->unmap_io_iova(enc->ops->ctx, bs_va, total_bytes);
         }
-        res->bs_bytes = (uint32_t)hdr_len + hw_bytes;
+        res->bs_bytes = total_bytes;
     } else {
         res->bs_bytes = hw_bytes;
     }
@@ -1374,5 +1434,10 @@ void venc_mt6789_deinit(struct venc_mt6789_enc *enc) {
         return;
     }
     free_work_buffers(enc);
+    free(enc->prepend_scratch);
+    enc->prepend_scratch = NULL;
+    enc->prepend_scratch_cap = 0U;
+    enc->hdr_valid = false;
+    enc->cached_hdr_len = 0U;
     enc->configured = false;
 }

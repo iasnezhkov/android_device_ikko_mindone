@@ -309,7 +309,7 @@ static void test_full_mt6789_init_sequence(void)
 
     uint32_t lpm_ms = 0;
     assert(BLUETOOTH_VENDOR_LIB_INTERFACE.op(BT_VND_OP_GET_LPM_IDLE_TIMEOUT, &lpm_ms) == 0);
-    assert(lpm_ms == 5000U);
+    assert(lpm_ms == 1000U);
 
     uint8_t mode = BT_VND_LPM_ENABLE;
     assert(BLUETOOTH_VENDOR_LIB_INTERFACE.op(BT_VND_OP_LPM_SET_MODE, &mode) == 0);

@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -30,8 +31,40 @@
 #define VCU_LOG_TAG "v3avpud_open"
 #define LIBVPUD_SO_PATH "/vendor/lib64/libvpudv3a_vcodec.so"
 #define LIBVPUD_VENC_INST_STRIDE 3192U
+#define LIBVPUD_VDEC_INST_STRIDE 0x1488U
+#define LIBVPUD_VDEC_INST_COUNT 32U
+#define LIBVPUD_VDEC_FREE_FLAG_OFF 0x1360U
 #define VCU_WAITISR_TIMEOUT_SENTINEL 0x5A5A5A5AU
 #define VCU_CAP_COMMON_SIZE 64U
+
+static atomic_int g_vcu_wake_wr_fd = -1;
+
+static size_t vcu_page_size(void) {
+    static atomic_size_t cached_pgsz = 0U;
+    size_t sz = atomic_load_explicit(&cached_pgsz, memory_order_relaxed);
+
+    if (sz == 0U) {
+        long sys_sz = sysconf(_SC_PAGESIZE);
+        sz = (sys_sz > 0L) ? (size_t)sys_sz : 4096U;
+        atomic_store_explicit(&cached_pgsz, sz, memory_order_relaxed);
+    }
+    return sz;
+}
+
+static void vcu_write_wake_fd(int fd) {
+    if (fd >= 0) {
+        int saved_errno = errno;
+        uint8_t byte = 1U;
+        ssize_t wr = write(fd, &byte, sizeof(byte));
+        (void)wr;
+        errno = saved_errno;
+    }
+}
+
+void vcu_service_notify_stop(void) {
+    int fd = atomic_load_explicit(&g_vcu_wake_wr_fd, memory_order_acquire);
+    vcu_write_wake_fd(fd);
+}
 
 void vcu_log_msg(int level, int max_level, const char *fmt, ...) {
     va_list ap;
@@ -130,6 +163,280 @@ static int send_venc_msg(struct vcu_service *svc, void *msg, uint32_t len) {
         return rc;
     }
     memcpy(msg, obj.share_buf, len);
+    return 0;
+}
+
+static int send_vdec_msg(void *ctx, void *msg, uint32_t len) {
+    struct vcu_service *svc = (struct vcu_service *)ctx;
+    struct share_obj obj;
+    int rc;
+
+    if (!svc || !svc->transport.send_obj || !msg || len == 0U || len > SHARE_BUF_SIZE) {
+        return -EINVAL;
+    }
+
+    memset(&obj, 0, sizeof(obj));
+    obj.id = IPI_VDEC_COMMON;
+    obj.len = len;
+    memcpy(obj.share_buf, msg, len);
+
+    rc = svc->transport.send_obj(svc->transport.ctx, &obj);
+    if (rc != 0) {
+        return rc;
+    }
+    memcpy(msg, obj.share_buf, len);
+    return 0;
+}
+
+static void real_vdec_reg_write(void *ctx, uint32_t offset, uint32_t value) {
+    struct vcu_service *svc = (struct vcu_service *)ctx;
+    if (!svc || !svc->mmio_vdec_base ||
+        offset > (MTK_VDEC_HW_REG_SIZE - 4U) || (offset & 3U) != 0U ||
+        offset == VDEC_REG_MISC_IRQ_CLR) {
+        return;
+    }
+    *(volatile uint32_t *)((uint8_t *)svc->mmio_vdec_base + offset) = value;
+    vdec_hw_wc_barrier();
+}
+
+static uint32_t real_vdec_reg_read(void *ctx, uint32_t offset) {
+    struct vcu_service *svc = (struct vcu_service *)ctx;
+    if (!svc || !svc->mmio_vdec_base ||
+        offset > (MTK_VDEC_HW_REG_SIZE - 4U) || (offset & 3U) != 0U) {
+        return 0U;
+    }
+    return *(volatile uint32_t *)((uint8_t *)svc->mmio_vdec_base + offset);
+}
+
+static int real_vdec_lock_core(void *ctx, uint64_t ap_inst_addr, uint32_t ctx_id) {
+    struct vdec_vcu_ipi_ack msg;
+    int rc;
+
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_id = VCU_IPIMSG_DEC_LOCK_CORE;
+    msg.ctx_id = ctx_id;
+    msg.ap_inst_addr = ap_inst_addr;
+    msg.status = 0;
+    msg.payload = 0ULL;
+
+    rc = send_vdec_msg(ctx, &msg, (uint32_t)sizeof(msg));
+    if (rc != 0) {
+        return rc;
+    }
+    return (msg.status == 0) ? 0 : -EIO;
+}
+
+static int real_vdec_unlock_core(void *ctx, uint64_t ap_inst_addr, uint32_t ctx_id) {
+    struct vdec_vcu_ipi_ack msg;
+    int rc;
+
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_id = VCU_IPIMSG_DEC_UNLOCK_CORE;
+    msg.ctx_id = ctx_id;
+    msg.ap_inst_addr = ap_inst_addr;
+    msg.status = 0;
+    msg.payload = 0ULL;
+
+    rc = send_vdec_msg(ctx, &msg, (uint32_t)sizeof(msg));
+    if (rc != 0) {
+        return rc;
+    }
+    return (msg.status == 0) ? 0 : -EIO;
+}
+
+static int real_vdec_wait_isr(void *ctx, uint64_t ap_inst_addr, uint32_t ctx_id,
+                              uint32_t hw_id, int32_t *out_status) {
+    struct vdec_vcu_ipi_ack msg;
+    int rc;
+
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_id = VCU_IPIMSG_DEC_WAITISR;
+    msg.ctx_id = ctx_id;
+    msg.ap_inst_addr = ap_inst_addr;
+    msg.status = (int32_t)hw_id;
+
+    vdec_hw_wc_barrier();
+    rc = send_vdec_msg(ctx, &msg, (uint32_t)sizeof(msg));
+    if (rc != 0) {
+        return rc;
+    }
+    if (out_status) {
+        *out_status = msg.status;
+    }
+    return 0;
+}
+
+static int real_vdec_check_codec_id(void *ctx, uint64_t ap_inst_addr, uint32_t ctx_id,
+                                    int32_t codec_id, int32_t svp_mode) {
+    struct vdec_vcu_ipi_ack msg;
+    int rc;
+
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_id = VCU_IPIMSG_DEC_CHECK_CODEC_ID;
+    msg.ctx_id = ctx_id;
+    msg.ap_inst_addr = ap_inst_addr;
+    msg.id = codec_id;
+    msg.status = svp_mode;
+
+    rc = send_vdec_msg(ctx, &msg, (uint32_t)sizeof(msg));
+    if (rc != 0) {
+        return rc;
+    }
+    return (msg.status == 0) ? 0 : -ENOENT;
+}
+
+static void *real_vdec_map_iova(void *ctx, uint64_t iova, uint32_t size, bool cacheable) {
+    struct vcu_service *svc = (struct vcu_service *)ctx;
+    size_t page_sz;
+    uint64_t page_mask;
+    uint64_t aligned_iova;
+    uint64_t page_off;
+    size_t map_len;
+    void *mapped;
+
+    if (!svc || svc->vcu_fd_vdec < 0 || iova == 0ULL || size == 0U) {
+        return NULL;
+    }
+
+    page_sz = vcu_page_size();
+    page_mask = (uint64_t)page_sz - 1ULL;
+    aligned_iova = iova & ~page_mask;
+    page_off = iova & page_mask;
+    map_len = (size_t)size + (size_t)page_off;
+
+    pthread_mutex_lock(&svc->mmap_lock);
+    if (aligned_iova < MAP_SHMEM_MM_BASE) {
+        uint64_t base_off = cacheable ? MAP_SHMEM_MM_CACHEABLE_BASE : MAP_SHMEM_MM_BASE;
+        mapped = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED,
+                      svc->vcu_fd_vdec, (off_t)(aligned_iova + base_off));
+    } else {
+        struct map_obj mobj;
+        memset(&mobj, 0, sizeof(mobj));
+        mobj.map_type = cacheable ? MAP_TYPE_SHMEM_MM_CACHEABLE : MAP_TYPE_SHMEM_MM;
+        if (vcu_ioctl_retry(svc->vcu_fd_vdec, VCU_SET_MMAP_TYPE, &mobj) < 0) {
+            pthread_mutex_unlock(&svc->mmap_lock);
+            return NULL;
+        }
+        mapped = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED,
+                      svc->vcu_fd_vdec, (off_t)aligned_iova);
+        mobj.map_type = MAP_TYPE_SHMEM_NONE;
+        (void)vcu_ioctl_retry(svc->vcu_fd_vdec, VCU_SET_MMAP_TYPE, &mobj);
+    }
+    pthread_mutex_unlock(&svc->mmap_lock);
+
+    if (mapped == MAP_FAILED) {
+        return NULL;
+    }
+    return (uint8_t *)mapped + page_off;
+}
+
+static void real_vdec_unmap_iova(void *ctx, void *va, uint32_t size) {
+    size_t page_sz;
+    uintptr_t addr;
+    uintptr_t aligned;
+    uintptr_t off;
+
+    (void)ctx;
+    if (!va || size == 0U) {
+        return;
+    }
+    page_sz = vcu_page_size();
+    addr = (uintptr_t)va;
+    aligned = addr & ~((uintptr_t)page_sz - 1U);
+    off = addr - aligned;
+    (void)munmap((void *)aligned, (size_t)size + (size_t)off);
+}
+
+static int real_vdec_alloc_mva(void *ctx, uint32_t size, bool map_cpu, bool cacheable,
+                               struct vdec_mva_buf *out) {
+    struct vcu_service *svc = (struct vcu_service *)ctx;
+    struct mem_obj mem;
+    size_t page_sz;
+    uint64_t aligned64;
+    uint32_t aligned_len;
+
+    if (!svc || svc->vcu_fd_vdec < 0 || !out || size == 0U) {
+        return -EINVAL;
+    }
+
+    page_sz = vcu_page_size();
+    aligned64 = ((uint64_t)size + (uint64_t)page_sz - 1ULL) &
+                ~((uint64_t)page_sz - 1ULL);
+    if (aligned64 == 0ULL || aligned64 > (uint64_t)UINT32_MAX) {
+        return -EINVAL;
+    }
+    aligned_len = (uint32_t)aligned64;
+
+    memset(&mem, 0, sizeof(mem));
+    mem.len = aligned_len;
+    if (vcu_ioctl_retry(svc->vcu_fd_vdec, VCU_MVA_ALLOCATION, &mem) < 0) {
+        return -errno;
+    }
+
+    memset(out, 0, sizeof(*out));
+    out->iova = mem.iova;
+    out->va_id = mem.va;
+    out->size = aligned_len;
+    out->cacheable = cacheable;
+
+    if (map_cpu) {
+        out->cpu_va = real_vdec_map_iova(ctx, out->iova, aligned_len, cacheable);
+        if (!out->cpu_va) {
+            (void)vcu_ioctl_retry(svc->vcu_fd_vdec, VCU_MVA_FREE, &mem);
+            memset(out, 0, sizeof(*out));
+            return -ENOMEM;
+        }
+    }
+    return 0;
+}
+
+static void real_vdec_free_mva(void *ctx, struct vdec_mva_buf *buf) {
+    struct vcu_service *svc = (struct vcu_service *)ctx;
+    struct mem_obj mem;
+
+    if (!svc || svc->vcu_fd_vdec < 0 || !buf || buf->iova == 0ULL) {
+        return;
+    }
+    if (buf->cpu_va) {
+        real_vdec_unmap_iova(ctx, buf->cpu_va, buf->size);
+    }
+    memset(&mem, 0, sizeof(mem));
+    mem.iova = buf->iova;
+    mem.va = buf->va_id;
+    mem.len = buf->size;
+    (void)vcu_ioctl_retry(svc->vcu_fd_vdec, VCU_MVA_FREE, &mem);
+    memset(buf, 0, sizeof(*buf));
+}
+
+static int real_vdec_cache_flush(void *ctx, uint64_t iova, uint32_t size) {
+    struct vcu_service *svc = (struct vcu_service *)ctx;
+    struct mem_obj mem;
+
+    if (!svc || svc->vcu_fd_vdec < 0 || iova == 0ULL || size == 0U) {
+        return -EINVAL;
+    }
+    memset(&mem, 0, sizeof(mem));
+    mem.iova = iova;
+    mem.len = size;
+    if (vcu_ioctl_retry(svc->vcu_fd_vdec, VCU_CACHE_FLUSH_BUFF, &mem) < 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+static int real_vdec_cache_invalidate(void *ctx, uint64_t iova, uint32_t size) {
+    struct vcu_service *svc = (struct vcu_service *)ctx;
+    struct mem_obj mem;
+
+    if (!svc || svc->vcu_fd_vdec < 0 || iova == 0ULL || size == 0U) {
+        return -EINVAL;
+    }
+    memset(&mem, 0, sizeof(mem));
+    mem.iova = iova;
+    mem.len = size;
+    if (vcu_ioctl_retry(svc->vcu_fd_vdec, VCU_CACHE_INVALIDATE_BUFF, &mem) < 0) {
+        return -errno;
+    }
     return 0;
 }
 
@@ -269,7 +576,7 @@ static int real_hw_gce_flush_and_wait(void *ctx, uint64_t gce_handle, uint32_t f
 
 static void *real_hw_map_io_iova(void *ctx, uint64_t iova, uint32_t size, bool cacheable) {
     struct vcu_service *svc = (struct vcu_service *)ctx;
-    long page_sz;
+    size_t page_sz;
     uint64_t page_mask;
     uint64_t aligned_iova;
     uint64_t page_off;
@@ -280,10 +587,7 @@ static void *real_hw_map_io_iova(void *ctx, uint64_t iova, uint32_t size, bool c
         return NULL;
     }
 
-    page_sz = sysconf(_SC_PAGESIZE);
-    if (page_sz <= 0) {
-        page_sz = 4096L;
-    }
+    page_sz = vcu_page_size();
     page_mask = (uint64_t)page_sz - 1ULL;
     aligned_iova = iova & ~page_mask;
     page_off = iova & page_mask;
@@ -318,7 +622,7 @@ static void *real_hw_map_io_iova(void *ctx, uint64_t iova, uint32_t size, bool c
 }
 
 static void real_hw_unmap_io_iova(void *ctx, void *va, uint32_t size) {
-    long page_sz;
+    size_t page_sz;
     uintptr_t addr;
     uintptr_t aligned;
     uintptr_t off;
@@ -327,10 +631,7 @@ static void real_hw_unmap_io_iova(void *ctx, void *va, uint32_t size) {
     if (!va || size == 0U) {
         return;
     }
-    page_sz = sysconf(_SC_PAGESIZE);
-    if (page_sz <= 0) {
-        page_sz = 4096L;
-    }
+    page_sz = vcu_page_size();
     addr = (uintptr_t)va;
     aligned = addr & ~((uintptr_t)page_sz - 1U);
     off = addr - aligned;
@@ -340,19 +641,21 @@ static void real_hw_unmap_io_iova(void *ctx, void *va, uint32_t size) {
 static int real_hw_alloc_mva(void *ctx, uint32_t size, bool map_cpu, struct venc_mva_buf *out) {
     struct vcu_service *svc = (struct vcu_service *)ctx;
     struct mem_obj mem;
-    long page_sz;
+    size_t page_sz;
+    uint64_t aligned64;
     uint32_t aligned_len;
 
     if (!svc || svc->vcu_fd_venc < 0 || !out || size == 0U) {
         return -EINVAL;
     }
 
-    page_sz = sysconf(_SC_PAGESIZE);
-    if (page_sz <= 0) {
-        page_sz = 4096L;
+    page_sz = vcu_page_size();
+    aligned64 = ((uint64_t)size + (uint64_t)page_sz - 1ULL) &
+                ~((uint64_t)page_sz - 1ULL);
+    if (aligned64 == 0ULL || aligned64 > (uint64_t)UINT32_MAX) {
+        return -EINVAL;
     }
-    aligned_len = (uint32_t)(((uint64_t)size + (uint64_t)page_sz - 1ULL) &
-                             ~((uint64_t)page_sz - 1ULL));
+    aligned_len = (uint32_t)aligned64;
 
     memset(&mem, 0, sizeof(mem));
     mem.len = aligned_len;
@@ -397,17 +700,14 @@ static void real_hw_free_mva(void *ctx, struct venc_mva_buf *buf) {
 static int real_hw_alloc_pa_page(void *ctx, struct venc_pa_buf *out) {
     struct vcu_service *svc = (struct vcu_service *)ctx;
     struct mem_obj mem;
-    long page_sz;
+    size_t page_sz;
     void *mapped;
 
     if (!svc || svc->vcu_fd_venc < 0 || !out) {
         return -EINVAL;
     }
 
-    page_sz = sysconf(_SC_PAGESIZE);
-    if (page_sz <= 0) {
-        page_sz = 4096L;
-    }
+    page_sz = vcu_page_size();
 
     pthread_mutex_lock(&svc->mmap_lock);
     memset(&mem, 0, sizeof(mem));
@@ -721,7 +1021,8 @@ static bool find_libvpud_rw_segment(uintptr_t *out_start, uintptr_t *out_end) {
     return true;
 }
 
-static int setup_hybrid_vdec_shmem(struct vcu_service *svc) {
+static int setup_hybrid_vdec_shmem(struct vcu_service *svc,
+                                   struct vdec_shmem_region *out_vdec_shmem) {
     void *dl = NULL;
     uintptr_t rw_start = 0U;
     uintptr_t rw_end = 0U;
@@ -729,6 +1030,7 @@ static int setup_hybrid_vdec_shmem(struct vcu_service *svc) {
     void *stage;
     void *committed;
     void *sym_inst;
+    void *sym_mem_inst = NULL;
     void *sym_fmts;
     void *sym_fsizes;
     void *sym_ctx_s;
@@ -737,6 +1039,10 @@ static int setup_hybrid_vdec_shmem(struct vcu_service *svc) {
     void (*fn_apps_exit)(void);
     void (*fn_ipi_handler)(struct share_obj *obj);
     volatile int *ctx_pair;
+
+    if (out_vdec_shmem) {
+        memset(out_vdec_shmem, 0, sizeof(*out_vdec_shmem));
+    }
 
     if (svc->vcu_fd_init < 0 || svc->vcu_fd_vdec < 0) {
         return -EBADF;
@@ -762,6 +1068,7 @@ static int setup_hybrid_vdec_shmem(struct vcu_service *svc) {
     }
 
     sym_inst = dlsym(dl, "venc_drv_inst");
+    sym_mem_inst = dlsym(dl, "mem_inst");
     sym_fmts = dlsym(dl, "venc_formats");
     sym_fsizes = dlsym(dl, "venc_framesizes");
     sym_ctx_s = dlsym(dl, "g_ctx_s");
@@ -778,6 +1085,14 @@ static int setup_hybrid_vdec_shmem(struct vcu_service *svc) {
         vcu_log_msg(0, svc->log_level,
                     "hybrid libvpud symbol validation failed (rw=0x%lx..0x%lx len=%zu)",
                     (unsigned long)rw_start, (unsigned long)rw_end, rw_len);
+        dlclose(dl);
+        return -EINVAL;
+    }
+
+    if (svc->open_vdec_mask != VDEC_OPEN_CODEC_NONE &&
+        !sym_in_range(sym_mem_inst, LIBVPUD_VDEC_INST_COUNT * LIBVPUD_VDEC_INST_STRIDE,
+                      rw_start, rw_end)) {
+        vcu_log_msg(0, svc->log_level, "hybrid libvpud mem_inst symbol validation failed");
         dlclose(dl);
         return -EINVAL;
     }
@@ -831,8 +1146,18 @@ static int setup_hybrid_vdec_shmem(struct vcu_service *svc) {
     svc->hybrid_vdec.apps_init();
     svc->hybrid_vdec.active = true;
 
+    if (svc->open_vdec_mask != VDEC_OPEN_CODEC_NONE && out_vdec_shmem && sym_mem_inst) {
+        for (uint32_t i = 0U; i < VCU_MAX_VDEC_INSTANCES; i++) {
+            uint8_t *entry = (uint8_t *)sym_mem_inst +
+                             (size_t)(16U + i) * LIBVPUD_VDEC_INST_STRIDE;
+            *(uint32_t *)(entry + LIBVPUD_VDEC_FREE_FLAG_OFF) = 0U;
+            out_vdec_shmem->vsi_slots[i] = (struct vdec_vsi *)entry;
+        }
+        out_vdec_shmem->has_caps = false;
+    }
+
     vcu_log_msg(2, svc->log_level,
-                "hybrid VDEC passthrough active via %s (rw=0x%lx..0x%lx len=%zu inst=+0x%lx fmts=+0x%lx fsizes=+0x%lx ctx_s=+0x%lx vdec_fd=%d)",
+                "hybrid VDEC passthrough active via %s (rw=0x%lx..0x%lx len=%zu inst=+0x%lx fmts=+0x%lx fsizes=+0x%lx ctx_s=+0x%lx vdec_fd=%d open_vdec=0x%x)",
                 LIBVPUD_SO_PATH,
                 (unsigned long)rw_start,
                 (unsigned long)rw_end,
@@ -841,22 +1166,31 @@ static int setup_hybrid_vdec_shmem(struct vcu_service *svc) {
                 (unsigned long)((uintptr_t)sym_fmts - rw_start),
                 (unsigned long)((uintptr_t)sym_fsizes - rw_start),
                 (unsigned long)((uintptr_t)sym_ctx_s - rw_start),
-                svc->vcu_fd_vdec);
+                svc->vcu_fd_vdec,
+                svc->open_vdec_mask);
     return 0;
 }
 
-static int setup_standalone_shmem(struct vcu_service *svc, void *buf, size_t size, bool owns_mmap) {
+static int setup_standalone_shmem(struct vcu_service *svc, void *buf, size_t size,
+                                  bool owns_mmap, bool want_vdec,
+                                  struct vdec_shmem_region *out_vdec_shmem) {
     size_t offset = 0U;
     size_t fmts_sz = sizeof(struct vcu_mtk_video_fmt) * MTK_MAX_ENC_CODECS_SUPPORT;
     size_t fsizes_sz = sizeof(struct vcu_mtk_codec_framesizes) * MTK_MAX_ENC_CODECS_SUPPORT;
     size_t slot_stride = (sizeof(struct venc_vsi) + 63U) & ~((size_t)63U);
-    size_t needed = fmts_sz + fsizes_sz + VCU_CAP_COMMON_SIZE + slot_stride * VCU_MAX_VENC_INSTANCES;
+    size_t venc_needed = fmts_sz + fsizes_sz + VCU_CAP_COMMON_SIZE + slot_stride * VCU_MAX_VENC_INSTANCES;
+    size_t venc_aligned = (venc_needed + 63U) & ~((size_t)63U);
+    size_t vdec_needed = want_vdec ? vdec_service_required_shmem_bytes() : 0U;
+    size_t total_needed = want_vdec ? (venc_aligned + vdec_needed) : venc_needed;
 
-    if (!buf || size < needed) {
+    if (out_vdec_shmem) {
+        memset(out_vdec_shmem, 0, sizeof(*out_vdec_shmem));
+    }
+    if (!buf || size < total_needed) {
         return -ENOSPC;
     }
 
-    memset(buf, 0, needed);
+    memset(buf, 0, total_needed);
     svc->shmem.base = buf;
     svc->shmem.total_size = size;
     svc->shmem.owns_mmap = owns_mmap;
@@ -871,6 +1205,28 @@ static int setup_standalone_shmem(struct vcu_service *svc, void *buf, size_t siz
     for (uint32_t i = 0U; i < VCU_MAX_VENC_INSTANCES; i++) {
         svc->shmem.vsi_slots[i] = (struct venc_vsi *)((uint8_t *)buf + offset);
         offset += slot_stride;
+    }
+
+    if (want_vdec && out_vdec_shmem) {
+        size_t vdec_fmts_sz = sizeof(struct vcu_mtk_video_fmt) * MTK_MAX_DEC_CODECS_SUPPORT;
+        size_t vdec_fsizes_sz = sizeof(struct vcu_mtk_codec_framesizes) * MTK_MAX_DEC_CODECS_SUPPORT;
+        size_t vdec_ivals_sz = (sizeof(struct vcu_vdec_frameintervals) + 63U) & ~((size_t)63U);
+        size_t vdec_maxbuf_sz = (sizeof(struct vcu_vdec_max_buf_info) + 63U) & ~((size_t)63U);
+
+        offset = venc_aligned;
+        out_vdec_shmem->formats = (struct vcu_mtk_video_fmt *)((uint8_t *)buf + offset);
+        offset += vdec_fmts_sz;
+        out_vdec_shmem->framesizes = (struct vcu_mtk_codec_framesizes *)((uint8_t *)buf + offset);
+        offset += vdec_fsizes_sz;
+        out_vdec_shmem->frameintervals = (struct vcu_vdec_frameintervals *)((uint8_t *)buf + offset);
+        offset += vdec_ivals_sz;
+        out_vdec_shmem->max_buf_info = (struct vcu_vdec_max_buf_info *)((uint8_t *)buf + offset);
+        offset += vdec_maxbuf_sz;
+        for (uint32_t i = 0U; i < VCU_MAX_VDEC_INSTANCES; i++) {
+            out_vdec_shmem->vsi_slots[i] = (struct vdec_vsi *)((uint8_t *)buf + offset);
+            offset += 8192U;
+        }
+        out_vdec_shmem->has_caps = true;
     }
     return 0;
 }
@@ -906,12 +1262,16 @@ static void init_slots(struct vcu_service *svc) {
     }
 }
 
-int vcu_service_init_real(struct vcu_service *svc,
-                          const char *dev_path,
-                          enum vcu_daemon_mode mode,
-                          enum venc_hw_backend_type hw_backend,
-                          int log_level) {
+int vcu_service_init_real_ex(struct vcu_service *svc,
+                             const char *dev_path,
+                             enum vcu_daemon_mode mode,
+                             enum venc_hw_backend_type hw_backend,
+                             uint32_t open_vdec_mask,
+                             bool vdec_debug,
+                             int log_level) {
     const char *path = dev_path ? dev_path : VCU_DEVICE_PATH_DEFAULT;
+    struct vdec_shmem_region vdec_shmem;
+    bool need_vdec_fd = (mode == VCU_MODE_HYBRID || open_vdec_mask != VDEC_OPEN_CODEC_NONE);
     int rc;
 
     if (!svc) {
@@ -919,11 +1279,14 @@ int vcu_service_init_real(struct vcu_service *svc,
     }
 
     memset(svc, 0, sizeof(*svc));
+    memset(&vdec_shmem, 0, sizeof(vdec_shmem));
     svc->vcu_fd_init = -1;
     svc->vcu_fd_venc = -1;
     svc->vcu_fd_vdec = -1;
     svc->mode = mode;
     svc->hw_backend = hw_backend;
+    svc->open_vdec_mask = open_vdec_mask;
+    svc->vdec_debug = vdec_debug;
     svc->log_level = log_level;
 
     svc->vcu_fd_init = open(path, O_RDWR | O_CLOEXEC);
@@ -944,7 +1307,7 @@ int vcu_service_init_real(struct vcu_service *svc,
         return rc;
     }
 
-    if (mode == VCU_MODE_HYBRID) {
+    if (need_vdec_fd) {
         rc = open_vcu_as_comm(path, "vdec_srv", &svc->vcu_fd_vdec);
         if (rc != 0) {
             if (rc == -EACCES) {
@@ -964,6 +1327,21 @@ int vcu_service_init_real(struct vcu_service *svc,
             return rc;
         }
         svc->mmio_venc_base = mmio;
+    }
+
+    if (open_vdec_mask != VDEC_OPEN_CODEC_NONE) {
+        void *vdec_mmio = mmap(NULL, MTK_VDEC_HW_REG_SIZE, PROT_READ | PROT_WRITE,
+                               MAP_SHARED, svc->vcu_fd_vdec, (off_t)MTK_VDEC_HW_BASE_PHYS);
+        if (vdec_mmio == MAP_FAILED) {
+            rc = -errno;
+            if (svc->mmio_venc_base) {
+                (void)munmap(svc->mmio_venc_base, MTK_VENC_HW_REG_SIZE);
+                svc->mmio_venc_base = NULL;
+            }
+            close_real_fds(svc);
+            return rc;
+        }
+        svc->mmio_vdec_base = vdec_mmio;
     }
 
     svc->transport.ctx = svc;
@@ -988,10 +1366,33 @@ int vcu_service_init_real(struct vcu_service *svc,
     svc->hw_ops.cache_invalidate = real_hw_cache_invalidate;
     svc->hw_ops.get_next_bs_buf = real_hw_get_next_bs_buf;
 
+    svc->vdec_send_ops.ctx = svc;
+    svc->vdec_send_ops.send_msg = send_vdec_msg;
+
+    svc->vdec_hw_ops.ctx = svc;
+    svc->vdec_hw_ops.reg_write = real_vdec_reg_write;
+    svc->vdec_hw_ops.reg_read = real_vdec_reg_read;
+    svc->vdec_hw_ops.lock_core = real_vdec_lock_core;
+    svc->vdec_hw_ops.unlock_core = real_vdec_unlock_core;
+    svc->vdec_hw_ops.wait_isr = real_vdec_wait_isr;
+    svc->vdec_hw_ops.check_codec_id = real_vdec_check_codec_id;
+    svc->vdec_hw_ops.alloc_mva = real_vdec_alloc_mva;
+    svc->vdec_hw_ops.free_mva = real_vdec_free_mva;
+    svc->vdec_hw_ops.map_iova = real_vdec_map_iova;
+    svc->vdec_hw_ops.unmap_iova = real_vdec_unmap_iova;
+    svc->vdec_hw_ops.cache_flush = real_vdec_cache_flush;
+    svc->vdec_hw_ops.cache_invalidate = real_vdec_cache_invalidate;
+    svc->vdec_hw_ops.debug_trace = vdec_debug;
+    svc->vdec_hw_ops.log_level = log_level;
+
     if (mode == VCU_MODE_HYBRID) {
-        rc = setup_hybrid_vdec_shmem(svc);
+        rc = setup_hybrid_vdec_shmem(svc, &vdec_shmem);
         if (rc != 0) {
             vcu_log_msg(0, log_level, "hybrid mode requested but VDEC shmem setup failed rc=%d", rc);
+            if (svc->mmio_vdec_base) {
+                (void)munmap(svc->mmio_vdec_base, MTK_VDEC_HW_REG_SIZE);
+                svc->mmio_vdec_base = NULL;
+            }
             if (svc->mmio_venc_base) {
                 (void)munmap(svc->mmio_venc_base, MTK_VENC_HW_REG_SIZE);
                 svc->mmio_venc_base = NULL;
@@ -1004,6 +1405,10 @@ int vcu_service_init_real(struct vcu_service *svc,
                           MAP_SHARED, svc->vcu_fd_init, (off_t)MAP_SHMEM_COMMIT_BASE);
         if (dmem == MAP_FAILED) {
             rc = -errno;
+            if (svc->mmio_vdec_base) {
+                (void)munmap(svc->mmio_vdec_base, MTK_VDEC_HW_REG_SIZE);
+                svc->mmio_vdec_base = NULL;
+            }
             if (svc->mmio_venc_base) {
                 (void)munmap(svc->mmio_venc_base, MTK_VENC_HW_REG_SIZE);
                 svc->mmio_venc_base = NULL;
@@ -1011,9 +1416,15 @@ int vcu_service_init_real(struct vcu_service *svc,
             close_real_fds(svc);
             return rc;
         }
-        rc = setup_standalone_shmem(svc, dmem, VCU_DMEM0_SIZE, true);
+        rc = setup_standalone_shmem(svc, dmem, VCU_DMEM0_SIZE, true,
+                                    open_vdec_mask != VDEC_OPEN_CODEC_NONE,
+                                    &vdec_shmem);
         if (rc != 0) {
             (void)munmap(dmem, VCU_DMEM0_SIZE);
+            if (svc->mmio_vdec_base) {
+                (void)munmap(svc->mmio_vdec_base, MTK_VDEC_HW_REG_SIZE);
+                svc->mmio_vdec_base = NULL;
+            }
             if (svc->mmio_venc_base) {
                 (void)munmap(svc->mmio_venc_base, MTK_VENC_HW_REG_SIZE);
                 svc->mmio_venc_base = NULL;
@@ -1024,6 +1435,77 @@ int vcu_service_init_real(struct vcu_service *svc,
     }
 
     init_slots(svc);
+
+    if (open_vdec_mask != VDEC_OPEN_CODEC_NONE) {
+        rc = vdec_service_init(&svc->vdec, open_vdec_mask, &svc->vdec_send_ops,
+                               &svc->vdec_hw_ops, &vdec_shmem, log_level);
+        if (rc != 0) {
+            vcu_service_deinit(svc);
+            return rc;
+        }
+    }
+
+    return 0;
+}
+
+int vcu_service_init_real(struct vcu_service *svc,
+                          const char *dev_path,
+                          enum vcu_daemon_mode mode,
+                          enum venc_hw_backend_type hw_backend,
+                          int log_level) {
+    uint32_t default_mask = (mode == VCU_MODE_OPEN_ONLY) ?
+                            VDEC_OPEN_CODEC_ALL : VDEC_OPEN_CODEC_NONE;
+    return vcu_service_init_real_ex(svc, dev_path, mode, hw_backend,
+                                    default_mask, false, log_level);
+}
+
+int vcu_service_init_custom_ex(struct vcu_service *svc,
+                               enum vcu_daemon_mode mode,
+                               const struct vcu_transport_ops *transport,
+                               const struct venc_hw_ops *hw_ops,
+                               const struct vdec_hw_ops *vdec_hw_ops,
+                               uint32_t open_vdec_mask,
+                               void *shmem_buf,
+                               size_t shmem_size,
+                               int log_level) {
+    struct vdec_shmem_region vdec_shmem;
+    bool want_vdec = (open_vdec_mask != VDEC_OPEN_CODEC_NONE && vdec_hw_ops != NULL);
+    int rc;
+
+    if (!svc || !transport || !hw_ops || !shmem_buf) {
+        return -EINVAL;
+    }
+
+    memset(svc, 0, sizeof(*svc));
+    memset(&vdec_shmem, 0, sizeof(vdec_shmem));
+    svc->vcu_fd_init = -1;
+    svc->vcu_fd_venc = -1;
+    svc->vcu_fd_vdec = -1;
+    svc->mode = mode;
+    svc->hw_backend = hw_ops->backend;
+    svc->open_vdec_mask = want_vdec ? open_vdec_mask : VDEC_OPEN_CODEC_NONE;
+    svc->transport = *transport;
+    svc->hw_ops = *hw_ops;
+    svc->log_level = log_level;
+
+    rc = setup_standalone_shmem(svc, shmem_buf, shmem_size, false, want_vdec, &vdec_shmem);
+    if (rc != 0) {
+        return rc;
+    }
+
+    init_slots(svc);
+
+    if (want_vdec) {
+        svc->vdec_send_ops.ctx = svc;
+        svc->vdec_send_ops.send_msg = send_vdec_msg;
+        svc->vdec_hw_ops = *vdec_hw_ops;
+        rc = vdec_service_init(&svc->vdec, open_vdec_mask, &svc->vdec_send_ops,
+                               &svc->vdec_hw_ops, &vdec_shmem, log_level);
+        if (rc != 0) {
+            vcu_service_deinit(svc);
+            return rc;
+        }
+    }
     return 0;
 }
 
@@ -1034,29 +1516,8 @@ int vcu_service_init_custom(struct vcu_service *svc,
                             void *shmem_buf,
                             size_t shmem_size,
                             int log_level) {
-    int rc;
-
-    if (!svc || !transport || !hw_ops || !shmem_buf) {
-        return -EINVAL;
-    }
-
-    memset(svc, 0, sizeof(*svc));
-    svc->vcu_fd_init = -1;
-    svc->vcu_fd_venc = -1;
-    svc->vcu_fd_vdec = -1;
-    svc->mode = mode;
-    svc->hw_backend = hw_ops->backend;
-    svc->transport = *transport;
-    svc->hw_ops = *hw_ops;
-    svc->log_level = log_level;
-
-    rc = setup_standalone_shmem(svc, shmem_buf, shmem_size, false);
-    if (rc != 0) {
-        return rc;
-    }
-
-    init_slots(svc);
-    return 0;
+    return vcu_service_init_custom_ex(svc, mode, transport, hw_ops, NULL,
+                                      VDEC_OPEN_CODEC_NONE, shmem_buf, shmem_size, log_level);
 }
 
 int vcu_service_send_init_handshake(struct vcu_service *svc, bool alive) {
@@ -1070,7 +1531,7 @@ int vcu_service_send_init_handshake(struct vcu_service *svc, bool alive) {
     memset(&msg, 0, sizeof(msg));
     msg.signaled = alive ? 1U : 0U;
     memcpy(msg.fw_ver, VCU_FW_VERSION_STR, sizeof(VCU_FW_VERSION_STR));
-    msg.dec_cap = svc->hybrid_vdec.active ? 16U : 0U;
+    msg.dec_cap = (svc->hybrid_vdec.active || svc->vdec.initialized) ? 16U : 0U;
     msg.enc_cap = 0U;
 
     memset(&obj, 0, sizeof(obj));
@@ -1499,11 +1960,46 @@ int vcu_service_handle_ipi(struct vcu_service *svc, const struct share_obj *obj)
     }
 
     if (obj->id == IPI_VDEC_COMMON || obj->id == IPI_VDEC_RESOURCE) {
-        if (svc->mode == VCU_MODE_HYBRID && svc->hybrid_vdec.active &&
-            svc->hybrid_vdec.ipi_handler) {
-            struct share_obj copy = *obj;
-            svc->hybrid_vdec.ipi_handler(&copy);
-            return 0;
+        if (svc->mode == VCU_MODE_OPEN_ONLY) {
+            if (obj->id == IPI_VDEC_COMMON && svc->vdec.initialized) {
+                return vdec_service_handle_ipi(&svc->vdec, obj);
+            }
+            return -EOPNOTSUPP;
+        }
+
+        if (svc->mode == VCU_MODE_HYBRID) {
+            if (obj->id == IPI_VDEC_COMMON && svc->vdec.initialized &&
+                obj->len >= sizeof(uint32_t)) {
+                uint32_t msg_id = 0U;
+                memcpy(&msg_id, obj->share_buf, sizeof(msg_id));
+
+                if (msg_id == AP_IPIMSG_DEC_INIT &&
+                    obj->len >= sizeof(struct vdec_ap_ipi_init)) {
+                    struct vdec_ap_ipi_init req;
+                    const struct vdec_codec_ops *codec = NULL;
+                    memcpy(&req, obj->share_buf, sizeof(req));
+                    if (vdec_service_probe_open_codec(&svc->vdec, req.ap_inst_addr,
+                                                      req.ctx_id, &codec) == 0 && codec) {
+                        return vdec_service_handle_init_with_codec(&svc->vdec, &req, codec);
+                    }
+                } else if ((msg_id == AP_IPIMSG_DEC_START ||
+                            msg_id == AP_IPIMSG_DEC_SET_PARAM ||
+                            msg_id == AP_IPIMSG_DEC_RESET ||
+                            msg_id == AP_IPIMSG_DEC_DEINIT) &&
+                           obj->len >= 16U) {
+                    uint64_t vcu_inst_addr = 0ULL;
+                    memcpy(&vcu_inst_addr, obj->share_buf + 8U, sizeof(vcu_inst_addr));
+                    if (vdec_service_owns_inst(&svc->vdec, vcu_inst_addr)) {
+                        return vdec_service_handle_ipi(&svc->vdec, obj);
+                    }
+                }
+            }
+
+            if (svc->hybrid_vdec.active && svc->hybrid_vdec.ipi_handler) {
+                struct share_obj copy = *obj;
+                svc->hybrid_vdec.ipi_handler(&copy);
+                return 0;
+            }
         }
         return -EOPNOTSUPP;
     }
@@ -1517,6 +2013,7 @@ struct vcu_rx_worker_arg {
     const char *thread_name;
     volatile sig_atomic_t *stop_flag;
     atomic_int *fatal_flag;
+    int wake_wr_fd;
     atomic_int exited;
 };
 
@@ -1542,6 +2039,7 @@ static void *vcu_rx_worker_main(void *arg) {
             if (!(*w->stop_flag)) {
                 vcu_log_msg(0, w->svc->log_level, "get_obj(id=%d) stopped rc=%d", w->ipi_id, rc);
                 atomic_store(w->fatal_flag, 1);
+                vcu_write_wake_fd(w->wake_wr_fd);
             }
             break;
         }
@@ -1551,11 +2049,31 @@ static void *vcu_rx_worker_main(void *arg) {
         (void)vcu_service_handle_ipi(w->svc, &obj);
     }
     atomic_store(&w->exited, 1);
+    vcu_write_wake_fd(w->wake_wr_fd);
     return NULL;
 }
 
 static void vcu_wake_sigusr1(int sig) {
     (void)sig;
+}
+
+static int vcu_make_wake_pipe(int fds[2]) {
+    if (pipe(fds) != 0) {
+        fds[0] = -1;
+        fds[1] = -1;
+        return -errno;
+    }
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(fds[i], F_GETFL, 0);
+        if (fl >= 0) {
+            (void)fcntl(fds[i], F_SETFL, fl | O_NONBLOCK);
+        }
+        int fdfl = fcntl(fds[i], F_GETFD, 0);
+        if (fdfl >= 0) {
+            (void)fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC);
+        }
+    }
+    return 0;
 }
 
 static void wake_and_join_worker(pthread_t thr, atomic_int *exited, bool send_usr1) {
@@ -1582,11 +2100,18 @@ int vcu_service_run_loop(struct vcu_service *svc, volatile sig_atomic_t *stop_fl
     struct sigaction sa_usr1;
     struct sigaction old_usr1;
     atomic_int fatal_flag;
+    int wake_pipe[2] = { -1, -1 };
     int rc;
 
     if (!svc || !stop_flag || !svc->transport.get_obj || !svc->transport.send_obj) {
         return -EINVAL;
     }
+
+    rc = vcu_make_wake_pipe(wake_pipe);
+    if (rc != 0) {
+        return rc;
+    }
+    atomic_store_explicit(&g_vcu_wake_wr_fd, wake_pipe[1], memory_order_release);
 
     memset(&sa_usr1, 0, sizeof(sa_usr1));
     sa_usr1.sa_handler = vcu_wake_sigusr1;
@@ -1603,22 +2128,28 @@ int vcu_service_run_loop(struct vcu_service *svc, volatile sig_atomic_t *stop_fl
     venc_arg.thread_name = "venc_srv";
     venc_arg.stop_flag = stop_flag;
     venc_arg.fatal_flag = &fatal_flag;
+    venc_arg.wake_wr_fd = wake_pipe[1];
     atomic_init(&venc_arg.exited, 0);
 
     rc = pthread_create(&venc_thr, NULL, vcu_rx_worker_main, &venc_arg);
     if (rc != 0) {
+        atomic_store_explicit(&g_vcu_wake_wr_fd, -1, memory_order_release);
+        close(wake_pipe[0]);
+        close(wake_pipe[1]);
         if (usr1_installed) {
             (void)sigaction(SIGUSR1, &old_usr1, NULL);
         }
         return -rc;
     }
 
-    if (svc->mode == VCU_MODE_HYBRID && svc->hybrid_vdec.active) {
+    if ((svc->mode == VCU_MODE_HYBRID && svc->hybrid_vdec.active) ||
+        svc->vdec.initialized) {
         vdec_arg.svc = svc;
         vdec_arg.ipi_id = IPI_VDEC_COMMON;
         vdec_arg.thread_name = "vdec_srv";
         vdec_arg.stop_flag = stop_flag;
         vdec_arg.fatal_flag = &fatal_flag;
+        vdec_arg.wake_wr_fd = wake_pipe[1];
         atomic_init(&vdec_arg.exited, 0);
 
         rc = pthread_create(&vdec_thr, NULL, vcu_rx_worker_main, &vdec_arg);
@@ -1627,7 +2158,10 @@ int vcu_service_run_loop(struct vcu_service *svc, volatile sig_atomic_t *stop_fl
         } else {
             vcu_log_msg(0, svc->log_level, "failed to create vdec_srv thread rc=%d", rc);
             atomic_store(&fatal_flag, 1);
+            atomic_store_explicit(&g_vcu_wake_wr_fd, -1, memory_order_release);
             wake_and_join_worker(venc_thr, &venc_arg.exited, true);
+            close(wake_pipe[0]);
+            close(wake_pipe[1]);
             if (usr1_installed) {
                 (void)sigaction(SIGUSR1, &old_usr1, NULL);
             }
@@ -1644,11 +2178,30 @@ int vcu_service_run_loop(struct vcu_service *svc, volatile sig_atomic_t *stop_fl
     }
 
     while (!(*stop_flag) && atomic_load(&fatal_flag) == 0) {
-        struct timespec ts;
-        ts.tv_sec = 0;
-        ts.tv_nsec = 10000000L;
-        (void)nanosleep(&ts, NULL);
+        struct pollfd pfd;
+        int prc;
+
+        pfd.fd = wake_pipe[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        prc = poll(&pfd, 1, -1);
+        if (prc > 0) {
+            if ((pfd.revents & POLLIN) != 0) {
+                uint8_t drain[32];
+                while (read(wake_pipe[0], drain, sizeof(drain)) > 0) {
+                }
+            }
+            if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                atomic_store(&fatal_flag, 1);
+                break;
+            }
+        } else if (prc < 0 && errno != EINTR) {
+            atomic_store(&fatal_flag, 1);
+            break;
+        }
     }
+
+    atomic_store_explicit(&g_vcu_wake_wr_fd, -1, memory_order_release);
 
     {
         if (init_handshake_ok) {
@@ -1659,6 +2212,9 @@ int vcu_service_run_loop(struct vcu_service *svc, volatile sig_atomic_t *stop_fl
             wake_and_join_worker(vdec_thr, &vdec_arg.exited, true);
         }
     }
+
+    close(wake_pipe[0]);
+    close(wake_pipe[1]);
 
     if (usr1_installed) {
         (void)sigaction(SIGUSR1, &old_usr1, NULL);
@@ -1675,6 +2231,7 @@ void vcu_service_shutdown_all(struct vcu_service *svc) {
     if (!svc) {
         return;
     }
+    vdec_service_shutdown_all(&svc->vdec);
     pthread_mutex_lock(&svc->table_lock);
     for (uint32_t i = 0U; i < VCU_MAX_VENC_INSTANCES; i++) {
         struct vcu_venc_slot *slot = &svc->slots[i];
@@ -1696,6 +2253,7 @@ void vcu_service_deinit(struct vcu_service *svc) {
     }
 
     vcu_service_shutdown_all(svc);
+    vdec_service_deinit(&svc->vdec);
 
     if (svc->hybrid_vdec.active) {
         if (svc->hybrid_vdec.ipi_handler) {
@@ -1731,6 +2289,10 @@ void vcu_service_deinit(struct vcu_service *svc) {
     if (svc->mmio_venc_base) {
         (void)munmap(svc->mmio_venc_base, MTK_VENC_HW_REG_SIZE);
         svc->mmio_venc_base = NULL;
+    }
+    if (svc->mmio_vdec_base) {
+        (void)munmap(svc->mmio_vdec_base, MTK_VDEC_HW_REG_SIZE);
+        svc->mmio_vdec_base = NULL;
     }
 
     for (uint32_t i = 0U; i < VCU_MAX_VENC_INSTANCES; i++) {

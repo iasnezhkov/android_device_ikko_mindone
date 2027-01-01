@@ -10,10 +10,11 @@
         "1700000",
         "1500000",
         "1200000",
+        "1150000",
         "1000000",
         "500000"
       ],
-      "DefaultIndex": 5,
+      "DefaultIndex": 6,
       "ResetOnInit": true,
       "HoldFd": true
     },
@@ -70,9 +71,11 @@
       "Values": [
         "50",
         "36",
+        "25",
+        "15",
         "0"
       ],
-      "DefaultIndex": 2,
+      "DefaultIndex": 4,
       "ResetOnInit": true
     },
     {
@@ -531,79 +534,49 @@
       "PowerHint": "INTERACTION",
       "Node": "CPULittleClusterMinFreq",
       "Value": "1200000",
-      "Duration": 1000
+      "Duration": 450
     },
     {
       "PowerHint": "INTERACTION",
       "Node": "CPUBigClusterMinFreq",
       "Value": "1600000",
-      "Duration": 1000
+      "Duration": 450
     },
     {
       "PowerHint": "INTERACTION",
       "Node": "TAUClampBoost",
-      "Value": "36",
-      "Duration": 1000
+      "Value": "25",
+      "Duration": 450
     },
     {
       "PowerHint": "INTERACTION",
       "Node": "FGUClampBoost",
-      "Value": "28",
-      "Duration": 1000
+      "Value": "20",
+      "Duration": 450
     },
     {
       "PowerHint": "INTERACTION",
       "Node": "BGUClampMax",
       "Value": "15",
-      "Duration": 1000
-    },
-    {
-      "PowerHint": "INTERACTION",
-      "Node": "GPUMinFreqIndex",
-      "Value": "790000000",
-      "Duration": 1000
+      "Duration": 450
     },
     {
       "PowerHint": "INTERACTION",
       "Node": "DVFSRCDdrMinFreq",
       "Value": "3200000000",
-      "Duration": 1000
+      "Duration": 450
     },
     {
       "PowerHint": "DISPLAY_UPDATE_IMMINENT",
       "Node": "CPULittleClusterMinFreq",
-      "Value": "1200000",
-      "Duration": 350
-    },
-    {
-      "PowerHint": "DISPLAY_UPDATE_IMMINENT",
-      "Node": "CPUBigClusterMinFreq",
-      "Value": "1600000",
-      "Duration": 350
+      "Value": "1150000",
+      "Duration": 150
     },
     {
       "PowerHint": "DISPLAY_UPDATE_IMMINENT",
       "Node": "TAUClampBoost",
-      "Value": "36",
-      "Duration": 350
-    },
-    {
-      "PowerHint": "DISPLAY_UPDATE_IMMINENT",
-      "Node": "FGUClampBoost",
-      "Value": "28",
-      "Duration": 350
-    },
-    {
-      "PowerHint": "DISPLAY_UPDATE_IMMINENT",
-      "Node": "GPUMinFreqIndex",
-      "Value": "790000000",
-      "Duration": 350
-    },
-    {
-      "PowerHint": "DISPLAY_UPDATE_IMMINENT",
-      "Node": "DVFSRCDdrMinFreq",
-      "Value": "3200000000",
-      "Duration": 350
+      "Value": "15",
+      "Duration": 150
     },
     {
       "PowerHint": "LAUNCH",
@@ -1042,12 +1015,12 @@
       "SamplingWindow_I": 0,
       "SamplingWindow_D": 1,
       "UclampMin_On": true,
-      "UclampMin_Init": 384,
-      "UclampMin_LoadUp": 768,
-      "UclampMin_LoadReset": 360,
-      "UclampMin_High": 800,
-      "UclampMin_Low": 224,
-      "ReportingRateLimitNs": 10416666,
+      "UclampMin_Init": 256,
+      "UclampMin_LoadUp": 640,
+      "UclampMin_LoadReset": 256,
+      "UclampMin_High": 640,
+      "UclampMin_Low": 64,
+      "ReportingRateLimitNs": 16666666,
       "TargetTimeFactor": 1.0,
       "StaleTimeFactor": 10.0
     },
@@ -1066,11 +1039,11 @@
       "SamplingWindow_I": 0,
       "SamplingWindow_D": 1,
       "UclampMin_On": true,
-      "UclampMin_Init": 360,
-      "UclampMin_LoadUp": 640,
-      "UclampMin_LoadReset": 320,
-      "UclampMin_High": 640,
-      "UclampMin_Low": 192,
+      "UclampMin_Init": 224,
+      "UclampMin_LoadUp": 512,
+      "UclampMin_LoadReset": 224,
+      "UclampMin_High": 512,
+      "UclampMin_Low": 64,
       "ReportingRateLimitNs": 16666666,
       "TargetTimeFactor": 1.0,
       "StaleTimeFactor": 10.0
@@ -1090,12 +1063,12 @@
       "SamplingWindow_I": 0,
       "SamplingWindow_D": 1,
       "UclampMin_On": true,
-      "UclampMin_Init": 400,
-      "UclampMin_LoadUp": 768,
-      "UclampMin_LoadReset": 384,
-      "UclampMin_High": 896,
-      "UclampMin_Low": 360,
-      "ReportingRateLimitNs": 10416666,
+      "UclampMin_Init": 256,
+      "UclampMin_LoadUp": 640,
+      "UclampMin_LoadReset": 256,
+      "UclampMin_High": 640,
+      "UclampMin_Low": 160,
+      "ReportingRateLimitNs": 16666666,
       "TargetTimeFactor": 1.0,
       "StaleTimeFactor": 10.0
     },
@@ -1114,11 +1087,11 @@
       "SamplingWindow_I": 0,
       "SamplingWindow_D": 1,
       "UclampMin_On": true,
-      "UclampMin_Init": 384,
-      "UclampMin_LoadUp": 704,
-      "UclampMin_LoadReset": 360,
-      "UclampMin_High": 800,
-      "UclampMin_Low": 360,
+      "UclampMin_Init": 224,
+      "UclampMin_LoadUp": 512,
+      "UclampMin_LoadReset": 224,
+      "UclampMin_High": 512,
+      "UclampMin_Low": 128,
       "ReportingRateLimitNs": 16666666,
       "TargetTimeFactor": 1.0,
       "StaleTimeFactor": 10.0

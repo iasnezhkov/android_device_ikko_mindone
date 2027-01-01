@@ -1,0 +1,518 @@
+From d5132d43bf94a5dd07f358336163f2cad7c1af80 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Fri, 1 Jan 2027 05:23:31 +0700
+Subject: [PATCH] mesa/panfrost: enable Valhall RAR load MLP, unaligned
+ vectorization, parallel load scheduling, and PanVK desc/push dedup
+
+---
+ .../compiler/bifrost/bi_pressure_schedule.c   | 51 +++++++++---------
+ src/panfrost/compiler/bifrost/bifrost_nir.c   | 33 +++++++++++-
+ src/panfrost/compiler/bifrost/compiler.h      |  3 +-
+ .../compiler/bifrost/valhall/va_insert_flow.c | 54 +++++++++++++------
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c |  3 ++
+ src/panfrost/vulkan/panvk_cmd_push_constant.h |  3 ++
+ src/panfrost/vulkan/panvk_vX_cmd_desc_state.c | 47 +++++++++-------
+ .../vulkan/panvk_vX_cmd_push_constant.c       | 45 ++++++++++++----
+ 8 files changed, 168 insertions(+), 71 deletions(-)
+
+diff --git a/src/panfrost/compiler/bifrost/bi_pressure_schedule.c b/src/panfrost/compiler/bifrost/bi_pressure_schedule.c
+index 3eb8888..f5fe1ed 100644
+--- a/src/panfrost/compiler/bifrost/bi_pressure_schedule.c
++++ b/src/panfrost/compiler/bifrost/bi_pressure_schedule.c
+@@ -6,6 +6,7 @@
+ /* Bottom-up local scheduler to reduce register pressure */
+ 
+ #include "util/dag.h"
++#include "util/u_dynarray.h"
+ #include "compiler.h"
+ 
+ struct sched_ctx {
+@@ -32,6 +33,15 @@ add_dep(struct sched_node *a, struct sched_node *b)
+       dag_add_edge(&a->dag, &b->dag, 0);
+ }
+ 
++static void
++add_pending_load_deps(struct sched_node *node,
++                      struct util_dynarray *pending_loads)
++{
++   util_dynarray_foreach(pending_loads, struct sched_node *, load)
++      add_dep(node, *load);
++   util_dynarray_clear(pending_loads);
++}
++
+ static struct dag *
+ create_dag(bi_context *ctx, bi_block *block, void *memctx)
+ {
+@@ -42,8 +52,8 @@ create_dag(bi_context *ctx, bi_block *block, void *memctx)
+    struct sched_node *coverage = NULL;
+    struct sched_node *preload = NULL;
+ 
+-   /* Last memory load, to serialize stores against */
+-   struct sched_node *memory_load = NULL;
++   struct util_dynarray pending_loads;
++   util_dynarray_init(&pending_loads, memctx);
+ 
+    /* Last memory store, to serialize loads and stores against */
+    struct sched_node *memory_store = NULL;
+@@ -70,33 +80,22 @@ create_dag(bi_context *ctx, bi_block *block, void *memctx)
+ 
+       switch (bi_get_opcode_props(I)->message) {
+       case BIFROST_MESSAGE_LOAD:
+-         /* Regular memory loads needs to be serialized against
+-          * other memory access. However, UBO memory is read-only
+-          * so it can be moved around freely.
+-          */
+          if (I->seg != BI_SEG_UBO) {
+             add_dep(node, memory_store);
+-            /* Chain loads together so a store cannot be scheduled
+-             * between two loads to the same address. Without alias
+-             * analysis we conservatively serialize all loads.
+-             */
+-            add_dep(node, memory_load);
+-            memory_load = node;
++            util_dynarray_append(&pending_loads, node);
+          }
+ 
+          break;
+ 
+       case BIFROST_MESSAGE_ATTRIBUTE:
+-         /* Regular attribute loads can be reordered, but
+-          * writeable attributes can't be. Our one use of
+-          * writeable attributes are images.
+-          */
+          if ((I->op == BI_OPCODE_LD_TEX) || (I->op == BI_OPCODE_LD_TEX_IMM) ||
+-             (I->op == BI_OPCODE_LD_ATTR_TEX) ||
+-             (I->op == BI_OPCODE_LD_GCLK_U64)) {
++             (I->op == BI_OPCODE_LD_ATTR_TEX)) {
++            add_dep(node, memory_store);
++            util_dynarray_append(&pending_loads, node);
++         } else if (I->op == BI_OPCODE_LD_GCLK_U64) {
++            add_pending_load_deps(node, &pending_loads);
+             add_dep(node, memory_store);
+-            add_dep(node, memory_load);
+-            memory_load = node;
++            memory_store = node;
+          }
+ 
+          break;
+@@ -104,22 +103,20 @@ create_dag(bi_context *ctx, bi_block *block, void *memctx)
+       case BIFROST_MESSAGE_TEX:
+       case BIFROST_MESSAGE_VARTEX:
+          add_dep(node, memory_store);
+-         add_dep(node, memory_load);
+-         memory_load = node;
++         util_dynarray_append(&pending_loads, node);
+          break;
+ 
+       case BIFROST_MESSAGE_STORE:
+          assert(I->seg != BI_SEG_UBO);
+-         add_dep(node, memory_load);
++         add_pending_load_deps(node, &pending_loads);
+          add_dep(node, memory_store);
+          memory_store = node;
+          break;
+ 
+       case BIFROST_MESSAGE_ATOMIC:
+       case BIFROST_MESSAGE_BARRIER:
+-         add_dep(node, memory_load);
++         add_pending_load_deps(node, &pending_loads);
+          add_dep(node, memory_store);
+-         memory_load = node;
+          memory_store = node;
+          break;
+ 
+@@ -156,9 +153,8 @@ create_dag(bi_context *ctx, bi_block *block, void *memctx)
+           * barrier. We need to serialize against *all* operations with
+           * side-effects in that case.
+           */
+-         add_dep(node, memory_load);
++         add_pending_load_deps(node, &pending_loads);
+          add_dep(node, memory_store);
+-         memory_load = node;
+          memory_store = node;
+       }
+       if ((I->op == BI_OPCODE_PHI) ||
+@@ -168,6 +164,7 @@ create_dag(bi_context *ctx, bi_block *block, void *memctx)
+       }
+    }
+ 
++   util_dynarray_fini(&pending_loads);
+    free(last_write);
+ 
+    return dag;
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
+index 85ebf2a..e0f44ef 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -178,6 +178,11 @@ bi_vectorize_filter(const nir_instr *instr, const void *data)
+       return MAX2(1, 32 / bit_size);
+ }
+ 
++struct bi_vectorize_ctx {
++   unsigned arch;
++   nir_variable_mode robust_modes;
++};
++
+ static bool
+ mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
+                  unsigned num_components, int64_t hole_size,
+@@ -194,8 +199,29 @@ mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
+    const unsigned bytes = num_components * (bit_size / 8);
+    const unsigned max_bytes = 128u / 8u; /* LOAD.i128 */
+ 
++   if (bytes > max_bytes)
++      return false;
++
++   const struct bi_vectorize_ctx *ctx = data;
+    const unsigned combined_align = nir_combined_align(align_mul, align_offset);
+-   return bytes <= combined_align && bytes <= max_bytes;
++
++   if (ctx->arch >= 9 && low->intrinsic != nir_intrinsic_load_ubo) {
++      bool is_robust_global =
++         (ctx->robust_modes & nir_var_mem_global) &&
++         (low->intrinsic == nir_intrinsic_load_global ||
++          low->intrinsic == nir_intrinsic_load_global_constant ||
++          low->intrinsic == nir_intrinsic_store_global);
++      if (!is_robust_global) {
++         if (bytes <= 4)
++            return true;
++         if (bytes <= 8)
++            return combined_align >= 2;
++         if (bytes <= 12)
++            return combined_align >= 4;
++      }
++   }
++
++   return bytes <= combined_align;
+ }
+ 
+ static void
+@@ -295,12 +321,17 @@ bi_optimize_late(nir_shader *nir, uint64_t gpu_id,
+     * test case: dEQP-VK.subgroups.ballot_broadcast.compute.subgroupbroadcast_u8vec3
+     * TODO: Fix RA and re-enable temp vectorization.
+     */
++   struct bi_vectorize_ctx vec_ctx = {
++      .arch = pan_arch(gpu_id),
++      .robust_modes = robust_modes,
++   };
+    nir_load_store_vectorize_options vectorize_opts = {
+       .modes = nir_var_mem_global |
+                nir_var_mem_shared |
+                nir_var_mem_ubo /* | nir_var_mem_temp */,
+       .callback = mem_vectorize_cb,
+       .robust_modes = robust_modes,
++      .cb_data = &vec_ctx,
+    };
+ 
+    /* Only allow vectorization of SSBOs when no robustness2 is configured */
+diff --git a/src/panfrost/compiler/bifrost/compiler.h b/src/panfrost/compiler/bifrost/compiler.h
+index 95a012d..fba8069 100644
+--- a/src/panfrost/compiler/bifrost/compiler.h
++++ b/src/panfrost/compiler/bifrost/compiler.h
+@@ -951,7 +951,8 @@ struct bi_scoreboard_state {
+ 
+    /* Nonregister dependencies present by a slot */
+    uint8_t varying : BI_NUM_SLOTS;
+-   uint8_t memory : BI_NUM_SLOTS;
++   uint8_t memory_read : BI_NUM_SLOTS;
++   uint8_t memory_write : BI_NUM_SLOTS;
+ };
+ 
+ typedef struct bi_block {
+diff --git a/src/panfrost/compiler/bifrost/valhall/va_insert_flow.c b/src/panfrost/compiler/bifrost/valhall/va_insert_flow.c
+index b377161..0a373bb 100644
+--- a/src/panfrost/compiler/bifrost/valhall/va_insert_flow.c
++++ b/src/panfrost/compiler/bifrost/valhall/va_insert_flow.c
+@@ -99,14 +99,13 @@ bi_ld_vary_writes_hidden_register(const bi_instr *I)
+ }
+ 
+ static bool
+-bi_is_memory_access(const bi_instr *I)
++bi_is_memory_read(const bi_instr *I)
+ {
+-   /* Some instructions on the attribute unit are functionally
+-      a general memory load */
+    switch (I->op) {
+    case BI_OPCODE_LD_ATTR_TEX:
+    case BI_OPCODE_LD_TEX:
+    case BI_OPCODE_LD_TEX_IMM:
++   case BI_OPCODE_LD_GCLK_U64:
+       return true;
+    default:
+       break;
+@@ -114,8 +113,22 @@ bi_is_memory_access(const bi_instr *I)
+ 
+    switch (bi_get_opcode_props(I)->message) {
+    case BIFROST_MESSAGE_LOAD:
++      return I->seg != BI_SEG_UBO;
++   case BIFROST_MESSAGE_ATOMIC:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++bi_is_memory_write(const bi_instr *I)
++{
++   if (I->op == BI_OPCODE_LD_GCLK_U64)
++      return true;
++
++   switch (bi_get_opcode_props(I)->message) {
+    case BIFROST_MESSAGE_STORE:
+-      /* UBOs are read-only so there are no ordering constraints */
+       return I->seg != BI_SEG_UBO;
+    case BIFROST_MESSAGE_ATOMIC:
+       return true;
+@@ -132,8 +145,11 @@ bi_push_instr(struct bi_scoreboard_state *st, bi_instr *I)
+    if (bi_get_opcode_props(I)->sr_write)
+       st->write[I->slot] |= bi_write_mask(I);
+ 
+-   if (bi_is_memory_access(I))
+-      st->memory |= BITFIELD_BIT(I->slot);
++   if (bi_is_memory_read(I))
++      st->memory_read |= BITFIELD_BIT(I->slot);
++
++   if (bi_is_memory_write(I))
++      st->memory_write |= BITFIELD_BIT(I->slot);
+ 
+    if (bi_get_opcode_props(I)->message == BIFROST_MESSAGE_VARYING)
+       st->varying |= BITFIELD_BIT(I->slot);
+@@ -144,7 +160,8 @@ bi_pop_slot(struct bi_scoreboard_state *st, unsigned slot)
+ {
+    st->write[slot] = 0;
+    st->varying &= ~BITFIELD_BIT(slot);
+-   st->memory &= ~BITFIELD_BIT(slot);
++   st->memory_read &= ~BITFIELD_BIT(slot);
++   st->memory_write &= ~BITFIELD_BIT(slot);
+ 
+    return BITFIELD_BIT(slot);
+ }
+@@ -184,9 +201,13 @@ bi_set_dependencies(bi_block *block, bi_instr *I,
+          I->flow |= bi_pop_slot(st, slot);
+    }
+ 
+-   /* For now, serialize all memory access */
+-   if (bi_is_memory_access(I)) {
+-      u_foreach_bit(slot, st->memory)
++   if (bi_is_memory_write(I)) {
++      uint32_t mem_slots = st->memory_read | st->memory_write;
++      u_foreach_bit(slot, mem_slots)
++         I->flow |= bi_pop_slot(st, slot);
++   } else if (bi_is_memory_read(I)) {
++      uint32_t write_slots = st->memory_write;
++      u_foreach_bit(slot, write_slots)
+          I->flow |= bi_pop_slot(st, slot);
+    }
+ 
+@@ -208,9 +229,11 @@ bi_set_dependencies(bi_block *block, bi_instr *I,
+     * We also use the same workaround to serialize all async instructions when
+     * debugging this pass with the BIFROST_MESA_DEBUG=nosb option.
+     */
+-   if (I->op == BI_OPCODE_BARRIER || (bifrost_debug & BIFROST_DBG_NOSB)) {
++   if (I->op == BI_OPCODE_BARRIER || bi_is_scheduling_barrier(I) ||
++       (bifrost_debug & BIFROST_DBG_NOSB)) {
++      uint8_t nonreg = st->varying | st->memory_read | st->memory_write;
+       for (unsigned i = 0; i < VA_NUM_GENERAL_SLOTS; ++i) {
+-         if (st->write[i] || ((st->varying | st->memory) & BITFIELD_BIT(i)))
++         if (st->write[i] || (nonreg & BITFIELD_BIT(i)))
+             I->flow |= bi_pop_slot(st, i);
+       }
+    }
+@@ -226,9 +249,10 @@ scoreboard_block_update(bi_context *ctx, bi_block *blk)
+       for (unsigned i = 0; i < BI_NUM_SLOTS; ++i) {
+          blk->scoreboard_in.read[i] |= (*pred)->scoreboard_out.read[i];
+          blk->scoreboard_in.write[i] |= (*pred)->scoreboard_out.write[i];
+-         blk->scoreboard_in.varying |= (*pred)->scoreboard_out.varying;
+-         blk->scoreboard_in.memory |= (*pred)->scoreboard_out.memory;
+       }
++      blk->scoreboard_in.varying |= (*pred)->scoreboard_out.varying;
++      blk->scoreboard_in.memory_read |= (*pred)->scoreboard_out.memory_read;
++      blk->scoreboard_in.memory_write |= (*pred)->scoreboard_out.memory_write;
+    }
+ 
+    struct bi_scoreboard_state state = blk->scoreboard_in;
+@@ -453,7 +477,7 @@ va_insert_flow_control_nops(bi_context *ctx)
+             break;
+          }
+ 
+-         if (I->flow && I->op != BI_OPCODE_NOP) {
++         if (I->flow && (I->op != BI_OPCODE_NOP || bi_is_scheduling_barrier(I))) {
+             /* Wait on the results of asynchronous instructions
+              *
+              * Bitmap of general slots lines up with the encoding of va_flow for
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 2d3973d..14b28cf 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -943,6 +943,9 @@ panvk_cmd_invalidate_state(struct panvk_cmd_buffer *cmdbuf)
+    struct panvk_rendering_state render_save = cmdbuf->state.gfx.render;
+    memset(&cmdbuf->state.gfx, 0, sizeof(cmdbuf->state.gfx));
+    cmdbuf->state.gfx.render = render_save;
++   cmdbuf->state.push_constants.vs_valid = 0;
++   cmdbuf->state.push_constants.fs_valid = 0;
++   cmdbuf->state.push_constants.cs_valid = 0;
+ 
+    vk_dynamic_graphics_state_dirty_all(&cmdbuf->vk.dynamic_graphics_state);
+    gfx_state_set_all_dirty(cmdbuf);
+diff --git a/src/panfrost/vulkan/panvk_cmd_push_constant.h b/src/panfrost/vulkan/panvk_cmd_push_constant.h
+index a8088b4..731c57e 100644
+--- a/src/panfrost/vulkan/panvk_cmd_push_constant.h
++++ b/src/panfrost/vulkan/panvk_cmd_push_constant.h
+@@ -17,6 +17,9 @@ struct panvk_shader_variant;
+ 
+ struct panvk_push_constant_state {
+    uint64_t data[MAX_PUSH_CONSTANTS_SIZE / sizeof(uint64_t)];
++   uint64_t vs_valid;
++   uint64_t fs_valid;
++   uint64_t cs_valid;
+ };
+ 
+ VkResult panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+index 6beab5f..30c6e0f 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+@@ -25,32 +25,44 @@
+ #include "vk_command_buffer.h"
+ #include "vk_command_pool.h"
+ 
+-static void
++static bool
+ cmd_desc_state_bind_sets(struct panvk_descriptor_state *desc_state,
+                          const VkBindDescriptorSetsInfoKHR *info)
+ {
++   bool changed = false;
+    unsigned dynoffset_idx = 0;
+    for (unsigned i = 0; i < info->descriptorSetCount; ++i) {
+       unsigned set_idx = i + info->firstSet;
+       VK_FROM_HANDLE(panvk_descriptor_set, set, info->pDescriptorSets[i]);
+ 
+-      /* Invalidate the push set. */
+-      if (desc_state->sets[set_idx] &&
+-          desc_state->sets[set_idx] == desc_state->push_sets[set_idx])
+-         desc_state->push_sets[set_idx]->descs.dev = 0;
++      if (desc_state->sets[set_idx] != set) {
++         if (desc_state->sets[set_idx] &&
++             desc_state->sets[set_idx] == desc_state->push_sets[set_idx])
++            desc_state->push_sets[set_idx]->descs.dev = 0;
+ 
+-      desc_state->sets[set_idx] = set;
++         desc_state->sets[set_idx] = set;
++         changed = true;
++      }
+ 
+       if (set) {
++         if (set->layout->dyn_buf_count > 0)
++            changed = true;
+          for (unsigned b = 0; b < set->layout->dyn_buf_count; b++) {
+-            desc_state->dyn_buf_offsets[set_idx][b] =
+-               info->pDynamicOffsets[dynoffset_idx++];
++            uint32_t offset = info->pDynamicOffsets[dynoffset_idx++];
++            if (desc_state->dyn_buf_offsets[set_idx][b] != offset) {
++               desc_state->dyn_buf_offsets[set_idx][b] = offset;
++               changed = true;
++            }
++         }
++         if (desc_state->dyn_ssbos[set_idx] != set->layout->dyn_ssbos) {
++            desc_state->dyn_ssbos[set_idx] = set->layout->dyn_ssbos;
++            changed = true;
+          }
+-         desc_state->dyn_ssbos[set_idx] = set->layout->dyn_ssbos;
+       }
+    }
+ 
+    assert(dynoffset_idx == info->dynamicOffsetCount);
++   return changed;
+ }
+ 
+ static struct panvk_descriptor_set *
+@@ -349,19 +361,18 @@ panvk_per_arch(CmdBindDescriptorSets2KHR)(
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+ 
+-   /* TODO: Invalidate only if the shader tables are disturbed */
+    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
+-      cmd_desc_state_bind_sets(&cmdbuf->state.gfx.desc_state,
+-                               pBindDescriptorSetsInfo);
+-
+-      gfx_state_set_dirty(cmdbuf, DESC_STATE);
++      if (cmd_desc_state_bind_sets(&cmdbuf->state.gfx.desc_state,
++                                   pBindDescriptorSetsInfo) ||
++          PAN_ARCH < 9)
++         gfx_state_set_dirty(cmdbuf, DESC_STATE);
+    }
+ 
+    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+-      cmd_desc_state_bind_sets(&cmdbuf->state.compute.desc_state,
+-                               pBindDescriptorSetsInfo);
+-
+-      compute_state_set_dirty(cmdbuf, DESC_STATE);
++      if (cmd_desc_state_bind_sets(&cmdbuf->state.compute.desc_state,
++                                   pBindDescriptorSetsInfo) ||
++          PAN_ARCH < 9)
++         compute_state_set_dirty(cmdbuf, DESC_STATE);
+    }
+ }
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c b/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
+index 3e1db95..25ab034 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
+@@ -99,17 +99,44 @@ panvk_per_arch(CmdPushConstants2KHR)(
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+ 
+-   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_VERTEX_BIT)
+-      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+-
+-   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_FRAGMENT_BIT)
+-      gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+-
+-   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
+-      compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
++   if (pPushConstantsInfo->size == 0)
++      return;
+ 
+    uint8_t *data =
+       (uint8_t *)cmdbuf->state.push_constants.data + pPushConstantsInfo->offset;
++   bool changed =
++      memcmp(data, pPushConstantsInfo->pValues, pPushConstantsInfo->size) != 0;
++   uint32_t first_dword = pPushConstantsInfo->offset / 4;
++   uint32_t end_dword =
++      DIV_ROUND_UP(pPushConstantsInfo->offset + pPushConstantsInfo->size, 4);
++   assert(end_dword <= MAX_PUSH_CONSTANTS_SIZE / 4);
++   uint64_t mask = BITFIELD64_RANGE(first_dword, end_dword - first_dword);
++
++   if (changed) {
++      memcpy(data, pPushConstantsInfo->pValues, pPushConstantsInfo->size);
++      cmdbuf->state.push_constants.vs_valid &= ~mask;
++      cmdbuf->state.push_constants.fs_valid &= ~mask;
++      cmdbuf->state.push_constants.cs_valid &= ~mask;
++   }
++
++   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_VERTEX_BIT) {
++      if (changed || (cmdbuf->state.push_constants.vs_valid & mask) != mask) {
++         gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
++         cmdbuf->state.push_constants.vs_valid |= mask;
++      }
++   }
+ 
+-   memcpy(data, pPushConstantsInfo->pValues, pPushConstantsInfo->size);
++   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_FRAGMENT_BIT) {
++      if (changed || (cmdbuf->state.push_constants.fs_valid & mask) != mask) {
++         gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
++         cmdbuf->state.push_constants.fs_valid |= mask;
++      }
++   }
++
++   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
++      if (changed || (cmdbuf->state.push_constants.cs_valid & mask) != mask) {
++         compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
++         cmdbuf->state.push_constants.cs_valid |= mask;
++      }
++   }
+ }
+-- 
+2.54.0 (Apple Git-157)
+

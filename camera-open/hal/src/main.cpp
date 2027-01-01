@@ -44,6 +44,7 @@ int main() {
         backend = std::make_shared<mindone::cam::hal::MtkIsp6sLegacyBackend>();
     } else {
         mindone::cam::hal::V4l2DevicePaths v4l2_paths;
+        v4l2_paths.buffer_count = 6U;
         v4l2_paths.defer_raw10_unpack = true;
         v4l2_paths.exposure_pipeline_lag_frames = 2U;
         backend = std::make_shared<mindone::cam::hal::V4l2CaptureBackend>(v4l2_paths);
@@ -57,6 +58,7 @@ int main() {
 
 #if defined(MINDONE_ANDROID_SOONG_BUILD)
     std::thread([core]() {
+        core->prewarmDefaultLook();
         core->prewarmEeprom();
     }).detach();
     std::thread([core]() {
@@ -82,6 +84,7 @@ int main() {
     core->setOisDriver(ois);
 
     auto imu = std::make_shared<mindone::cam::hal::HfImuPoller>();
+    imu->setEnableAccelerometer(true);
     core->setImuGyroDriver(imu);
 
 #if defined(MINDONE_ANDROID_SOONG_BUILD)

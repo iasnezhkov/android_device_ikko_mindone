@@ -178,22 +178,32 @@ void decodePdafMetaBufferImpl(const uint8_t* data, size_t bytes, uint32_t width_
     if (pairs_per_row < 16U) {
         return;
     }
-    const uint32_t roi_w = std::min<uint32_t>(64U, pairs_per_row);
-    const uint32_t roi_h = std::min<uint32_t>(16U, rows);
     const float rx0 = std::isfinite(af_roi_norm[0]) ? std::clamp(af_roi_norm[0], 0.0f, 1.0f) : 0.30f;
     const float ry0 = std::isfinite(af_roi_norm[1]) ? std::clamp(af_roi_norm[1], 0.0f, 1.0f) : 0.30f;
     const float rx1 = std::clamp(std::isfinite(af_roi_norm[2]) ? af_roi_norm[2] : 0.70f, rx0, 1.0f);
     const float ry1 = std::clamp(std::isfinite(af_roi_norm[3]) ? af_roi_norm[3] : 0.70f, ry0, 1.0f);
+    const uint32_t min_w = std::min<uint32_t>(48U, pairs_per_row);
+    const uint32_t max_w = std::min<uint32_t>(256U, pairs_per_row);
+    const uint32_t span_w = static_cast<uint32_t>(
+        std::lround((rx1 - rx0) * static_cast<float>(pairs_per_row)));
+    const uint32_t roi_w = std::clamp(span_w, min_w, max_w) & ~1U;
+    const uint32_t min_h = std::min<uint32_t>(16U, rows);
+    const uint32_t max_h = std::min<uint32_t>(128U, rows);
+    const uint32_t span_h =
+        static_cast<uint32_t>(std::lround((ry1 - ry0) * static_cast<float>(rows)));
+    const uint32_t src_roi_h = std::clamp(span_h, min_h, max_h);
+    const uint32_t y_stride = std::max<uint32_t>(1U, (src_roi_h + 31U) / 32U);
+    const uint32_t roi_h = std::max<uint32_t>(4U, (src_roi_h + y_stride - 1U) / y_stride);
     const float cx = 0.5f * (rx0 + rx1);
     const float cy = 0.5f * (ry0 + ry1);
     const uint32_t max_x_start = pairs_per_row - roi_w;
-    const uint32_t max_y_start = rows - roi_h;
+    const uint32_t max_y_start = rows - src_roi_h;
     const int32_t raw_x_start =
         static_cast<int32_t>(std::lround(cx * static_cast<float>(pairs_per_row) -
                                          0.5f * static_cast<float>(roi_w)));
     const int32_t raw_y_start =
         static_cast<int32_t>(std::lround(cy * static_cast<float>(rows) -
-                                         0.5f * static_cast<float>(roi_h)));
+                                         0.5f * static_cast<float>(src_roi_h)));
     const uint32_t x_pair_start = static_cast<uint32_t>(
         std::clamp(raw_x_start, 0, static_cast<int32_t>(max_x_start)));
     const uint32_t y_start = static_cast<uint32_t>(
@@ -214,7 +224,8 @@ void decodePdafMetaBufferImpl(const uint8_t* data, size_t bytes, uint32_t width_
         return static_cast<float>(dn) * (1.0f / 1023.0f);
     };
     for (uint32_t y = 0; y < roi_h; ++y) {
-        const uint8_t* row_ptr = data + static_cast<size_t>(y_start + y) * width_bytes;
+        const uint32_t src_y = std::min(y_start + y * y_stride, rows - 1U);
+        const uint8_t* row_ptr = data + static_cast<size_t>(src_y) * width_bytes;
         for (uint32_t x = 0; x < roi_w; ++x) {
             const uint32_t px0 = (x_pair_start + x) * 2U;
             const size_t idx = static_cast<size_t>(y) * roi_w + x;
@@ -392,10 +403,6 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
 
         const std::string seninf_path =
             !topology_.seninf_dev_node.empty() ? topology_.seninf_dev_node : paths_.seninf_subdev;
-        const std::string cama_path =
-            !topology_.cama_dev_node.empty() ? topology_.cama_dev_node : paths_.raw_full_dev;
-        const std::string pdaf_path =
-            !topology_.pdaf_dev_node.empty() ? topology_.pdaf_dev_node : paths_.pdaf_meta_dev;
         const std::string vcm_path =
             !topology_.vcm_dev_node.empty() ? topology_.vcm_dev_node : paths_.vcm_subdev;
         const std::string flash_path =
@@ -403,12 +410,6 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
 
         if (!seninf_path.empty()) {
             seninf_fd_ = fd_ops_->open(seninf_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-        }
-        if (!cama_path.empty()) {
-            full_fd_ = fd_ops_->open(cama_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-        }
-        if (!pdaf_path.empty()) {
-            pdaf_fd_ = fd_ops_->open(pdaf_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
         }
         if (!vcm_path.empty()) {
             vcm_fd_ = fd_ops_->open(vcm_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -501,17 +502,20 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 return sst;
             }
         }
+        const uint32_t cap_12m =
+            (paths_.buffer_count > 8U) ? std::min<uint32_t>(paths_.buffer_count, 12U) : 7U;
         const uint32_t expected_mode_cap =
             (mode.width >= 8192U || mode.height >= 6144U)
                 ? 5U
                 : ((mode.width >= 4096U && mode.height >= 3072U)
-                       ? (video_only_buffers_ ? 4U : 7U)
+                       ? (video_only_buffers_ ? 4U : cap_12m)
                        : (video_only_buffers_ ? 4U : paths_.buffer_count));
         const uint32_t expected_mmap_bufs =
             std::max<uint32_t>(std::min<uint32_t>(paths_.buffer_count, expected_mode_cap), 3U);
         const bool can_reuse_mmap =
             was_warm_resume && buffers_allocated_ && active_memory_type_ == V4L2_MEMORY_MMAP &&
             paths_.memory_mode == V4l2MemoryMode::Mmap &&
+            allocated_non_coherent_ == !skip_cpu_cache_inval_ &&
             mapped_bufs_.size() >= expected_mmap_bufs &&
             active_mode_.id == mode.id && active_mode_.width == mode.width &&
             active_mode_.height == mode.height &&
@@ -527,6 +531,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                     qbuf.memory = V4L2_MEMORY_MMAP;
                     qbuf.index = i;
                     qbuf.length = static_cast<uint32_t>(mapped_bufs_[i].len);
+                    qbuf.flags = mmapQueueCacheFlags();
                     if (ioctlRetry(active_fd_, VIDIOC_QBUF, &qbuf) < 0) {
                         requeue_ok = false;
                         break;
@@ -573,6 +578,14 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
 
         if (expected.uses_cam_a_bypass) {
             if (full_fd_ < 0) {
+                const std::string cama_path = !topology_.cama_dev_node.empty()
+                                                  ? topology_.cama_dev_node
+                                                  : paths_.raw_full_dev;
+                if (!cama_path.empty()) {
+                    full_fd_ = fd_ops_->open(cama_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+                }
+            }
+            if (full_fd_ < 0) {
                 return Status::Error(ErrorCode::NotFound,
                                      "CAM_A 50MP V4L2 node unavailable: " + paths_.raw_full_dev);
             }
@@ -580,6 +593,14 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             expected.pdaf_enabled = false;
         } else {
             active_fd_ = raw_fd_;
+            if (expected.pdaf_enabled && pdaf_fd_ < 0) {
+                const std::string pdaf_path = !topology_.pdaf_dev_node.empty()
+                                                  ? topology_.pdaf_dev_node
+                                                  : paths_.pdaf_meta_dev;
+                if (!pdaf_path.empty()) {
+                    pdaf_fd_ = fd_ops_->open(pdaf_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+                }
+            }
             if (pdaf_fd_ < 0) {
                 expected.pdaf_enabled = false;
             }
@@ -685,6 +706,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                     qbuf.memory = V4L2_MEMORY_MMAP;
                     qbuf.index = i;
                     qbuf.length = static_cast<uint32_t>(mapped_bufs_[i].len);
+                    qbuf.flags = mmapQueueCacheFlags();
                     if (ioctlRetry(active_fd_, VIDIOC_QBUF, &qbuf) < 0) {
                         return Status::Error(ErrorCode::HardwareError, "re-queue VIDIOC_QBUF failed");
                     }
@@ -744,9 +766,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 b.m.fd = dmabuf_slots_[b.index].dmabuf_fd;
                 b.length = static_cast<uint32_t>(dmabuf_slots_[b.index].length);
             } else if (active_memory_type_ == V4L2_MEMORY_MMAP) {
-#ifdef V4L2_BUF_FLAG_NO_CACHE_CLEAN
-                b.flags |= V4L2_BUF_FLAG_NO_CACHE_CLEAN;
-#endif
+                b.flags |= mmapQueueCacheFlags();
             }
             (void)ioctlRetry(active_fd_, VIDIOC_QBUF, &b);
         };
@@ -980,10 +1000,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                     out_frame->raw.borrowed_cpu_sync_fn = nullptr;
                 }
                 struct v4l2_buffer qbuf = buf;
-                qbuf.flags = 0;
-#ifdef V4L2_BUF_FLAG_NO_CACHE_CLEAN
-                qbuf.flags |= V4L2_BUF_FLAG_NO_CACHE_CLEAN;
-#endif
+                qbuf.flags = mmapQueueCacheFlags();
                 out_frame->raw.borrowed_lease =
                     std::make_shared<V4l2BufLease>(lease_guard_, fd_ops_, active_fd_, qbuf);
                 borrowed_zero_copy = true;
@@ -1385,6 +1402,30 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
 
     uint32_t lastFrameSyncSequence() const override { return last_frame_sync_seq_; }
 
+    std::vector<V4l2ExportedDmabuf> exportedVideoDmabufs() const override {
+        std::vector<V4l2ExportedDmabuf> out;
+        if (!buffers_allocated_ || active_memory_type_ != V4L2_MEMORY_MMAP ||
+            !uses_mtk_raw10_packing_ || !paths_.defer_raw10_unpack || negotiated_.width < 4U ||
+            negotiated_.height < 4U || (negotiated_.width % 4U) != 0U) {
+            return out;
+        }
+        const size_t min_stride = static_cast<size_t>(negotiated_.width / 4U) * 5U;
+        const size_t stride =
+            negotiated_.bytes_per_line >= min_stride ? negotiated_.bytes_per_line : min_stride;
+        if ((stride & 3U) != 0U) {
+            return out;
+        }
+        const size_t req_bytes = ((stride * static_cast<size_t>(negotiated_.height)) + 3U) & ~3U;
+        out.reserve(mapped_bufs_.size());
+        for (uint32_t i = 0U; i < static_cast<uint32_t>(mapped_bufs_.size()); ++i) {
+            if (mapped_bufs_[i].expbuf_fd >= 0 && mapped_bufs_[i].len >= req_bytes) {
+                out.push_back({(buffer_gen_ << 32U) | static_cast<uint64_t>(i),
+                               mapped_bufs_[i].expbuf_fd, mapped_bufs_[i].len, req_bytes});
+            }
+        }
+        return out;
+    }
+
     void closeDevices() override {
         if (streaming_) {
             (void)setStreaming(false);
@@ -1690,14 +1731,6 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             }
         }
 
-        struct v4l2_ext_control hb_ctrl{};
-        hb_ctrl.id = V4L2_CID_HBLANK;
-        struct v4l2_ext_controls hb_ext{};
-        hb_ext.which = V4L2_CTRL_WHICH_CUR_VAL;
-        hb_ext.count = 1;
-        hb_ext.controls = &hb_ctrl;
-        (void)fd_ops_->ioctl(sensor_fd_, VIDIOC_G_EXT_CTRLS, &hb_ext);
-
         if (seninf_fd_ >= 0) {
             struct v4l2_subdev_format ifmt = sfmt;
             ifmt.pad = kSeninfPadSink;
@@ -1764,21 +1797,31 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             return Status::Ok();
         }
 
+        const uint32_t cap_12m =
+            (paths_.buffer_count > 8U) ? std::min<uint32_t>(paths_.buffer_count, 12U) : 7U;
         const uint32_t mode_cap =
             (active_mode_.width >= 8192U || active_mode_.height >= 6144U)
                 ? 5U
                 : ((active_mode_.width >= 4096U && active_mode_.height >= 3072U)
-                       ? (video_only_buffers_ ? 4U : 7U)
+                       ? (video_only_buffers_ ? 4U : cap_12m)
                        : (video_only_buffers_ ? 4U : paths_.buffer_count));
         const uint32_t target_bufs = std::min<uint32_t>(paths_.buffer_count, mode_cap);
         struct v4l2_requestbuffers req{};
         req.count = std::max<uint32_t>(target_bufs, 3U);
         req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         req.memory = V4L2_MEMORY_MMAP;
+        bool want_non_coherent = false;
 #ifdef V4L2_MEMORY_FLAG_NON_COHERENT
-        req.flags = V4L2_MEMORY_FLAG_NON_COHERENT;
+        if (!skip_cpu_cache_inval_) {
+            req.flags = V4L2_MEMORY_FLAG_NON_COHERENT;
+            want_non_coherent = true;
+        }
 #endif
+        allocated_non_coherent_ = false;
         if (fd_ops_->ioctl(active_fd_, VIDIOC_REQBUFS, &req) < 0 || req.count == 0U) {
+            if (!want_non_coherent) {
+                return Status::Error(ErrorCode::HardwareError, "MMAP VIDIOC_REQBUFS failed");
+            }
             req = {};
             req.count = std::max<uint32_t>(target_bufs, 3U);
             req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -1786,6 +1829,8 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
             if (fd_ops_->ioctl(active_fd_, VIDIOC_REQBUFS, &req) < 0 || req.count == 0U) {
                 return Status::Error(ErrorCode::HardwareError, "MMAP VIDIOC_REQBUFS failed");
             }
+        } else {
+            allocated_non_coherent_ = want_non_coherent;
         }
         active_memory_type_ = V4L2_MEMORY_MMAP;
         active_buf_count_ = req.count;
@@ -1815,10 +1860,7 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
                 exp_fd = expbuf.fd;
             }
             mapped_bufs_[i] = {ptr, qbuf.length, exp_fd};
-            qbuf.flags = 0;
-#ifdef V4L2_BUF_FLAG_NO_CACHE_CLEAN
-            qbuf.flags |= V4L2_BUF_FLAG_NO_CACHE_CLEAN;
-#endif
+            qbuf.flags = mmapQueueCacheFlags();
             if (ioctlRetry(active_fd_, VIDIOC_QBUF, &qbuf) < 0) {
                 releaseVideoBuffers();
                 return Status::Error(ErrorCode::HardwareError, "initial VIDIOC_QBUF failed");
@@ -1979,13 +2021,26 @@ class MediaControllerV4l2Transport : public IV4l2Transport {
     uint32_t pdaf_buffersize_ = 0;
     uint32_t last_frame_sync_seq_ = 0;
     uint32_t active_mbus_code_ = 0;
+    uint32_t mmapQueueCacheFlags() const {
+        uint32_t flags = 0U;
+#ifdef V4L2_BUF_FLAG_NO_CACHE_CLEAN
+        flags |= V4L2_BUF_FLAG_NO_CACHE_CLEAN;
+#endif
+#ifdef V4L2_BUF_FLAG_NO_CACHE_INVALIDATE
+        if (skip_cpu_cache_inval_ && !allocated_non_coherent_) {
+            flags |= V4L2_BUF_FLAG_NO_CACHE_INVALIDATE;
+        }
+#endif
+        return flags;
+    }
+
     void setVideoOnlyBuffers(bool video_only) override { video_only_buffers_ = video_only; }
     void setSkipCpuCacheInvalidate(bool skip_inval) override {
-        (void)skip_inval;
-        skip_cpu_cache_inval_ = false;
+        skip_cpu_cache_inval_ = skip_inval;
     }
 
     bool buffers_allocated_ = false;
+    bool allocated_non_coherent_ = false;
     bool buffers_queued_ = false;
     bool pdaf_buffers_queued_ = false;
     bool streaming_ = false;
@@ -2346,6 +2401,11 @@ V4l2MediaTopology V4l2CaptureBackend::mediaTopology() const {
 uint32_t V4l2CaptureBackend::lastFrameSyncSequence() const {
     std::lock_guard<std::mutex> lk(mu_);
     return transport_ ? transport_->lastFrameSyncSequence() : 0U;
+}
+
+std::vector<V4l2ExportedDmabuf> V4l2CaptureBackend::exportedVideoDmabufs() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return transport_ ? transport_->exportedVideoDmabufs() : std::vector<V4l2ExportedDmabuf>{};
 }
 
 Status V4l2CaptureBackend::enterWarmStandby() {

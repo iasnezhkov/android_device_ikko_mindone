@@ -206,6 +206,12 @@ struct venc_mt6789_enc {
     uint32_t idr_frame_num;
     uint32_t idr_id;
     uint64_t encoded_frames;
+
+    uint8_t cached_hdr[256];
+    size_t cached_hdr_len;
+    bool hdr_valid;
+    uint8_t *prepend_scratch;
+    uint32_t prepend_scratch_cap;
 };
 
 struct venc_frame_io {

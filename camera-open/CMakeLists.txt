@@ -114,6 +114,7 @@ if(MINDONE_COMPILE_SHADERS)
             hdr_align_merge
             video_isp_eis
             nv12_scale_convert
+            portrait_bokeh
         )
         set(SPV_OUTPUTS "")
         foreach(SH ${MINDONE_SHADERS})

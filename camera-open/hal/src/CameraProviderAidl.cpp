@@ -61,6 +61,9 @@ AsyncCaptureSession::AsyncCaptureSession(std::shared_ptr<CameraSessionCore> sess
       on_notify_(std::move(on_notify)),
       on_result_(std::move(on_result)),
       fence_wait_(std::move(fence_wait)) {
+    if (session_) {
+        session_->setAsyncStillDrainSafe(true);
+    }
     still_worker_ = std::thread(&AsyncCaptureSession::stillWorkerLoop, this);
     worker_ = std::thread(&AsyncCaptureSession::workerLoop, this);
 }
@@ -261,10 +264,13 @@ void AsyncCaptureSession::stillWorkerLoop() {
 
         if (flushing_.load(std::memory_order_acquire) || closed_.load(std::memory_order_acquire) ||
             !job.task) {
+            job.task.reset();
             deliverStillBufferErrors(job);
         } else {
+            const uint64_t task_ts_ns = job.task->sensor_timestamp_ns;
             std::vector<OutputFrame> still_outputs;
             Status st = CameraSessionCore::executeDeferredStillTask(*job.task, &still_outputs);
+            job.task.reset();
             if (!st.ok() || flushing_.load(std::memory_order_acquire) ||
                 closed_.load(std::memory_order_acquire)) {
                 deliverStillBufferErrors(job);
@@ -275,7 +281,7 @@ void AsyncCaptureSession::stillWorkerLoop() {
                 res.input_buffer_id = 0;
                 res.partial_result = 0;
                 res.core_result.frame_number = job.frame_number;
-                res.core_result.sensor_timestamp_ns = job.task->sensor_timestamp_ns;
+                res.core_result.sensor_timestamp_ns = task_ts_ns;
                 res.core_result.status = Status::Ok();
                 res.core_result.outputs = std::move(still_outputs);
                 res.buffers.reserve(job.buffers.size());
@@ -361,6 +367,9 @@ void AsyncCaptureSession::workerLoop() {
                            closed_.load(std::memory_order_acquire);
                 });
             }
+            if (session_ && session_->requestNeedsMaxResModeSwitch(job.request)) {
+                waitForStillDrain();
+            }
             if (flushing_.load(std::memory_order_acquire) ||
                 closed_.load(std::memory_order_acquire)) {
                 waitForStillDrain();
@@ -374,6 +383,7 @@ void AsyncCaptureSession::workerLoop() {
                              : Status::Error(ErrorCode::InvalidState, "session null");
                 if (!st.ok() || flushing_.load(std::memory_order_acquire) ||
                     closed_.load(std::memory_order_acquire)) {
+                    deferred_still.reset();
                     waitForStillDrain();
                     deliverRequestError(job);
                 } else {
@@ -2026,6 +2036,9 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
           req_queue_(1024 * 1024, false),
           res_queue_(1024 * 1024, false),
           chars_(session_ ? session_->characteristics() : StaticCameraCharacteristics{}) {
+        if (session_) {
+            session_->setAsyncStillDrainSafe(true);
+        }
         still_worker_ = std::thread(&OpenCameraDeviceSessionAidl::stillWorkerLoop, this);
         worker_ = std::thread(&OpenCameraDeviceSessionAidl::workerLoop, this);
     }
@@ -2144,109 +2157,112 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
             return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
         }
 
-        std::lock_guard<std::mutex> lock(state_mu_);
-        if (!session_) {
-            return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
-        }
-        uint32_t session_max_fps = 0U;
-        if (config.operationMode == ad::StreamConfigurationMode::CONSTRAINED_HIGH_SPEED_MODE) {
-            bool all_720p_or_smaller = !config.streams.empty();
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            if (!session_) {
+                return aidlStatus(ac::Status::CAMERA_DISCONNECTED);
+            }
+            uint32_t session_max_fps = 0U;
+            if (config.operationMode == ad::StreamConfigurationMode::CONSTRAINED_HIGH_SPEED_MODE) {
+                bool all_720p_or_smaller = !config.streams.empty();
+                for (const auto& s : config.streams) {
+                    if (s.width > 1280 || s.height > 720) {
+                        all_720p_or_smaller = false;
+                        break;
+                    }
+                }
+                session_max_fps = all_720p_or_smaller ? 120U : 60U;
+            }
+            if (config.sessionParams.metadata.size() >= 16U) {
+                const camera_metadata_t* sp = reinterpret_cast<const camera_metadata_t*>(
+                    config.sessionParams.metadata.data());
+                size_t expected_size = config.sessionParams.metadata.size();
+                if (validate_camera_metadata_structure(sp, &expected_size) == 0) {
+                    camera_metadata_ro_entry_t fps_e{};
+                    if (find_camera_metadata_ro_entry(sp, ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
+                                                      &fps_e) == 0 &&
+                        fps_e.type == TYPE_INT32 && fps_e.count >= 2 && fps_e.data.i32[1] > 0) {
+                        session_max_fps =
+                            static_cast<uint32_t>(std::min(fps_e.data.i32[1], 240));
+                    }
+                }
+            }
+            const uint32_t jpeg_max_size = defaultJpegMaxSizeBytes(chars_);
+            std::vector<StreamConfig> internal;
+            internal.reserve(config.streams.size());
+            std::vector<ad::HalStream> next_hal_streams;
+            next_hal_streams.reserve(config.streams.size());
+            std::unordered_map<int32_t, StreamMeta> next_stream_configs;
             for (const auto& s : config.streams) {
-                if (s.width > 1280 || s.height > 720) {
-                    all_720p_or_smaller = false;
-                    break;
+                if (s.id < 0 || s.width <= 0 || s.height <= 0) {
+                    return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
+                }
+                StreamConfig sc;
+                sc.stream_id = s.id;
+                sc.width = static_cast<uint32_t>(s.width);
+                sc.height = static_cast<uint32_t>(s.height);
+                sc.format = mapAidlStreamFormat(s);
+                sc.use_case = mapAidlUseCase(s);
+                sc.max_resolution = isAidlStreamMaxResolution(s, chars_);
+                sc.dynamic_range_hlg10 = (static_cast<uint64_t>(s.dynamicRangeProfile) > 1ULL);
+                sc.target_max_fps = session_max_fps;
+                internal.push_back(sc);
+
+                ad::HalStream hs;
+                hs.id = s.id;
+                hs.overrideFormat = (s.format == agc::PixelFormat::IMPLEMENTATION_DEFINED)
+                                        ? agc::PixelFormat::YCBCR_420_888
+                                        : s.format;
+                hs.producerUsage = static_cast<agc::BufferUsage>(
+                    static_cast<uint64_t>(agc::BufferUsage::CAMERA_OUTPUT) |
+                    static_cast<uint64_t>(agc::BufferUsage::CPU_WRITE_OFTEN));
+                hs.consumerUsage = static_cast<agc::BufferUsage>(0);
+                if (sc.format == StreamFormat::Blob || sc.format == StreamFormat::JpegR) {
+                    hs.maxBuffers = 2;
+                } else if (sc.format == StreamFormat::Raw16) {
+                    hs.maxBuffers = 3;
+                } else if (sc.use_case == StreamUseCase::VideoRecord) {
+                    hs.maxBuffers = 5;
+                } else {
+                    hs.maxBuffers = 4;
+                }
+                if (static_cast<int32_t>(s.dataSpace) == 0 &&
+                    (sc.format == StreamFormat::Ycbcr420888 ||
+                     sc.format == StreamFormat::ImplementationDefined)) {
+                    hs.overrideDataSpace = static_cast<agc::Dataspace>(
+                        sc.use_case == StreamUseCase::VideoRecord ? 0x10c10000 : 0x08c20000);
+                } else {
+                    hs.overrideDataSpace = s.dataSpace;
+                }
+                hs.physicalCameraId = "";
+                hs.supportOffline = false;
+                next_hal_streams.push_back(hs);
+
+                StreamMeta meta;
+                meta.config = sc;
+                meta.ahwb_format =
+                    (sc.format == StreamFormat::Blob || sc.format == StreamFormat::JpegR)
+                        ? ahwbFormatForStream(sc.format)
+                        : static_cast<uint32_t>(hs.overrideFormat);
+                meta.explicit_blob_size = s.bufferSize > 0 ? static_cast<size_t>(s.bufferSize) : 0U;
+                meta.blob_buffer_size =
+                    s.bufferSize > 0 ? static_cast<uint32_t>(s.bufferSize) : jpeg_max_size;
+                meta.jpeg_max_size = jpeg_max_size;
+                meta.usage = static_cast<uint64_t>(s.usage) | static_cast<uint64_t>(hs.producerUsage);
+                if (!next_stream_configs.emplace(s.id, meta).second) {
+                    return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
                 }
             }
-            session_max_fps = all_720p_or_smaller ? 120U : 60U;
+            Status cfg_st = session_->configureStreams(internal);
+            if (!cfg_st.ok()) {
+                return toAidlStatus(cfg_st);
+            }
+            clearBufferCacheLocked(false);
+            stream_configs_ = std::move(next_stream_configs);
+            last_settings_.clear();
+            has_cached_req_ = false;
+            *hal_streams = std::move(next_hal_streams);
         }
-        if (config.sessionParams.metadata.size() >= 16U) {
-            const camera_metadata_t* sp = reinterpret_cast<const camera_metadata_t*>(
-                config.sessionParams.metadata.data());
-            size_t expected_size = config.sessionParams.metadata.size();
-            if (validate_camera_metadata_structure(sp, &expected_size) == 0) {
-                camera_metadata_ro_entry_t fps_e{};
-                if (find_camera_metadata_ro_entry(sp, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &fps_e) ==
-                        0 &&
-                    fps_e.type == TYPE_INT32 && fps_e.count >= 2 && fps_e.data.i32[1] > 0) {
-                    session_max_fps =
-                        static_cast<uint32_t>(std::min(fps_e.data.i32[1], 240));
-                }
-            }
-        }
-        const uint32_t jpeg_max_size = defaultJpegMaxSizeBytes(chars_);
-        std::vector<StreamConfig> internal;
-        internal.reserve(config.streams.size());
-        std::vector<ad::HalStream> next_hal_streams;
-        next_hal_streams.reserve(config.streams.size());
-        std::unordered_map<int32_t, StreamMeta> next_stream_configs;
-        for (const auto& s : config.streams) {
-            if (s.id < 0 || s.width <= 0 || s.height <= 0) {
-                return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
-            }
-            StreamConfig sc;
-            sc.stream_id = s.id;
-            sc.width = static_cast<uint32_t>(s.width);
-            sc.height = static_cast<uint32_t>(s.height);
-            sc.format = mapAidlStreamFormat(s);
-            sc.use_case = mapAidlUseCase(s);
-            sc.max_resolution = isAidlStreamMaxResolution(s, chars_);
-            sc.dynamic_range_hlg10 = (static_cast<uint64_t>(s.dynamicRangeProfile) > 1ULL);
-            sc.target_max_fps = session_max_fps;
-            internal.push_back(sc);
-
-            ad::HalStream hs;
-            hs.id = s.id;
-            hs.overrideFormat = (s.format == agc::PixelFormat::IMPLEMENTATION_DEFINED)
-                                    ? agc::PixelFormat::YCBCR_420_888
-                                    : s.format;
-            hs.producerUsage = static_cast<agc::BufferUsage>(
-                static_cast<uint64_t>(agc::BufferUsage::CAMERA_OUTPUT) |
-                static_cast<uint64_t>(agc::BufferUsage::CPU_WRITE_OFTEN));
-            hs.consumerUsage = static_cast<agc::BufferUsage>(0);
-            if (sc.format == StreamFormat::Blob || sc.format == StreamFormat::JpegR) {
-                hs.maxBuffers = 2;
-            } else if (sc.format == StreamFormat::Raw16) {
-                hs.maxBuffers = 3;
-            } else if (sc.use_case == StreamUseCase::VideoRecord) {
-                hs.maxBuffers = 5;
-            } else {
-                hs.maxBuffers = 4;
-            }
-            if (static_cast<int32_t>(s.dataSpace) == 0 &&
-                (sc.format == StreamFormat::Ycbcr420888 ||
-                 sc.format == StreamFormat::ImplementationDefined)) {
-                hs.overrideDataSpace = static_cast<agc::Dataspace>(
-                    sc.use_case == StreamUseCase::VideoRecord ? 0x10c10000 : 0x08c20000);
-            } else {
-                hs.overrideDataSpace = s.dataSpace;
-            }
-            hs.physicalCameraId = "";
-            hs.supportOffline = false;
-            next_hal_streams.push_back(hs);
-
-            StreamMeta meta;
-            meta.config = sc;
-            meta.ahwb_format = (sc.format == StreamFormat::Blob || sc.format == StreamFormat::JpegR)
-                                   ? ahwbFormatForStream(sc.format)
-                                   : static_cast<uint32_t>(hs.overrideFormat);
-            meta.explicit_blob_size = s.bufferSize > 0 ? static_cast<size_t>(s.bufferSize) : 0U;
-            meta.blob_buffer_size =
-                s.bufferSize > 0 ? static_cast<uint32_t>(s.bufferSize) : jpeg_max_size;
-            meta.jpeg_max_size = jpeg_max_size;
-            meta.usage = static_cast<uint64_t>(s.usage) | static_cast<uint64_t>(hs.producerUsage);
-            if (!next_stream_configs.emplace(s.id, meta).second) {
-                return aidlStatus(ac::Status::ILLEGAL_ARGUMENT);
-            }
-        }
-        Status cfg_st = session_->configureStreams(internal);
-        if (!cfg_st.ok()) {
-            return toAidlStatus(cfg_st);
-        }
-        clearBufferCacheLocked();
-        stream_configs_ = std::move(next_stream_configs);
-        last_settings_.clear();
-        has_cached_req_ = false;
-        *hal_streams = std::move(next_hal_streams);
         return ScopedAStatus::ok();
     }
 
@@ -2856,10 +2872,12 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
 
             if (flushing_.load(std::memory_order_acquire) ||
                 closed_.load(std::memory_order_acquire) || !job.task) {
+                job.task.reset();
                 deliverStillBufferErrors(job);
             } else {
                 std::vector<OutputFrame> still_outputs;
                 Status st = CameraSessionCore::executeDeferredStillTask(*job.task, &still_outputs);
+                job.task.reset();
                 if (!st.ok() || flushing_.load(std::memory_order_acquire) ||
                     closed_.load(std::memory_order_acquire)) {
                     deliverStillBufferErrors(job);
@@ -2886,8 +2904,8 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
         }
     }
 
-    void clearBufferCacheLocked() {
-        if (session_) {
+    void clearBufferCacheLocked(bool clear_vk_dmabufs = true) {
+        if (clear_vk_dmabufs && session_) {
             session_->clearImportedDmabufs();
         }
         for (auto& kv : buffer_cache_) {
@@ -2943,7 +2961,9 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
             QueuedJob job;
             {
                 std::unique_lock<std::mutex> qlock(queue_mu_);
-                queue_cv_.wait(qlock, [this]() { return stop_worker_ || !pending_jobs_.empty(); });
+                queue_cv_.wait(qlock, [this]() {
+                    return stop_worker_ || !pending_jobs_.empty();
+                });
                 if (stop_worker_ && pending_jobs_.empty()) {
                     return;
                 }
@@ -2965,16 +2985,19 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                                closed_.load(std::memory_order_acquire);
                     });
                 }
+                std::shared_ptr<CameraSessionCore> sess_copy;
+                {
+                    std::lock_guard<std::mutex> lock(state_mu_);
+                    sess_copy = session_;
+                }
+                if (sess_copy && sess_copy->requestNeedsMaxResModeSwitch(job.internal)) {
+                    waitForStillDrain();
+                }
                 if (flushing_.load(std::memory_order_acquire) ||
                     closed_.load(std::memory_order_acquire)) {
                     waitForStillDrain();
                     deliverRequestError(job);
                 } else {
-                    std::shared_ptr<CameraSessionCore> sess_copy;
-                    {
-                        std::lock_guard<std::mutex> lock(state_mu_);
-                        sess_copy = session_;
-                    }
                     CaptureResult res;
                     std::unique_ptr<DeferredStillTask> deferred_still;
                     job.internal.acquire_direct_nv12_target =
@@ -3189,6 +3212,7 @@ class OpenCameraDeviceSessionAidl : public ad::BnCameraDeviceSession {
                     }
                     if (!st.ok() || flushing_.load(std::memory_order_acquire) ||
                         closed_.load(std::memory_order_acquire)) {
+                        deferred_still.reset();
                         waitForStillDrain();
                         deliverRequestError(job);
                     } else {

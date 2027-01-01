@@ -22,12 +22,14 @@
 
 namespace mindone::cam::hal {
 
+constexpr uint8_t kHfSensorTypeAccelerometer = 1U;
 constexpr uint8_t kHfSensorTypeGyroscope = 4U;
 constexpr uint8_t kHfActionDisable = 0U;
 constexpr uint8_t kHfActionEnable = 1U;
 constexpr uint8_t kHfEventActionData = 0U;
 constexpr uint32_t kHfIoctlRequestSensorInfo = 0xC0446106U;
 constexpr float kHfDefaultGyroGain = 1000000.0f;
+constexpr float kHfDefaultAccelGain = 1000.0f;
 
 struct __attribute__((packed, aligned(4))) HfManagerBatch {
     int64_t delay;
@@ -102,6 +104,12 @@ class HfImuPoller : public IImuGyroDriver {
     Status startPolling(uint32_t target_hz, SampleCallback cb) override;
     void stopPolling() override;
     bool isPolling() const override;
+    void setEnableAccelerometer(bool enable) override;
+    bool isAccelerometerEnabled() const override {
+        return enable_accel_.load(std::memory_order_acquire);
+    }
+    bool latestAccelMps2(Vec3f* out_accel) const override;
+    bool latestGyroRps(Vec3f* out_gyro) const override;
 
     uint64_t deliveredSamples() const {
         return delivered_samples_.load(std::memory_order_acquire);
@@ -110,19 +118,28 @@ class HfImuPoller : public IImuGyroDriver {
     static bool isWriteCmdSuccess(ssize_t bytes_written);
     static Vec3f rotateDeviceGyroToCameraFrame(const Vec3f& dev_omega_rps,
                                                int32_t rear_orientation_deg);
+    static Vec3f rotateDeviceAccelToCameraFrame(const Vec3f& dev_accel_mps2,
+                                                int32_t rear_orientation_deg);
 
   private:
     void stopPollingLocked();
-    void pollLoop(int fd, int wake_rd_fd, uint32_t target_hz, float gain, SampleCallback cb);
+    void pollLoop(int fd, int wake_rd_fd, uint32_t target_hz, float gyro_gain,
+                  bool accel_enabled, float accel_gain, SampleCallback cb);
     void wakePollerLocked();
     void closeWakePipeLocked();
 
     std::string dev_path_;
     std::shared_ptr<IHfImuIo> io_;
     mutable std::mutex lifecycle_mu_;
+    mutable std::mutex sample_mu_;
     std::atomic<bool> polling_{false};
     std::atomic<bool> stop_{false};
+    std::atomic<bool> enable_accel_{false};
     std::atomic<uint64_t> delivered_samples_{0};
+    bool has_latest_accel_ = false;
+    Vec3f latest_accel_mps2_ = {0.0f, 9.81f, 0.0f};
+    bool has_latest_gyro_ = false;
+    Vec3f latest_gyro_rps_ = {0.0f, 0.0f, 0.0f};
     int wake_rd_fd_ = -1;
     int wake_wr_fd_ = -1;
     std::thread poll_thread_;

@@ -255,7 +255,7 @@ def compute_drops(extract_files_path: Path, flags: dict[str, str]) -> tuple[set[
 def _compute_extra_patches(flags: dict[str, str]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     bp_lib_removals: dict[str, set[str]] = {}
     elf_needed_removals: dict[str, set[str]] = {}
-    if flags.get('MINDONE_OPEN_VIDEO_SHIMS') == 'true':
+    if flags.get('MINDONE_OPEN_VIDEO_SHIMS') == 'true' and flags.get('MINDONE_OPEN_VCU') != 'true':
         bp_lib_removals['libvcodec_utility_v3a'] = {'libbwc'}
         bp_lib_removals['libvpudv3a_vcodec'] = {'libion_mtk'}
         elf_needed_removals['donor-lenovo-tb351fu/video/vendor/lib64/mt6789/libvcodec_utility_v3a.so'] = {

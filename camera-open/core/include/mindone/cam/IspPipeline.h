@@ -35,6 +35,8 @@ struct LinearIspConfig {
     bool enable_lsc = true;
     bool enable_ltm = true;
     bool enable_auto_exposure = true;
+    bool enable_video_digital_ae = true;
+    float video_backlit_k = 0.0f;
     bool enable_local_contrast = true;
     bool enable_chroma_nr = true;
     bool enable_luma_nr = true;

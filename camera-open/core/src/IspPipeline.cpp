@@ -2621,47 +2621,77 @@ Status Lut3D::loadCubeFile(const std::string& path, Lut3D* out_lut) {
         return Status::Error(ErrorCode::UnsupportedFormat, "cube LUT file size out of range");
     }
     f.seekg(0, std::ios::beg);
+    std::string buf(static_cast<size_t>(file_len), '\0');
+    f.read(buf.data(), file_len);
+    buf.resize(static_cast<size_t>(f.gcount()));
+
     Lut3D lut;
     size_t max_expected_floats = kMaxLutFloats;
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.empty() || line[0] == '#') {
+    const char* p = buf.c_str();
+    const char* end_all = p + buf.size();
+    while (p < end_all) {
+        const char* line_end = static_cast<const char*>(std::memchr(p, '\n', static_cast<size_t>(end_all - p)));
+        if (!line_end) {
+            line_end = end_all;
+        }
+        const char* cur = p;
+        p = (line_end < end_all) ? (line_end + 1) : end_all;
+        while (cur < line_end && (*cur == ' ' || *cur == '\t' || *cur == '\r')) {
+            ++cur;
+        }
+        if (cur >= line_end || *cur == '#') {
             continue;
         }
-        std::istringstream iss(line);
-        std::string tok;
-        iss >> tok;
-        if (tok == "LUT_3D_SIZE") {
-            uint32_t parsed_sz = 0;
-            if (!(iss >> parsed_sz) || parsed_sz < 2U || parsed_sz > 65U) {
+        const size_t rem = static_cast<size_t>(line_end - cur);
+        if (rem >= 11U && std::memcmp(cur, "LUT_3D_SIZE", 11U) == 0 &&
+            (rem == 11U || cur[11] == ' ' || cur[11] == '\t' || cur[11] == '\r')) {
+            const char* np = cur + 11U;
+            while (np < line_end && (*np == ' ' || *np == '\t')) {
+                ++np;
+            }
+            char* ep = nullptr;
+            unsigned long parsed = std::strtoul(np, &ep, 10);
+            if (ep == np || parsed < 2UL || parsed > 65UL) {
                 return Status::Error(ErrorCode::UnsupportedFormat, "invalid LUT_3D_SIZE");
             }
-            lut.size = parsed_sz;
+            lut.size = static_cast<uint32_t>(parsed);
             max_expected_floats = static_cast<size_t>(lut.size) * lut.size * lut.size * 3U;
             lut.table.reserve(max_expected_floats);
-        } else if (tok == "TITLE" || tok == "DOMAIN_MIN" || tok == "DOMAIN_MAX") {
             continue;
-        } else {
-            errno = 0;
-            char* end = nullptr;
-            float r = std::strtof(tok.c_str(), &end);
-            if (end == tok.c_str() || *end != '\0' || errno == ERANGE) {
-                continue;
-            }
-            float g = 0.0f;
-            float b = 0.0f;
-            if (iss >> g >> b) {
-                if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
-                    return Status::Error(ErrorCode::UnsupportedFormat, "non-finite LUT value");
-                }
-                if (lut.table.size() + 3U > max_expected_floats) {
-                    return Status::Error(ErrorCode::UnsupportedFormat, "cube LUT entry overflow");
-                }
-                lut.table.push_back(r);
-                lut.table.push_back(g);
-                lut.table.push_back(b);
-            }
         }
+        if ((rem >= 5U && std::memcmp(cur, "TITLE", 5U) == 0) ||
+            (rem >= 10U && std::memcmp(cur, "DOMAIN_MIN", 10U) == 0) ||
+            (rem >= 10U && std::memcmp(cur, "DOMAIN_MAX", 10U) == 0)) {
+            continue;
+        }
+        errno = 0;
+        char* e1 = nullptr;
+        float r = std::strtof(cur, &e1);
+        if (e1 == cur || e1 > line_end || errno == ERANGE ||
+            (e1 < line_end && *e1 != ' ' && *e1 != '\t' && *e1 != '\r')) {
+            continue;
+        }
+        errno = 0;
+        char* e2 = nullptr;
+        float g = std::strtof(e1, &e2);
+        if (e2 == e1 || e2 > line_end || errno == ERANGE) {
+            continue;
+        }
+        errno = 0;
+        char* e3 = nullptr;
+        float b = std::strtof(e2, &e3);
+        if (e3 == e2 || e3 > line_end || errno == ERANGE) {
+            continue;
+        }
+        if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+            return Status::Error(ErrorCode::UnsupportedFormat, "non-finite LUT value");
+        }
+        if (lut.table.size() + 3U > max_expected_floats) {
+            return Status::Error(ErrorCode::UnsupportedFormat, "cube LUT entry overflow");
+        }
+        lut.table.push_back(r);
+        lut.table.push_back(g);
+        lut.table.push_back(b);
     }
     if (!lut.valid()) {
         return Status::Error(ErrorCode::UnsupportedFormat, "invalid or incomplete .cube LUT");
@@ -2711,8 +2741,11 @@ Status LinearIspPipeline::finishLinearRgb(const RgbImageF32& camera_rgb,
 std::array<float, 8> estimateQuadRowFpn8(const RawImage& raw, const NoiseModel& noise,
                                          const LinearIspConfig& cfg) {
     std::array<float, 8> out = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const bool has_unpacked =
+        raw.pixels.size() >= static_cast<size_t>(raw.width) * raw.height && !raw.pixels.empty();
+    const bool has_packed = !has_unpacked && raw.hasPackedMtkRaw10();
     if (!cfg.enable_quad_row_fpn || !raw.is_quad_bayer || raw.height < 16U || raw.width < 16U ||
-        raw.pixels.size() < static_cast<size_t>(raw.width) * raw.height) {
+        (!has_unpacked && !has_packed)) {
         return out;
     }
 
@@ -2744,23 +2777,24 @@ std::array<float, 8> estimateQuadRowFpn8(const RawImage& raw, const NoiseModel& 
     const uint32_t w = raw.width;
     const uint32_t h = raw.height;
     const uint32_t step_x = (w >= 2048U) ? 6U : 2U;
-    const uint16_t* raw_ptr = raw.pixels.data();
+    const uint16_t* raw_ptr = has_unpacked ? raw.pixels.data() : nullptr;
+    RawImage::ScopedCpuReadSync cpu_sync(has_packed ? &raw : nullptr);
 
     std::array<double, 8> sum = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     std::array<uint64_t, 8> count = {0, 0, 0, 0, 0, 0, 0, 0};
 
     for (uint32_t y = 4U; y + 4U < h; ++y) {
         const uint32_t phase = (raw.sensor_crop_y + y) & 7U;
-        const uint16_t* row_c = raw_ptr + static_cast<size_t>(y) * w;
-        const uint16_t* row_u = raw_ptr + static_cast<size_t>(y - 4U) * w;
-        const uint16_t* row_d = raw_ptr + static_cast<size_t>(y + 4U) * w;
+        const uint16_t* row_c = raw_ptr ? (raw_ptr + static_cast<size_t>(y) * w) : nullptr;
+        const uint16_t* row_u = raw_ptr ? (raw_ptr + static_cast<size_t>(y - 4U) * w) : nullptr;
+        const uint16_t* row_d = raw_ptr ? (raw_ptr + static_cast<size_t>(y + 4U) * w) : nullptr;
         for (uint32_t x = 0U; x < w; x += step_x) {
             const uint8_t quad_ch = cfaChannelAt(raw.cfa, x >> 1U, y >> 1U);
             const float bl_ch = finiteOr(raw.black_level[quad_ch], 0.0f);
             const float lo_thresh = bl_ch - 4.0f * dn_scale;
-            const float c = static_cast<float>(row_c[x]);
-            const float u = static_cast<float>(row_u[x]);
-            const float d = static_cast<float>(row_d[x]);
+            const float c = static_cast<float>(row_c ? row_c[x] : raw.samplePixel(x, y));
+            const float u = static_cast<float>(row_u ? row_u[x] : raw.samplePixel(x, y - 4U));
+            const float d = static_cast<float>(row_d ? row_d[x] : raw.samplePixel(x, y + 4U));
             const float vmax = std::max({c, u, d});
             const float vmin = std::min({c, u, d});
             if (vmax > hi_thresh || vmin <= lo_thresh) {

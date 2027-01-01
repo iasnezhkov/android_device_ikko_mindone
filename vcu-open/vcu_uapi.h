@@ -46,12 +46,21 @@ extern "C" {
 
 #define MTK_VENC_HW_BASE_PHYS 0x17020000UL
 #define MTK_VENC_HW_REG_SIZE 0x2000UL
+#define MTK_VDEC_HW_BASE_PHYS 0x16000000UL
+#define MTK_VDEC_HW_REG_SIZE 0x40000UL
 
 #define MTK_MAX_ENC_CODECS_SUPPORT 64U
+#define MTK_MAX_DEC_CODECS_SUPPORT 128U
 #define VENC_VIDEO_MAX_PLANES 8U
+#define VDEC_VIDEO_MAX_PLANES 8U
 #define VENC_MAX_FB_NUM 64U
+#define DEC_MAX_FB_NUM 64U
+#define DEC_MAX_BS_NUM 64U
 #define MTK_VENC_HW_NUM 3U
+#define MTK_VDEC_HW_NUM 4U
 #define MTK_VENC_MULTIPLEX_RECORD_PARAM_SZ 10U
+#define VDEC_HDR10_PLUS_MAX_SIZE 128U
+#define VDEC_BW_COUNT 5U
 
 #define VCU_FOURCC(a, b, c, d) \
     ((uint32_t)(uint8_t)(a) | ((uint32_t)(uint8_t)(b) << 8) | \
@@ -75,6 +84,14 @@ extern "C" {
 #define VCU_PIX_FMT_HEVC VCU_FOURCC('H', 'E', 'V', 'C')
 #define VCU_PIX_FMT_H265 VCU_FOURCC('H', '2', '6', '5')
 #define VCU_PIX_FMT_HEIF VCU_FOURCC('H', 'E', 'I', 'F')
+#define VCU_PIX_FMT_VP8 VCU_FOURCC('V', 'P', '8', '0')
+#define VCU_PIX_FMT_VP9 VCU_FOURCC('V', 'P', '9', '0')
+#define VCU_PIX_FMT_MPEG4 VCU_FOURCC('M', 'P', 'G', '4')
+#define VCU_PIX_FMT_H263 VCU_FOURCC('H', '2', '6', '3')
+#define VCU_PIX_FMT_MM21 VCU_FOURCC('M', 'M', '2', '1')
+#define VCU_PIX_FMT_M21S VCU_FOURCC('M', '2', '1', 'S')
+#define VCU_PIX_FMT_MTST VCU_FOURCC('M', 'T', 'S', 'T')
+#define VCU_PIX_FMT_MTSR VCU_FOURCC('M', 'T', 'S', 'R')
 
 #define VCU_V4L2_H264_PROFILE_BASELINE 0U
 #define VCU_V4L2_H264_PROFILE_CONSTRAINED_BASELINE 1U
@@ -178,6 +195,150 @@ enum vcu_venc_codec_id {
     VENC_CODEC_H264 = 13,
     VENC_CODEC_H265 = 14,
     VENC_CODEC_HEIF = 15
+};
+
+enum vcu_vdec_codec_id {
+    VDEC_CODEC_UNKNOWN = 0,
+    VDEC_CODEC_H264 = 1,
+    VDEC_CODEC_H265 = 2,
+    VDEC_CODEC_HEIF = 3,
+    VDEC_CODEC_VP8 = 4,
+    VDEC_CODEC_VP9 = 5,
+    VDEC_CODEC_MPEG4 = 6,
+    VDEC_CODEC_H263 = 7,
+    VDEC_CODEC_MPEG12 = 8,
+    VDEC_CODEC_WMV = 9,
+    VDEC_CODEC_RV30 = 10,
+    VDEC_CODEC_RV40 = 11,
+    VDEC_CODEC_AV1 = 12
+};
+
+enum vcu_vdec_hw_id {
+    MTK_VDEC_CORE = 0,
+    MTK_VDEC_LAT = 1,
+    MTK_VDEC_CORE1 = 2,
+    MTK_VDEC_LAT1 = 3
+};
+
+enum vcu_mtk_frame_type {
+    MTK_FRAME_NONE = 0,
+    MTK_FRAME_I = 1,
+    MTK_FRAME_P = 2,
+    MTK_FRAME_B = 3
+};
+
+enum vdec_src_chg_type {
+    VDEC_NO_CHANGE = 0U,
+    VDEC_RES_CHANGE = (1U << 0),
+    VDEC_REALLOC_MV_BUF = (1U << 1),
+    VDEC_HW_NOT_SUPPORT = (1U << 2),
+    VDEC_NEED_SEQ_HEADER = (1U << 3),
+    VDEC_NEED_MORE_OUTPUT_BUF = (1U << 4),
+    VDEC_CROP_CHANGED = (1U << 5),
+    VDEC_OUTPUT_NOT_GENERATED = (1U << 6),
+    VDEC_COLOR_ASPECT_CHANGED = (1U << 7)
+};
+
+enum vdec_fb_flag_type {
+    VDEC_FB_NO_FLAGS = 0U,
+    VDEC_FB_EOS = (1U << 0),
+    VDEC_FB_NO_GENERATED = (1U << 1),
+    VDEC_FB_CROP_CHANGED = (1U << 2)
+};
+
+enum vdec_ipi_msg_status {
+    VDEC_IPI_MSG_STATUS_OK = 0,
+    VDEC_IPI_MSG_STATUS_FAIL = -1,
+    VDEC_IPI_MSG_STATUS_MAX_INST = -2,
+    VDEC_IPI_MSG_STATUS_ILSEQ = -3,
+    VDEC_IPI_MSG_STATUS_INVALID_ID = -4,
+    VDEC_IPI_MSG_STATUS_DMA_FAIL = -5
+};
+
+enum vdec_ipi_msg_id {
+    AP_IPIMSG_DEC_INIT = 0xa000,
+    AP_IPIMSG_DEC_START = 0xa001,
+    AP_IPIMSG_DEC_DEINIT = 0xa002,
+    AP_IPIMSG_DEC_RESET = 0xa003,
+    AP_IPIMSG_DEC_SET_PARAM = 0xa004,
+    AP_IPIMSG_DEC_FRAME_BUFFER = 0xa005,
+
+    AP_IPIMSG_DEC_QUERY_CAP = 0xa100,
+    AP_IPIMSG_DEC_BACKUP = 0xa101,
+    AP_IPIMSG_DEC_RESUME = 0xa102,
+    AP_IPIMSG_DEC_PWR_CTRL = 0xa103,
+
+    VCU_IPIMSG_DEC_INIT_DONE = 0xb000,
+    VCU_IPIMSG_DEC_START_DONE = 0xb001,
+    VCU_IPIMSG_DEC_DEINIT_DONE = 0xb002,
+    VCU_IPIMSG_DEC_RESET_DONE = 0xb003,
+    VCU_IPIMSG_DEC_SET_PARAM_DONE = 0xb004,
+    VCU_IPIMSG_DEC_DONE = 0xb005,
+
+    VCU_IPIMSG_DEC_QUERY_CAP_DONE = 0xb100,
+    VCU_IPIMSG_DEC_BACKUP_DONE = 0xb101,
+    VCU_IPIMSG_DEC_RESUME_DONE = 0xb102,
+    VCU_IPIMSG_DEC_PWR_CTRL_DONE = 0xb103,
+
+    VCU_IPIMSG_DEC_PUT_FRAME_BUFFER = 0xc000,
+    VCU_IPIMSG_DEC_LOCK_CORE = 0xc001,
+    VCU_IPIMSG_DEC_UNLOCK_CORE = 0xc002,
+    VCU_IPIMSG_DEC_LOCK_LAT = 0xc003,
+    VCU_IPIMSG_DEC_UNLOCK_LAT = 0xc004,
+    VCU_IPIMSG_DEC_MEM_ALLOC = 0xc005,
+    VCU_IPIMSG_DEC_MEM_FREE = 0xc006,
+    VCU_IPIMSG_DEC_WAITISR = 0xc007,
+    VCU_IPIMSG_DEC_CHECK_CODEC_ID = 0xc008,
+    VCU_IPIMSG_DEC_GET_KERNEL_PARAM = 0xc009,
+    VCU_IPIMSG_DEC_SMI_DBG_DUMP = 0xc00a,
+    VCU_IPIMSG_DEC_GET_FRAME_BUFFER = 0xc00b,
+    VCU_IPIMSG_DEC_SLICE_DONE_ISR = 0xc00c
+};
+
+enum vdec_reset_type {
+    VDEC_FLUSH = 0,
+    VDEC_DRAIN = 1,
+    VDEC_DRAIN_EOS = 2
+};
+
+enum vdec_get_param_type {
+    GET_PARAM_VDEC_CAP_SUPPORTED_FORMATS = 0,
+    GET_PARAM_VDEC_CAP_FRAME_SIZES = 1,
+    GET_PARAM_VDEC_CAP_FRAMEINTERVALS = 2,
+    GET_PARAM_VDEC_CAP_MAX_BUF_INFO = 3
+};
+
+enum vdec_set_param_type {
+    SET_PARAM_DECODE_MODE = 0,
+    SET_PARAM_SET_FIXED_MAX_OUTPUT_BUFFER = 1,
+    SET_PARAM_COMPRESSED_MODE = 2,
+    SET_PARAM_CRC_PATH = 3,
+    SET_PARAM_GOLDEN_PATH = 4,
+    SET_PARAM_FB_NUM_PLANES = 5,
+    SET_PARAM_WAIT_KEY_FRAME = 6,
+    SET_PARAM_OPERATING_RATE = 7,
+    SET_PARAM_TOTAL_BITSTREAM_BUFQ_COUNT = 8,
+    SET_PARAM_TOTAL_FRAME_BUFQ_COUNT = 9,
+    SET_PARAM_FRAME_BUFFER = 10,
+    SET_PARAM_VDEC_PROPERTY = 11,
+    SET_PARAM_VDEC_VCP_LOG_INFO = 12,
+    SET_PARAM_SET_DV = 13,
+    SET_PARAM_PUT_FB = 14,
+    SET_PARAM_CROP_INFO = 15,
+    SET_PARAM_HDR10_INFO = 16,
+    SET_PARAM_TRICK_MODE = 17,
+    SET_PARAM_NO_REORDER = 18,
+    SET_PARAM_DECODE_ERROR_HANDLE_MODE = 19,
+    SET_PARAM_DEC_PARAMS = 20,
+    SET_PARAM_MMDVFS = 21,
+    SET_PARAM_PER_FRAME_SUBSAMPLE_MODE = 22,
+    SET_PARAM_ACQUIRE_RESOURCE = 23,
+    SET_PARAM_VPEEK_MODE = 24,
+    SET_PARAM_VDEC_PLUS_DROP_RATIO = 25,
+    SET_PARAM_CONTAINER_FRAMERATE = 26,
+    SET_PARAM_DISABLE_DEBLOCK = 27,
+    SET_PARAM_LOW_LATENCY = 28,
+    SET_PARAM_VDEC_LINECOUNT_THRESHOLD = 29
 };
 
 enum vcu_venc_ipi_msg_id {
@@ -716,6 +877,285 @@ struct venc_vcu_ipi_msg_get_bs {
     int16_t bs_fd;
 };
 
+struct vcu_v4l2_rect {
+    int32_t left;
+    int32_t top;
+    uint32_t width;
+    uint32_t height;
+};
+
+struct vcu_v4l2_fract {
+    uint32_t numerator;
+    uint32_t denominator;
+};
+
+struct vcu_frmival_stepwise {
+    struct vcu_v4l2_fract min;
+    struct vcu_v4l2_fract max;
+    struct vcu_v4l2_fract step;
+};
+
+struct vcu_vdec_frameintervals {
+    uint32_t fourcc;
+    uint32_t width;
+    uint32_t height;
+    struct vcu_frmival_stepwise stepwise;
+};
+
+struct vcu_vdec_max_buf_info {
+    uint32_t pixelformat;
+    uint32_t max_width;
+    uint32_t max_height;
+    uint32_t max_internal_buf_size;
+    uint32_t max_dpb_count;
+    uint32_t max_frame_buf_size;
+};
+
+struct vdec_ap_ipi_init {
+    uint32_t msg_id;
+    uint32_t ctx_id;
+    uint64_t ap_inst_addr;
+    int32_t status;
+    uint32_t reserved;
+};
+
+struct vdec_vcu_ipi_init_ack {
+    uint32_t msg_id;
+    uint32_t ctx_id;
+    uint64_t ap_inst_addr;
+    int32_t status;
+    uint32_t reserved;
+    uint64_t vcu_inst_addr;
+};
+
+struct vdec_ap_ipi_cmd {
+    uint32_t msg_id;
+    uint32_t ctx_id;
+    uint64_t vcu_inst_addr;
+    uint32_t drain_type;
+    uint32_t reserved;
+};
+
+struct vdec_ap_ipi_dec_start {
+    uint32_t msg_id;
+    uint32_t ctx_id;
+    uint64_t vcu_inst_addr;
+    uint32_t data[6];
+};
+
+struct vdec_ap_ipi_set_param {
+    uint32_t msg_id;
+    uint32_t ctx_id;
+    uint64_t vcu_inst_addr;
+    uint32_t id;
+    uint32_t reserved;
+    uint32_t data[10];
+};
+
+struct vdec_ap_ipi_query_cap {
+    uint32_t msg_id;
+    uint32_t ctx_id;
+    uint64_t ap_inst_addr;
+    int32_t status;
+    uint32_t reserved;
+    uint64_t ap_data_addr;
+    uint32_t id;
+    uint32_t pad0;
+};
+
+struct vdec_vcu_ipi_query_cap_ack {
+    uint32_t msg_id;
+    uint32_t ctx_id;
+    uint64_t ap_inst_addr;
+    int32_t status;
+    uint32_t reserved;
+    uint64_t ap_data_addr;
+    uint64_t vcu_data_addr;
+    uint32_t id;
+    uint32_t pad0;
+};
+
+struct vdec_vcu_ipi_ack {
+    uint32_t msg_id;
+    uint32_t ctx_id;
+    uint64_t ap_inst_addr;
+    int32_t status;
+    uint32_t reserved;
+    int32_t id;
+    uint32_t data;
+    uint64_t payload;
+};
+
+struct vdec_fb_entry {
+    uint64_t vdec_fb_va;
+    uint64_t timestamp;
+    uint16_t field;
+    uint16_t frame_type;
+    uint32_t flags;
+};
+
+struct vdec_ring_bs_list {
+    uint64_t vdec_bs_va_list[DEC_MAX_BS_NUM];
+    uint32_t read_idx;
+    uint32_t write_idx;
+    uint32_t count;
+    uint32_t reserved;
+};
+
+struct vdec_ring_fb_list {
+    struct vdec_fb_entry fb_list[DEC_MAX_FB_NUM];
+    uint32_t read_idx;
+    uint32_t write_idx;
+    uint32_t count;
+    uint32_t reserved;
+};
+
+struct mtk_dec_params {
+    uint32_t dec_param_change;
+    uint32_t decode_mode;
+    uint32_t fixed_max_frame_size_width;
+    uint32_t fixed_max_frame_size_height;
+    uint32_t fixed_max_frame_buffer_mode;
+    uint32_t pad0;
+    uint64_t crc_path_64;
+    uint64_t golden_path_64;
+    uint8_t wait_key_frame;
+    uint8_t svp_mode;
+    uint8_t dv_mode;
+    uint8_t reserved;
+    uint32_t operating_rate;
+    uint32_t decode_error_handle_mode;
+    uint32_t queued_frame_buf_count;
+    int32_t priority;
+    int32_t slice_count;
+    uint32_t vpeek;
+    uint32_t linecount_threshold_mode;
+};
+
+struct vdec_dec_info {
+    uint32_t dpb_sz;
+    uint32_t vdec_changed_info;
+    uint64_t bs_dma;
+    uint64_t bs_fd;
+    uint64_t bs_non_acp_dma;
+    uint64_t fb_dma[VDEC_VIDEO_MAX_PLANES];
+    uint64_t fb_fd[VDEC_VIDEO_MAX_PLANES];
+    uint64_t vdec_bs_va;
+    uint64_t vdec_fb_va;
+    uint32_t fb_num_planes;
+    uint32_t index;
+    uint32_t error_map;
+    uint32_t error_code[MTK_VDEC_HW_NUM];
+    uint32_t pad0;
+    uint64_t timestamp;
+};
+
+struct vdec_pic_info {
+    uint32_t pic_w;
+    uint32_t pic_h;
+    uint32_t buf_w;
+    uint32_t buf_h;
+    uint32_t fb_sz[VDEC_VIDEO_MAX_PLANES];
+    uint32_t bitdepth;
+    uint32_t layout_mode;
+    uint32_t fourcc;
+    uint32_t field;
+};
+
+struct vdec_hdr10plus_info {
+    uint8_t data[VDEC_HDR10_PLUS_MAX_SIZE];
+    uint32_t size;
+};
+
+struct vdec_hdr10_info {
+    uint8_t matrix_coefficients;
+    uint8_t bits_per_channel;
+    uint8_t chroma_subsampling_horz;
+    uint8_t chroma_subsampling_vert;
+    uint8_t cb_subsampling_horz;
+    uint8_t cb_subsampling_vert;
+    uint8_t chroma_siting_horz;
+    uint8_t chroma_siting_vert;
+    uint8_t color_range;
+    uint8_t transfer_characteristics;
+    uint8_t colour_primaries;
+    uint8_t pad0;
+    uint16_t max_cll;
+    uint16_t max_fall;
+    uint16_t primaries[3][2];
+    uint16_t white_point[2];
+    uint32_t max_luminance;
+    uint32_t min_luminance;
+};
+
+struct vdec_resource_info {
+    uint32_t usage;
+    uint8_t hw_used[MTK_VDEC_HW_NUM];
+    uint8_t gce;
+    uint8_t pad0[3];
+    uint32_t priority;
+};
+
+struct vdec_bandwidth_info {
+    uint32_t bandwidth_per_pixel[VDEC_BW_COUNT];
+    uint8_t compress;
+    uint8_t vsd;
+    uint8_t pad0[2];
+    uint64_t modifier;
+};
+
+struct vdec_vsi {
+    struct vdec_ring_bs_list list_free_bs;
+    struct vdec_ring_fb_list list_free;
+    struct vdec_ring_fb_list list_disp;
+    struct mtk_dec_params dec_params;
+    struct vdec_dec_info dec;
+    struct vdec_pic_info pic;
+    struct vcu_color_desc color_desc;
+    struct vcu_v4l2_rect crop;
+    struct vcu_v4l2_fract time_per_frame;
+    uint32_t aspect_ratio;
+    uint32_t fix_buffers;
+    uint32_t interlacing;
+    uint32_t codec_type;
+    uint8_t input_driven;
+    uint8_t output_async;
+    uint8_t output_async_handling;
+    uint8_t low_pw_mode;
+    uint8_t dynamic_low_latency;
+    uint8_t in_group;
+    uint8_t cpu_hint;
+    uint8_t thermal_hint;
+    int8_t crc_path[256];
+    int8_t golden_path[256];
+    uint64_t general_buf_dma;
+    int32_t general_buf_fd;
+    uint32_t general_buf_size;
+    uint64_t meta_buf_dma;
+    int32_t meta_buf_fd;
+    uint32_t meta_buf_size;
+    uint32_t ipi_blocked;
+    uint32_t interlacing_fieldseq;
+    struct vdec_hdr10plus_info hdr10plus_buf;
+    struct vdec_hdr10_info hdr10_info;
+    uint8_t hdr10_info_valid;
+    uint8_t trick_mode;
+    uint8_t flush_type;
+    uint8_t pad0;
+    uint32_t ctx_id;
+    uint32_t hw_proc_cnt[MTK_VDEC_HW_NUM];
+    uint32_t hw_proc_time[MTK_VDEC_HW_NUM];
+    int32_t op_rate;
+    int32_t op_rate_adaptive;
+    int32_t priority;
+    uint32_t codec_fmt;
+    int32_t target_freq;
+    uint32_t is_active;
+    struct vdec_resource_info res_info;
+    uint32_t pad1;
+    struct vdec_bandwidth_info bandwidth_info;
+};
+
 _Static_assert(sizeof(struct share_obj) == 72, "share_obj ABI mismatch");
 _Static_assert(sizeof(struct mem_obj) == 32, "mem_obj ABI mismatch");
 _Static_assert(sizeof(struct map_obj) == 16, "map_obj ABI mismatch");
@@ -753,6 +1193,38 @@ _Static_assert(sizeof(struct venc_vcu_ipi_msg_enc) == 40, "venc_vcu_ipi_msg_enc 
 _Static_assert(sizeof(struct venc_vcu_ipi_msg_deinit) == 24, "venc_vcu_ipi_msg_deinit ABI mismatch");
 _Static_assert(sizeof(struct venc_vcu_ipi_msg_waitisr) == 32, "venc_vcu_ipi_msg_waitisr ABI mismatch");
 _Static_assert(sizeof(struct venc_vcu_ipi_msg_get_bs) == 40, "venc_vcu_ipi_msg_get_bs ABI mismatch");
+_Static_assert(sizeof(struct vcu_vdec_frameintervals) == 36, "vcu_vdec_frameintervals ABI mismatch");
+_Static_assert(sizeof(struct vcu_vdec_max_buf_info) == 24, "vcu_vdec_max_buf_info ABI mismatch");
+_Static_assert(sizeof(struct vdec_ap_ipi_init) == 24, "vdec_ap_ipi_init ABI mismatch");
+_Static_assert(sizeof(struct vdec_vcu_ipi_init_ack) == 32, "vdec_vcu_ipi_init_ack ABI mismatch");
+_Static_assert(sizeof(struct vdec_ap_ipi_cmd) == 24, "vdec_ap_ipi_cmd ABI mismatch");
+_Static_assert(sizeof(struct vdec_ap_ipi_dec_start) == 40, "vdec_ap_ipi_dec_start ABI mismatch");
+_Static_assert(offsetof(struct vdec_ap_ipi_dec_start, data) == 16, "vdec_ap_ipi_dec_start.data offset mismatch");
+_Static_assert(sizeof(struct vdec_ap_ipi_set_param) == 64, "vdec_ap_ipi_set_param ABI mismatch");
+_Static_assert(sizeof(struct vdec_ap_ipi_query_cap) == 40, "vdec_ap_ipi_query_cap ABI mismatch");
+_Static_assert(sizeof(struct vdec_vcu_ipi_query_cap_ack) == 48, "vdec_vcu_ipi_query_cap_ack ABI mismatch");
+_Static_assert(sizeof(struct vdec_vcu_ipi_ack) == 40, "vdec_vcu_ipi_ack ABI mismatch");
+_Static_assert(offsetof(struct vdec_vcu_ipi_ack, status) == 16, "vdec_vcu_ipi_ack.status offset mismatch");
+_Static_assert(sizeof(struct vdec_fb_entry) == 24, "vdec_fb_entry ABI mismatch");
+_Static_assert(sizeof(struct vdec_ring_bs_list) == 528, "vdec_ring_bs_list ABI mismatch");
+_Static_assert(sizeof(struct vdec_ring_fb_list) == 1552, "vdec_ring_fb_list ABI mismatch");
+_Static_assert(sizeof(struct mtk_dec_params) == 72, "mtk_dec_params ABI mismatch");
+_Static_assert(sizeof(struct vdec_dec_info) == 216, "vdec_dec_info ABI mismatch");
+_Static_assert(sizeof(struct vdec_pic_info) == 64, "vdec_pic_info ABI mismatch");
+_Static_assert(sizeof(struct vdec_hdr10_info) == 40, "vdec_hdr10_info ABI mismatch");
+_Static_assert(sizeof(struct vdec_resource_info) == 16, "vdec_resource_info ABI mismatch");
+_Static_assert(sizeof(struct vdec_bandwidth_info) == 32, "vdec_bandwidth_info ABI mismatch");
+_Static_assert(sizeof(struct vdec_vsi) == 4944, "vdec_vsi ABI mismatch");
+_Static_assert(offsetof(struct vdec_vsi, list_free_bs) == 0x0000, "vdec_vsi.list_free_bs offset mismatch");
+_Static_assert(offsetof(struct vdec_vsi, list_free) == 0x0210, "vdec_vsi.list_free offset mismatch");
+_Static_assert(offsetof(struct vdec_vsi, list_disp) == 0x0820, "vdec_vsi.list_disp offset mismatch");
+_Static_assert(offsetof(struct vdec_vsi, dec_params) == 0x0e30, "vdec_vsi.dec_params offset mismatch");
+_Static_assert(offsetof(struct vdec_vsi, dec) == 0x0e78, "vdec_vsi.dec offset mismatch");
+_Static_assert(offsetof(struct vdec_vsi, pic) == 0x0f50, "vdec_vsi.pic offset mismatch");
+_Static_assert(offsetof(struct vdec_vsi, color_desc) == 0x0f90, "vdec_vsi.color_desc offset mismatch");
+_Static_assert(offsetof(struct vdec_vsi, crop) == 0x0fd8, "vdec_vsi.crop offset mismatch");
+_Static_assert(offsetof(struct vdec_vsi, input_driven) == 0x1000, "vdec_vsi.input_driven offset mismatch");
+_Static_assert(offsetof(struct vdec_vsi, codec_fmt) == 0x1310, "vdec_vsi.codec_fmt offset mismatch");
 
 #ifdef __cplusplus
 }

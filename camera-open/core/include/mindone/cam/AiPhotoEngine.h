@@ -27,11 +27,11 @@ struct AiPhotoConfig {
     bool enable_selfie_mask = true;
     bool pmrid_use_opencl = false;
     uint32_t cpu_threads = 4U;
-    float pmrid_min_gain = 8.0f;
+    float pmrid_min_gain = 16.0f;
     float pmrid_min_gain_50mp = 4.0f;
     float pmrid_strength = 0.85f;
     float ia3dlut_blend = 0.65f;
-    float c5_awb_blend = 0.65f;
+    float c5_awb_blend = 0.40f;
     float sci_max_strength = 0.65f;
     float sci_min_illum = 0.30f;
 
@@ -94,6 +94,9 @@ class AiPhotoEngine {
     static void anchorAndBlendPredictedLut(const float* basis_luts, uint32_t num_luts, uint32_t dim,
                                            const float* weights, const Lut3D* base_lut, float blend,
                                            Lut3D* out_lut);
+    static std::array<float, 3> clampWbToPlanckianCorridor(const SensorProfile& profile,
+                                                           const std::array<float, 3>& wb,
+                                                           float max_log_dist = 0.14f);
 
   private:
     struct Impl;

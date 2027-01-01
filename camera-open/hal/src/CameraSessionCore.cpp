@@ -23,10 +23,10 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <unistd.h>
 
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
-#include <unistd.h>
 #endif
 
 namespace mindone::cam::hal {
@@ -122,8 +122,88 @@ std::shared_ptr<ICaptureBackend> createDefaultCaptureBackend() {
         return std::make_shared<MtkIsp6sLegacyBackend>();
     }
     V4l2DevicePaths paths;
+    paths.buffer_count = 6U;
     paths.exposure_pipeline_lag_frames = 2U;
     return std::make_shared<V4l2CaptureBackend>(paths);
+}
+
+bool downsampleRawForC5(const RawImage& src, RawImage* dst) {
+    if (!dst || !src.valid() || src.width < 4U || src.height < 4U) {
+        return false;
+    }
+    const uint32_t cell = src.is_quad_bayer ? 4U : 2U;
+    const uint32_t align_mask = ~(cell - 1U);
+    const uint32_t dst_qw = std::min<uint32_t>(64U, std::max<uint32_t>(2U, src.width / cell));
+    const uint32_t dst_qh = std::min<uint32_t>(48U, std::max<uint32_t>(2U, src.height / cell));
+    dst->width = dst_qw * 2U;
+    dst->height = dst_qh * 2U;
+    dst->sensor_full_width = dst->width;
+    dst->sensor_full_height = dst->height;
+    dst->sensor_crop_x = 0U;
+    dst->sensor_crop_y = 0U;
+    dst->bit_depth = src.bit_depth;
+    dst->cfa = src.cfa;
+    dst->is_quad_bayer = false;
+    dst->black_level = src.black_level;
+    dst->white_level = src.white_level;
+    dst->packed_raw10.clear();
+    dst->packed_stride_bytes = 0U;
+    dst->packed_is_mtk_raw10 = false;
+    dst->releaseBorrowed();
+    dst->pixels.resize(static_cast<size_t>(dst->width) * dst->height);
+
+    const bool use_packed = src.pixels.empty() && src.hasPackedMtkRaw10();
+    const uint16_t* raw_pixels = src.pixels.empty() ? nullptr : src.pixels.data();
+    if (!raw_pixels && !use_packed) {
+        return false;
+    }
+    RawImage::ScopedCpuReadSync cpu_sync(use_packed ? &src : nullptr);
+    const uint8_t* packed_base = use_packed ? src.packedData() : nullptr;
+    const size_t min_stride = static_cast<size_t>(src.width / 4U) * 5U;
+    const size_t packed_stride =
+        src.packed_stride_bytes > 0U ? static_cast<size_t>(src.packed_stride_bytes) : min_stride;
+    const uint32_t half = cell >> 1U;
+    const uint32_t src_w = src.width;
+
+    auto sampleU16 = [&](uint32_t px, uint32_t py) -> uint16_t {
+        if (raw_pixels) {
+            return raw_pixels[static_cast<size_t>(py) * src_w + px];
+        }
+        const uint8_t* grp = packed_base + static_cast<size_t>(py) * packed_stride +
+                             static_cast<size_t>(px >> 2U) * 5U;
+        uint32_t lo = 0U;
+        std::memcpy(&lo, grp, sizeof(lo));
+        const uint64_t w = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(grp[4]) << 32U);
+        return static_cast<uint16_t>((w >> ((px & 3U) * 10U)) & 0x03FFU);
+    };
+
+    const uint32_t max_sx = (src.width - cell) & align_mask;
+    const uint32_t max_sy = (src.height - cell) & align_mask;
+    for (uint32_t qy = 0U; qy < dst_qh; ++qy) {
+        const uint32_t sy =
+            std::min<uint32_t>(
+                static_cast<uint32_t>((static_cast<uint64_t>(qy) * src.height) / dst_qh), max_sy) &
+            align_mask;
+        uint16_t* d0 = dst->pixels.data() + static_cast<size_t>(qy * 2U) * dst->width;
+        uint16_t* d1 = d0 + dst->width;
+        for (uint32_t qx = 0U; qx < dst_qw; ++qx) {
+            const uint32_t sx =
+                std::min<uint32_t>(
+                    static_cast<uint32_t>((static_cast<uint64_t>(qx) * src.width) / dst_qw),
+                    max_sx) &
+                align_mask;
+            d0[qx * 2U + 0U] = sampleU16(sx, sy);
+            d0[qx * 2U + 1U] = sampleU16(sx + half, sy);
+            d1[qx * 2U + 0U] = sampleU16(sx, sy + half);
+            d1[qx * 2U + 1U] = sampleU16(sx + half, sy + half);
+        }
+    }
+    return true;
+}
+
+float smoothstepClamp(float lo, float hi, float x) {
+    const float t = std::clamp((x - lo) / std::max(hi - lo, 1e-6f), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
 }
 
 struct AspectCropRect {
@@ -620,15 +700,19 @@ Status executeStillIspCore(const DeferredStillTask& task, RgbImageF32* out_linea
 
     const CapturedFrame& frame = *task.trigger_frame;
     RawImage trigger_unpacked;
-    const RawImage* trigger_raw_ptr = &frame.raw;
-    if (frame.raw.pixels.empty() && frame.raw.hasPackedMtkRaw10()) {
-        Status ust = unpackMetadataOnlyCopy(frame.raw, &trigger_unpacked);
-        if (!ust.ok()) {
-            return ust;
+    const RawImage& trigger_raw = frame.raw;
+    auto ensureTriggerUnpacked = [&]() -> Status {
+        if (trigger_raw.hasUnpackedRaw16()) {
+            return Status::Ok();
         }
-        trigger_raw_ptr = &trigger_unpacked;
-    }
-    const RawImage& trigger_raw = *trigger_raw_ptr;
+        if (trigger_unpacked.hasUnpackedRaw16()) {
+            return Status::Ok();
+        }
+        if (!trigger_raw.hasPackedMtkRaw10()) {
+            return Status::Error(ErrorCode::InvalidArgument, "invalid trigger RawImage");
+        }
+        return unpackMetadataOnlyCopy(trigger_raw, &trigger_unpacked);
+    };
     LinearIspConfig isp_cfg = task.isp_cfg;
 
     if (isFlushed()) {
@@ -656,8 +740,6 @@ Status executeStillIspCore(const DeferredStillTask& task, RgbImageF32* out_linea
 
     bool ran_hdr_burst = false;
     if (task.want_hdr_burst && task.burst_holders.size() >= 2U) {
-        std::vector<RawImage> unpacked_burst_storage;
-        unpacked_burst_storage.reserve(task.burst_holders.size());
         std::vector<const RawImage*> burst;
         burst.reserve(task.burst_holders.size());
         std::vector<float> filtered_scales;
@@ -676,20 +758,37 @@ Status executeStillIspCore(const DeferredStillTask& task, RgbImageF32* out_linea
                 filtered_ref_index = static_cast<int32_t>(burst.size());
             }
             const float sc = (bi < task.burst_scales.size()) ? task.burst_scales[bi] : 1.0f;
-            if (cf.get() == task.trigger_frame.get()) {
-                burst.push_back(&trigger_raw);
-            } else if (cf->raw.pixels.empty() && cf->raw.hasPackedMtkRaw10()) {
-                unpacked_burst_storage.emplace_back();
-                Status ust = unpackMetadataOnlyCopy(cf->raw, &unpacked_burst_storage.back());
-                if (!ust.ok()) {
-                    return ust;
-                }
-                burst.push_back(&unpacked_burst_storage.back());
-            } else {
-                burst.push_back(&cf->raw);
-            }
+            burst.push_back(&cf->raw);
             filtered_scales.push_back(sc);
         }
+
+        auto buildUnpackedBurst = [&](std::vector<RawImage>* storage,
+                                      std::vector<const RawImage*>* out_ptrs) -> Status {
+            storage->clear();
+            storage->reserve(burst.size());
+            out_ptrs->clear();
+            out_ptrs->reserve(burst.size());
+            for (const RawImage* rp : burst) {
+                if (isFlushed()) {
+                    return Status::Error(ErrorCode::InvalidState,
+                                         "capture request aborted by flush");
+                }
+                if (!rp || !rp->valid()) {
+                    return Status::Error(ErrorCode::InvalidArgument, "invalid burst frame");
+                }
+                if (!rp->hasUnpackedRaw16() && rp->hasPackedMtkRaw10()) {
+                    storage->emplace_back();
+                    Status ust = unpackMetadataOnlyCopy(*rp, &storage->back());
+                    if (!ust.ok()) {
+                        return ust;
+                    }
+                    out_ptrs->push_back(&storage->back());
+                } else {
+                    out_ptrs->push_back(rp);
+                }
+            }
+            return Status::Ok();
+        };
 
         const bool try_wronski_mfsr =
             task.is_still_photo && (task.eff_zoom >= 1.8f) && !task.night_scene &&
@@ -775,7 +874,12 @@ Status executeStillIspCore(const DeferredStillTask& task, RgbImageF32* out_linea
                         *out_used_vulkan = true;
                     }
                 } else {
-                    hst = mergeHdrPlusBurst(burst, task.profile, bcfg, &mres);
+                    std::vector<RawImage> cpu_storage;
+                    std::vector<const RawImage*> cpu_burst;
+                    hst = buildUnpackedBurst(&cpu_storage, &cpu_burst);
+                    if (hst.ok()) {
+                        hst = mergeHdrPlusBurst(cpu_burst, task.profile, bcfg, &mres);
+                    }
                 }
                 if (hst.ok() && isFlushed()) {
                     return Status::Error(ErrorCode::InvalidState,
@@ -822,7 +926,12 @@ Status executeStillIspCore(const DeferredStillTask& task, RgbImageF32* out_linea
                     *out_used_vulkan = true;
                 }
             } else {
-                hst = mergeHdrPlusBurst(burst, task.profile, bcfg, &mres);
+                std::vector<RawImage> cpu_storage;
+                std::vector<const RawImage*> cpu_burst;
+                hst = buildUnpackedBurst(&cpu_storage, &cpu_burst);
+                if (hst.ok()) {
+                    hst = mergeHdrPlusBurst(cpu_burst, task.profile, bcfg, &mres);
+                }
                 if (hst.ok() && isFlushed()) {
                     return Status::Error(ErrorCode::InvalidState,
                                          "capture request aborted by flush");
@@ -853,7 +962,11 @@ Status executeStillIspCore(const DeferredStillTask& task, RgbImageF32* out_linea
         RawImage work_raw;
         LinearIspConfig single_cfg = isp_cfg;
         if (task.want_pmrid && task.ai_engine) {
-            work_raw = trigger_raw;
+            Status ust = ensureTriggerUnpacked();
+            if (!ust.ok()) {
+                return ust;
+            }
+            work_raw = trigger_raw.hasUnpackedRaw16() ? trigger_raw : trigger_unpacked;
             if (task.ai_engine
                     ->denoiseBayerPmrid(&work_raw, task.profile, frame.analog_gain * 100.0f)
                     .ok()) {
@@ -867,12 +980,22 @@ Status executeStillIspCore(const DeferredStillTask& task, RgbImageF32* out_linea
         if (isFlushed()) {
             return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
         }
-        Status ist = (task.vk_isp && task.isp.get() == task.vk_isp.get())
-                         ? task.vk_isp->processWithAbort(*isp_raw, task.profile, single_cfg,
-                                                         task.need_linear ? out_linear : nullptr,
-                                                         out_srgb, task.flush_flag.get())
-                         : task.isp->process(*isp_raw, task.profile, single_cfg,
-                                             task.need_linear ? out_linear : nullptr, out_srgb);
+        Status ist;
+        if (task.vk_isp && task.isp.get() == task.vk_isp.get()) {
+            ist = task.vk_isp->processWithAbort(*isp_raw, task.profile, single_cfg,
+                                                task.need_linear ? out_linear : nullptr, out_srgb,
+                                                task.flush_flag.get());
+        } else {
+            if (!isp_raw->hasUnpackedRaw16()) {
+                Status ust = ensureTriggerUnpacked();
+                if (!ust.ok()) {
+                    return ust;
+                }
+                isp_raw = &trigger_unpacked;
+            }
+            ist = task.isp->process(*isp_raw, task.profile, single_cfg,
+                                    task.need_linear ? out_linear : nullptr, out_srgb);
+        }
         if (!ist.ok()) {
             return ist;
         }
@@ -908,7 +1031,11 @@ Status executeStillIspCore(const DeferredStillTask& task, RgbImageF32* out_linea
                                          "capture request aborted by flush");
                 }
                 const bool applied_bokeh =
-                    applyPortraitBokeh(out_srgb, mask_256, 1.0f, nullptr, task.flush_flag.get());
+                    task.vk_isp
+                        ? task.vk_isp->applyPortraitBokeh(out_srgb, mask_256, 1.0f, nullptr,
+                                                          task.flush_flag.get())
+                        : applyPortraitBokeh(out_srgb, mask_256, 1.0f, nullptr,
+                                             task.flush_flag.get());
                 if (isFlushed()) {
                     return Status::Error(ErrorCode::InvalidState,
                                          "capture request aborted by flush");
@@ -973,6 +1100,19 @@ std::vector<std::shared_ptr<const CapturedFrame>> ZslRingBuffer::snapshotBurstSh
         out.push_back(ring_[i]);
     }
     return out;
+}
+
+std::vector<uint64_t> ZslRingBuffer::borrowedDmabufKeys(bool exclude_oldest_if_full) const {
+    std::vector<uint64_t> keys;
+    keys.reserve(ring_.size());
+    const size_t start = (exclude_oldest_if_full && ring_.size() >= capacity_) ? 1U : 0U;
+    for (size_t i = start; i < ring_.size(); ++i) {
+        const auto& f = ring_[i];
+        if (f && f->raw.hasBorrowedDmabuf() && f->raw.borrowed_dmabuf_key != 0ULL) {
+            keys.push_back(f->raw.borrowed_dmabuf_key);
+        }
+    }
+    return keys;
 }
 
 void ZslRingBuffer::clear() {
@@ -1072,10 +1212,13 @@ Status CameraSessionCore::open() {
         }
     }
     if (!default_look_loaded_) {
-        LookPreset loaded_look;
-        if (loadLookPresetFromDirectory("/vendor/etc/camera/mindone/looks", "", &loaded_look).ok()) {
-            default_look_ = std::move(loaded_look);
-            has_default_look_ = true;
+        if (::access("/vendor/etc/camera/mindone/looks", R_OK) == 0) {
+            LookPreset loaded_look;
+            if (loadLookPresetFromDirectory("/vendor/etc/camera/mindone/looks", "", &loaded_look)
+                    .ok()) {
+                default_look_ = std::move(loaded_look);
+                has_default_look_ = true;
+            }
         }
         default_look_loaded_ = true;
     }
@@ -1098,13 +1241,23 @@ Status CameraSessionCore::open() {
                                  : profile_.min_analog_gain;
         last_wb_gains_ = warm_seed_.wb_gains;
         last_estimated_cct_ = warm_seed_.estimated_cct;
+        if (warm_seed_.active_antiflicker_hz == 50U || warm_seed_.active_antiflicker_hz == 60U) {
+            last_active_antiflicker_hz_ = warm_seed_.active_antiflicker_hz;
+        }
         has_3a_state_ = false;
         pending_warm_exposure_apply_ = true;
     } else {
         has_3a_state_ = false;
         pending_warm_exposure_apply_ = false;
+        last_active_antiflicker_hz_ = 50U;
     }
     last_ae_state_ = AeState::Inactive;
+    last_af_state_ = AfState::Inactive;
+    pdaf_skip_ctr_ = 0U;
+    last_pdaf_res_ = {};
+    gpu_3a_dispatch_ctr_ = 0U;
+    flicker_frame_ctr_ = 0U;
+    smooth_video_backlit_k_ = 0.0f;
     zsl_.clear();
     cached_video_stats_ = {};
     gpu_prev_stats_ = {};
@@ -1115,7 +1268,14 @@ Status CameraSessionCore::open() {
     last_3a_converged_ = false;
     video_stats_skip_ctr_ = 0U;
     c5_has_cached_ = false;
+    c5_dispatched_once_ = false;
     c5_last_seq_ = 0;
+    c5_last_dispatch_seq_ = 0;
+    c5_smooth_init_ = false;
+    {
+        std::lock_guard<std::mutex> clk(c5_worker_mu_);
+        c5_result_ready_ = false;
+    }
     torch_active_ = false;
     flush_flag_->store(false, std::memory_order_release);
     state_ = SessionState::Opened;
@@ -1236,6 +1396,7 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
     }
 
     zsl_.clear();
+    waitForDeferredBorrowedRelease();
     if (vk_isp_) {
         vk_isp_->clearImportedDmabufs();
         vk_isp_->releaseStillBuffers();
@@ -1271,8 +1432,7 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
             }
         }
         const bool pure_video_gpu =
-            next_has_video && !has_still_stream && vk_isp_ &&
-            !vk_isp_->deviceInfo().using_cpu_fallback;
+            next_has_video && vk_isp_ && !vk_isp_->deviceInfo().using_cpu_fallback;
         v4l2->setVideoOnlyBuffers(next_has_video && !has_still_stream);
         v4l2->setSkipCpuCacheInvalidate(pure_video_gpu);
     }
@@ -1280,6 +1440,20 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
     Status st = backend_->configureMode(*chosen);
     if (!st.ok()) {
         return st;
+    }
+    if (vk_isp_) {
+        if (auto v4l2 = std::dynamic_pointer_cast<V4l2CaptureBackend>(backend_)) {
+            const auto exported = v4l2->exportedVideoDmabufs();
+            if (!exported.empty()) {
+                std::vector<gpu::PreimportDmabufSpec> specs;
+                specs.reserve(exported.size());
+                for (const auto& e : exported) {
+                    specs.push_back({e.key, e.dmabuf_fd, static_cast<uint64_t>(e.buf_size),
+                                     static_cast<uint64_t>(e.req_bytes)});
+                }
+                (void)vk_isp_->preimportDmabufs(specs);
+            }
+        }
     }
     default_mode_ = *chosen;
     if (pending_warm_exposure_apply_ && warm_seed_.valid) {
@@ -1325,9 +1499,6 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
     active_mode_ = *chosen;
     streams_ = std::move(next_streams);
     zsl_.clear();
-    if (vk_isp_) {
-        vk_isp_->releaseStillBuffers();
-    }
     cached_video_stats_ = {};
     gpu_prev_stats_ = {};
     gpu_prev_exp_ns_ = 10000000ULL;
@@ -1335,7 +1506,20 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
     gpu_prev_stats_valid_ = false;
     gpu_prev_stats_has_sharpness_ = false;
     last_3a_converged_ = false;
+    last_af_state_ = AfState::Inactive;
+    pdaf_skip_ctr_ = 0U;
+    last_pdaf_res_ = {};
+    gpu_3a_dispatch_ctr_ = 0U;
+    flicker_frame_ctr_ = 0U;
+    smooth_video_backlit_k_ = 0.0f;
     video_stats_skip_ctr_ = 0U;
+    c5_dispatched_once_ = false;
+    c5_last_dispatch_seq_ = 0ULL;
+    c5_last_seq_ = 0ULL;
+    {
+        std::lock_guard<std::mutex> clk(c5_worker_mu_);
+        c5_result_ready_ = false;
+    }
     if (frame_pool_) {
         frame_pool_->clear();
     }
@@ -1343,6 +1527,37 @@ Status CameraSessionCore::configureStreams(const std::vector<StreamConfig>& stre
     flush_flag_->store(false, std::memory_order_release);
     state_ = SessionState::Configured;
     return Status::Ok();
+}
+
+void CameraSessionCore::waitForDeferredBorrowedRelease() {
+    auto st = deferred_borrowed_;
+    if (!st) {
+        return;
+    }
+    std::unique_lock<std::mutex> dlock(st->mu);
+    st->empty_cv.wait(dlock, [&]() { return st->counts.empty(); });
+}
+
+void CameraSessionCore::setAsyncStillDrainSafe(bool safe) {
+    std::lock_guard<std::mutex> lock(mu_);
+    async_still_drain_safe_ = safe;
+}
+
+bool CameraSessionCore::requestNeedsMaxResModeSwitch(const CaptureRequest& request) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (active_mode_.is_quad_bayer || !characteristics_.supports_ultra_high_res) {
+        return false;
+    }
+    if (request.request_max_resolution) {
+        return true;
+    }
+    for (int32_t sid : request.output_stream_ids) {
+        auto sit = streams_.find(sid);
+        if (sit != streams_.end() && sit->second.max_resolution) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void CameraSessionCore::pushGyroSample(const ImuGyroSample& sample) {
@@ -1366,6 +1581,9 @@ Status CameraSessionCore::executeDeferredStillTask(const DeferredStillTask& task
                                                    std::vector<OutputFrame>* out_frames) {
     if (!out_frames || !task.trigger_frame) {
         return Status::Error(ErrorCode::InvalidArgument, "invalid deferred still task");
+    }
+    if (task.flush_flag && task.flush_flag->load(std::memory_order_acquire)) {
+        return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
     }
     out_frames->clear();
     RgbImageF32 processed_linear;
@@ -1450,6 +1668,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 return;
             }
             self->zsl_.clear();
+            self->waitForDeferredBorrowedRelease();
             if (self->vk_isp_) {
                 self->vk_isp_->clearImportedDmabufs();
             }
@@ -1486,6 +1705,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
         characteristics_.supports_ultra_high_res) {
         if (const SensorMode* m50 = selectModeForStreams({}, true)) {
             zsl_.clear();
+            waitForDeferredBorrowedRelease();
             if (vk_isp_) {
                 vk_isp_->clearImportedDmabufs();
             }
@@ -1698,6 +1918,26 @@ Status CameraSessionCore::processCaptureRequestInternal(
     in_3a.video_mode = is_video_req;
     in_3a.night_scene = night_scene;
     in_3a.antiflicker_hz = request.antiflicker_hz;
+    in_3a.line_time_ns = active_mode_.line_time_ns;
+    const bool want_auto_flicker =
+        (request.android_antibanding_mode == 3) ||
+        (request.android_antibanding_mode < 0 && request.antiflicker_hz != 0U &&
+         request.antiflicker_hz != 60U);
+    in_3a.antiflicker_auto = want_auto_flicker;
+    if (want_auto_flicker) {
+        uint32_t det_this_frame = 0U;
+        if (flicker_frame_ctr_ < 12U || (flicker_frame_ctr_ % 15U) == 0U) {
+            const uint64_t ro_ns =
+                active_mode_.readout_time_ns > 0ULL ? active_mode_.readout_time_ns : 11500000ULL;
+            const uint32_t det = OpenThreeAEngine::detectFlickerHzFromRaw(
+                frame.raw, ro_ns, frame.exposure_ns);
+            if (det == 50U || det == 60U) {
+                det_this_frame = det;
+            }
+        }
+        ++flicker_frame_ctr_;
+        in_3a.detected_flicker_hz = det_this_frame;
+    }
     if (is_video_req) {
         in_3a.max_shutter_ns =
             (min_frame_dur_ns > 800000ULL) ? (min_frame_dur_ns - 800000ULL) : min_frame_dur_ns;
@@ -1711,14 +1951,53 @@ Status CameraSessionCore::processCaptureRequestInternal(
     in_3a.current_analog_gain = frame.analog_gain;
     in_3a.accel_mps2 = frame.accel_mps2;
     in_3a.gyro_rps = frame.gyro_rps;
-    const PdafResult pdaf_res = (request.af_mode != AfMode::Off && frame.pdaf.valid())
-                                    ? OpenThreeAEngine::solvePdafPhase(frame.pdaf)
-                                    : PdafResult{};
+    if (imu_ && imu_->isPolling()) {
+        const int32_t rear_orient = profile_.flip_hinge.rear_orientation;
+        Vec3f dev_accel{};
+        if (imu_->latestAccelMps2(&dev_accel)) {
+            const bool frame_accel_default =
+                std::fabs(frame.accel_mps2.x) < 1e-4f &&
+                std::fabs(frame.accel_mps2.y - 9.81f) < 1e-3f &&
+                std::fabs(frame.accel_mps2.z) < 1e-4f;
+            if (frame_accel_default) {
+                in_3a.accel_mps2 =
+                    HfImuPoller::rotateDeviceAccelToCameraFrame(dev_accel, rear_orient);
+            }
+        }
+        Vec3f dev_gyro{};
+        if (imu_->latestGyroRps(&dev_gyro)) {
+            const bool frame_gyro_zero =
+                frame.gyro_rps.x == 0.0f && frame.gyro_rps.y == 0.0f && frame.gyro_rps.z == 0.0f;
+            if (frame_gyro_zero) {
+                in_3a.gyro_rps =
+                    HfImuPoller::rotateDeviceGyroToCameraFrame(dev_gyro, rear_orient);
+            }
+        }
+    }
+    PdafResult pdaf_res{};
+    if (request.af_mode != AfMode::Off && frame.pdaf.valid()) {
+        const bool af_locked_stable =
+            (last_af_state_ == AfState::PassiveFocused ||
+             last_af_state_ == AfState::FocusedLocked) &&
+            !request.af_trigger && !request.af_trigger_cancel && !three_a_.isAfScanning();
+        if (af_locked_stable && last_pdaf_res_.valid && pdaf_skip_ctr_ < 5U) {
+            pdaf_res = last_pdaf_res_;
+            ++pdaf_skip_ctr_;
+        } else {
+            pdaf_res = OpenThreeAEngine::solvePdafPhase(frame.pdaf);
+            last_pdaf_res_ = pdaf_res;
+            pdaf_skip_ctr_ = 0U;
+        }
+    } else {
+        last_pdaf_res_ = {};
+        pdaf_skip_ctr_ = 0U;
+    }
     in_3a.pdaf = frame.pdaf;
     in_3a.has_pdaf_result = true;
     in_3a.pdaf_result = pdaf_res;
     const bool need_sharpness =
-        request.af_mode != AfMode::Off && (!pdaf_res.valid || pdaf_res.confidence < 0.35f);
+        request.af_mode != AfMode::Off &&
+        (three_a_.isPdafFallbackActive() || !pdaf_res.valid || pdaf_res.confidence < 0.35f);
     const bool can_use_gpu_prev_stats =
         gpu_prev_stats_valid_ && gpu_prev_stats_.valid() && !three_a_.isAfScanning() &&
         (!need_sharpness || gpu_prev_stats_has_sharpness_) && !request.ae_precapture_start &&
@@ -1751,6 +2030,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
 
     ThreeAOutput out_3a = three_a_.process(in_3a);
     last_ae_state_ = out_3a.ae_state;
+    last_af_state_ = out_3a.af_state;
     last_3a_converged_ =
         (out_3a.ae_state == AeState::Converged || out_3a.ae_state == AeState::Locked ||
          out_3a.ae_state == AeState::FlashRequired) &&
@@ -1882,7 +2162,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
         !flash_fired && !request.ae_off && !use_custom_tm && !use_custom_ccm &&
         (request.android_noise_reduction_mode != 0) && !is_ultra_res &&
         frame.raw.width >= 32U && frame.raw.height >= 32U &&
-        (frame.analog_gain >= 3.0f || in_3a.stats.highlight_clipped_fraction >= 0.04f);
+        (frame.analog_gain >= 4.5f || in_3a.stats.highlight_clipped_fraction >= 0.06f);
     const bool defer_exposure_for_burst =
         need_still_isp &&
         (request.enable_hdr_plus || night_still_capture || adaptive_still_burst ||
@@ -1915,14 +2195,20 @@ Status CameraSessionCore::processCaptureRequestInternal(
             resetEisStateLocked();
             eis_active_ = true;
         }
-        if (!imu_polling_owned_) {
-            startImuPollingLocked();
+        if (!imu_polling_owned_ || imu_polling_hz_ < 200U) {
+            startImuPollingLocked(200U);
         }
         if (!ois_polling_owned_) {
             startOisPollingLocked();
         }
     } else if (!still_only_request) {
-        if (imu_polling_owned_) {
+        const bool want_low_rate_imu =
+            imu_ && imu_->isAvailable() && imu_->isAccelerometerEnabled();
+        if (want_low_rate_imu) {
+            if (!imu_polling_owned_ || imu_polling_hz_ > 60U) {
+                startImuPollingLocked(50U);
+            }
+        } else if (imu_polling_owned_) {
             stopImuPollingLocked();
         }
         if (ois_polling_owned_) {
@@ -1938,12 +2224,8 @@ Status CameraSessionCore::processCaptureRequestInternal(
     if (request.android_ois_mode == 0) {
         eff_ois_mode = OisRequestMode::Center;
     } else if (request.android_ois_mode == 1) {
-        if (!stabilizing_video && out_3a.af_state == AfState::ActiveScan) {
-            eff_ois_mode = OisRequestMode::Center;
-        } else {
-            eff_ois_mode =
-                stabilizing_video ? OisRequestMode::StabilizeVideo : OisRequestMode::StabilizeStill;
-        }
+        eff_ois_mode =
+            stabilizing_video ? OisRequestMode::StabilizeVideo : OisRequestMode::StabilizeStill;
     }
 
     if (ois_) {
@@ -1967,13 +2249,56 @@ Status CameraSessionCore::processCaptureRequestInternal(
         std::lock_guard<std::mutex> elock(eis_mu_);
         eis_.pushGyroSample({frame.sof_boottime_ns, frame.gyro_rps});
     }
+    uint32_t v4l2_buf_count = 0U;
+    if (auto v4l2 = std::dynamic_pointer_cast<V4l2CaptureBackend>(backend_)) {
+        v4l2_buf_count = v4l2->negotiatedFormat().buffer_count;
+    }
+    auto countUniqueBorrowedKeysWithNew = [&](uint64_t new_key, bool will_evict_front) -> uint32_t {
+        std::set<uint64_t> uniq;
+        const auto zkeys = zsl_.borrowedDmabufKeys(will_evict_front);
+        for (uint64_t k : zkeys) {
+            uniq.insert(k);
+        }
+        if (deferred_borrowed_) {
+            std::lock_guard<std::mutex> dlock(deferred_borrowed_->mu);
+            for (const auto& kv : deferred_borrowed_->counts) {
+                if (kv.second > 0U) {
+                    uniq.insert(kv.first);
+                }
+            }
+        }
+        if (new_key != 0ULL) {
+            uniq.insert(new_key);
+        }
+        return static_cast<uint32_t>(uniq.size());
+    };
+    const bool defer_still =
+        (out_deferred_still != nullptr) && has_still_blob && !need_non_still_isp;
     const bool pushed_to_zsl = !is_video_req && !is_ultra_res;
-    const bool eager_materialize = need_still_isp || any_raw16_output || temp_switched_to_max_res;
+    bool can_defer_borrowed_zsl =
+        async_still_drain_safe_ && defer_still && !any_raw16_output &&
+        !temp_switched_to_max_res && !night_scene &&
+        v4l2_buf_count >= static_cast<uint32_t>(zsl_.capacity()) + 3U;
+    if (can_defer_borrowed_zsl && frame_ptr->raw.hasBorrowedDmabuf()) {
+        const uint32_t uniq_if_kept =
+            countUniqueBorrowedKeysWithNew(frame_ptr->raw.borrowed_dmabuf_key, pushed_to_zsl);
+        if (v4l2_buf_count < uniq_if_kept + 3U) {
+            can_defer_borrowed_zsl = false;
+        }
+    }
+    const bool eager_materialize =
+        (!can_defer_borrowed_zsl && need_still_isp) || any_raw16_output || temp_switched_to_max_res;
+    bool pushed_frame_to_zsl_early = false;
     if (eager_materialize) {
         materializeAndReleaseBorrowed(&frame_ptr->raw);
         if (pushed_to_zsl) {
             zsl_.push(frame_ptr);
+            pushed_frame_to_zsl_early = true;
         }
+    } else if (can_defer_borrowed_zsl && pushed_to_zsl) {
+        borrowed_frame_guard.fp = nullptr;
+        zsl_.push(frame_ptr);
+        pushed_frame_to_zsl_early = true;
     }
 
     LinearIspConfig isp_cfg;
@@ -1981,6 +2306,35 @@ Status CameraSessionCore::processCaptureRequestInternal(
     isp_cfg.wb_gains = out_3a.wb_gains;
     isp_cfg.analog_gain = frame.analog_gain;
     isp_cfg.exposure_ev_offset = 0.0f;
+    isp_cfg.enable_video_digital_ae = false;
+    if (!request.ae_off && !use_custom_tm && in_3a.stats.valid() &&
+        !in_3a.stats.linear_rgb.empty()) {
+        backlit_luma_scratch_.clear();
+        backlit_luma_scratch_.reserve(in_3a.stats.linear_rgb.size());
+        for (const auto& c : in_3a.stats.linear_rgb) {
+            const float yv = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+            backlit_luma_scratch_.push_back(std::isfinite(yv) ? std::max(0.0f, yv) : 0.0f);
+        }
+        const size_t n_lum = backlit_luma_scratch_.size();
+        const size_t idx50 = n_lum / 2U;
+        const size_t idx95 = std::min(n_lum - 1U, (n_lum * 95U) / 100U);
+        std::nth_element(backlit_luma_scratch_.begin(),
+                         backlit_luma_scratch_.begin() + static_cast<std::ptrdiff_t>(idx50),
+                         backlit_luma_scratch_.end());
+        const float p50 = backlit_luma_scratch_[idx50];
+        std::nth_element(backlit_luma_scratch_.begin() + static_cast<std::ptrdiff_t>(idx50),
+                         backlit_luma_scratch_.begin() + static_cast<std::ptrdiff_t>(idx95),
+                         backlit_luma_scratch_.end());
+        const float p95 = backlit_luma_scratch_[idx95];
+        const float raw_bk = smoothstepClamp(0.60f, 0.92f, p95) *
+                             (1.0f - smoothstepClamp(0.055f, 0.115f, p50)) * 0.30f;
+        smooth_video_backlit_k_ =
+            std::clamp(0.94f * smooth_video_backlit_k_ + 0.06f * raw_bk, 0.0f, 0.30f);
+        isp_cfg.video_backlit_k = smooth_video_backlit_k_;
+    } else {
+        smooth_video_backlit_k_ = 0.0f;
+        isp_cfg.video_backlit_k = 0.0f;
+    }
     if (request.ae_off) {
         isp_cfg.enable_auto_exposure = false;
     }
@@ -2020,25 +2374,86 @@ Status CameraSessionCore::processCaptureRequestInternal(
 
     if (!use_custom_gains && !use_custom_ccm && ai_engine_ && request.android_awb_mode != 0 &&
         !request.awb_lock && ai_engine_->stats().c5_awb_loaded) {
-        const bool run_c5_now =
-            is_still_photo || !c5_has_cached_ || (frame.sequence >= c5_last_seq_ + 15ULL);
-        if (run_c5_now) {
-            std::array<float, 3> ai_wb{};
-            float ai_cct = out_3a.estimated_cct;
-            if (ai_engine_->estimateNeuralAwb(frame.raw, profile_, &ai_wb, &ai_cct).ok()) {
-                c5_cached_wb_ = ai_wb;
-                c5_cached_cct_ = ai_cct;
+        {
+            std::lock_guard<std::mutex> clk(c5_worker_mu_);
+            if (c5_result_ready_) {
+                c5_cached_wb_ = c5_result_wb_;
+                c5_cached_cct_ = c5_result_cct_;
+                c5_last_seq_ = c5_result_seq_;
                 c5_has_cached_ = true;
-                c5_last_seq_ = frame.sequence;
+                c5_result_ready_ = false;
+            }
+        }
+        if (is_still_photo) {
+            const bool run_still_c5 = !c5_has_cached_ || (frame.sequence < c5_last_seq_) ||
+                                      (frame.sequence >= c5_last_seq_ + 15ULL);
+            if (run_still_c5) {
+                std::array<float, 3> ai_wb{};
+                float ai_cct = out_3a.estimated_cct;
+                if (ai_engine_->estimateNeuralAwb(frame.raw, profile_, &ai_wb, &ai_cct).ok()) {
+                    c5_cached_wb_ = ai_wb;
+                    c5_cached_cct_ = ai_cct;
+                    c5_has_cached_ = true;
+                    c5_last_seq_ = frame.sequence;
+                }
+            }
+        } else {
+            const bool want_async_c5 = !c5_dispatched_once_ ||
+                                       (frame.sequence < c5_last_dispatch_seq_) ||
+                                       (frame.sequence >= c5_last_dispatch_seq_ + 30ULL);
+            if (want_async_c5) {
+                bool can_submit = false;
+                {
+                    std::lock_guard<std::mutex> clk(c5_worker_mu_);
+                    can_submit = !c5_worker_pending_ && !c5_worker_busy_ && !c5_worker_stop_;
+                }
+                if (can_submit) {
+                    RawImage thumb_raw;
+                    if (downsampleRawForC5(frame.raw, &thumb_raw)) {
+                        std::lock_guard<std::mutex> clk(c5_worker_mu_);
+                        if (!c5_worker_stop_) {
+                            if (!c5_worker_thread_.joinable()) {
+                                c5_worker_thread_ =
+                                    std::thread(&CameraSessionCore::c5WorkerLoop, this);
+                            }
+                            c5_job_raw_ = std::move(thumb_raw);
+                            c5_job_profile_ = profile_;
+                            c5_job_ai_ = ai_engine_;
+                            c5_job_seq_ = frame.sequence;
+                            c5_worker_pending_ = true;
+                            c5_dispatched_once_ = true;
+                            c5_last_dispatch_seq_ = frame.sequence;
+                        }
+                        c5_worker_cv_.notify_one();
+                    }
+                }
             }
         }
         if (c5_has_cached_) {
+            std::array<float, 3> eff_c5_wb = c5_cached_wb_;
+            float eff_c5_cct = c5_cached_cct_;
+            if (!is_still_photo) {
+                const float target_lr = std::log(std::clamp(c5_cached_wb_[0], 0.85f, 4.80f));
+                const float target_lb = std::log(std::clamp(c5_cached_wb_[2], 0.85f, 4.80f));
+                if (!c5_smooth_init_) {
+                    c5_smooth_log_rg_ = target_lr;
+                    c5_smooth_log_bg_ = target_lb;
+                    c5_smooth_cct_ = c5_cached_cct_;
+                    c5_smooth_init_ = true;
+                } else {
+                    constexpr float kC5IirAlpha = 0.08f;
+                    c5_smooth_log_rg_ += kC5IirAlpha * (target_lr - c5_smooth_log_rg_);
+                    c5_smooth_log_bg_ += kC5IirAlpha * (target_lb - c5_smooth_log_bg_);
+                    c5_smooth_cct_ += kC5IirAlpha * (c5_cached_cct_ - c5_smooth_cct_);
+                }
+                eff_c5_wb = {std::exp(c5_smooth_log_rg_), 1.0f, std::exp(c5_smooth_log_bg_)};
+                eff_c5_cct = c5_smooth_cct_;
+            }
             const float wb_b = std::clamp(ai_engine_->config().c5_awb_blend, 0.0f, 1.0f);
             for (size_t c = 0; c < 3U; ++c) {
-                isp_cfg.wb_gains[c] =
-                    out_3a.wb_gains[c] * (1.0f - wb_b) + c5_cached_wb_[c] * wb_b;
+                isp_cfg.wb_gains[c] = out_3a.wb_gains[c] * (1.0f - wb_b) + eff_c5_wb[c] * wb_b;
             }
-            isp_cfg.cct_kelvin = out_3a.estimated_cct * (1.0f - wb_b) + c5_cached_cct_ * wb_b;
+            isp_cfg.cct_kelvin = out_3a.estimated_cct * (1.0f - wb_b) + eff_c5_cct * wb_b;
             out_3a.wb_gains = isp_cfg.wb_gains;
             out_3a.estimated_cct = isp_cfg.cct_kelvin;
         }
@@ -2046,6 +2461,9 @@ Status CameraSessionCore::processCaptureRequestInternal(
 
     last_wb_gains_ = out_3a.wb_gains;
     last_estimated_cct_ = out_3a.estimated_cct;
+    if (out_3a.active_antiflicker_hz == 50U || out_3a.active_antiflicker_hz == 60U) {
+        last_active_antiflicker_hz_ = out_3a.active_antiflicker_hz;
+    }
     has_3a_state_ = true;
 
     if (has_default_look_ && eff_tm_mode != 0U && eff_cc_mode != 0U) {
@@ -2213,7 +2631,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
     out_result->status = Status::Ok();
     out_result->outputs.clear();
 
-    const bool defer_still = (out_deferred_still != nullptr) && has_still_blob && !need_non_still_isp;
+    std::unique_ptr<DeferredStillTask> pending_deferred_task;
     std::shared_ptr<const CapturedFrame> still_meta_frame = frame_ptr;
     RgbImageF32 processed_linear;
     RgbImageU8 processed_srgb;
@@ -2333,7 +2751,7 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 for (const auto& cf : snap) {
                     float sc = 1.0f;
                     if (cf && matchesBurstFrame(*cf, &sc)) {
-                        if (cf->raw.hasBorrowedDmabuf()) {
+                        if (cf->raw.hasBorrowedDmabuf() && !can_defer_borrowed_zsl) {
                             auto copy = std::make_shared<CapturedFrame>(*cf);
                             materializeAndReleaseBorrowed(&copy->raw);
                             task->burst_holders.push_back(std::move(copy));
@@ -2415,9 +2833,13 @@ Status CameraSessionCore::processCaptureRequestInternal(
                     task->burst_scales.push_back(1.0f);
                 }
             }
+            const bool zsl_only_adaptive =
+                adaptive_still_burst && !request.enable_hdr_plus && !night_scene &&
+                !want_super_res_zoom;
             uint32_t attempts = 0U;
             const uint32_t max_attempts = target_n * 2U;
-            while (task->burst_holders.size() < target_n && attempts < max_attempts) {
+            while (!zsl_only_adaptive && task->burst_holders.size() < target_n &&
+                   attempts < max_attempts) {
                 if (flush_flag_->load(std::memory_order_acquire)) {
                     return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
                 }
@@ -2497,7 +2919,55 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 out_result->used_hdr_plus_burst = true;
                 out_result->hdr_frames_merged = static_cast<uint32_t>(task->burst_holders.size());
             }
-            *out_deferred_still = std::move(task);
+            if (can_defer_borrowed_zsl && deferred_borrowed_) {
+                std::set<uint64_t> held_keys;
+                if (task->trigger_frame && task->trigger_frame->raw.hasBorrowedDmabuf() &&
+                    task->trigger_frame->raw.borrowed_dmabuf_key != 0ULL) {
+                    held_keys.insert(task->trigger_frame->raw.borrowed_dmabuf_key);
+                }
+                for (const auto& bh : task->burst_holders) {
+                    if (bh && bh->raw.hasBorrowedDmabuf() && bh->raw.borrowed_dmabuf_key != 0ULL) {
+                        held_keys.insert(bh->raw.borrowed_dmabuf_key);
+                    }
+                }
+                if (!held_keys.empty()) {
+                    std::vector<uint64_t> key_vec(held_keys.begin(), held_keys.end());
+                    {
+                        std::lock_guard<std::mutex> dlock(deferred_borrowed_->mu);
+                        for (uint64_t k : key_vec) {
+                            deferred_borrowed_->counts[k]++;
+                        }
+                    }
+                    std::weak_ptr<DeferredBorrowedState> weak_state = deferred_borrowed_;
+                    task->borrowed_budget_token = std::shared_ptr<void>(
+                        new std::vector<uint64_t>(std::move(key_vec)),
+                        [weak_state](void* p) {
+                            auto* keys = static_cast<std::vector<uint64_t>*>(p);
+                            if (auto st = weak_state.lock()) {
+                                bool now_empty = false;
+                                {
+                                    std::lock_guard<std::mutex> dlock(st->mu);
+                                    for (uint64_t k : *keys) {
+                                        auto it = st->counts.find(k);
+                                        if (it != st->counts.end()) {
+                                            if (it->second <= 1U) {
+                                                st->counts.erase(it);
+                                            } else {
+                                                --it->second;
+                                            }
+                                        }
+                                    }
+                                    now_empty = st->counts.empty();
+                                }
+                                if (now_empty) {
+                                    st->empty_cv.notify_all();
+                                }
+                            }
+                            delete keys;
+                        });
+                }
+            }
+            pending_deferred_task = std::move(task);
         } else {
             Status ist = executeStillIspCore(
                 *task, &processed_linear, &processed_srgb, &effective_still_norm_crop,
@@ -2582,7 +3052,14 @@ Status CameraSessionCore::processCaptureRequestInternal(
     StatsGrid next_gpu_3a_stats{};
     const bool want_next_gpu_3a_sharpness =
         (request.af_mode != AfMode::Off) &&
-        (need_sharpness || !pdaf_res.valid || pdaf_res.confidence < 0.55f);
+        (three_a_.isPdafFallbackActive() || need_sharpness || !pdaf_res.valid ||
+         pdaf_res.confidence < 0.55f);
+    const bool skip_gpu_3a_this_frame =
+        last_3a_converged_ && !three_a_.isAfScanning() && gpu_prev_stats_valid_ &&
+        (!want_next_gpu_3a_sharpness || gpu_prev_stats_has_sharpness_) &&
+        !request.ae_precapture_start && !request.af_trigger && !has_still_blob_early &&
+        ((gpu_3a_dispatch_ctr_ & 1U) == 1U);
+    ++gpu_3a_dispatch_ctr_;
     bool has_dual_pair = false;
     bool dual_primary_only_done = false;
     OutputFrame dual_primary_out;
@@ -2710,7 +3187,8 @@ Status CameraSessionCore::processCaptureRequestInternal(
 
             gpu::VideoGpuTimings vtimings{};
             const bool allow_mhc = !is_video_req;
-            StatsGrid* gpu_3a_ptr = captured_gpu_3a_stats ? nullptr : &next_gpu_3a_stats;
+            StatsGrid* gpu_3a_ptr =
+                (captured_gpu_3a_stats || skip_gpu_3a_this_frame) ? nullptr : &next_gpu_3a_stats;
             Status vst = vk_isp_->processVideoFrame(
                 frame.raw, profile_, isp_cfg, mesh, psc.width, psc.height,
                 &dual_primary_out.nv12, &vtimings, YuvColorStandard::Bt709, YuvRange::Limited,
@@ -2855,7 +3333,8 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 };
             }
             const bool allow_mhc = !is_video_req;
-            StatsGrid* gpu_3a_ptr = captured_gpu_3a_stats ? nullptr : &next_gpu_3a_stats;
+            StatsGrid* gpu_3a_ptr =
+                (captured_gpu_3a_stats || skip_gpu_3a_this_frame) ? nullptr : &next_gpu_3a_stats;
             Status vst = vk_isp_->processVideoFrame(
                 frame.raw, profile_, isp_cfg, mesh, sc.width, sc.height, &out_f.nv12, &vtimings,
                 yuv_std, yuv_range, frame_raw_token, direct_sink, allow_mhc, zc_out_ptr, nullptr,
@@ -2941,15 +3420,14 @@ Status CameraSessionCore::processCaptureRequestInternal(
         out_result->outputs.push_back(std::move(out_f));
     }
 
-    if (!eager_materialize) {
+    if (!eager_materialize && !pushed_frame_to_zsl_early) {
         if (pushed_to_zsl) {
             bool hold_borrowed_in_zsl = false;
             if (frame_ptr->raw.hasBorrowedDmabuf()) {
-                if (auto v4l2 = std::dynamic_pointer_cast<V4l2CaptureBackend>(backend_)) {
-                    const uint32_t v4l2_bufs = v4l2->negotiatedFormat().buffer_count;
-                    if (v4l2_bufs >= static_cast<uint32_t>(zsl_.capacity()) + 3U) {
-                        hold_borrowed_in_zsl = true;
-                    }
+                const uint32_t uniq_if_kept =
+                    countUniqueBorrowedKeysWithNew(frame_ptr->raw.borrowed_dmabuf_key, true);
+                if (v4l2_buf_count >= uniq_if_kept + 3U) {
+                    hold_borrowed_in_zsl = true;
                 }
             }
             if (!hold_borrowed_in_zsl) {
@@ -2958,9 +3436,15 @@ Status CameraSessionCore::processCaptureRequestInternal(
                 borrowed_frame_guard.fp = nullptr;
             }
             zsl_.push(frame_ptr);
+        } else if (pending_deferred_task && can_defer_borrowed_zsl) {
+            borrowed_frame_guard.fp = nullptr;
         } else {
             frame_ptr->raw.releaseBorrowed();
         }
+    }
+
+    if (pending_deferred_task && out_deferred_still) {
+        *out_deferred_still = std::move(pending_deferred_task);
     }
 
     if (temp_switched_to_max_res) {
@@ -2986,6 +3470,7 @@ Status CameraSessionCore::flush() {
     flush_flag_->store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(mu_);
     zsl_.clear();
+    waitForDeferredBorrowedRelease();
     cached_video_stats_ = {};
     gpu_prev_stats_ = {};
     gpu_prev_exp_ns_ = 10000000ULL;
@@ -2994,7 +3479,20 @@ Status CameraSessionCore::flush() {
     gpu_prev_stats_has_sharpness_ = false;
     last_3a_converged_ = false;
     last_ae_state_ = AeState::Inactive;
+    last_af_state_ = AfState::Inactive;
+    pdaf_skip_ctr_ = 0U;
+    last_pdaf_res_ = {};
+    gpu_3a_dispatch_ctr_ = 0U;
+    flicker_frame_ctr_ = 0U;
+    smooth_video_backlit_k_ = 0.0f;
     video_stats_skip_ctr_ = 0U;
+    c5_dispatched_once_ = false;
+    c5_last_dispatch_seq_ = 0ULL;
+    c5_last_seq_ = 0ULL;
+    {
+        std::lock_guard<std::mutex> clk(c5_worker_mu_);
+        c5_result_ready_ = false;
+    }
     if (vk_isp_) {
         vk_isp_->clearImportedDmabufs();
         vk_isp_->releaseStillBuffers();
@@ -3013,9 +3511,68 @@ Status CameraSessionCore::flush() {
     return st;
 }
 
+void CameraSessionCore::stopC5Worker() {
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> clk(c5_worker_mu_);
+        c5_worker_stop_ = true;
+        c5_worker_pending_ = false;
+        c5_result_ready_ = false;
+        c5_job_raw_ = {};
+        c5_job_ai_.reset();
+        to_join = std::move(c5_worker_thread_);
+    }
+    c5_worker_cv_.notify_all();
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+    {
+        std::lock_guard<std::mutex> clk(c5_worker_mu_);
+        c5_worker_stop_ = false;
+    }
+}
+
+void CameraSessionCore::c5WorkerLoop() {
+    for (;;) {
+        RawImage raw_local;
+        SensorProfile prof_local;
+        std::shared_ptr<AiPhotoEngine> ai_local;
+        uint64_t seq_local = 0ULL;
+        {
+            std::unique_lock<std::mutex> clk(c5_worker_mu_);
+            c5_worker_cv_.wait(clk, [this]() { return c5_worker_stop_ || c5_worker_pending_; });
+            if (c5_worker_stop_) {
+                return;
+            }
+            raw_local = std::move(c5_job_raw_);
+            prof_local = c5_job_profile_;
+            ai_local = std::move(c5_job_ai_);
+            seq_local = c5_job_seq_;
+            c5_worker_pending_ = false;
+            c5_worker_busy_ = true;
+        }
+        std::array<float, 3> ai_wb{};
+        float ai_cct = 5200.0f;
+        const bool ok =
+            ai_local && raw_local.valid() &&
+            ai_local->estimateNeuralAwb(raw_local, prof_local, &ai_wb, &ai_cct).ok();
+        {
+            std::lock_guard<std::mutex> clk(c5_worker_mu_);
+            if (ok && !c5_worker_stop_) {
+                c5_result_wb_ = ai_wb;
+                c5_result_cct_ = ai_cct;
+                c5_result_seq_ = seq_local;
+                c5_result_ready_ = true;
+            }
+            c5_worker_busy_ = false;
+        }
+    }
+}
+
 void CameraSessionCore::close() {
     flush_flag_->store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(mu_);
+    stopC5Worker();
     stopImuPollingLocked();
     stopOisPollingLocked();
     eis_active_ = false;
@@ -3029,9 +3586,10 @@ void CameraSessionCore::close() {
         torch_active_ = false;
     }
     if (ois_) {
-        (void)ois_->setMode(OisRequestMode::Center);
+        (void)ois_->setMode(OisRequestMode::Off);
     }
     zsl_.clear();
+    waitForDeferredBorrowedRelease();
     cached_video_stats_ = {};
     gpu_prev_stats_ = {};
     gpu_prev_exp_ns_ = 10000000ULL;
@@ -3040,6 +3598,12 @@ void CameraSessionCore::close() {
     gpu_prev_stats_has_sharpness_ = false;
     last_3a_converged_ = false;
     last_ae_state_ = AeState::Inactive;
+    last_af_state_ = AfState::Inactive;
+    pdaf_skip_ctr_ = 0U;
+    last_pdaf_res_ = {};
+    gpu_3a_dispatch_ctr_ = 0U;
+    flicker_frame_ctr_ = 0U;
+    smooth_video_backlit_k_ = 0.0f;
     video_stats_skip_ctr_ = 0U;
     if (vk_isp_) {
         vk_isp_->clearImportedDmabufs();
@@ -3125,6 +3689,7 @@ std::shared_ptr<CapturedFrame> CameraSessionCore::acquireFrame() {
 void CameraSessionCore::closeWarm() {
     flush_flag_->store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(mu_);
+    stopC5Worker();
     stopImuPollingLocked();
     stopOisPollingLocked();
     eis_active_ = false;
@@ -3141,6 +3706,7 @@ void CameraSessionCore::closeWarm() {
         (void)ois_->setMode(OisRequestMode::Center);
     }
     zsl_.clear();
+    waitForDeferredBorrowedRelease();
     cached_video_stats_ = {};
     gpu_prev_stats_ = {};
     gpu_prev_exp_ns_ = 10000000ULL;
@@ -3149,6 +3715,12 @@ void CameraSessionCore::closeWarm() {
     gpu_prev_stats_has_sharpness_ = false;
     last_3a_converged_ = false;
     last_ae_state_ = AeState::Inactive;
+    last_af_state_ = AfState::Inactive;
+    pdaf_skip_ctr_ = 0U;
+    last_pdaf_res_ = {};
+    gpu_3a_dispatch_ctr_ = 0U;
+    flicker_frame_ctr_ = 0U;
+    smooth_video_backlit_k_ = 0.0f;
     video_stats_skip_ctr_ = 0U;
     if (vk_isp_) {
         vk_isp_->clearImportedDmabufs();
@@ -3204,12 +3776,12 @@ void CameraSessionCore::resetEisStateLocked() {
     has_external_imu_.store(false, std::memory_order_release);
 }
 
-void CameraSessionCore::startImuPollingLocked() {
+void CameraSessionCore::startImuPollingLocked(uint32_t target_hz) {
     if (!imu_ || !imu_->isAvailable()) {
         return;
     }
     const int32_t rear_orient = profile_.flip_hinge.rear_orientation;
-    Status st = imu_->startPolling(200U, [this, rear_orient](const ImuGyroSample& dev_sample) {
+    Status st = imu_->startPolling(target_hz, [this, rear_orient](const ImuGyroSample& dev_sample) {
         ImuGyroSample cam_sample;
         cam_sample.timestamp_ns = dev_sample.timestamp_ns;
         cam_sample.angular_vel_rps =
@@ -3218,6 +3790,10 @@ void CameraSessionCore::startImuPollingLocked() {
     });
     if (st.ok()) {
         imu_polling_owned_ = true;
+        imu_polling_hz_ = target_hz;
+    } else {
+        imu_polling_owned_ = false;
+        imu_polling_hz_ = 0U;
     }
 }
 
@@ -3227,6 +3803,7 @@ void CameraSessionCore::stopImuPollingLocked() {
             imu_->stopPolling();
         }
         imu_polling_owned_ = false;
+        imu_polling_hz_ = 0U;
     }
 }
 
@@ -3261,6 +3838,7 @@ WarmThreeASeed CameraSessionCore::warmThreeASeed() const {
     seed.analog_gain = last_applied_gain_;
     seed.wb_gains = last_wb_gains_;
     seed.estimated_cct = last_estimated_cct_;
+    seed.active_antiflicker_hz = last_active_antiflicker_hz_;
     return seed;
 }
 
@@ -3321,6 +3899,9 @@ CameraProviderCore::CameraProviderCore(SensorRegistry registry,
 }
 
 CameraProviderCore::~CameraProviderCore() {
+    if (look_prewarm_thread_.joinable()) {
+        look_prewarm_thread_.join();
+    }
     detachHallFlipMonitor();
     {
         std::lock_guard<std::mutex> slk(standby_mu_);
@@ -3457,6 +4038,55 @@ void CameraProviderCore::prewarmEeprom() {
     }
     if (updated_eeprom) {
         chars_version_.fetch_add(1ULL, std::memory_order_acq_rel);
+    }
+}
+
+void CameraProviderCore::prewarmDefaultLook() {
+    const std::string desired_look_name = resolveDefaultLookName();
+    {
+        std::lock_guard<std::mutex> lock(sessions_mu_);
+        if (default_look_explicit_ ||
+            (default_look_loaded_ && default_look_name_ == desired_look_name)) {
+            return;
+        }
+    }
+    LookPreset disk_look;
+    const bool loaded_ok =
+        loadLookPresetFromDirectory("/vendor/etc/camera/mindone/looks", desired_look_name,
+                                    &disk_look)
+            .ok() ||
+        (desired_look_name != "natural" &&
+         loadLookPresetFromDirectory("/vendor/etc/camera/mindone/looks", "natural", &disk_look)
+             .ok());
+    std::vector<std::shared_ptr<CameraSessionCore>> sessions;
+    LookPreset handoff_look;
+    bool handoff_valid = false;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mu_);
+        if (!default_look_explicit_) {
+            if (loaded_ok) {
+                default_look_ = std::move(disk_look);
+                has_default_look_ = true;
+                handoff_look = default_look_;
+                handoff_valid = true;
+            } else {
+                default_look_ = {};
+                has_default_look_ = false;
+            }
+            default_look_name_ = desired_look_name;
+            default_look_loaded_ = true;
+            sessions.reserve(active_sessions_.size());
+            for (const auto& kv : active_sessions_) {
+                if (auto s = kv.second.lock()) {
+                    sessions.push_back(std::move(s));
+                }
+            }
+        }
+    }
+    if (handoff_valid) {
+        for (const auto& s : sessions) {
+            s->setDefaultLookPreset(handoff_look);
+        }
     }
 }
 
@@ -4010,26 +4640,22 @@ Status CameraProviderCore::openSession(const std::string& camera_id,
                 (!default_look_explicit_ && default_look_name_ != desired_look_name);
         }
         if (need_load_look) {
-            LookPreset disk_look;
-            const bool loaded_ok =
-                loadLookPresetFromDirectory("/vendor/etc/camera/mindone/looks", desired_look_name,
-                                            &disk_look)
-                    .ok() ||
-                (desired_look_name != "natural" &&
-                 loadLookPresetFromDirectory("/vendor/etc/camera/mindone/looks", "natural",
-                                             &disk_look)
-                     .ok());
-            std::lock_guard<std::mutex> lock(sessions_mu_);
-            if (!default_look_explicit_) {
-                if (loaded_ok) {
-                    default_look_ = std::move(disk_look);
-                    has_default_look_ = true;
-                } else {
+            if (::access("/vendor/etc/camera/mindone/looks", R_OK) != 0) {
+                std::lock_guard<std::mutex> lock(sessions_mu_);
+                if (!default_look_explicit_) {
                     default_look_ = {};
                     has_default_look_ = false;
+                    default_look_name_ = desired_look_name;
+                    default_look_loaded_ = true;
                 }
-                default_look_name_ = desired_look_name;
-                default_look_loaded_ = true;
+            } else if (!look_prewarm_started_.exchange(true, std::memory_order_acq_rel)) {
+                if (look_prewarm_thread_.joinable()) {
+                    look_prewarm_thread_.join();
+                }
+                look_prewarm_thread_ = std::thread([this]() {
+                    prewarmDefaultLook();
+                    look_prewarm_started_.store(false, std::memory_order_release);
+                });
             }
         }
         {
@@ -4074,8 +4700,15 @@ Status CameraProviderCore::openSession(const std::string& camera_id,
             }
         }
 
+        size_t zsl_cap = 3U;
+        if (auto v4l2 = std::dynamic_pointer_cast<V4l2CaptureBackend>(backend_copy)) {
+            if (v4l2->requestedBufferCount() >= 7U) {
+                zsl_cap = 4U;
+            }
+        }
         session = std::make_shared<CameraSessionCore>(session_profile, it->second,
-                                                      std::move(backend_copy), isp_copy);
+                                                      std::move(backend_copy), isp_copy, nullptr,
+                                                      zsl_cap);
         if (prof->default_lsc.grid_w >= 2U && prof->default_lsc.grid_h >= 2U) {
             session->setAdvertisedLscMapSize(prof->default_lsc.grid_w, prof->default_lsc.grid_h);
         }
@@ -4108,13 +4741,29 @@ Status CameraProviderCore::openSession(const std::string& camera_id,
             return st;
         }
         bool updated_eeprom = false;
+        bool late_has_look = false;
+        LookPreset late_look;
+        std::shared_ptr<AiPhotoEngine> late_ai;
         {
             std::lock_guard<std::mutex> lock(sessions_mu_);
             if (!cached_eeprom && session->eepromLoaded()) {
                 cached_eeprom_profiles_[it->second.sensor_id] = session->profileSnapshot();
                 updated_eeprom = true;
             }
+            if (!has_look_copy && has_default_look_) {
+                late_look = default_look_;
+                late_has_look = true;
+            }
+            if (!ai_copy && ai_engine_) {
+                late_ai = ai_engine_;
+            }
             active_sessions_[camera_id] = session;
+        }
+        if (late_has_look) {
+            session->setDefaultLookPreset(late_look);
+        }
+        if (late_ai) {
+            session->setAiEngineIfUnset(late_ai);
         }
         if (updated_eeprom) {
             chars_version_.fetch_add(1ULL, std::memory_order_acq_rel);

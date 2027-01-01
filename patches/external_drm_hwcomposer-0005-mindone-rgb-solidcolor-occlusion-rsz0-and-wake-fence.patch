@@ -1,0 +1,1010 @@
+From a19461fcd8065084e427dfdb767088e1a23cebf4 Mon Sep 17 00:00:00 2001
+From: Ilia Snezhkov <iasnezhkov@gmail.com>
+Date: Fri, 1 Jan 2027 04:11:01 +0700
+Subject: [PATCH] mediatek: RGB solid-color dim offload, opaque occlusion, RSZ0
+ plane-0 fix, safe idle flattening, and wake fence wait
+
+---
+ backend/MediatekBackend.cpp         | 202 ++++++++++++++++++++++++----
+ compositor/CompositionPlanner.h     |   1 +
+ compositor/FlatteningController.cpp |   2 +
+ drm/DrmAtomicStateManager.cpp       |  10 ++
+ drm/DrmAtomicStateManager.h         |   1 +
+ drm/VSyncWorker.cpp                 |   2 +-
+ hwc/HwcDisplay.cpp                  | 130 +++++++++++++-----
+ hwc/HwcDisplay.h                    |   1 +
+ hwc/HwcLayer.cpp                    |  89 +++++++++++-
+ hwc/HwcLayer.h                      |  22 ++-
+ hwc3/ComposerClient.cpp             |  55 ++++++++
+ 11 files changed, 447 insertions(+), 68 deletions(-)
+
+diff --git a/backend/MediatekBackend.cpp b/backend/MediatekBackend.cpp
+index 5974d96..ce526fd 100644
+--- a/backend/MediatekBackend.cpp
++++ b/backend/MediatekBackend.cpp
+@@ -316,15 +316,8 @@ bool IsMediatekTransparentSolidLayer(const HwcLayer* layer) {
+          layer->IsTransparentSolidColor();
+ }
+ 
+-bool IsMediatekDimLayer(const ICompositorDisplay* display,
+-                        const HwcLayer* layer) {
+-  if (display->CtmByGpu() ||
+-      layer->GetSfType() != CompositionType::kSolidColor) {
+-    return false;
+-  }
+-  if (!layer->GetBlackDimEffectiveAlpha().has_value()) {
+-    return false;
+-  }
++bool ResolveClippedDisplayFrame(const ICompositorDisplay* display,
++                                const HwcLayer* layer, IRect& clipped_out) {
+   const auto [disp_w, disp_h] = display->GetSize();
+   if (disp_w == 0 || disp_h == 0) {
+     return false;
+@@ -335,9 +328,63 @@ bool IsMediatekDimLayer(const ICompositorDisplay* display,
+   if (df.has_value()) {
+     dst = *df;
+   }
+-  return dst.Width() > 0 && dst.Height() > 0 && dst.left >= 0 && dst.top >= 0 &&
+-         dst.right <= static_cast<int32_t>(disp_w) &&
+-         dst.bottom <= static_cast<int32_t>(disp_h);
++  if (dst.right <= dst.left || dst.bottom <= dst.top) {
++    return false;
++  }
++  clipped_out = IRect{
++      std::max<int32_t>(dst.left, 0),
++      std::max<int32_t>(dst.top, 0),
++      std::min<int32_t>(dst.right, static_cast<int32_t>(disp_w)),
++      std::min<int32_t>(dst.bottom, static_cast<int32_t>(disp_h)),
++  };
++  return clipped_out.right > clipped_out.left &&
++         clipped_out.bottom > clipped_out.top;
++}
++
++bool RectContains(const IRect& outer, const IRect& inner) {
++  return outer.left <= inner.left && outer.top <= inner.top &&
++         outer.right >= inner.right && outer.bottom >= inner.bottom;
++}
++
++bool IsOpaqueOccluder(const ICompositorDisplay* display,
++                      const HwcLayer* layer, IRect& rect_out) {
++  const auto sf_type = layer->GetSfType();
++  if (sf_type == CompositionType::kSolidColor) {
++    if (!layer->IsOpaqueSolidColor()) {
++      return false;
++    }
++    return ResolveClippedDisplayFrame(display, layer, rect_out);
++  }
++  if (sf_type == CompositionType::kDevice) {
++    if (!layer->IsLayerUsableAsDevice() || !layer->HasBufferInfo()) {
++      return false;
++    }
++    const auto& ld = layer->GetLayerData();
++    if (!ld.bi || ld.bi->blend_mode != BufferBlendMode::kNone ||
++        !std::isfinite(ld.pi.alpha)) {
++      return false;
++    }
++    const long alpha_u16 =
++        std::lround(ld.pi.alpha * static_cast<float>(UINT16_MAX));
++    if (alpha_u16 != UINT16_MAX) {
++      return false;
++    }
++    return ResolveClippedDisplayFrame(display, layer, rect_out);
++  }
++  return false;
++}
++
++bool IsMediatekDimLayer(const ICompositorDisplay* display,
++                        const HwcLayer* layer) {
++  if (display->CtmByGpu() ||
++      layer->GetSfType() != CompositionType::kSolidColor) {
++    return false;
++  }
++  if (!layer->GetSolidDimParams().has_value()) {
++    return false;
++  }
++  IRect clipped{};
++  return ResolveClippedDisplayFrame(display, layer, clipped);
+ }
+ 
+ bool IsMediatekClientLayer(const ICompositorDisplay* display, const HwcLayer* layer,
+@@ -476,13 +523,17 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+     bool allow_rsz0, bool allow_mdp, bool allow_dim, bool& using_rsz0,
+     std::set<const HwcLayer*>& mdp_layers,
+     std::set<const HwcLayer*>& dim_layers,
+-    std::set<const HwcLayer*>& skip_solid_layers, size_t& solid_bg_count) {
++    std::set<const HwcLayer*>& skip_solid_layers,
++    std::set<const HwcLayer*>& occluded_solid_layers,
++    std::set<const HwcLayer*>& occluded_layers, size_t& solid_bg_count) {
+   size_t client_start = 0;
+   size_t client_size = 0;
+   using_rsz0 = false;
+   mdp_layers.clear();
+   dim_layers.clear();
+   skip_solid_layers.clear();
++  occluded_solid_layers.clear();
++  occluded_layers.clear();
+   solid_bg_count = 0;
+ 
+   size_t layers_size = layers.size();
+@@ -498,6 +549,29 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+     solid_bg_count = 0;
+   }
+ 
++  std::vector<bool> occluded(layers_size, false);
++  if (!display->CtmByGpu()) {
++    std::vector<IRect> occluders;
++    for (size_t i = layers_size; i > solid_bg_count; --i) {
++      const size_t z = i - 1U;
++      IRect layer_rect{};
++      if (ResolveClippedDisplayFrame(display, layers[z], layer_rect)) {
++        for (const auto& occ : occluders) {
++          if (RectContains(occ, layer_rect)) {
++            occluded[z] = true;
++            break;
++          }
++        }
++      }
++      if (!occluded[z]) {
++        IRect occ_rect{};
++        if (IsOpaqueOccluder(display, layers[z], occ_rect)) {
++          occluders.push_back(occ_rect);
++        }
++      }
++    }
++  }
++
+   const LayerPreprocessor* preprocessor =
+       allow_mdp ? display->GetLayerPreprocessor() : nullptr;
+ 
+@@ -506,21 +580,55 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+   size_t forced_min = layers_size;
+   size_t forced_max = 0;
+   bool has_forced_client = false;
++  bool seen_visible_plane = false;
++  size_t rsz0_z = 0;
+ 
+   for (size_t z_order = solid_bg_count; z_order < layers_size; ++z_order) {
++    const auto sf_type = layers[z_order]->GetSfType();
++    if (occluded[z_order]) {
++      if (sf_type == CompositionType::kSolidColor) {
++        skip_solid_layers.insert(layers[z_order]);
++        occluded_solid_layers.insert(layers[z_order]);
++        continue;
++      }
++      if (sf_type == CompositionType::kDevice) {
++        occluded_layers.insert(layers[z_order]);
++        continue;
++      }
++    }
+     if (IsMediatekTransparentSolidLayer(layers[z_order])) {
+       skip_solid_layers.insert(layers[z_order]);
+       continue;
+     }
++    IRect clipped_rect{};
++    if (sf_type == CompositionType::kSolidColor && !display->CtmByGpu() &&
++        !ResolveClippedDisplayFrame(display, layers[z_order], clipped_rect)) {
++      skip_solid_layers.insert(layers[z_order]);
++      continue;
++    }
++    if (sf_type == CompositionType::kDevice && !display->CtmByGpu() &&
++        (!ResolveClippedDisplayFrame(display, layers[z_order], clipped_rect) ||
++         layers[z_order]->IsZeroAlphaDeviceLayer())) {
++      occluded_layers.insert(layers[z_order]);
++      continue;
++    }
++    if (!seen_visible_plane && IsMediatekSolidBlackLayer(layers[z_order])) {
++      skip_solid_layers.insert(layers[z_order]);
++      continue;
++    }
++    const bool is_first_plane = !seen_visible_plane;
++    seen_visible_plane = true;
+     if (allow_dim && IsMediatekDimLayer(display, layers[z_order])) {
+       dim_layers.insert(layers[z_order]);
+       continue;
+     }
+     bool layer_uses_rsz = false;
+-    if (!IsMediatekClientLayer(display, layers[z_order], z_order, allow_rsz0,
+-                          layer_uses_rsz)) {
+-      if (z_order == 0 && layer_uses_rsz) {
++    if (!IsMediatekClientLayer(display, layers[z_order],
++                               is_first_plane ? 0U : 1U, allow_rsz0,
++                               layer_uses_rsz)) {
++      if (is_first_plane && layer_uses_rsz) {
+         using_rsz0 = true;
++        rsz0_z = z_order;
+       }
+       continue;
+     }
+@@ -653,7 +761,7 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+   if (using_rsz0) {
+     if (avail_planes > 0) {
+       avail_planes = std::min(avail_planes, kMtkRszMaxPlanes);
+-      min_start = 1;
++      min_start = rsz0_z + 1U;
+     } else {
+       using_rsz0 = false;
+     }
+@@ -666,7 +774,8 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+       if (c_size > 0 && z >= c_start && z < c_start + c_size) {
+         continue;
+       }
+-      if (skip_solid_layers.count(layers[z]) == 0) {
++      if (skip_solid_layers.count(layers[z]) == 0 &&
++          occluded_layers.count(layers[z]) == 0) {
+         ++count;
+       }
+     }
+@@ -674,8 +783,11 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+   };
+ 
+   size_t non_skip_total = count_device_planes(0, 0, layers_size);
+-  if (non_skip_total == 0 && !skip_solid_layers.empty()) {
++  if (non_skip_total == 0 &&
++      (!skip_solid_layers.empty() || !occluded_layers.empty())) {
+     skip_solid_layers.clear();
++    occluded_solid_layers.clear();
++    occluded_layers.clear();
+     solid_bg_count = 0;
+     return std::make_tuple(static_cast<size_t>(0), layers_size);
+   }
+@@ -695,12 +807,15 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+ 
+   if (initial_total_planes > avail_planes) {
+     const size_t max_device_planes = avail_planes > 0 ? avail_planes - 1U : 0U;
+-    if (using_rsz0 && min_start > 0 &&
+-        count_device_planes(min_start, layers_size - min_start, layers_size) >
+-            max_device_planes) {
++    if (using_rsz0 &&
++        (min_start >= layers_size ||
++         (client_size > 0 && client_start < min_start) ||
++         count_device_planes(min_start, layers_size - min_start, layers_size) >
++             max_device_planes)) {
+       return ComputeMediatekClientRange(display, layers, use_cursor_plane, false,
+                                    allow_mdp, allow_dim, using_rsz0, mdp_layers,
+                                    dim_layers, skip_solid_layers,
++                                   occluded_solid_layers, occluded_layers,
+                                    solid_bg_count);
+     }
+ 
+@@ -749,6 +864,8 @@ std::tuple<size_t, size_t> ComputeMediatekClientRange(
+       mdp_layers.erase(layers[z_order]);
+       dim_layers.erase(layers[z_order]);
+       skip_solid_layers.erase(layers[z_order]);
++      occluded_solid_layers.erase(layers[z_order]);
++      occluded_layers.erase(layers[z_order]);
+     }
+   }
+ 
+@@ -809,6 +926,8 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+   auto validate_and_test = [&](const std::set<const HwcLayer*>& mdp_set,
+                                const std::set<const HwcLayer*>& dim_set,
+                                const std::set<const HwcLayer*>& skip_solid_set,
++                               const std::set<const HwcLayer*>& occ_solid_set,
++                               const std::set<const HwcLayer*>& occluded_set,
+                                size_t solid_bg) -> bool {
+     validated_composition.composition_types =
+         GetCompositionTypes(layers, client_start, client_size, use_cursor_plane);
+@@ -819,11 +938,22 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+         it->second = CompositionType::kSolidColor;
+       }
+     }
++    validated_composition.occluded_solid_layers.clear();
+     for (const auto* layer : skip_solid_set) {
+       auto it = validated_composition.composition_types.find(layer);
+       if (it != validated_composition.composition_types.end() &&
+           it->second == CompositionType::kDevice) {
+         it->second = CompositionType::kSolidColor;
++        if (occ_solid_set.count(layer) != 0) {
++          validated_composition.occluded_solid_layers.insert(layer);
++        }
++      }
++    }
++    for (const auto* layer : occluded_set) {
++      auto it = validated_composition.composition_types.find(layer);
++      if (it != validated_composition.composition_types.end() &&
++          it->second == CompositionType::kDevice) {
++        it->second = CompositionType::kDeviceOccluded;
+       }
+     }
+     validated_composition.dim_layers.clear();
+@@ -867,12 +997,16 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+   std::set<const HwcLayer*> mdp_layers;
+   std::set<const HwcLayer*> dim_layers;
+   std::set<const HwcLayer*> skip_solid_layers;
++  std::set<const HwcLayer*> occluded_solid_layers;
++  std::set<const HwcLayer*> occluded_layers;
+   std::tie(client_start, client_size) = ComputeMediatekClientRange(
+       display, layers, use_cursor_plane, true, true, supports_dim, using_rsz0,
+-      mdp_layers, dim_layers, skip_solid_layers, solid_bg_count);
++      mdp_layers, dim_layers, skip_solid_layers, occluded_solid_layers,
++      occluded_layers, solid_bg_count);
+   const bool initial_had_mdp = !mdp_layers.empty();
+   bool attempted_dim = !dim_layers.empty();
+   bool success = validate_and_test(mdp_layers, dim_layers, skip_solid_layers,
++                                   occluded_solid_layers, occluded_layers,
+                                    solid_bg_count);
+ 
+   bool retry_had_mdp = false;
+@@ -880,10 +1014,12 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+     bool retry_rsz0 = false;
+     std::tie(client_start, client_size) = ComputeMediatekClientRange(
+         display, layers, use_cursor_plane, false, true, supports_dim,
+-        retry_rsz0, mdp_layers, dim_layers, skip_solid_layers, solid_bg_count);
++        retry_rsz0, mdp_layers, dim_layers, skip_solid_layers,
++        occluded_solid_layers, occluded_layers, solid_bg_count);
+     retry_had_mdp = !mdp_layers.empty();
+     attempted_dim = attempted_dim || !dim_layers.empty();
+     success = validate_and_test(mdp_layers, dim_layers, skip_solid_layers,
++                                occluded_solid_layers, occluded_layers,
+                                 solid_bg_count);
+   }
+ 
+@@ -893,9 +1029,10 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+       std::tie(client_start, client_size) = ComputeMediatekClientRange(
+           display, layers, use_cursor_plane, true, false, supports_dim,
+           retry_rsz0, mdp_layers, dim_layers, skip_solid_layers,
+-          solid_bg_count);
++          occluded_solid_layers, occluded_layers, solid_bg_count);
+       attempted_dim = attempted_dim || !dim_layers.empty();
+       success = validate_and_test(mdp_layers, dim_layers, skip_solid_layers,
++                                  occluded_solid_layers, occluded_layers,
+                                   solid_bg_count);
+     }
+     if (!success && (!initial_had_mdp || retry_rsz0)) {
+@@ -903,9 +1040,12 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+       std::tie(client_start, client_size) =
+           ComputeMediatekClientRange(display, layers, use_cursor_plane, false,
+                                 false, supports_dim, retry2_rsz0, mdp_layers,
+-                                dim_layers, skip_solid_layers, solid_bg_count);
++                                dim_layers, skip_solid_layers,
++                                occluded_solid_layers, occluded_layers,
++                                solid_bg_count);
+       attempted_dim = attempted_dim || !dim_layers.empty();
+       success = validate_and_test(mdp_layers, dim_layers, skip_solid_layers,
++                                  occluded_solid_layers, occluded_layers,
+                                   solid_bg_count);
+     }
+   }
+@@ -914,15 +1054,19 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+     bool retry_rsz0 = false;
+     std::tie(client_start, client_size) = ComputeMediatekClientRange(
+         display, layers, use_cursor_plane, true, true, false, retry_rsz0,
+-        mdp_layers, dim_layers, skip_solid_layers, solid_bg_count);
++        mdp_layers, dim_layers, skip_solid_layers, occluded_solid_layers,
++        occluded_layers, solid_bg_count);
+     success = validate_and_test(mdp_layers, dim_layers, skip_solid_layers,
++                                occluded_solid_layers, occluded_layers,
+                                 solid_bg_count);
+     if (!success && (retry_rsz0 || !mdp_layers.empty())) {
+       bool retry2_rsz0 = false;
+       std::tie(client_start, client_size) = ComputeMediatekClientRange(
+           display, layers, use_cursor_plane, false, false, false, retry2_rsz0,
+-          mdp_layers, dim_layers, skip_solid_layers, solid_bg_count);
++          mdp_layers, dim_layers, skip_solid_layers, occluded_solid_layers,
++          occluded_layers, solid_bg_count);
+       success = validate_and_test(mdp_layers, dim_layers, skip_solid_layers,
++                                  occluded_solid_layers, occluded_layers,
+                                   solid_bg_count);
+     }
+   }
+@@ -933,7 +1077,7 @@ auto MediatekCompositionPlanner::ValidateDisplay(
+     } else {
+       client_start = 0;
+       client_size = layers.size() - 1;
+-      success = validate_and_test({}, {}, {}, 0);
++      success = validate_and_test({}, {}, {}, {}, {}, 0);
+     }
+   }
+ 
+diff --git a/compositor/CompositionPlanner.h b/compositor/CompositionPlanner.h
+index 8d8dc77..150502c 100644
+--- a/compositor/CompositionPlanner.h
++++ b/compositor/CompositionPlanner.h
+@@ -61,6 +61,7 @@ class CompositionPlanner {
+     std::optional<bool> cursor_plane_validated = std::nullopt;
+     std::set<const HwcLayer*> preprocessed_layers;
+     std::set<const HwcLayer*> dim_layers;
++    std::set<const HwcLayer*> occluded_solid_layers;
+   };
+ 
+   virtual ~CompositionPlanner() = default;
+diff --git a/compositor/FlatteningController.cpp b/compositor/FlatteningController.cpp
+index 5062876..ef167c3 100644
+--- a/compositor/FlatteningController.cpp
++++ b/compositor/FlatteningController.cpp
+@@ -103,7 +103,9 @@ void FlatteningController::ThreadFn() {
+         (state_ == State::kActive)) {
+       SetState(State::kTriggeredCallback);
+       ALOGV("Timeout. Sending an event to compositor");
++      lock.unlock();
+       cbks_.trigger();
++      continue;
+     }
+ 
+     if (state_ != State::kActive) {
+diff --git a/drm/DrmAtomicStateManager.cpp b/drm/DrmAtomicStateManager.cpp
+index 5c2ca86..576f198 100644
+--- a/drm/DrmAtomicStateManager.cpp
++++ b/drm/DrmAtomicStateManager.cpp
+@@ -219,6 +219,13 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+       !args.teardown && !args.display_mode && !args.composition &&
+       !args.writeback_fb;
+   bool nonblock = !args.blocking && (!args.power_mode || wake_only_on);
++  if (pending_wake_fence_) {
++    if (nonblock && !wake_only_on) {
++      ATRACE_NAME("WaitPendingWakeFence");
++      (void)sync_wait(*pending_wake_fence_, 200);
++    }
++    pending_wake_fence_.reset();
++  }
+ 
+   flags |= nonblock ? DRM_MODE_ATOMIC_NONBLOCK : 0U;
+   int err = 0;
+@@ -309,6 +316,9 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+     }
+     cv_.notify_one();
+   } else {
++    if (wake_only_on && nonblock && result.present_fence) {
++      pending_wake_fence_ = result.present_fence;
++    }
+     const std::lock_guard lock(mutex_);
+     last_present_fence_ = {};
+     frame_objects_ = {};
+diff --git a/drm/DrmAtomicStateManager.h b/drm/DrmAtomicStateManager.h
+index b963233..46cf3a7 100644
+--- a/drm/DrmAtomicStateManager.h
++++ b/drm/DrmAtomicStateManager.h
+@@ -164,6 +164,7 @@ class DrmAtomicStateManager : public DrmAtomicCommitSink {
+   std::optional<HalColorTransforMatrix> cached_ctm_matrix_;
+   DrmModeUserPropertyBlobUnique cached_ctm_blob_;
+   uint32_t non_mdp_frames_ = 0;
++  SharedFd pending_wake_fence_;
+ 
+   // Cached gamut mappings
+   std::map<std::tuple<Colorspace, Colorspace>, const mat3> color_transform_map_;
+diff --git a/drm/VSyncWorker.cpp b/drm/VSyncWorker.cpp
+index e0a1a25..ad68918 100644
+--- a/drm/VSyncWorker.cpp
++++ b/drm/VSyncWorker.cpp
+@@ -264,7 +264,7 @@ void VSyncWorker::ThreadFn() {
+     }
+     if (wake_fence) {
+       bool cancelled = false;
+-      for (int slice = 0; slice < 6; ++slice) {
++      for (int slice = 0; slice < 20; ++slice) {
+         const int wret = sync_wait(*wake_fence, 10);
+         if (wret == 0 || (wret < 0 && errno != ETIME && errno != EINTR)) {
+           break;
+diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+index a8d767f..fe1d5a2 100644
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -320,14 +320,15 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
+     } else {
+       flatcon_->NewFrame();
+     }
++    flattened_for_idle_ = flatcon_->ShouldFlatten();
+   }
+ 
+   validated_composition_.emplace(pipeline_->planner->ValidateDisplay(this));
+ 
+-  // Iterate through the layers to find which layers actually changed.
+   std::vector<ChangedLayer> changed_layers;
++  size_t active_planes = 0;
++  bool has_client = false;
+   for (auto &[id, layer] : layers_) {
+-    // Set the validated type
+     auto it = validated_composition_->composition_types.find(&layer);
+     ALOGE_IF(it == validated_composition_->composition_types.end(),
+              "Backend did not composite layer %" PRId64 "", id);
+@@ -338,10 +339,27 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
+         validated_composition_->preprocessed_layers.count(&layer) != 0);
+     layer.SetUsesDimPlane(
+         validated_composition_->dim_layers.count(&layer) != 0);
++    layer.SetOccludedSolid(
++        validated_composition_->occluded_solid_layers.count(&layer) != 0);
++    const auto vtype = layer.GetValidatedType();
++    if (vtype == CompositionType::kClient) {
++      has_client = true;
++    } else if (vtype == CompositionType::kDevice ||
++               vtype == CompositionType::kCursor ||
++               (vtype == CompositionType::kSolidColor &&
++                layer.UsesDimPlane())) {
++      ++active_planes;
++    }
+     if (layer.IsTypeChanged()) {
+       changed_layers.emplace_back(id, layer.GetValidatedType());
+     }
+   }
++  if (has_client) {
++    ++active_planes;
++  }
++  if (flatcon_ && !flattened_for_idle_ && active_planes <= 1) {
++    flatcon_->DisableFlattening();
++  }
+ 
+   return changed_layers;
+ }
+@@ -394,8 +412,7 @@ auto HwcDisplay::PresentStagedComposition(
+     WaitForPresentTime(desired_present_time.value(), vperiod_ns);
+   }
+ 
+-  // Check if validation was performed and update related stats. Otherwise
+-  // populate the composition types now.
++  const bool validation_skipped = !validated_composition_.has_value();
+   if (validated_composition_.has_value()) {
+     attributes.validation_result = validated_composition_->flatten_reason ==
+                                            FlattenReason::kValidateFailed
+@@ -430,6 +447,10 @@ auto HwcDisplay::PresentStagedComposition(
+           layer.GetValidatedType() == CompositionType::kSolidColor) {
+         validated_composition_->dim_layers.insert(&layer);
+       }
++      if (layer.IsOccludedSolid() &&
++          layer.GetValidatedType() == CompositionType::kSolidColor) {
++        validated_composition_->occluded_solid_layers.insert(&layer);
++      }
+     }
+   }
+ 
+@@ -464,6 +485,14 @@ auto HwcDisplay::PresentStagedComposition(
+     ++stats.used_plane_count;
+   }
+ 
++  if (validation_skipped && flatcon_) {
++    if (stats.used_plane_count <= 1) {
++      flatcon_->DisableFlattening();
++    } else {
++      flatcon_->NewFrame();
++    }
++  }
++
+   if (!CommitStagedComposition(out_present_fence)) {
+     attributes.present_failed = true;
+     ++stats.failed_kms_present;
+@@ -630,6 +659,10 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
+       vsync_worker_->SetVsyncTimestampTracking(false);
+       vsync_worker_->SetTimestampCallback(std::nullopt);
+     }
++    if (flatcon_) {
++      flatcon_->DisableFlattening();
++    }
++    flattened_for_idle_ = false;
+     for (auto &l : layers_) {
+       l.second.SetPriorBufferScanOutFlag(false);
+     }
+@@ -709,6 +742,10 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
+     }
+   }
+   if (!enabled) {
++    if (flatcon_) {
++      flatcon_->DisableFlattening();
++    }
++    flattened_for_idle_ = false;
+     for (auto &l : layers_) {
+       l.second.SetPriorBufferScanOutFlag(false);
+     }
+@@ -754,6 +791,7 @@ void HwcDisplay::Deinit() {
+     validated_composition_.reset();
+     last_validated_sig_.reset();
+     mode_configured_ = false;
++    flattened_for_idle_ = false;
+     flatcon_.reset();
+     hdcpcon_.reset();
+     backlight_controller_.reset();
+@@ -779,7 +817,7 @@ bool HwcDisplay::Init() {
+       auto flatcbk = (struct FlatConCallbacks){
+           .trigger = [this]() { hwc_->SendRefreshEventToClient(handle_); }};
+       flatcon_ = std::make_unique<FlatteningController>(handle_, flatcbk,
+-                                                        kFlatteningTimeout);
++                                                        kFlatteningTimeout * 3);
+     }
+ 
+     if (IsHdcpPropertyPresent()) {
+@@ -1159,7 +1197,11 @@ bool HwcDisplay::TestComposition(
+         break;
+       }
+       const long a16 = std::lround(ld.pi.alpha * static_cast<float>(UINT16_MAX));
+-      ls.alpha_u16 = static_cast<uint16_t>(std::clamp<long>(a16, 0L, UINT16_MAX));
++      const uint16_t clamped_a16 =
++          static_cast<uint16_t>(std::clamp<long>(a16, 0L, UINT16_MAX));
++      ls.alpha_u16 = (clamped_a16 == 0U)
++                         ? 0U
++                         : ((clamped_a16 == UINT16_MAX) ? UINT16_MAX : 1U);
+       ls.hflip = ld.pi.transform.hflip;
+       ls.vflip = ld.pi.transform.vflip;
+       ls.rotate90 = ld.pi.transform.rotate90;
+@@ -1199,7 +1241,7 @@ bool HwcDisplay::TestComposition(
+       ls.colorspace = ld.colorspace;
+       ls.transfer_func = ld.transfer_func;
+       ls.has_dim_color = ld.dim_color.has_value();
+-      ls.dim_color = ld.dim_color.value_or(0U);
++      ls.dim_color = 0U;
+       s.layers.push_back(ls);
+     }
+     if (sig_valid) {
+@@ -1288,18 +1330,14 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
+     return std::nullopt;
+   }
+ 
+-  bool all_client_layers = a_args.composition->client_z_order.has_value();
++  bool all_client_layers = a_args.composition->client_z_order.has_value() &&
++                           !composition.composition_types.empty() &&
++                           composition.dim_layers.empty();
+   if (all_client_layers) {
+-    if (!composition.dim_layers.empty()) {
+-      all_client_layers = false;
+-    } else {
+-      for (const auto &[_, type] : composition.composition_types) {
+-        if (type != CompositionType::kClient &&
+-            type != CompositionType::kDeviceOccluded &&
+-            type != CompositionType::kSolidColor) {
+-          all_client_layers = false;
+-          break;
+-        }
++    for (const auto &[_, type] : composition.composition_types) {
++      if (type != CompositionType::kClient) {
++        all_client_layers = false;
++        break;
+       }
+     }
+   }
+@@ -1385,8 +1423,8 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+ 
+   for (const auto &[_, layer] : z_map) {
+     if (layer != &client_layer_ && dim_layers.count(layer) != 0) {
+-      auto eff_alpha = layer->GetBlackDimEffectiveAlpha();
+-      if (!eff_alpha || disp_w == 0 || disp_h == 0 || !pipeline_->importer) {
++      auto params = layer->GetSolidDimParams();
++      if (!params || disp_w == 0 || disp_h == 0 || !pipeline_->importer) {
+         return nullptr;
+       }
+       auto dim_fb = pipeline_->importer->GetOrCreateDimFbId(disp_w, disp_h);
+@@ -1399,9 +1437,16 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+       if (src_ld.pi.display_frame.i_rect) {
+         dst = *src_ld.pi.display_frame.i_rect;
+       }
+-      if (dst.Width() <= 0 || dst.Height() <= 0 || dst.left < 0 ||
+-          dst.top < 0 || dst.right > static_cast<int32_t>(disp_w) ||
+-          dst.bottom > static_cast<int32_t>(disp_h)) {
++      if (dst.right <= dst.left || dst.bottom <= dst.top) {
++        return nullptr;
++      }
++      dst = IRect{
++          std::max<int32_t>(dst.left, 0),
++          std::max<int32_t>(dst.top, 0),
++          std::min<int32_t>(dst.right, static_cast<int32_t>(disp_w)),
++          std::min<int32_t>(dst.bottom, static_cast<int32_t>(disp_h)),
++      };
++      if (dst.right <= dst.left || dst.bottom <= dst.top) {
+         return nullptr;
+       }
+       BufferInfo bi{};
+@@ -1414,8 +1459,8 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+       LayerData dim_ld{};
+       dim_ld.bi = bi;
+       dim_ld.fb = std::move(dim_fb);
+-      dim_ld.dim_color = 0xFF000000U;
+-      dim_ld.pi.alpha = *eff_alpha;
++      dim_ld.dim_color = params->dim_color;
++      dim_ld.pi.alpha = params->alpha;
+       dim_ld.pi.display_frame.i_rect = dst;
+       dim_ld.pi.source_crop.f_rect = FRect{0.0F, 0.0F,
+                                            static_cast<float>(dst.Width()),
+@@ -1777,30 +1822,43 @@ bool HwcDisplay::NeedsRevalidation() const {
+   if (IsInHeadlessMode() || validated_composition_.has_value()) {
+     return false;
+   }
++  if (flattened_for_idle_ || (flatcon_ && flatcon_->ShouldFlatten())) {
++    return true;
++  }
+   const auto [disp_w, disp_h] = GetSize();
+   const LayerPreprocessor *preprocessor = GetLayerPreprocessor();
+   size_t preprocessed_count = 0;
+   uint64_t total_work_px = 0;
+   for (const auto &[_, layer] : layers_) {
++    if (layer.GetValidatedType() == CompositionType::kDeviceOccluded) {
++      if (CtmByGpu()) {
++        return true;
++      }
++      continue;
++    }
+     if (layer.GetValidatedType() == CompositionType::kSolidColor) {
+       if (layer.GetSfType() != CompositionType::kSolidColor || CtmByGpu()) {
+         return true;
+       }
++      const auto &ld = layer.GetLayerData();
++      const IRect dst = ld.pi.display_frame.i_rect.value_or(
++          IRect{0, 0, static_cast<int32_t>(disp_w),
++                static_cast<int32_t>(disp_h)});
++      const int32_t cl_l = std::max<int32_t>(dst.left, 0);
++      const int32_t cl_t = std::max<int32_t>(dst.top, 0);
++      const int32_t cl_r = std::min<int32_t>(dst.right,
++                                             static_cast<int32_t>(disp_w));
++      const int32_t cl_b = std::min<int32_t>(dst.bottom,
++                                             static_cast<int32_t>(disp_h));
++      const bool on_screen = dst.right > dst.left && dst.bottom > dst.top &&
++                             cl_r > cl_l && cl_b > cl_t;
+       if (layer.UsesDimPlane()) {
+-        if (!SupportsDimLayer() || !layer.GetBlackDimEffectiveAlpha()) {
+-          return true;
+-        }
+-        const auto &ld = layer.GetLayerData();
+-        const IRect dst = ld.pi.display_frame.i_rect.value_or(
+-            IRect{0, 0, static_cast<int32_t>(disp_w),
+-                  static_cast<int32_t>(disp_h)});
+-        if (dst.Width() <= 0 || dst.Height() <= 0 || dst.left < 0 ||
+-            dst.top < 0 || dst.right > static_cast<int32_t>(disp_w) ||
+-            dst.bottom > static_cast<int32_t>(disp_h)) {
++        if (!SupportsDimLayer() || !layer.GetSolidDimParams() || !on_screen) {
+           return true;
+         }
+       } else if (!layer.IsOpaqueBlackSolidColor() &&
+-                 !layer.IsTransparentSolidColor()) {
++                 !layer.IsTransparentSolidColor() &&
++                 !layer.IsOccludedSolid() && on_screen) {
+         return true;
+       }
+       continue;
+diff --git a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+index a06a1d2..adf1677 100644
+--- a/hwc/HwcDisplay.h
++++ b/hwc/HwcDisplay.h
+@@ -485,6 +485,7 @@ class HwcDisplay : public ICompositorDisplay {
+   };
+ 
+   mutable std::optional<ValidatedPlanSignature> last_validated_sig_;
++  bool flattened_for_idle_ = false;
+   bool mode_configured_ = false;
+ };
+ 
+diff --git a/hwc/HwcLayer.cpp b/hwc/HwcLayer.cpp
+index ea630bd..1780f0e 100644
+--- a/hwc/HwcLayer.cpp
++++ b/hwc/HwcLayer.cpp
+@@ -89,6 +89,13 @@ void HwcLayer::SetLayerProperties(const LayerProperties& layer_properties) {
+   if (layer_properties.has_color_transform_offset) {
+     has_color_transform_offset_ = *layer_properties.has_color_transform_offset;
+   }
++  if (layer_properties.has_non_identity_color_transform) {
++    has_non_identity_color_transform_ =
++        *layer_properties.has_non_identity_color_transform;
++  }
++  if (layer_properties.solid_dataspace_supported) {
++    solid_dataspace_supported_ = *layer_properties.solid_dataspace_supported;
++  }
+ 
+   if (has_buffer_set_) {
+     PopulateLayerData();
+@@ -171,7 +178,8 @@ bool HwcLayer::IsTransparentSolidColor() const {
+   if (plane_alpha_u16 <= 0L) {
+     return true;
+   }
+-  if (c.r == 0.0F && c.g == 0.0F && c.b == 0.0F) {
++  if (blend_mode_ == BufferBlendMode::kCoverage ||
++      (c.r == 0.0F && c.g == 0.0F && c.b == 0.0F)) {
+     const float eff = std::clamp(c.a * layer_data_.pi.alpha, 0.0F, 1.0F);
+     return std::lround(eff * static_cast<float>(UINT16_MAX)) <= 0L;
+   }
+@@ -212,6 +220,85 @@ std::optional<float> HwcLayer::GetBlackDimEffectiveAlpha() const {
+   return std::nullopt;
+ }
+ 
++std::optional<HwcLayer::SolidDimParams> HwcLayer::GetSolidDimParams() const {
++  if (!solid_color_ || has_color_transform_offset_ ||
++      has_non_identity_color_transform_) {
++    return std::nullopt;
++  }
++  const auto& c = *solid_color_;
++  if (!std::isfinite(c.r) || !std::isfinite(c.g) || !std::isfinite(c.b) ||
++      !std::isfinite(c.a) || !std::isfinite(layer_data_.pi.alpha) ||
++      c.r < 0.0F || c.r > 1.0F || c.g < 0.0F || c.g > 1.0F ||
++      c.b < 0.0F || c.b > 1.0F || c.a < 0.0F || c.a > 1.0F ||
++      layer_data_.pi.alpha < 0.0F || layer_data_.pi.alpha > 1.0F) {
++    return std::nullopt;
++  }
++  if (c.r == 0.0F && c.g == 0.0F && c.b == 0.0F) {
++    auto eff = GetBlackDimEffectiveAlpha();
++    if (!eff) {
++      return std::nullopt;
++    }
++    return SolidDimParams{.dim_color = 0xFF000000U, .alpha = *eff};
++  }
++  if (!solid_dataspace_supported_) {
++    return std::nullopt;
++  }
++  const uint32_t r8 = static_cast<uint32_t>(
++      std::clamp<long>(std::lround(c.r * 255.0F), 0L, 255L));
++  const uint32_t g8 = static_cast<uint32_t>(
++      std::clamp<long>(std::lround(c.g * 255.0F), 0L, 255L));
++  const uint32_t b8 = static_cast<uint32_t>(
++      std::clamp<long>(std::lround(c.b * 255.0F), 0L, 255L));
++  const uint32_t dim_color = 0xFF000000U | (r8 << 16U) | (g8 << 8U) | b8;
++  const long alpha_u16 =
++      std::lround(layer_data_.pi.alpha * static_cast<float>(UINT16_MAX));
++  const long color_a_u16 = std::lround(c.a * static_cast<float>(UINT16_MAX));
++  if (blend_mode_ == BufferBlendMode::kNone) {
++    if (alpha_u16 == UINT16_MAX) {
++      return SolidDimParams{.dim_color = dim_color, .alpha = 1.0F};
++    }
++    return std::nullopt;
++  }
++  if (blend_mode_ == BufferBlendMode::kCoverage) {
++    const float eff = std::clamp(c.a * layer_data_.pi.alpha, 0.0F, 1.0F);
++    if (std::lround(eff * static_cast<float>(UINT16_MAX)) <= 0L) {
++      return std::nullopt;
++    }
++    return SolidDimParams{.dim_color = dim_color, .alpha = eff};
++  }
++  if (blend_mode_ == BufferBlendMode::kPreMult) {
++    if (color_a_u16 == UINT16_MAX && alpha_u16 > 0L) {
++      return SolidDimParams{.dim_color = dim_color,
++                            .alpha = layer_data_.pi.alpha};
++    }
++    return std::nullopt;
++  }
++  return std::nullopt;
++}
++
++bool HwcLayer::IsOpaqueSolidColor() const {
++  auto params = GetSolidDimParams();
++  if (!params) {
++    return false;
++  }
++  return std::lround(params->alpha * static_cast<float>(UINT16_MAX)) ==
++         UINT16_MAX;
++}
++
++bool HwcLayer::IsZeroAlphaDeviceLayer() const {
++  if (has_color_transform_offset_ || !std::isfinite(layer_data_.pi.alpha) ||
++      layer_data_.pi.alpha < 0.0F || layer_data_.pi.alpha > 1.0F) {
++    return false;
++  }
++  const BufferBlendMode bm =
++      layer_data_.bi ? layer_data_.bi->blend_mode : blend_mode_;
++  if (bm != BufferBlendMode::kPreMult && bm != BufferBlendMode::kCoverage) {
++    return false;
++  }
++  return std::lround(layer_data_.pi.alpha * static_cast<float>(UINT16_MAX)) <=
++         0L;
++}
++
+ uint32_t HwcLayer::GetPixOps() const {
+   const auto& df = GetLayerData().pi.display_frame;
+   if (df.i_rect.has_value()) {
+diff --git a/hwc/HwcLayer.h b/hwc/HwcLayer.h
+index 655c2ed..14c66b3 100644
+--- a/hwc/HwcLayer.h
++++ b/hwc/HwcLayer.h
+@@ -57,6 +57,8 @@ class HwcLayer {
+     std::optional<DamageInfo> damage;
+     std::optional<SolidColor> solid_color;
+     std::optional<bool> has_color_transform_offset;
++    std::optional<bool> has_non_identity_color_transform;
++    std::optional<bool> solid_dataspace_supported;
+   };
+ 
+   explicit HwcLayer(ICompositorDisplay *parent_display);
+@@ -67,7 +69,9 @@ class HwcLayer {
+     return validated_type_;
+   }
+   void AcceptTypeChange() {
+-    sf_type_ = validated_type_;
++    sf_type_ = validated_type_ == CompositionType::kDeviceOccluded
++                   ? CompositionType::kDevice
++                   : validated_type_;
+   }
+   void SetValidatedType(CompositionType type) {
+     validated_type_ = type;
+@@ -146,23 +150,39 @@ class HwcLayer {
+   bool has_buffer_set_ = false;
+   bool needs_preprocessing_ = false;
+   bool uses_dim_plane_ = false;
++  bool is_occluded_solid_ = false;
+   uint64_t layer_uid_ = 0;
+   uint64_t buffer_gen_ = 0;
+   std::optional<SolidColor> solid_color_;
+   bool has_color_transform_offset_ = false;
++  bool has_non_identity_color_transform_ = false;
++  bool solid_dataspace_supported_ = true;
+ 
+  public:
++  struct SolidDimParams {
++    uint32_t dim_color = 0xFF000000U;
++    float alpha = 1.0F;
++  };
+   void InvalidateBuffer();
+   bool IsLayerUsableAsDevice() const;
+   bool IsOpaqueBlackSolidColor() const;
+   bool IsTransparentSolidColor() const;
+   std::optional<float> GetBlackDimEffectiveAlpha() const;
++  std::optional<SolidDimParams> GetSolidDimParams() const;
++  bool IsOpaqueSolidColor() const;
++  bool IsZeroAlphaDeviceLayer() const;
+   void SetUsesDimPlane(bool uses) {
+     uses_dim_plane_ = uses;
+   }
+   bool UsesDimPlane() const {
+     return uses_dim_plane_;
+   }
++  void SetOccludedSolid(bool occluded) {
++    is_occluded_solid_ = occluded;
++  }
++  bool IsOccludedSolid() const {
++    return is_occluded_solid_;
++  }
+   bool HasBufferInfo() const {
+     return has_buffer_set_ && layer_data_.bi.has_value();
+   }
+diff --git a/hwc3/ComposerClient.cpp b/hwc3/ComposerClient.cpp
+index fd17730..d103d72 100644
+--- a/hwc3/ComposerClient.cpp
++++ b/hwc3/ComposerClient.cpp
+@@ -497,6 +497,57 @@ std::optional<bool> AidlHasColorTransformOffset(
+   return (*ctm)[12] != 0.0F || (*ctm)[13] != 0.0F || (*ctm)[14] != 0.0F;
+ }
+ 
++std::optional<bool> AidlHasNonIdentityColorTransform(
++    const std::optional<std::vector<float>>& ctm) {
++  if (!ctm) {
++    return std::nullopt;
++  }
++  if (ctm->size() < kCtmSize) {
++    return true;
++  }
++  const auto& identity = ::android::drm_hwcomposer::kIdentityMatrix;
++  for (int i = 0; i < kCtmSize; ++i) {
++    if (!std::isfinite((*ctm)[i]) || (*ctm)[i] != identity[i]) {
++      return true;
++    }
++  }
++  return false;
++}
++
++std::optional<bool> AidlIsSolidDataspaceSupported(
++    const std::optional<ParcelableDataspace>& dataspace) {
++  if (!dataspace) {
++    return std::nullopt;
++  }
++  const int32_t raw = static_cast<int32_t>(dataspace->dataspace);
++  const int32_t unknown = static_cast<int32_t>(common::Dataspace::UNKNOWN);
++  if (raw == unknown) {
++    return true;
++  }
++  const int32_t std_mask =
++      static_cast<int32_t>(common::Dataspace::STANDARD_MASK);
++  const int32_t xfer_mask =
++      static_cast<int32_t>(common::Dataspace::TRANSFER_MASK);
++  const int32_t range_mask =
++      static_cast<int32_t>(common::Dataspace::RANGE_MASK);
++  if ((raw & ~(std_mask | xfer_mask | range_mask)) != 0) {
++    return false;
++  }
++  const int32_t standard = raw & std_mask;
++  const int32_t transfer = raw & xfer_mask;
++  const int32_t range = raw & range_mask;
++  const bool std_ok =
++      standard == unknown ||
++      standard == static_cast<int32_t>(common::Dataspace::STANDARD_BT709);
++  const bool xfer_ok =
++      transfer == unknown ||
++      transfer == static_cast<int32_t>(common::Dataspace::TRANSFER_SRGB);
++  const bool range_ok =
++      range == unknown ||
++      range == static_cast<int32_t>(common::Dataspace::RANGE_FULL);
++  return std_ok && xfer_ok && range_ok;
++}
++
+ }  // namespace
+ 
+ static auto ImportFb(HwcDisplay* display,
+@@ -730,6 +781,10 @@ void ComposerClient::DispatchLayerCommand(int64_t display_handle,
+   properties.solid_color = AidlToSolidColor(command.color);
+   properties.has_color_transform_offset =
+       AidlHasColorTransformOffset(command.colorTransform);
++  properties.has_non_identity_color_transform =
++      AidlHasNonIdentityColorTransform(command.colorTransform);
++  properties.solid_dataspace_supported =
++      AidlIsSolidDataspaceSupported(command.dataspace);
+ 
+   layer->SetLayerProperties(properties);
+ 

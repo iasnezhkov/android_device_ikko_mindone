@@ -770,8 +770,8 @@ void testMnnBridgeRuntimeLoadingAndInference() {
         std::array<float, 3> wb{};
         float cct = 0.0f;
         CHECK(ai.estimateNeuralAwb(raw, profile, &wb, &cct).ok());
-        CHECK(wb[0] > 1.7f && wb[0] < 1.9f);
-        CHECK(wb[2] > 1.45f && wb[2] < 1.65f);
+        CHECK(wb[0] > 2.15f && wb[0] < 2.40f);
+        CHECK(wb[2] > 2.00f && wb[2] < 2.25f);
         CHECK(cct >= 2400.0f && cct <= 8000.0f);
 
         RgbImageU8 preview;
@@ -842,6 +842,59 @@ void testMnnBridgeRuntimeLoadingAndInference() {
 #endif
 }
 
+void testPlanckianCorridorAndCpuPmridGate() {
+    const auto profile = createImx766MindOneProfile();
+    AiPhotoConfig def_cfg;
+    CHECK(def_cfg.pmrid_min_gain >= 16.0f);
+    CHECK(def_cfg.c5_awb_blend <= 0.45f);
+
+    const std::array<float, 3> on_locus_orig = {2.27f, 1.0f, 2.14f};
+    const auto on_locus = AiPhotoEngine::clampWbToPlanckianCorridor(profile, on_locus_orig, 0.14f);
+    CHECK(std::fabs(on_locus[0] - on_locus_orig[0]) < 1e-4f);
+    CHECK(std::fabs(on_locus[2] - on_locus_orig[2]) < 1e-4f);
+
+    const auto purple_led =
+        AiPhotoEngine::clampWbToPlanckianCorridor(profile, {2.95f, 1.0f, 3.10f}, 0.14f);
+    CHECK(purple_led[0] < 2.85f || purple_led[2] < 2.95f);
+    CHECK(std::isfinite(purple_led[0]) && std::isfinite(purple_led[2]));
+
+    const auto green_cast =
+        AiPhotoEngine::clampWbToPlanckianCorridor(profile, {1.82f, 1.0f, 1.54f}, 0.14f);
+    CHECK(green_cast[0] > 1.85f || green_cast[2] > 1.75f);
+
+#if !defined(MINDONE_ENABLE_MNN) && defined(MINDONE_TEST_MNN_BRIDGE_PATH)
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path work =
+        fs::temp_directory_path(ec) /
+        ("mindone_pmrid_gate_" + std::to_string(static_cast<long>(::getpid())));
+    fs::remove_all(work, ec);
+    fs::create_directories(work, ec);
+    {
+        std::ofstream f(work / "pmrid_256_fp16.mnn", std::ios::binary);
+        CHECK(f.good());
+        f.write("PMRD", 4);
+    }
+    ::setenv("MINDONE_MNN_BRIDGE_PATH", MINDONE_TEST_MNN_BRIDGE_PATH, 1);
+    AiPhotoEngine cpu_ai;
+    AiPhotoConfig cfg;
+    cfg.model_dir = work.string();
+    cfg.pmrid_use_opencl = false;
+    cfg.enable_ia3dlut = false;
+    cfg.enable_c5_awb = false;
+    cfg.enable_sci_night = false;
+    cfg.enable_selfie_mask = false;
+    CHECK(cpu_ai.initialize(cfg).ok());
+    CHECK(!cpu_ai.shouldRunPmrid(8192U, 6144U, 8.0f, false));
+    CHECK(!cpu_ai.shouldRunPmrid(4096U, 3072U, 12.0f, false));
+    CHECK(cpu_ai.shouldRunPmrid(8192U, 6144U, 16.0f, false));
+    CHECK(cpu_ai.shouldRunPmrid(4096U, 3072U, 1.0f, true));
+    cpu_ai.shutdown();
+    ::unsetenv("MINDONE_MNN_BRIDGE_PATH");
+    fs::remove_all(work, ec);
+#endif
+}
+
 }
 
 int main() {
@@ -856,6 +909,7 @@ int main() {
     testAnchorPredictedLutThumbnailLscAndSci();
     testOddYuvRejectionAndProviderLifecycle();
     testMnnBridgeRuntimeLoadingAndInference();
+    testPlanckianCorridorAndCpuPmridGate();
     std::cout << "test_ai_engine: all tests passed\n";
     return 0;
 }

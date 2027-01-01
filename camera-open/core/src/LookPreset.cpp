@@ -224,7 +224,52 @@ Status loadLookPresetJsonFile(const std::string& json_path, LookPreset* out_pres
     std::string name = "natural";
     extractJsonString(text, "name", &name);
     LookPreset p;
-    if (!createBuiltinLookPreset(name, &p).ok()) {
+    if (name == "natural") {
+        p.name = "natural";
+        p.lut_file = "natural.cube";
+        p.saturation = 1.10f;
+        p.shadow_lift = 0.42f;
+        p.highlight_rolloff = 0.88f;
+        p.local_contrast_fine = 0.14f;
+        p.local_contrast_mid = 0.10f;
+        p.rl_strength = 0.30f;
+        p.warmth_shift_k = 0.0f;
+        p.monochrome = false;
+    } else if (name == "iphone_like") {
+        p.name = "iphone_like";
+        p.lut_file = "iphone_like.cube";
+        p.saturation = 1.10f;
+        p.shadow_lift = 0.48f;
+        p.highlight_rolloff = 0.92f;
+        p.local_contrast_fine = 0.16f;
+        p.local_contrast_mid = 0.14f;
+        p.rl_strength = 0.30f;
+        p.warmth_shift_k = -80.0f;
+        p.monochrome = false;
+    } else if (name == "vivid") {
+        p.name = "vivid";
+        p.lut_file = "vivid.cube";
+        p.saturation = 1.22f;
+        p.shadow_lift = 0.44f;
+        p.highlight_rolloff = 0.88f;
+        p.local_contrast_fine = 0.16f;
+        p.local_contrast_mid = 0.12f;
+        p.rl_strength = 0.32f;
+        p.warmth_shift_k = -80.0f;
+        p.monochrome = false;
+    } else if (name == "monochrome") {
+        p.name = "monochrome";
+        p.lut_file = "monochrome.cube";
+        p.saturation = 0.0f;
+        p.shadow_lift = 0.36f;
+        p.highlight_rolloff = 0.86f;
+        p.local_contrast_fine = 0.18f;
+        p.local_contrast_mid = 0.15f;
+        p.rl_strength = 0.34f;
+        p.warmth_shift_k = 0.0f;
+        p.monochrome = true;
+        p.mono_filter_rgb = {0.38f, 0.52f, 0.10f};
+    } else {
         p.name = name;
     }
 
@@ -246,6 +291,7 @@ Status loadLookPresetJsonFile(const std::string& json_path, LookPreset* out_pres
     p.rl_strength = std::clamp(p.rl_strength, 0.0f, 1.0f);
     p.warmth_shift_k = std::clamp(p.warmth_shift_k, -2000.0f, 2000.0f);
 
+    bool loaded_cube = false;
     if (!p.lut_file.empty()) {
         fs::path lp(p.lut_file);
         if (lp.is_absolute() || lp.filename() != lp || p.lut_file == "." || p.lut_file == ".." ||
@@ -266,8 +312,15 @@ Status loadLookPresetJsonFile(const std::string& json_path, LookPreset* out_pres
                 Lut3D loaded;
                 if (Lut3D::loadCubeFile(canon_cube.string(), &loaded).ok()) {
                     p.lut = std::move(loaded);
+                    loaded_cube = true;
                 }
             }
+        }
+    }
+    if (!loaded_cube) {
+        if (p.name == "natural" || p.name == "iphone_like" || p.name == "vivid" ||
+            p.name == "monochrome") {
+            p.lut = buildLookLut(p, 33U);
         }
     }
 

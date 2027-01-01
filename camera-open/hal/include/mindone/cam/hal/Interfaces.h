@@ -252,6 +252,10 @@ class IImuGyroDriver {
     virtual Status startPolling(uint32_t target_hz, SampleCallback cb) = 0;
     virtual void stopPolling() = 0;
     virtual bool isPolling() const = 0;
+    virtual void setEnableAccelerometer(bool) {}
+    virtual bool isAccelerometerEnabled() const { return false; }
+    virtual bool latestAccelMps2(Vec3f*) const { return false; }
+    virtual bool latestGyroRps(Vec3f*) const { return false; }
 };
 
 class IFlashDriver {

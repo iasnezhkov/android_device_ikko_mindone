@@ -772,12 +772,36 @@ struct HdrMergePush {
     uint32_t shift_dst_base;
     uint32_t prev_grid_w;
     uint32_t prev_grid_h;
+    uint32_t raw_row_u32;
+    uint32_t raw_frame_u32;
 };
-static_assert(sizeof(HdrMergePush) == 104U);
+static_assert(sizeof(HdrMergePush) == 112U);
 static_assert(offsetof(HdrMergePush, read_noise_c) == 32U);
 static_assert(offsetof(HdrMergePush, is_ref_frame) == 44U);
 static_assert(offsetof(HdrMergePush, level_count) == 84U);
 static_assert(offsetof(HdrMergePush, shift_src_base) == 88U);
+static_assert(offsetof(HdrMergePush, raw_row_u32) == 104U);
+
+struct PortraitBokehPush {
+    uint32_t w;
+    uint32_t h;
+    uint32_t bw;
+    uint32_t bh;
+    uint32_t ds;
+    uint32_t radius;
+    uint32_t use_dilation;
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t dst_w;
+    uint32_t dst_h;
+    uint32_t src_off;
+    uint32_t dst_off;
+    uint32_t src_in_b;
+    float edge_lo;
+    float edge_hi;
+};
+static_assert(sizeof(PortraitBokehPush) == 64U);
+static_assert(offsetof(PortraitBokehPush, edge_lo) == 56U);
 
 struct alignas(16) HdrDctBasisUbo {
     float hann_win[16];
@@ -901,7 +925,7 @@ using PfnGetPhysicalDeviceExternalBufferProperties =
     void (*)(VkPhysicalDeviceHandle, const VkPhysicalDeviceExternalBufferInfoRaw*,
              VkExternalBufferPropertiesRaw*);
 
-static const std::array<const char*, 8> kShaderNames = {
+static const std::array<const char*, 9> kShaderNames = {
     "black_lsc",
     "demosaic_ahd",
     "ltm_blur",
@@ -910,6 +934,7 @@ static const std::array<const char*, 8> kShaderNames = {
     "hdr_align_merge",
     "video_isp_eis",
     "nv12_scale_convert",
+    "portrait_bokeh",
 };
 
 static Nv12ScaleParamsUbo buildNv12ScaleUbo(uint32_t src_w, uint32_t src_h,
@@ -1306,10 +1331,13 @@ AeStats computeGlobalAeStatsFromRaw(const RawImage& raw, const LinearIspConfig& 
     if (!cfg.enable_ltm || !cfg.enable_auto_exposure) {
         return {};
     }
-    const uint16_t* pixel_base = pixels_override ? pixels_override : raw.pixels.data();
-    if (!pixel_base) {
+    const uint16_t* pixel_base =
+        pixels_override ? pixels_override : (raw.pixels.empty() ? nullptr : raw.pixels.data());
+    const bool packed_mtk = (!pixel_base && raw.hasPackedMtkRaw10());
+    if (!pixel_base && !packed_mtk) {
         return {};
     }
+    RawImage::ScopedCpuReadSync cpu_sync(packed_mtk ? &raw : nullptr);
     const uint32_t w = raw.width;
     const uint32_t h = raw.height;
     const uint32_t full_w = raw.sensor_full_width >= w ? raw.sensor_full_width : w;
@@ -1369,8 +1397,9 @@ AeStats computeGlobalAeStatsFromRaw(const RawImage& raw, const LinearIspConfig& 
             uint32_t y = ri * step;
             float ny =
                 std::clamp(static_cast<float>(raw.sensor_crop_y + y) * inv_full_h, 0.0f, 1.0f);
-            const uint16_t* row0 = pixel_base + static_cast<size_t>(y) * w;
-            const uint16_t* row1 = pixel_base + static_cast<size_t>(y + qstride) * w;
+            const uint16_t* row0 = pixel_base ? (pixel_base + static_cast<size_t>(y) * w) : nullptr;
+            const uint16_t* row1 =
+                pixel_base ? (pixel_base + static_cast<size_t>(y + qstride) * w) : nullptr;
             for (uint32_t x = 0; x + unit <= w; x += step) {
                 float nx =
                     std::clamp(static_cast<float>(raw.sensor_crop_x + x) * inv_full_w, 0.0f, 1.0f);
@@ -1378,10 +1407,11 @@ AeStats computeGlobalAeStatsFromRaw(const RawImage& raw, const LinearIspConfig& 
                 if (do_lsc) {
                     sampleLscQuad(lsc, nx, ny, &lsc_gains);
                 }
-                const uint16_t pv00 = row0[x];
-                const uint16_t pv10 = row0[x + qstride];
-                const uint16_t pv01 = row1[x];
-                const uint16_t pv11 = row1[x + qstride];
+                const uint16_t pv00 = row0 ? row0[x] : raw.samplePixel(x, y);
+                const uint16_t pv10 = row0 ? row0[x + qstride] : raw.samplePixel(x + qstride, y);
+                const uint16_t pv01 = row1 ? row1[x] : raw.samplePixel(x, y + qstride);
+                const uint16_t pv11 =
+                    row1 ? row1[x + qstride] : raw.samplePixel(x + qstride, y + qstride);
                 const uint16_t max_q = std::max(std::max(pv00, pv10), std::max(pv01, pv11));
                 float cv[4];
                 cv[quad_ch[0]] = (static_cast<float>(pv00) - bl_arr[quad_ch[0]]) *
@@ -1454,6 +1484,42 @@ void convertRgbaU8ToRgbU8Rows(const uint8_t* src_rgba8, uint32_t w, uint32_t cor
     });
 }
 
+void convertRgbU8ToRgbaU8Rows(const uint8_t* src_rgb, uint32_t w, uint32_t h, uint8_t* dst_rgba8,
+                              TileWorkerPool& pool) {
+    auto runRows = [&](uint32_t ry0, uint32_t ry1, uint32_t) {
+#if defined(__aarch64__)
+        const uint8x16_t v_alpha = vdupq_n_u8(255U);
+#endif
+        for (uint32_t r = ry0; r < ry1; ++r) {
+            const uint8_t* srow = src_rgb + static_cast<size_t>(r) * w * 3U;
+            uint8_t* drow = dst_rgba8 + static_cast<size_t>(r) * w * 4U;
+            uint32_t x = 0U;
+#if defined(__aarch64__)
+            for (; x + 16U <= w; x += 16U) {
+                uint8x16x3_t p = vld3q_u8(srow + x * 3U);
+                uint8x16x4_t out;
+                out.val[0] = p.val[0];
+                out.val[1] = p.val[1];
+                out.val[2] = p.val[2];
+                out.val[3] = v_alpha;
+                vst4q_u8(drow + x * 4U, out);
+            }
+#endif
+            for (; x < w; ++x) {
+                drow[x * 4U + 0U] = srow[x * 3U + 0U];
+                drow[x * 4U + 1U] = srow[x * 3U + 1U];
+                drow[x * 4U + 2U] = srow[x * 3U + 2U];
+                drow[x * 4U + 3U] = 255U;
+            }
+        }
+    };
+    if (h >= 64U) {
+        pool.parallelFor(0U, h, 32U, runRows);
+    } else {
+        runRows(0U, h, 0U);
+    }
+}
+
 void buildScaledHomographiesInto(const RollingShutterMesh& eis_mesh, uint32_t out_w,
                                  uint32_t out_h, uint32_t* out_num_slices,
                                  std::vector<float>* out_buf) {
@@ -1510,10 +1576,11 @@ float sampleRawSubplaneBilinear(const RawImage& raw, uint32_t qw, uint32_t qh, f
     float tx = cx - static_cast<float>(x0);
     float ty = cy - static_cast<float>(y0);
     const uint32_t w = raw.width;
-    const uint16_t* pix = raw.pixels.data();
+    const uint16_t* pix = raw.pixels.empty() ? nullptr : raw.pixels.data();
     auto loadCh1 = [&](uint32_t qx, uint32_t qy) -> float {
-        return (static_cast<float>(pix[static_cast<size_t>(qy * 2U) * w + qx * 2U + 1U]) - bl) *
-               inv_span;
+        const uint16_t v = pix ? pix[static_cast<size_t>(qy * 2U) * w + qx * 2U + 1U]
+                               : raw.samplePixel(qx * 2U + 1U, qy * 2U);
+        return (static_cast<float>(v) - bl) * inv_span;
     };
     float p00 = loadCh1(x0, y0);
     float p10 = loadCh1(x1, y0);
@@ -1543,6 +1610,7 @@ void estimateHdrMergeMetricsSampled(const std::vector<const RawImage*>& burst,
     const uint8_t ch1_cfa = cfaChannelAt(rraw.cfa, 1U, 0U);
     const float rbl = rraw.black_level[ch1_cfa];
     const float rinv = 1.0f / std::max(rraw.white_level - rbl, 1.0f);
+    RawImage::ScopedCpuReadSync ref_sync(rraw.pixels.empty() ? &rraw : nullptr);
 
     double eff_weight_sq_sum = 0.0;
     uint64_t eff_weight_cnt = 0;
@@ -1560,10 +1628,15 @@ void estimateHdrMergeMetricsSampled(const std::vector<const RawImage*>& burst,
             uint32_t pi = 0;
             for (uint32_t r = 0; r < 16U; r += 2U) {
                 const uint32_t sy = std::min(ty + r, qh - 1U);
-                const uint16_t* row = rraw.pixels.data() + static_cast<size_t>(sy * 2U) * rraw.width;
+                const uint16_t* row =
+                    rraw.pixels.empty()
+                        ? nullptr
+                        : (rraw.pixels.data() + static_cast<size_t>(sy * 2U) * rraw.width);
                 for (uint32_t c = 0; c < 16U; c += 2U) {
                     const uint32_t sx = std::min(tx + c, qw - 1U);
-                    float v = (static_cast<float>(row[sx * 2U + 1U]) - rbl) * rinv;
+                    const uint16_t rv = row ? row[sx * 2U + 1U]
+                                            : rraw.samplePixel(sx * 2U + 1U, sy * 2U);
+                    float v = (static_cast<float>(rv) - rbl) * rinv;
                     ref_patch[pi++] = v;
                     mean_sig += v;
                     max_sig = std::max(max_sig, v);
@@ -1581,6 +1654,7 @@ void estimateHdrMergeMetricsSampled(const std::vector<const RawImage*>& burst,
                 }
                 const TileShift& sh = fields[i].shifts[tidx];
                 const RawImage& araw = *burst[i];
+                RawImage::ScopedCpuReadSync alt_sync(araw.pixels.empty() ? &araw : nullptr);
                 const float abl = araw.black_level[cfaChannelAt(araw.cfa, 1U, 0U)];
                 const float ainv = 1.0f / std::max(araw.white_level - abl, 1.0f);
                 float alt_mean = 0.0f;
@@ -1889,7 +1963,7 @@ struct VulkanIspPipeline::RuntimeHandles {
         loaded_pipeline_cache_bytes = std::move(out);
     }
 
-    std::array<VkShaderModuleHandle, 8> shader_modules{};
+    std::array<VkShaderModuleHandle, 9> shader_modules{};
 
     VkDescriptorPoolHandle ds_pool = 0;
     VkDescriptorSetLayoutHandle dsl_black_lsc = 0;
@@ -1900,6 +1974,7 @@ struct VulkanIspPipeline::RuntimeHandles {
     VkDescriptorSetLayoutHandle dsl_hdr_merge = 0;
     VkDescriptorSetLayoutHandle dsl_video_eis = 0;
     VkDescriptorSetLayoutHandle dsl_nv12_scale = 0;
+    VkDescriptorSetLayoutHandle dsl_bokeh = 0;
 
     VkPipelineLayoutHandle pl_black_lsc = 0;
     VkPipelineLayoutHandle pl_demosaic = 0;
@@ -1909,13 +1984,15 @@ struct VulkanIspPipeline::RuntimeHandles {
     VkPipelineLayoutHandle pl_hdr_merge = 0;
     VkPipelineLayoutHandle pl_video_eis = 0;
     VkPipelineLayoutHandle pl_nv12_scale = 0;
+    VkPipelineLayoutHandle pl_bokeh = 0;
 
-    VkPipelineHandle pipe_black_lsc = 0;
+    std::array<VkPipelineHandle, 2> pipe_black_lsc{};
     std::array<VkPipelineHandle, 2> pipe_demosaic{};
     std::array<VkPipelineHandle, 6> pipe_ltm_blur{};
     std::array<VkPipelineHandle, 4> pipe_ccm_tonemap{};
     std::array<VkPipelineHandle, 6> pipe_rl_deconv{};
     std::array<VkPipelineHandle, 8> pipe_hdr_merge{};
+    VkPipelineHandle pipe_hdr_merge_unpack_packed = 0;
     std::array<VkPipelineHandle, 4> pipe_video_eis_quad{};
     std::array<VkPipelineHandle, 4> pipe_video_eis_quad_dual{};
     std::array<VkPipelineHandle, 4> pipe_video_eis_ae1{};
@@ -1926,6 +2003,7 @@ struct VulkanIspPipeline::RuntimeHandles {
     std::array<VkPipelineHandle, 2> pipe_video_eis_bilin_dual{};
     std::array<VkPipelineHandle, 4> pipe_video_eis_stats3a{};
     VkPipelineHandle pipe_nv12_scale = 0;
+    std::array<VkPipelineHandle, 7> pipe_bokeh{};
 
     VkDescriptorSetHandle ds_black_lsc = 0;
     VkDescriptorSetHandle ds_demosaic = 0;
@@ -1950,6 +2028,7 @@ struct VulkanIspPipeline::RuntimeHandles {
     VkDescriptorSetHandle ds_hdr_merge = 0;
     VkDescriptorSetHandle ds_video_eis = 0;
     VkDescriptorSetHandle ds_nv12_scale = 0;
+    VkDescriptorSetHandle ds_bokeh = 0;
 
     GpuBuffer buf_raw_packed;
     GpuBuffer buf_lsc;
@@ -1990,15 +2069,22 @@ struct VulkanIspPipeline::RuntimeHandles {
     GpuBuffer buf_hdr_pyr_alt;
     GpuBuffer buf_hdr_basis;
 
+    GpuBuffer buf_bokeh_img;
+    GpuBuffer buf_bokeh_mask;
+    GpuBuffer buf_bokeh_a;
+    GpuBuffer buf_bokeh_b;
+
     bool device_funcs_loaded = false;
     std::atomic<bool> compute_ready{false};
     std::atomic<bool> hdr_ready{false};
     std::atomic<bool> video_ready{false};
     std::atomic<bool> nv12_scale_ready{false};
+    std::atomic<bool> bokeh_ready{false};
     bool descriptors_dirty = true;
     bool video_descriptors_dirty = true;
     bool nv12_scale_descriptors_dirty = true;
     bool hdr_descriptors_dirty = true;
+    bool bokeh_descriptors_dirty = true;
     VkBufferHandle bound_scale_src_y = 0;
     uint64_t bound_scale_src_y_off = 0ULL;
     uint64_t bound_scale_src_y_range = 0ULL;
@@ -2386,6 +2472,12 @@ struct VulkanIspPipeline::RuntimeHandles {
             }
             nv12_scale_descriptors_dirty = true;
         }
+        if (slot.buffer != 0 && bound_black_lsc_raw_buf == slot.buffer) {
+            bound_black_lsc_raw_buf = 0;
+            bound_black_lsc_raw_off = 0ULL;
+            bound_black_lsc_raw_range = 0ULL;
+            descriptors_dirty = true;
+        }
         if (device) {
             if (slot.buffer && destroy_buffer) {
                 destroy_buffer(device, slot.buffer, nullptr);
@@ -2759,6 +2851,14 @@ struct VulkanIspPipeline::RuntimeHandles {
         return static_cast<const uint16_t*>(slot.mapped);
     }
 
+    void releaseBokehBuffers() {
+        destroyBuffer(buf_bokeh_img);
+        destroyBuffer(buf_bokeh_mask);
+        destroyBuffer(buf_bokeh_a);
+        destroyBuffer(buf_bokeh_b);
+        bokeh_descriptors_dirty = true;
+    }
+
     void releaseIspBuffers() {
         destroyBuffer(buf_raw_packed);
         destroyBuffer(buf_lsc);
@@ -2776,6 +2876,7 @@ struct VulkanIspPipeline::RuntimeHandles {
         destroyBuffer(buf_ds_tmp);
         destroyBuffer(buf_lut);
         destroyBuffer(buf_tone_ubo);
+        releaseBokehBuffers();
         descriptors_dirty = true;
     }
 
@@ -2851,6 +2952,7 @@ struct VulkanIspPipeline::RuntimeHandles {
         releaseIspBuffers();
         releaseVideoBuffers();
         releaseHdrBuffers();
+        releaseBokehBuffers();
     }
 
     void releasePipelines() {
@@ -2861,12 +2963,13 @@ struct VulkanIspPipeline::RuntimeHandles {
                 }
                 p = 0;
             };
-            destroyPipe(pipe_black_lsc);
+            for (auto& p : pipe_black_lsc) destroyPipe(p);
             for (auto& p : pipe_demosaic) destroyPipe(p);
             for (auto& p : pipe_ltm_blur) destroyPipe(p);
             for (auto& p : pipe_ccm_tonemap) destroyPipe(p);
             for (auto& p : pipe_rl_deconv) destroyPipe(p);
             for (auto& p : pipe_hdr_merge) destroyPipe(p);
+            destroyPipe(pipe_hdr_merge_unpack_packed);
             for (auto& p : pipe_video_eis_quad) destroyPipe(p);
             for (auto& p : pipe_video_eis_quad_dual) destroyPipe(p);
             for (auto& p : pipe_video_eis_ae1) destroyPipe(p);
@@ -2877,6 +2980,7 @@ struct VulkanIspPipeline::RuntimeHandles {
             for (auto& p : pipe_video_eis_bilin_dual) destroyPipe(p);
             for (auto& p : pipe_video_eis_stats3a) destroyPipe(p);
             destroyPipe(pipe_nv12_scale);
+            for (auto& p : pipe_bokeh) destroyPipe(p);
 
             if (pl_black_lsc && destroy_pipe_layout) {
                 destroy_pipe_layout(device, pl_black_lsc, nullptr);
@@ -2901,6 +3005,9 @@ struct VulkanIspPipeline::RuntimeHandles {
             }
             if (pl_nv12_scale && destroy_pipe_layout) {
                 destroy_pipe_layout(device, pl_nv12_scale, nullptr);
+            }
+            if (pl_bokeh && destroy_pipe_layout) {
+                destroy_pipe_layout(device, pl_bokeh, nullptr);
             }
 
             if (dsl_black_lsc && destroy_ds_layout) {
@@ -2927,15 +3034,19 @@ struct VulkanIspPipeline::RuntimeHandles {
             if (dsl_nv12_scale && destroy_ds_layout) {
                 destroy_ds_layout(device, dsl_nv12_scale, nullptr);
             }
+            if (dsl_bokeh && destroy_ds_layout) {
+                destroy_ds_layout(device, dsl_bokeh, nullptr);
+            }
 
             if (ds_pool && destroy_ds_pool) destroy_ds_pool(device, ds_pool, nullptr);
         }
-        pipe_black_lsc = 0;
+        pipe_black_lsc.fill(0);
         pipe_demosaic.fill(0);
         pipe_ltm_blur.fill(0);
         pipe_ccm_tonemap.fill(0);
         pipe_rl_deconv.fill(0);
         pipe_hdr_merge.fill(0);
+        pipe_hdr_merge_unpack_packed = 0;
         pipe_video_eis_quad.fill(0);
         pipe_video_eis_quad_dual.fill(0);
         pipe_video_eis_ae1.fill(0);
@@ -2946,6 +3057,7 @@ struct VulkanIspPipeline::RuntimeHandles {
         pipe_video_eis_bilin_dual.fill(0);
         pipe_video_eis_stats3a.fill(0);
         pipe_nv12_scale = 0;
+        pipe_bokeh.fill(0);
         pl_black_lsc = 0;
         pl_demosaic = 0;
         pl_ltm_blur = 0;
@@ -2954,6 +3066,7 @@ struct VulkanIspPipeline::RuntimeHandles {
         pl_hdr_merge = 0;
         pl_video_eis = 0;
         pl_nv12_scale = 0;
+        pl_bokeh = 0;
         dsl_black_lsc = 0;
         dsl_demosaic = 0;
         dsl_ltm_blur = 0;
@@ -2962,6 +3075,7 @@ struct VulkanIspPipeline::RuntimeHandles {
         dsl_hdr_merge = 0;
         dsl_video_eis = 0;
         dsl_nv12_scale = 0;
+        dsl_bokeh = 0;
         ds_pool = 0;
         ds_black_lsc = 0;
         ds_demosaic = 0;
@@ -2986,6 +3100,7 @@ struct VulkanIspPipeline::RuntimeHandles {
         ds_hdr_merge = 0;
         ds_video_eis = 0;
         ds_nv12_scale = 0;
+        ds_bokeh = 0;
         bound_vid_input = 0;
         bound_vid_out_y = 0;
         bound_vid_out_y_off = 0ULL;
@@ -3019,10 +3134,12 @@ struct VulkanIspPipeline::RuntimeHandles {
         hdr_ready = false;
         video_ready = false;
         nv12_scale_ready = false;
+        bokeh_ready = false;
         descriptors_dirty = true;
         video_descriptors_dirty = true;
         nv12_scale_descriptors_dirty = true;
         hdr_descriptors_dirty = true;
+        bokeh_descriptors_dirty = true;
     }
 
     void releaseShaders() {
@@ -3052,7 +3169,8 @@ struct VulkanIspPipeline::RuntimeHandles {
         const bool has_hdr = shader_modules[5] != 0;
         const bool has_video = shader_modules[6] != 0;
         const bool has_nv12_scale = shader_modules[7] != 0;
-        if (!has_isp && !has_hdr && !has_video) {
+        const bool has_bokeh = shader_modules[8] != 0;
+        if (!has_isp && !has_hdr && !has_video && !has_bokeh) {
             return false;
         }
 
@@ -3141,12 +3259,12 @@ struct VulkanIspPipeline::RuntimeHandles {
         };
 
         std::array<VkDescriptorPoolSizeRaw, 2> pool_sizes = {{
-            {kVkDescriptorTypeStorageBuffer, 256U},
+            {kVkDescriptorTypeStorageBuffer, 288U},
             {kVkDescriptorTypeUniformBuffer, 24U},
         }};
         VkDescriptorPoolCreateInfoRaw dpci{};
         dpci.sType = kVkStructureTypeDescriptorPoolCreateInfo;
-        dpci.maxSets = 48U;
+        dpci.maxSets = 56U;
         dpci.poolSizeCount = static_cast<uint32_t>(pool_sizes.size());
         dpci.pPoolSizes = pool_sizes.data();
         if (create_ds_pool(device, &dpci, nullptr, &ds_pool) != 0 || ds_pool == 0) {
@@ -3156,8 +3274,10 @@ struct VulkanIspPipeline::RuntimeHandles {
 
         if (has_isp) {
             bool isp_ok =
-                makePipeline({ssbo(0), ssbo(1), ssbo(2), ssbo(3)}, sizeof(BlackLscPush),
-                             shader_modules[0], &dsl_black_lsc, &pl_black_lsc, &pipe_black_lsc) &&
+                makeLayout({ssbo(0), ssbo(1), ssbo(2), ssbo(3)}, sizeof(BlackLscPush),
+                           &dsl_black_lsc, &pl_black_lsc) &&
+                makeSpecializedU32(pl_black_lsc, shader_modules[0], 0U, &pipe_black_lsc[0]) &&
+                makeSpecializedU32(pl_black_lsc, shader_modules[0], 1U, &pipe_black_lsc[1]) &&
                 makeLayout({ssbo(0), ssbo(1)}, sizeof(DemosaicPush), &dsl_demosaic, &pl_demosaic) &&
                 makeSpecializedU32(pl_demosaic, shader_modules[1], 0U, &pipe_demosaic[0]) &&
                 makeSpecializedU32(pl_demosaic, shader_modules[1], 1U, &pipe_demosaic[1]) &&
@@ -3230,28 +3350,30 @@ struct VulkanIspPipeline::RuntimeHandles {
 
         if (has_hdr) {
             auto makeHdrSpec = [&](uint32_t mode_val, uint32_t lsz_x, uint32_t lsz_y,
-                                   VkPipelineHandle* out_p) -> bool {
-                uint32_t vals[3] = {mode_val, lsz_x, lsz_y};
-                VkSpecializationMapEntryRaw entries[3] = {
+                                   uint32_t packed_mtk, VkPipelineHandle* out_p) -> bool {
+                uint32_t vals[4] = {mode_val, lsz_x, lsz_y, packed_mtk};
+                VkSpecializationMapEntryRaw entries[4] = {
                     {0U, 0U, sizeof(uint32_t)},
                     {1U, sizeof(uint32_t), sizeof(uint32_t)},
                     {2U, 2U * sizeof(uint32_t), sizeof(uint32_t)},
+                    {3U, 3U * sizeof(uint32_t), sizeof(uint32_t)},
                 };
-                VkSpecializationInfoRaw info{3U, entries, sizeof(vals), vals};
+                VkSpecializationInfoRaw info{4U, entries, sizeof(vals), vals};
                 return makeSpecialized(pl_hdr_merge, shader_modules[5], &info, out_p);
             };
             bool hdr_ok =
                 makeLayout({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ssbo(5), ssbo(6), ubo(7),
                             ssbo(8)},
                            sizeof(HdrMergePush), &dsl_hdr_merge, &pl_hdr_merge) &&
-                makeHdrSpec(0U, 32U, 1U, &pipe_hdr_merge[0]) &&
-                makeHdrSpec(1U, 16U, 2U, &pipe_hdr_merge[1]) &&
-                makeHdrSpec(2U, 16U, 16U, &pipe_hdr_merge[2]) &&
-                makeHdrSpec(3U, 16U, 16U, &pipe_hdr_merge[3]) &&
-                makeHdrSpec(4U, 16U, 16U, &pipe_hdr_merge[4]) &&
-                makeHdrSpec(5U, 16U, 16U, &pipe_hdr_merge[5]) &&
-                makeHdrSpec(6U, 16U, 16U, &pipe_hdr_merge[6]) &&
-                makeHdrSpec(7U, 16U, 5U, &pipe_hdr_merge[7]);
+                makeHdrSpec(0U, 32U, 1U, 0U, &pipe_hdr_merge[0]) &&
+                makeHdrSpec(1U, 16U, 2U, 0U, &pipe_hdr_merge[1]) &&
+                makeHdrSpec(2U, 16U, 16U, 0U, &pipe_hdr_merge[2]) &&
+                makeHdrSpec(3U, 16U, 16U, 0U, &pipe_hdr_merge[3]) &&
+                makeHdrSpec(3U, 16U, 16U, 1U, &pipe_hdr_merge_unpack_packed) &&
+                makeHdrSpec(4U, 16U, 16U, 0U, &pipe_hdr_merge[4]) &&
+                makeHdrSpec(5U, 16U, 16U, 0U, &pipe_hdr_merge[5]) &&
+                makeHdrSpec(6U, 16U, 16U, 0U, &pipe_hdr_merge[6]) &&
+                makeHdrSpec(7U, 16U, 5U, 0U, &pipe_hdr_merge[7]);
             if (hdr_ok) {
                 VkDescriptorSetAllocateInfoRaw dsai{};
                 dsai.sType = kVkStructureTypeDescriptorSetAllocateInfo;
@@ -3270,6 +3392,10 @@ struct VulkanIspPipeline::RuntimeHandles {
                     if (p && destroy_pipeline) destroy_pipeline(device, p, nullptr);
                     p = 0;
                 }
+                if (pipe_hdr_merge_unpack_packed && destroy_pipeline) {
+                    destroy_pipeline(device, pipe_hdr_merge_unpack_packed, nullptr);
+                }
+                pipe_hdr_merge_unpack_packed = 0;
                 if (pl_hdr_merge && destroy_pipe_layout) {
                     destroy_pipe_layout(device, pl_hdr_merge, nullptr);
                 }
@@ -3301,14 +3427,14 @@ struct VulkanIspPipeline::RuntimeHandles {
                 makeLayout({ssbo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ubo(5), ssbo(6), ssbo(7),
                             ssbo(8), ssbo(9)},
                            0U, &dsl_video_eis, &pl_video_eis) &&
-                makeVidSpec(0U, 8U, 8U, 0U, 0U, 0U, &pipe_video_eis_quad[0]) &&
-                makeVidSpec(0U, 8U, 8U, 1U, 0U, 0U, &pipe_video_eis_quad[1]) &&
-                makeVidSpec(0U, 8U, 8U, 0U, 1U, 0U, &pipe_video_eis_quad[2]) &&
-                makeVidSpec(0U, 8U, 8U, 1U, 1U, 0U, &pipe_video_eis_quad[3]) &&
-                makeVidSpec(0U, 8U, 8U, 0U, 0U, 1U, &pipe_video_eis_quad_dual[0]) &&
-                makeVidSpec(0U, 8U, 8U, 1U, 0U, 1U, &pipe_video_eis_quad_dual[1]) &&
-                makeVidSpec(0U, 8U, 8U, 0U, 1U, 1U, &pipe_video_eis_quad_dual[2]) &&
-                makeVidSpec(0U, 8U, 8U, 1U, 1U, 1U, &pipe_video_eis_quad_dual[3]) &&
+                makeVidSpec(0U, 16U, 4U, 0U, 0U, 0U, &pipe_video_eis_quad[0]) &&
+                makeVidSpec(0U, 16U, 4U, 1U, 0U, 0U, &pipe_video_eis_quad[1]) &&
+                makeVidSpec(0U, 16U, 4U, 0U, 1U, 0U, &pipe_video_eis_quad[2]) &&
+                makeVidSpec(0U, 16U, 4U, 1U, 1U, 0U, &pipe_video_eis_quad[3]) &&
+                makeVidSpec(0U, 16U, 4U, 0U, 0U, 1U, &pipe_video_eis_quad_dual[0]) &&
+                makeVidSpec(0U, 16U, 4U, 1U, 0U, 1U, &pipe_video_eis_quad_dual[1]) &&
+                makeVidSpec(0U, 16U, 4U, 0U, 1U, 1U, &pipe_video_eis_quad_dual[2]) &&
+                makeVidSpec(0U, 16U, 4U, 1U, 1U, 1U, &pipe_video_eis_quad_dual[3]) &&
                 makeVidSpec(1U, 16U, 16U, 0U, 0U, 0U, &pipe_video_eis_ae1[0]) &&
                 makeVidSpec(1U, 16U, 16U, 1U, 0U, 0U, &pipe_video_eis_ae1[1]) &&
                 makeVidSpec(1U, 16U, 16U, 0U, 1U, 0U, &pipe_video_eis_ae1[2]) &&
@@ -3318,10 +3444,10 @@ struct VulkanIspPipeline::RuntimeHandles {
                 makeVidSpec(3U, 16U, 16U, 1U, 0U, 0U, &pipe_video_eis_mhc[1]) &&
                 makeVidSpec(3U, 16U, 16U, 0U, 0U, 1U, &pipe_video_eis_mhc_dual[0]) &&
                 makeVidSpec(3U, 16U, 16U, 1U, 0U, 1U, &pipe_video_eis_mhc_dual[1]) &&
-                makeVidSpec(4U, 8U, 8U, 0U, 0U, 0U, &pipe_video_eis_bilin[0]) &&
-                makeVidSpec(4U, 8U, 8U, 1U, 0U, 0U, &pipe_video_eis_bilin[1]) &&
-                makeVidSpec(4U, 8U, 8U, 0U, 0U, 1U, &pipe_video_eis_bilin_dual[0]) &&
-                makeVidSpec(4U, 8U, 8U, 1U, 0U, 1U, &pipe_video_eis_bilin_dual[1]) &&
+                makeVidSpec(4U, 16U, 4U, 0U, 0U, 0U, &pipe_video_eis_bilin[0]) &&
+                makeVidSpec(4U, 16U, 4U, 1U, 0U, 0U, &pipe_video_eis_bilin[1]) &&
+                makeVidSpec(4U, 16U, 4U, 0U, 0U, 1U, &pipe_video_eis_bilin_dual[0]) &&
+                makeVidSpec(4U, 16U, 4U, 1U, 0U, 1U, &pipe_video_eis_bilin_dual[1]) &&
                 makeVidSpec(5U, 16U, 16U, 0U, 0U, 0U, &pipe_video_eis_stats3a[0]) &&
                 makeVidSpec(5U, 16U, 16U, 1U, 0U, 0U, &pipe_video_eis_stats3a[1]) &&
                 makeVidSpec(5U, 16U, 16U, 0U, 1U, 0U, &pipe_video_eis_stats3a[2]) &&
@@ -3420,7 +3546,47 @@ struct VulkanIspPipeline::RuntimeHandles {
             }
         }
 
-        if (!compute_ready && !hdr_ready && !video_ready) {
+        if (has_bokeh) {
+            bool bk_ok =
+                makeLayout({ssbo(0), ssbo(1), ssbo(2), ssbo(3)}, sizeof(PortraitBokehPush),
+                           &dsl_bokeh, &pl_bokeh) &&
+                makeSpecializedU32(pl_bokeh, shader_modules[8], 0U, &pipe_bokeh[0]) &&
+                makeSpecializedU32(pl_bokeh, shader_modules[8], 1U, &pipe_bokeh[1]) &&
+                makeSpecializedU32(pl_bokeh, shader_modules[8], 2U, &pipe_bokeh[2]) &&
+                makeSpecializedU32(pl_bokeh, shader_modules[8], 3U, &pipe_bokeh[3]) &&
+                makeSpecializedU32(pl_bokeh, shader_modules[8], 4U, &pipe_bokeh[4]) &&
+                makeSpecializedU32(pl_bokeh, shader_modules[8], 5U, &pipe_bokeh[5]) &&
+                makeSpecializedU32(pl_bokeh, shader_modules[8], 6U, &pipe_bokeh[6]);
+            if (bk_ok) {
+                VkDescriptorSetAllocateInfoRaw dsai{};
+                dsai.sType = kVkStructureTypeDescriptorSetAllocateInfo;
+                dsai.descriptorPool = ds_pool;
+                dsai.descriptorSetCount = 1U;
+                dsai.pSetLayouts = &dsl_bokeh;
+                if (alloc_ds(device, &dsai, &ds_bokeh) == 0 && ds_bokeh != 0) {
+                    bokeh_ready = true;
+                    bokeh_descriptors_dirty = true;
+                } else {
+                    bk_ok = false;
+                }
+            }
+            if (!bk_ok) {
+                for (auto& p : pipe_bokeh) {
+                    if (p && destroy_pipeline) destroy_pipeline(device, p, nullptr);
+                    p = 0;
+                }
+                if (pl_bokeh && destroy_pipe_layout) {
+                    destroy_pipe_layout(device, pl_bokeh, nullptr);
+                }
+                if (dsl_bokeh && destroy_ds_layout) {
+                    destroy_ds_layout(device, dsl_bokeh, nullptr);
+                }
+                pl_bokeh = 0;
+                dsl_bokeh = 0;
+            }
+        }
+
+        if (!compute_ready && !hdr_ready && !video_ready && !bokeh_ready) {
             releasePipelines();
             return false;
         }
@@ -3733,6 +3899,31 @@ struct VulkanIspPipeline::RuntimeHandles {
         hdr_descriptors_dirty = false;
     }
 
+    void updateBokehDescriptors() {
+        if (!bokeh_descriptors_dirty) {
+            return;
+        }
+        std::array<VkDescriptorBufferInfoRaw, 4> infos{};
+        std::array<VkWriteDescriptorSetRaw, 4> writes{};
+        auto bind = [&](uint32_t idx, const GpuBuffer& gb) {
+            infos[idx] = {gb.buffer, 0ULL, kVkWholeSize};
+            VkWriteDescriptorSetRaw& w = writes[idx];
+            w = {};
+            w.sType = kVkStructureTypeWriteDescriptorSet;
+            w.dstSet = ds_bokeh;
+            w.dstBinding = idx;
+            w.descriptorCount = 1U;
+            w.descriptorType = kVkDescriptorTypeStorageBuffer;
+            w.pBufferInfo = &infos[idx];
+        };
+        bind(0U, buf_bokeh_img);
+        bind(1U, buf_bokeh_mask);
+        bind(2U, buf_bokeh_a);
+        bind(3U, buf_bokeh_b);
+        update_ds(device, 4U, writes.data(), 0U, nullptr);
+        bokeh_descriptors_dirty = false;
+    }
+
     template <typename RecordFn>
     bool submitAndWaitOn(VkQueueHandle target_queue, VkCommandBufferHandle target_cb,
                          VkFenceHandle target_fence, bool is_video, RecordFn&& record_fn) {
@@ -3762,6 +3953,7 @@ struct VulkanIspPipeline::RuntimeHandles {
                 compute_ready = false;
                 video_ready = false;
                 hdr_ready = false;
+                bokeh_ready = false;
             }
             return false;
         }
@@ -3771,6 +3963,7 @@ struct VulkanIspPipeline::RuntimeHandles {
                 compute_ready = false;
                 video_ready = false;
                 hdr_ready = false;
+                bokeh_ready = false;
             } else if (is_video && queue_wait_idle) {
                 queue_wait_idle(target_queue);
             } else if (device_wait_idle) {
@@ -4664,6 +4857,24 @@ Status VulkanIspPipeline::loadAllShaderAssetsLocked() {
         if (rt_->compute_ready) {
             rt_->persistPipelineCache();
         }
+        if (rt_->video_ready) {
+            std::scoped_lock<std::mutex, std::mutex> vlock(rt_->gpu_mu, rt_->video_mu);
+            (void)rt_->ensureBuffer(rt_->buf_vid_ubo, sizeof(VideoParamsUbo),
+                                    kVkBufferUsageUniformBufferBit, BufferAccess::Upload,
+                                    &rt_->video_descriptors_dirty);
+            (void)rt_->ensureBuffer(rt_->buf_vid_lsc, 17ULL * 17ULL * 4ULL * sizeof(float),
+                                    kVkBufferUsageStorageBufferBit, BufferAccess::Upload,
+                                    &rt_->video_descriptors_dirty);
+            (void)rt_->ensureBuffer(rt_->buf_vid_homog, 32ULL * 12ULL * sizeof(float),
+                                    kVkBufferUsageStorageBufferBit, BufferAccess::Upload,
+                                    &rt_->video_descriptors_dirty);
+            (void)rt_->ensureBuffer(rt_->buf_vid_ae, 516ULL * sizeof(uint32_t),
+                                    kVkBufferUsageStorageBufferBit, BufferAccess::Upload,
+                                    &rt_->video_descriptors_dirty);
+            (void)rt_->ensureBuffer(rt_->buf_vid_3a_stats, 3840ULL * sizeof(float),
+                                    kVkBufferUsageStorageBufferBit, BufferAccess::Readback,
+                                    &rt_->video_descriptors_dirty);
+        }
         info_.using_cpu_fallback = !rt_->compute_ready;
     } else {
         info_.using_cpu_fallback = true;
@@ -4697,6 +4908,9 @@ Status VulkanIspPipeline::initializeLocked() {
 }
 
 Status VulkanIspPipeline::initialize() {
+    if (initialized_.load(std::memory_order_acquire)) {
+        return Status::Ok();
+    }
     std::lock_guard<std::mutex> lock(state_mu_);
     return initializeLocked();
 }
@@ -4719,6 +4933,10 @@ void VulkanIspPipeline::shutdown() {
     info_ = {};
     info_.using_cpu_fallback = true;
     loaded_shader_count_.store(0U, std::memory_order_release);
+    hdr_buffers_warm_.store(false, std::memory_order_release);
+    hdr_last_used_ns_.store(0ULL, std::memory_order_release);
+    bokeh_buffers_warm_.store(false, std::memory_order_release);
+    bokeh_last_used_ns_.store(0ULL, std::memory_order_release);
     initialized_.store(false, std::memory_order_release);
 }
 
@@ -4871,8 +5089,18 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
     const uint32_t max_dw = (w + ltm_ds - 1U) / ltm_ds;
     const uint32_t max_dh = (alloc_ext_h + ltm_ds - 1U) / ltm_ds;
 
+    const bool use_packed_mtk =
+        !use_gpu_hdr_out && !raw.hasUnpackedRaw16() && raw.hasPackedMtkRaw10();
+    const uint32_t src_packed_stride =
+        use_packed_mtk
+            ? (raw.packed_stride_bytes > 0U ? raw.packed_stride_bytes : (w / 4U) * 5U)
+            : 0U;
+    const uint32_t gpu_packed_stride = (src_packed_stride + 3U) & ~3U;
+
     const uint64_t max_strip_npix = static_cast<uint64_t>(w) * alloc_ext_h;
-    const uint64_t raw_packed_bytes = ((max_strip_npix + 1ULL) / 2ULL) * 4ULL;
+    const uint64_t raw_packed_bytes =
+        use_packed_mtk ? (static_cast<uint64_t>(gpu_packed_stride) * alloc_ext_h + 4ULL)
+                       : (((max_strip_npix + 1ULL) / 2ULL) * 4ULL);
     const uint64_t float_bytes = max_strip_npix * sizeof(float);
     const uint64_t rgba8_bytes = max_strip_npix * sizeof(uint32_t);
     const uint64_t cam_rgb_bytes = max_strip_npix * 8ULL;
@@ -5233,13 +5461,38 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
         const uint64_t aligned_strip_bytes = ((strip_npix + 1ULL) / 2ULL) * 4ULL;
         const bool direct_hdr_strip =
             use_gpu_hdr_out && rt_->buf_hdr_raw_out.buffer != 0 &&
-            (strip_byte_off & 255ULL) == 0ULL &&
+            (strip_byte_off % std::max<uint64_t>(rt_->min_ssbo_offset_align, 256ULL)) == 0ULL &&
             ((static_cast<uint64_t>(ext_y0) * w) & 1ULL) == 0ULL &&
             strip_byte_off + aligned_strip_bytes <= rt_->buf_hdr_raw_out.size;
         if (direct_hdr_strip) {
             rt_->bindBlackLscRawInput(rt_->buf_hdr_raw_out.buffer, strip_byte_off,
                                       aligned_strip_bytes);
+        } else if (use_packed_mtk) {
+            rt_->bindBlackLscRawInput(rt_->buf_raw_packed.buffer, 0ULL, kVkWholeSize);
+            RawImage::ScopedCpuReadSync cpu_sync(&raw);
+            const uint64_t gpu_strip_bytes = static_cast<uint64_t>(gpu_packed_stride) * ext_h;
+            const uint8_t* src_base =
+                raw.packedData() + static_cast<size_t>(ext_y0) * src_packed_stride;
+            auto* dst_base = static_cast<uint8_t*>(rt_->buf_raw_packed.mapped);
+            if (src_packed_stride == gpu_packed_stride) {
+                rt_->parallelMemcpy(dst_base, src_base, static_cast<size_t>(gpu_strip_bytes));
+            } else {
+                for (uint32_t r = 0U; r < ext_h; ++r) {
+                    uint8_t* drow = dst_base + static_cast<size_t>(r) * gpu_packed_stride;
+                    std::memcpy(drow, src_base + static_cast<size_t>(r) * src_packed_stride,
+                                src_packed_stride);
+                    if (gpu_packed_stride > src_packed_stride) {
+                        std::memset(drow + src_packed_stride, 0,
+                                    gpu_packed_stride - src_packed_stride);
+                    }
+                }
+            }
+            std::memset(dst_base + gpu_strip_bytes, 0, 4U);
+            rt_->flushBuffer(rt_->buf_raw_packed, gpu_strip_bytes + 4ULL);
         } else {
+            if (!raw.hasUnpackedRaw16()) {
+                return false;
+            }
             rt_->bindBlackLscRawInput(rt_->buf_raw_packed.buffer, 0ULL, kVkWholeSize);
             const uint64_t copy_bytes = strip_npix * sizeof(uint16_t);
             rt_->parallelMemcpy(rt_->buf_raw_packed.mapped,
@@ -5265,7 +5518,9 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
         bl_pc.lsc_w = do_lsc ? lsc.grid_w : 0U;
         bl_pc.lsc_h = do_lsc ? lsc.grid_h : 0U;
         bl_pc.enable_lsc = do_lsc ? 1U : 0U;
-        bl_pc.enable_dpc = cfg.enable_dpc ? 1U : 0U;
+        bl_pc.enable_dpc =
+            (cfg.enable_dpc ? 1U : 0U) | (use_packed_mtk ? ((gpu_packed_stride >> 2U) << 1U) : 0U);
+        const VkPipelineHandle bl_pipe = rt_->pipe_black_lsc[use_packed_mtk ? 1U : 0U];
         bl_pc.black_level[0] = raw.black_level[0];
         bl_pc.black_level[1] = raw.black_level[1];
         bl_pc.black_level[2] = raw.black_level[2];
@@ -5337,10 +5592,39 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
         std::memcpy(rt_->buf_tone_ubo.mapped, &ubo, sizeof(ToneParamsUbo));
         rt_->flushBuffer(rt_->buf_tone_ubo, sizeof(ToneParamsUbo));
 
+        auto recordPostDemosaicPasses = [&](VkCommandBufferHandle cb) {
+            recordLtmBasePasses(cb, ext_h, ds, dw, dh);
+            recordTonemapPass(cb, gx, gy, 0U, ext_y0);
+            if (do_lc || do_nr_fine || do_rl || do_sharp) {
+                rt_->recordComputeBarrier(cb);
+            }
+            if (do_lc) {
+                recordLtmLocalContrastPasses(cb, ext_h, gx, gy);
+                recordTonemapPass(cb, gx, gy, 1U, ext_y0);
+                if (do_nr_fine || do_rl || do_sharp) {
+                    rt_->recordComputeBarrier(cb);
+                }
+            }
+            if (do_wide_cnr) {
+                recordTonemapPass(cb, gx, gy, 3U, ext_y0);
+                rt_->recordComputeBarrier(cb);
+            }
+            if (do_nr_fine) {
+                recordTonemapPass(cb, gx, gy, 2U, ext_y0);
+                if (do_rl || do_sharp) {
+                    rt_->recordComputeBarrier(cb);
+                }
+            }
+            if (do_rl || do_sharp) {
+                recordRlPasses(cb, ext_h);
+            }
+        };
+
         if (out_linear) {
+            const bool fuse_all_with_linear = (out_srgb != nullptr) && (!do_rl || rl_iters <= 1U);
             auto ts0 = std::chrono::steady_clock::now();
             if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
-                    rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_black_lsc);
+                    rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, bl_pipe);
                     rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_black_lsc, 0U, 1U,
                                      &rt_->ds_black_lsc, 0U, nullptr);
                     rt_->cmd_push_constants(cb, rt_->pl_black_lsc, kVkShaderStageComputeBit, 0U,
@@ -5355,6 +5639,10 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
                     rt_->cmd_push_constants(cb, rt_->pl_demosaic, kVkShaderStageComputeBit, 0U,
                                             sizeof(DemosaicPush), &dm_pc);
                     rt_->cmd_dispatch(cb, gx, gy, 1U);
+                    if (fuse_all_with_linear) {
+                        rt_->recordComputeBarrier(cb);
+                        recordPostDemosaicPasses(cb);
+                    }
                     rt_->recordHostReadBarrier(cb);
                 })) {
                 return false;
@@ -5415,63 +5703,25 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
                 }
             });
 
-            if (out_srgb) {
+            if (out_srgb && !fuse_all_with_linear) {
                 if (checkAborted()) {
                     return false;
                 }
                 auto ts2 = std::chrono::steady_clock::now();
                 if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
-                        recordLtmBasePasses(cb, ext_h, ds, dw, dh);
-                        recordTonemapPass(cb, gx, gy, 0U, ext_y0);
-                        if (do_lc || do_nr_fine || do_rl || do_sharp) {
-                            rt_->recordComputeBarrier(cb);
-                        }
-                        if (do_lc) {
-                            recordLtmLocalContrastPasses(cb, ext_h, gx, gy);
-                            recordTonemapPass(cb, gx, gy, 1U, ext_y0);
-                            if (do_nr_fine || do_rl || do_sharp) {
-                                rt_->recordComputeBarrier(cb);
-                            }
-                        }
-                        if (do_wide_cnr) {
-                            recordTonemapPass(cb, gx, gy, 3U, ext_y0);
-                            rt_->recordComputeBarrier(cb);
-                        }
-                        if (do_nr_fine) {
-                            recordTonemapPass(cb, gx, gy, 2U, ext_y0);
-                            if (do_rl || do_sharp) {
-                                rt_->recordComputeBarrier(cb);
-                            }
-                        }
-                        if (!do_rl && !do_sharp) {
-                            rt_->recordHostReadBarrier(cb);
-                        }
+                        recordPostDemosaicPasses(cb);
+                        rt_->recordHostReadBarrier(cb);
                     })) {
                     return false;
                 }
                 auto ts3 = std::chrono::steady_clock::now();
                 timings.ccm_tonemap_ms +=
                     std::chrono::duration<double, std::milli>(ts3 - ts2).count();
-                if (do_rl || do_sharp) {
-                    if (checkAborted()) {
-                        return false;
-                    }
-                    auto ts4 = std::chrono::steady_clock::now();
-                    if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
-                            recordRlPasses(cb, ext_h);
-                            rt_->recordHostReadBarrier(cb);
-                        })) {
-                        return false;
-                    }
-                    auto ts5 = std::chrono::steady_clock::now();
-                    timings.rl_deconv_ms +=
-                        std::chrono::duration<double, std::milli>(ts5 - ts4).count();
-                }
             }
         } else {
             auto tg0 = std::chrono::steady_clock::now();
             if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
-                    rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_black_lsc);
+                    rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, bl_pipe);
                     rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_black_lsc, 0U, 1U,
                                      &rt_->ds_black_lsc, 0U, nullptr);
                     rt_->cmd_push_constants(cb, rt_->pl_black_lsc, kVkShaderStageComputeBit, 0U,
@@ -5488,31 +5738,7 @@ bool VulkanIspPipeline::processGpuLocked(const RawImage& raw, const SensorProfil
                     rt_->cmd_dispatch(cb, gx, gy, 1U);
                     rt_->recordComputeBarrier(cb);
 
-                    recordLtmBasePasses(cb, ext_h, ds, dw, dh);
-                    recordTonemapPass(cb, gx, gy, 0U, ext_y0);
-                    if (do_lc || do_nr_fine || do_rl || do_sharp) {
-                        rt_->recordComputeBarrier(cb);
-                    }
-                    if (do_lc) {
-                        recordLtmLocalContrastPasses(cb, ext_h, gx, gy);
-                        recordTonemapPass(cb, gx, gy, 1U, ext_y0);
-                        if (do_nr_fine || do_rl || do_sharp) {
-                            rt_->recordComputeBarrier(cb);
-                        }
-                    }
-                    if (do_wide_cnr) {
-                        recordTonemapPass(cb, gx, gy, 3U, ext_y0);
-                        rt_->recordComputeBarrier(cb);
-                    }
-                    if (do_nr_fine) {
-                        recordTonemapPass(cb, gx, gy, 2U, ext_y0);
-                        if (do_rl || do_sharp) {
-                            rt_->recordComputeBarrier(cb);
-                        }
-                    }
-                    if (do_rl || do_sharp) {
-                        recordRlPasses(cb, ext_h);
-                    }
+                    recordPostDemosaicPasses(cb);
                     rt_->recordHostReadBarrier(cb);
                 })) {
                 return false;
@@ -5550,7 +5776,7 @@ Status VulkanIspPipeline::processWithAbort(const RawImage& raw, const SensorProf
                                            const LinearIspConfig& cfg, RgbImageF32* out_linear,
                                            RgbImageU8* out_srgb,
                                            const std::atomic<bool>* abort_flag) {
-    if (!raw.hasUnpackedRaw16()) {
+    if (!raw.valid()) {
         return Status::Error(ErrorCode::InvalidArgument, "invalid input RawImage");
     }
     if (abort_flag && abort_flag->load(std::memory_order_acquire)) {
@@ -5578,7 +5804,31 @@ Status VulkanIspPipeline::processWithAbort(const RawImage& raw, const SensorProf
         return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
     }
 
-    Status st = cpu_fallback_.process(raw, profile, cfg, out_linear, out_srgb);
+    RawImage unpacked_holder;
+    const RawImage* cpu_raw = &raw;
+    if (!raw.hasUnpackedRaw16() && raw.hasPackedMtkRaw10()) {
+        unpacked_holder.width = raw.width;
+        unpacked_holder.height = raw.height;
+        unpacked_holder.sensor_full_width = raw.sensor_full_width;
+        unpacked_holder.sensor_full_height = raw.sensor_full_height;
+        unpacked_holder.sensor_crop_x = raw.sensor_crop_x;
+        unpacked_holder.sensor_crop_y = raw.sensor_crop_y;
+        unpacked_holder.bit_depth = raw.bit_depth;
+        unpacked_holder.cfa = raw.cfa;
+        unpacked_holder.is_quad_bayer = raw.is_quad_bayer;
+        unpacked_holder.black_level = raw.black_level;
+        unpacked_holder.white_level = raw.white_level;
+        const uint32_t stride =
+            raw.packed_stride_bytes > 0U ? raw.packed_stride_bytes : (raw.width / 4U) * 5U;
+        RawImage::ScopedCpuReadSync cpu_sync(&raw);
+        Status ust = unpackMtkRaw10(raw.packedData(), raw.packedSize(), raw.width, raw.height,
+                                    stride, &unpacked_holder.pixels);
+        if (!ust.ok()) {
+            return ust;
+        }
+        cpu_raw = &unpacked_holder;
+    }
+    Status st = cpu_fallback_.process(*cpu_raw, profile, cfg, out_linear, out_srgb);
     auto t1 = std::chrono::steady_clock::now();
     VulkanPassTimings cpu_timings{};
     cpu_timings.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -6023,8 +6273,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     const uint32_t ae_ncols = (raw.width >= ae_unit) ? ((raw.width - ae_unit) / ae_step + 1U) : 0U;
     const uint32_t ae_nrows =
         (raw.height >= ae_unit) ? ((raw.height - ae_unit) / ae_step + 1U) : 0U;
-    const bool do_gpu_ae =
-        cfg.enable_ltm && cfg.enable_auto_exposure && ae_ncols > 0U && ae_nrows > 0U;
+    const bool do_gpu_ae = cfg.enable_ltm && cfg.enable_auto_exposure &&
+                           cfg.enable_video_digital_ae && ae_ncols > 0U && ae_nrows > 0U;
     const float sat_lo = std::clamp(cfg.highlight_sat_threshold, 0.70f, 0.92f);
     const float sat_hi = std::max(std::min(sat_lo + 0.08f, 0.96f), sat_lo + 0.02f);
     const float despill_thresh = std::max(cfg.highlight_despill_luma, 0.101f);
@@ -6035,6 +6285,11 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     const float eff_scale_y = std::hypot(mh[4], mh[5]) * scale_y;
     const bool do_full_res_mhc = allow_full_res_mhc && !raw.is_quad_bayer && raw.width >= 8U &&
                                  raw.height >= 8U && std::min(eff_scale_x, eff_scale_y) < 1.35f;
+    const bool use_bilin = !do_full_res_mhc && !raw.is_quad_bayer && raw.width >= 8U &&
+                           raw.height >= 8U && std::max(eff_scale_x, eff_scale_y) < 1.50f &&
+                           rt_->pipe_video_eis_bilin[packed_mtk ? 1U : 0U] != 0;
+    const bool use_fast_single_quad = !do_full_res_mhc && !use_bilin && !raw.is_quad_bayer &&
+                                      std::min(eff_scale_x, eff_scale_y) >= 2.0f;
 
     const uint32_t spec_idx = (packed_mtk ? 1U : 0U) | (raw.is_quad_bayer ? 2U : 0U);
     const bool want_gpu_3a =
@@ -6042,14 +6297,22 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     const uint32_t yuv_flags = (bt709 ? 1U : 0U) | (full_range ? 2U : 0U) |
                                (do_gpu_ae ? 4U : 0U) | (do_full_res_mhc ? 8U : 0U) |
                                (packed_mtk ? 16U : 0U) |
-                               ((want_gpu_3a && gpu_3a_need_sharpness) ? 32U : 0U);
+                               ((want_gpu_3a && gpu_3a_need_sharpness) ? 32U : 0U) |
+                               (use_fast_single_quad ? 64U : 0U);
+    const float safe_ag = std::isfinite(cfg.analog_gain) ? std::clamp(cfg.analog_gain, 1.0f, 64.0f)
+                                                         : 1.0f;
+    const float read_var = std::max(0.0f, profile.noise_model.variance(0.0f, safe_ag));
+    const float shot_slope =
+        std::max(0.0f, profile.noise_model.variance(1.0f, safe_ag) - read_var);
     VideoParamsUbo ubo{};
     ubo.ccm_row0[0] = ccm.m[0];
     ubo.ccm_row0[1] = ccm.m[1];
     ubo.ccm_row0[2] = ccm.m[2];
+    ubo.ccm_row0[3] = read_var;
     ubo.ccm_row1[0] = ccm.m[3];
     ubo.ccm_row1[1] = ccm.m[4];
     ubo.ccm_row1[2] = ccm.m[5];
+    ubo.ccm_row1[3] = shot_slope;
     ubo.ccm_row2[0] = ccm.m[6];
     ubo.ccm_row2[1] = ccm.m[7];
     ubo.ccm_row2[2] = ccm.m[8];
@@ -6067,7 +6330,10 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     ubo.lsc_white[3] = cfg.shadow_lift;
     ubo.tone_extra[0] = cfg.highlight_rolloff;
     ubo.tone_extra[1] = 1.0f;
-    ubo.tone_extra[2] = 0.0f;
+    ubo.tone_extra[2] = do_gpu_ae ? 0.0f
+                                  : (std::isfinite(cfg.video_backlit_k)
+                                         ? std::clamp(cfg.video_backlit_k, 0.0f, 0.35f)
+                                         : 0.0f);
     ubo.tone_extra[3] = 0.0f;
     ubo.dims[0] = raw.width;
     ubo.dims[1] = raw.height;
@@ -6154,8 +6420,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
     }
 
     const uint32_t out_cols_u32 = (out_w + 3U) >> 2U;
-    const uint32_t gx = do_full_res_mhc ? ((stride_u32 + 3U) / 4U) : ((out_cols_u32 + 7U) / 8U);
-    const uint32_t gy = (out_h + 15U) / 16U;
+    const uint32_t gx = do_full_res_mhc ? ((stride_u32 + 3U) / 4U) : ((out_cols_u32 + 15U) / 16U);
+    const uint32_t gy = do_full_res_mhc ? ((out_h + 15U) / 16U) : ((out_h + 7U) / 8U);
     const uint32_t ae_gx = (ae_ncols + 15U) / 16U;
     const uint32_t ae_gy = (ae_nrows + 15U) / 16U;
     bool run_ae_dispatch = false;
@@ -6202,9 +6468,6 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
         rt_->flushBuffer(rt_->buf_nv12_scale_ubo, sizeof(Nv12ScaleParamsUbo));
     }
     auto tu1 = std::chrono::steady_clock::now();
-    const bool use_bilin = !do_full_res_mhc && !raw.is_quad_bayer && raw.width >= 8U &&
-                           raw.height >= 8U && std::max(eff_scale_x, eff_scale_y) < 1.50f &&
-                           rt_->pipe_video_eis_bilin[packed_mtk ? 1U : 0U] != 0;
     const VkPipelineHandle main_pipe =
         fused_dual
             ? (do_full_res_mhc
@@ -6217,8 +6480,8 @@ bool VulkanIspPipeline::processVideoFrameGpu(const RawImage& raw, const uint16_t
                                 : rt_->pipe_video_eis_quad[spec_idx]));
     const VkPipelineHandle ae1_pipe = rt_->pipe_video_eis_ae1[spec_idx];
     const uint32_t sec_cols_u32 = (sec_w + 3U) >> 2U;
-    const uint32_t sec_gx = run_secondary_scale ? ((sec_cols_u32 + 7U) / 8U) : 0U;
-    const uint32_t sec_gy = run_secondary_scale ? ((sec_h + 15U) / 16U) : 0U;
+    const uint32_t sec_gx = run_secondary_scale ? ((sec_cols_u32 + 15U) / 16U) : 0U;
+    const uint32_t sec_gy = run_secondary_scale ? ((sec_h + 7U) / 8U) : 0U;
     const bool want_video_timings = (out_timings != nullptr && out_timings->collect_gpu_timestamps);
     const VkQueryPoolHandle vid_qp =
         rt_->video_has_dedicated_queue.load(std::memory_order_acquire) ? rt_->video_query_pool
@@ -6420,8 +6683,22 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
     RawImage unpacked_holder;
     const RawImage* raw_ptr = &raw_in;
     if (raw_in.pixels.empty() && raw_in.hasPackedMtkRaw10()) {
-        unpacked_holder = raw_in;
-        Status ust = ensureUnpackedRaw16(&unpacked_holder);
+        unpacked_holder.width = raw_in.width;
+        unpacked_holder.height = raw_in.height;
+        unpacked_holder.sensor_full_width = raw_in.sensor_full_width;
+        unpacked_holder.sensor_full_height = raw_in.sensor_full_height;
+        unpacked_holder.sensor_crop_x = raw_in.sensor_crop_x;
+        unpacked_holder.sensor_crop_y = raw_in.sensor_crop_y;
+        unpacked_holder.bit_depth = raw_in.bit_depth;
+        unpacked_holder.cfa = raw_in.cfa;
+        unpacked_holder.is_quad_bayer = raw_in.is_quad_bayer;
+        unpacked_holder.black_level = raw_in.black_level;
+        unpacked_holder.white_level = raw_in.white_level;
+        const uint32_t stride = raw_in.packed_stride_bytes > 0U ? raw_in.packed_stride_bytes
+                                                                : (raw_in.width / 4U) * 5U;
+        RawImage::ScopedCpuReadSync cpu_sync(&raw_in);
+        Status ust = unpackMtkRaw10(raw_in.packedData(), raw_in.packedSize(), raw_in.width,
+                                    raw_in.height, stride, &unpacked_holder.pixels);
         if (!ust.ok()) {
             return ust;
         }
@@ -6484,8 +6761,15 @@ Status VulkanIspPipeline::processVideoFrameCpu(const RawImage& raw_in, const Sen
         owned_pool = std::make_unique<TileWorkerPool>(cfg.num_threads);
     }
     TileWorkerPool& pool = owned_pool ? *owned_pool : TileWorkerPool::shared();
-    const AeStats ae =
-        computeGlobalAeStatsFromRaw(raw, cfg, ccm, eff_sat, lsc, do_lsc, nullptr, true);
+    AeStats ae{};
+    if (cfg.enable_ltm && cfg.enable_auto_exposure && cfg.enable_video_digital_ae) {
+        ae = computeGlobalAeStatsFromRaw(raw, cfg, ccm, eff_sat, lsc, do_lsc, nullptr, true);
+    } else {
+        ae.ae_gain = 1.0f;
+        ae.backlit_k = std::isfinite(cfg.video_backlit_k)
+                           ? std::clamp(cfg.video_backlit_k, 0.0f, 0.35f)
+                           : 0.0f;
+    }
 
     uint32_t num_slices = 1U;
     std::vector<float> homog_vec4 = buildScaledHomographies(eis_mesh, out_w, out_h, &num_slices);
@@ -6909,6 +7193,10 @@ Status VulkanIspPipeline::processVideoFrame(const RawImage& raw, const SensorPro
                              standard, range, out_nv12, &vt, nullptr, raw_frame_token,
                              direct_sink, allow_full_res_mhc, direct_out_dmabuf, secondary_out,
                              out_gpu_3a_stats, gpu_3a_need_sharpness)) {
+        if (hdr_buffers_warm_.load(std::memory_order_relaxed) ||
+            bokeh_buffers_warm_.load(std::memory_order_relaxed)) {
+            reclaimIdleStillBuffers(15000ULL);
+        }
         auto t1 = std::chrono::steady_clock::now();
         vt.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         if (out_timings) {
@@ -7051,6 +7339,36 @@ void VulkanIspPipeline::invalidateImportedDmabuf(uint64_t key) {
     rt_->dropDmabufSlot(key);
 }
 
+size_t VulkanIspPipeline::preimportDmabufs(const std::vector<PreimportDmabufSpec>& specs) {
+    if (cfg_.force_cpu_fallback || !rt_ || specs.empty() ||
+        !initialized_.load(std::memory_order_acquire)) {
+        return 0U;
+    }
+    std::mutex& video_lock_mu =
+        rt_->video_has_dedicated_queue.load(std::memory_order_acquire) ? rt_->video_mu
+                                                                       : rt_->gpu_mu;
+    std::lock_guard<std::mutex> lock(video_lock_mu);
+    if (!rt_->video_ready || !rt_->dmabuf_import_supported) {
+        return 0U;
+    }
+    size_t imported = 0U;
+    for (const auto& s : specs) {
+        if (s.key == 0ULL || s.dmabuf_fd < 0 || s.buf_size == 0ULL) {
+            continue;
+        }
+        const uint64_t req = (s.req_bytes > 0ULL && s.req_bytes <= s.buf_size)
+                                 ? s.req_bytes
+                                 : s.buf_size;
+        if (req > rt_->max_storage_buffer_range) {
+            continue;
+        }
+        if (rt_->importDmabuf(s.key, s.dmabuf_fd, s.buf_size, req) != nullptr) {
+            ++imported;
+        }
+    }
+    return imported;
+}
+
 void VulkanIspPipeline::clearImportedBuffers() {
     if (!rt_) {
         return;
@@ -7085,6 +7403,64 @@ void VulkanIspPipeline::releaseStillBuffers() {
     std::lock_guard<std::mutex> lock(rt_->gpu_mu);
     rt_->releaseIspBuffers();
     rt_->releaseHdrBuffers();
+    rt_->releaseBokehBuffers();
+    hdr_buffers_warm_.store(false, std::memory_order_release);
+    hdr_last_used_ns_.store(0ULL, std::memory_order_release);
+    bokeh_buffers_warm_.store(false, std::memory_order_release);
+    bokeh_last_used_ns_.store(0ULL, std::memory_order_release);
+}
+
+void VulkanIspPipeline::reclaimIdleStillBuffers(uint64_t idle_ms) {
+    if (!rt_) {
+        return;
+    }
+    const bool hdr_warm = hdr_buffers_warm_.load(std::memory_order_acquire);
+    const bool bokeh_warm = bokeh_buffers_warm_.load(std::memory_order_acquire);
+    if (!hdr_warm && !bokeh_warm) {
+        return;
+    }
+    const uint64_t idle_ns = idle_ms * 1000000ULL;
+    const uint64_t pre_now_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    auto isExpired = [idle_ns](uint64_t now_val, uint64_t last_val) -> bool {
+        if (last_val == 0ULL) {
+            return true;
+        }
+        return now_val >= last_val && (now_val - last_val) >= idle_ns;
+    };
+    const bool hdr_may_reclaim =
+        hdr_warm && isExpired(pre_now_ns, hdr_last_used_ns_.load(std::memory_order_acquire));
+    const bool bokeh_may_reclaim =
+        bokeh_warm && isExpired(pre_now_ns, bokeh_last_used_ns_.load(std::memory_order_acquire));
+    if (!hdr_may_reclaim && !bokeh_may_reclaim) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(rt_->gpu_mu, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return;
+    }
+    const uint64_t now_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    if (hdr_buffers_warm_.load(std::memory_order_acquire)) {
+        const uint64_t recheck_ns = hdr_last_used_ns_.load(std::memory_order_acquire);
+        if (isExpired(now_ns, recheck_ns)) {
+            rt_->releaseHdrBuffers();
+            hdr_buffers_warm_.store(false, std::memory_order_release);
+            hdr_last_used_ns_.store(0ULL, std::memory_order_release);
+        }
+    }
+    if (bokeh_buffers_warm_.load(std::memory_order_acquire)) {
+        const uint64_t recheck_ns = bokeh_last_used_ns_.load(std::memory_order_acquire);
+        if (isExpired(now_ns, recheck_ns)) {
+            rt_->releaseBokehBuffers();
+            bokeh_buffers_warm_.store(false, std::memory_order_release);
+            bokeh_last_used_ns_.store(0ULL, std::memory_order_release);
+        }
+    }
 }
 
 size_t VulkanIspPipeline::importedBufferCount() const {
@@ -7144,23 +7520,69 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
         return false;
     }
     const RawImage& first = *burst[0];
-    if (!first.hasUnpackedRaw16() || (first.width & 1U) != 0U || (first.height & 1U) != 0U ||
-        first.is_quad_bayer || first.width < 32U || first.height < 32U) {
+    const bool all_unpacked_first = first.hasUnpackedRaw16();
+    const bool all_packed_first = !all_unpacked_first && first.hasPackedMtkRaw10();
+    if ((!all_unpacked_first && !all_packed_first) || (first.width & 1U) != 0U ||
+        (first.height & 1U) != 0U || first.is_quad_bayer || first.width < 32U ||
+        first.height < 32U) {
         return false;
     }
+    uint32_t max_packed_stride = 0U;
+    if (all_packed_first) {
+        max_packed_stride = first.packed_stride_bytes > 0U ? first.packed_stride_bytes
+                                                           : (first.width / 4U) * 5U;
+    }
     for (size_t i = 1; i < burst.size(); ++i) {
-        if (!burst[i] || !burst[i]->hasUnpackedRaw16() || burst[i]->width != first.width ||
-            burst[i]->height != first.height || burst[i]->is_quad_bayer ||
-            burst[i]->cfa != first.cfa || burst[i]->black_level != first.black_level ||
+        if (!burst[i] || burst[i]->width != first.width || burst[i]->height != first.height ||
+            burst[i]->is_quad_bayer || burst[i]->cfa != first.cfa ||
+            burst[i]->black_level != first.black_level ||
             burst[i]->white_level != first.white_level) {
             return false;
         }
+        if (all_unpacked_first) {
+            if (!burst[i]->hasUnpackedRaw16()) {
+                return false;
+            }
+        } else {
+            if (!burst[i]->hasPackedMtkRaw10()) {
+                return false;
+            }
+            const uint32_t st = burst[i]->packed_stride_bytes > 0U ? burst[i]->packed_stride_bytes
+                                                                   : (first.width / 4U) * 5U;
+            max_packed_stride = std::max(max_packed_stride, st);
+        }
     }
+    const bool packed_mode = all_packed_first;
 
     auto t0 = std::chrono::steady_clock::now();
     if (burst.size() == 1U) {
         if (readback_raw) {
-            out_result->merged_raw = *burst[0];
+            const RawImage& src = *burst[0];
+            if (!src.hasUnpackedRaw16() && src.hasPackedMtkRaw10()) {
+                RawImage dst;
+                dst.width = src.width;
+                dst.height = src.height;
+                dst.sensor_full_width = src.sensor_full_width;
+                dst.sensor_full_height = src.sensor_full_height;
+                dst.sensor_crop_x = src.sensor_crop_x;
+                dst.sensor_crop_y = src.sensor_crop_y;
+                dst.bit_depth = src.bit_depth;
+                dst.cfa = src.cfa;
+                dst.is_quad_bayer = src.is_quad_bayer;
+                dst.black_level = src.black_level;
+                dst.white_level = src.white_level;
+                const uint32_t stride =
+                    src.packed_stride_bytes > 0U ? src.packed_stride_bytes : (src.width / 4U) * 5U;
+                RawImage::ScopedCpuReadSync cpu_sync(&src);
+                if (!unpackMtkRaw10(src.packedData(), src.packedSize(), src.width, src.height,
+                                    stride, &dst.pixels)
+                         .ok()) {
+                    return false;
+                }
+                out_result->merged_raw = std::move(dst);
+            } else {
+                out_result->merged_raw = src;
+            }
         }
         out_result->reference_index = 0U;
         out_result->motion_fields.clear();
@@ -7173,7 +7595,7 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
         return true;
     }
 
-    if (!rt_->hdr_ready) {
+    if (!rt_->hdr_ready || (packed_mode && rt_->pipe_hdr_merge_unpack_packed == 0)) {
         return false;
     }
 
@@ -7184,8 +7606,15 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
     const uint64_t qn = static_cast<uint64_t>(qw) * qh;
     const uint64_t plane_bytes = qn * sizeof(float);
     const uint64_t ssbo_limit = static_cast<uint64_t>(rt_->max_storage_buffer_range);
-    const uint64_t raw_frame_bytes = static_cast<uint64_t>(w) * h * sizeof(uint16_t);
-    if (plane_bytes > ssbo_limit / 2ULL || raw_frame_bytes * 2ULL > ssbo_limit) {
+    const uint32_t gpu_row_bytes = packed_mode ? ((max_packed_stride + 3U) & ~3U) : 0U;
+    const uint32_t raw_row_u32 = gpu_row_bytes >> 2U;
+    const uint32_t raw_frame_u32 = packed_mode ? (raw_row_u32 * h + 1U) : 0U;
+    const uint64_t raw_frame_in_bytes =
+        packed_mode ? (static_cast<uint64_t>(raw_frame_u32) * sizeof(uint32_t))
+                    : (static_cast<uint64_t>(w) * h * sizeof(uint16_t));
+    const uint64_t raw_frame_out_bytes = static_cast<uint64_t>(w) * h * sizeof(uint16_t);
+    if (plane_bytes > ssbo_limit / 2ULL || raw_frame_in_bytes * 2ULL > ssbo_limit ||
+        raw_frame_out_bytes > ssbo_limit) {
         return false;
     }
 
@@ -7226,9 +7655,9 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
         chunk_alts = static_cast<uint32_t>(std::max<uint64_t>(alt_budget / plane_bytes, 1ULL));
         chunk_alts = std::min(chunk_alts, num_alts_total);
     }
-    if (raw_frame_bytes > 0ULL) {
+    if (raw_frame_in_bytes > 0ULL) {
         const uint64_t raw_alts_cap =
-            std::max<uint64_t>((ssbo_limit - raw_frame_bytes) / raw_frame_bytes, 1ULL);
+            std::max<uint64_t>((ssbo_limit - raw_frame_in_bytes) / raw_frame_in_bytes, 1ULL);
         chunk_alts = static_cast<uint32_t>(
             std::min<uint64_t>(static_cast<uint64_t>(chunk_alts), raw_alts_cap));
     }
@@ -7246,7 +7675,7 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
     chunk_alts = std::min(chunk_alts, 15U);
     const uint64_t alt_batch_bytes = plane_bytes * chunk_alts;
     const uint64_t pyr_batch_bytes = pyr_bytes * chunk_alts;
-    const uint64_t raw_in_batch_bytes = raw_frame_bytes * (1ULL + chunk_alts);
+    const uint64_t raw_in_batch_bytes = raw_frame_in_bytes * (1ULL + chunk_alts);
     const uint64_t shift_slot_elems = ntiles * static_cast<uint64_t>(std::max(chunk_alts, 1U));
     const uint64_t shift_total_elems = (level_count > 1U) ? (shift_slot_elems * 2ULL) : shift_slot_elems;
     const uint64_t shift_bytes = shift_total_elems * 2ULL * sizeof(float);
@@ -7261,7 +7690,7 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
                            BufferAccess::DeviceOnly, &rt_->hdr_descriptors_dirty) ||
         !rt_->ensureBuffer(rt_->buf_hdr_raw_in, raw_in_batch_bytes, kVkBufferUsageStorageBufferBit,
                            BufferAccess::Upload, &rt_->hdr_descriptors_dirty) ||
-        !rt_->ensureBuffer(rt_->buf_hdr_raw_out, raw_frame_bytes, kVkBufferUsageStorageBufferBit,
+        !rt_->ensureBuffer(rt_->buf_hdr_raw_out, raw_frame_out_bytes, kVkBufferUsageStorageBufferBit,
                            BufferAccess::Readback, &rt_->hdr_descriptors_dirty) ||
         !rt_->ensureBuffer(rt_->buf_hdr_pyr_ref, pyr_bytes, kVkBufferUsageStorageBufferBit,
                            BufferAccess::DeviceOnly, &rt_->hdr_descriptors_dirty) ||
@@ -7361,6 +7790,8 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
     pc.shift_dst_base = 0U;
     pc.prev_grid_w = 0U;
     pc.prev_grid_h = 0U;
+    pc.raw_row_u32 = raw_row_u32;
+    pc.raw_frame_u32 = raw_frame_u32;
 
     const uint32_t pix_gx = (qw + 15U) / 16U;
     const uint32_t pix_gy = (qh + 15U) / 16U;
@@ -7392,13 +7823,15 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
         return (grid > cls) ? ((grid - cls + 1U) / 2U) : 0U;
     };
 
+    const VkPipelineHandle unpack_pipe =
+        packed_mode ? rt_->pipe_hdr_merge_unpack_packed : rt_->pipe_hdr_merge[3];
     auto recordUnpack = [&](VkCommandBufferHandle cb, uint32_t alts, uint32_t ch_or_luma,
                             bool emit_barrier = true) {
         HdrMergePush p = pc;
         p.mode = 3U;
         p.level = ch_or_luma;
         p.num_alts = alts;
-        rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_hdr_merge[3]);
+        rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, unpack_pipe);
         rt_->cmd_push_constants(cb, rt_->pl_hdr_merge, kVkShaderStageComputeBit, 0U,
                                 sizeof(HdrMergePush), &p);
         rt_->cmd_dispatch(cb, pix_gx, pix_gy, 1U + alts);
@@ -7520,9 +7953,32 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
         rt_->flushBuffer(rt_->buf_hdr_basis, sizeof(HdrDctBasisUbo));
     };
 
+    auto copyRawFrameIn = [&](uint8_t* dst, const RawImage& img) {
+        if (!packed_mode) {
+            rt_->parallelMemcpy(dst, img.pixels.data(), static_cast<size_t>(raw_frame_in_bytes));
+            return;
+        }
+        RawImage::ScopedCpuReadSync cpu_sync(&img);
+        const uint32_t src_stride =
+            img.packed_stride_bytes > 0U ? img.packed_stride_bytes : (w / 4U) * 5U;
+        const uint8_t* src_base = img.packedData();
+        const size_t body_bytes = static_cast<size_t>(gpu_row_bytes) * h;
+        if (src_stride == gpu_row_bytes) {
+            rt_->parallelMemcpy(dst, src_base, body_bytes);
+        } else {
+            for (uint32_t r = 0U; r < h; ++r) {
+                uint8_t* drow = dst + static_cast<size_t>(r) * gpu_row_bytes;
+                std::memcpy(drow, src_base + static_cast<size_t>(r) * src_stride, src_stride);
+                if (gpu_row_bytes > src_stride) {
+                    std::memset(drow + src_stride, 0, gpu_row_bytes - src_stride);
+                }
+            }
+        }
+        std::memset(dst + body_bytes, 0, sizeof(uint32_t));
+    };
+
     std::vector<float> all_shifts(static_cast<size_t>(ntiles) * 2U * num_alts_total, 0.0f);
-    rt_->parallelMemcpy(rt_->buf_hdr_raw_in.mapped, ref_raw.pixels.data(),
-                        static_cast<size_t>(raw_frame_bytes));
+    copyRawFrameIn(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped), ref_raw);
 
     const bool single_chunk = (num_alts_total <= chunk_alts);
     if (single_chunk) {
@@ -7531,12 +7987,11 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
         }
         uploadChunkEvScales(0U, num_alts_total);
         for (uint32_t a = 0; a < num_alts_total; ++a) {
-            rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
-                                    static_cast<size_t>(a + 1U) * raw_frame_bytes,
-                                burst[alt_order[a]]->pixels.data(),
-                                static_cast<size_t>(raw_frame_bytes));
+            copyRawFrameIn(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
+                               static_cast<size_t>(a + 1U) * raw_frame_in_bytes,
+                           *burst[alt_order[a]]);
         }
-        rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_bytes * (1ULL + num_alts_total));
+        rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_in_bytes * (1ULL + num_alts_total));
 
         if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
                 rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_hdr_merge, 0U, 1U,
@@ -7547,13 +8002,13 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
             })) {
             return false;
         }
-        for (uint32_t ch = 0; ch < 4U; ++ch) {
-            if (checkAborted()) {
-                return false;
-            }
-            if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
-                    rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_hdr_merge, 0U, 1U,
-                                     &rt_->ds_hdr_merge, 0U, nullptr);
+        if (checkAborted()) {
+            return false;
+        }
+        if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
+                rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_hdr_merge, 0U, 1U,
+                                 &rt_->ds_hdr_merge, 0U, nullptr);
+                for (uint32_t ch = 0; ch < 4U; ++ch) {
                     recordUnpack(cb, num_alts_total, ch, false);
                     HdrMergePush p = pc;
                     p.mode = 2U;
@@ -7565,18 +8020,16 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
                     rt_->recordComputeBarrier(cb);
                     recordMergeChunk(cb, num_alts_total, true, cfg.enable_spatial_wiener);
                     recordRepack(cb, ch);
-                    if (ch == 3U) {
-                        rt_->recordHostReadBarrier(cb);
-                    }
-                })) {
-                return false;
-            }
+                }
+                rt_->recordHostReadBarrier(cb);
+            })) {
+            return false;
         }
         rt_->invalidateBuffer(rt_->buf_hdr_shifts);
         std::memcpy(all_shifts.data(), rt_->buf_hdr_shifts.mapped,
                     static_cast<size_t>(ntiles) * 2U * num_alts_total * sizeof(float));
     } else {
-        rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_bytes);
+        rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_in_bytes);
         for (uint32_t base = 0; base < num_alts_total; base += chunk_alts) {
             if (checkAborted()) {
                 return false;
@@ -7584,12 +8037,11 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
             const uint32_t alts = std::min(chunk_alts, num_alts_total - base);
             uploadChunkEvScales(base, alts);
             for (uint32_t a = 0; a < alts; ++a) {
-                rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
-                                        static_cast<size_t>(a + 1U) * raw_frame_bytes,
-                                    burst[alt_order[base + a]]->pixels.data(),
-                                    static_cast<size_t>(raw_frame_bytes));
+                copyRawFrameIn(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
+                                   static_cast<size_t>(a + 1U) * raw_frame_in_bytes,
+                               *burst[alt_order[base + a]]);
             }
-            rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_bytes * (1ULL + alts));
+            rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_in_bytes * (1ULL + alts));
             if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
                     rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_hdr_merge, 0U, 1U,
                                      &rt_->ds_hdr_merge, 0U, nullptr);
@@ -7614,12 +8066,11 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
                 const uint32_t alts = std::min(chunk_alts, num_alts_total - base);
                 uploadChunkEvScales(base, alts);
                 for (uint32_t a = 0; a < alts; ++a) {
-                    rt_->parallelMemcpy(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
-                                            static_cast<size_t>(a + 1U) * raw_frame_bytes,
-                                        burst[alt_order[base + a]]->pixels.data(),
-                                        static_cast<size_t>(raw_frame_bytes));
+                    copyRawFrameIn(static_cast<uint8_t*>(rt_->buf_hdr_raw_in.mapped) +
+                                       static_cast<size_t>(a + 1U) * raw_frame_in_bytes,
+                                   *burst[alt_order[base + a]]);
                 }
-                rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_bytes * (1ULL + alts));
+                rt_->flushBuffer(rt_->buf_hdr_raw_in, raw_frame_in_bytes * (1ULL + alts));
                 std::memcpy(rt_->buf_hdr_shifts.mapped,
                             all_shifts.data() + static_cast<size_t>(base) * ntiles * 2U,
                             static_cast<size_t>(ntiles) * 2U * alts * sizeof(float));
@@ -7693,10 +8144,14 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
 
     if (readback_raw) {
         RawImage merged = *burst[ref_idx];
+        merged.packed_raw10.clear();
+        merged.packed_stride_bytes = 0U;
+        merged.packed_is_mtk_raw10 = false;
+        merged.releaseBorrowed();
         merged.pixels.resize(static_cast<size_t>(w) * h);
         rt_->invalidateBuffer(rt_->buf_hdr_raw_out);
         rt_->parallelMemcpy(merged.pixels.data(), rt_->buf_hdr_raw_out.mapped,
-                            static_cast<size_t>(raw_frame_bytes));
+                            static_cast<size_t>(raw_frame_out_bytes));
         out_result->merged_raw = std::move(merged);
     } else {
         out_result->merged_raw = {};
@@ -7713,6 +8168,13 @@ bool VulkanIspPipeline::mergeHdrPlusBurstGpuLocked(const std::vector<const RawIm
         shift_cnt > 0 ? static_cast<float>(shift_sum / static_cast<double>(shift_cnt)) : 0.0f;
     out_result->ghost_rejection_fraction = ghost_frac;
     out_result->estimated_snr_gain_db = snr_gain_db;
+
+    const uint64_t now_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    hdr_last_used_ns_.store(now_ns, std::memory_order_release);
+    hdr_buffers_warm_.store(true, std::memory_order_release);
 
     auto t1 = std::chrono::steady_clock::now();
     if (out_merge_ms) {
@@ -7772,7 +8234,39 @@ Status VulkanIspPipeline::mergeHdrPlusBurstRaw(const std::vector<const RawImage*
         return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
     }
     auto tm0 = std::chrono::steady_clock::now();
-    Status mst = mergeHdrPlusBurst(burst, profile, burst_cfg, out_merge);
+    std::vector<RawImage> unpacked_storage;
+    unpacked_storage.reserve(burst.size());
+    std::vector<const RawImage*> cpu_burst;
+    cpu_burst.reserve(burst.size());
+    for (const RawImage* rp : burst) {
+        if (rp && !rp->hasUnpackedRaw16() && rp->hasPackedMtkRaw10()) {
+            unpacked_storage.emplace_back();
+            RawImage& dst = unpacked_storage.back();
+            dst.width = rp->width;
+            dst.height = rp->height;
+            dst.sensor_full_width = rp->sensor_full_width;
+            dst.sensor_full_height = rp->sensor_full_height;
+            dst.sensor_crop_x = rp->sensor_crop_x;
+            dst.sensor_crop_y = rp->sensor_crop_y;
+            dst.bit_depth = rp->bit_depth;
+            dst.cfa = rp->cfa;
+            dst.is_quad_bayer = rp->is_quad_bayer;
+            dst.black_level = rp->black_level;
+            dst.white_level = rp->white_level;
+            const uint32_t stride =
+                rp->packed_stride_bytes > 0U ? rp->packed_stride_bytes : (rp->width / 4U) * 5U;
+            RawImage::ScopedCpuReadSync cpu_sync(rp);
+            Status ust = unpackMtkRaw10(rp->packedData(), rp->packedSize(), rp->width, rp->height,
+                                        stride, &dst.pixels);
+            if (!ust.ok()) {
+                return ust;
+            }
+            cpu_burst.push_back(&dst);
+        } else {
+            cpu_burst.push_back(rp);
+        }
+    }
+    Status mst = mergeHdrPlusBurst(cpu_burst, profile, burst_cfg, out_merge);
     auto tm1 = std::chrono::steady_clock::now();
     hdr_merge_ms = std::chrono::duration<double, std::milli>(tm1 - tm0).count();
     {
@@ -7855,6 +8349,10 @@ Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<const RawImage*>
                 rt_->buf_hdr_raw_out.mapped) {
                 const RawImage& ref = *burst[merged.reference_index];
                 RawImage fallback_raw = ref;
+                fallback_raw.packed_raw10.clear();
+                fallback_raw.packed_stride_bytes = 0U;
+                fallback_raw.packed_is_mtk_raw10 = false;
+                fallback_raw.releaseBorrowed();
                 const size_t raw_bytes =
                     static_cast<size_t>(ref.width) * ref.height * sizeof(uint16_t);
                 fallback_raw.pixels.resize(static_cast<size_t>(ref.width) * ref.height);
@@ -7864,7 +8362,6 @@ Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<const RawImage*>
                 merged.merged_raw = std::move(fallback_raw);
             }
         }
-        rt_->releaseHdrBuffers();
     }
     if (aborted || (abort_flag && abort_flag->load(std::memory_order_acquire))) {
         return Status::Error(ErrorCode::InvalidState, "capture request aborted by flush");
@@ -7882,11 +8379,50 @@ Status VulkanIspPipeline::processHdrPlusBurst(const std::vector<const RawImage*>
     } else {
         if (!gpu_merged) {
             auto tm0 = std::chrono::steady_clock::now();
-            Status mst = mergeHdrPlusBurst(burst, profile, burst_cfg, &merged);
+            std::vector<RawImage> unpacked_storage;
+            unpacked_storage.reserve(burst.size());
+            std::vector<const RawImage*> cpu_burst;
+            cpu_burst.reserve(burst.size());
+            for (const RawImage* rp : burst) {
+                if (rp && !rp->hasUnpackedRaw16() && rp->hasPackedMtkRaw10()) {
+                    unpacked_storage.emplace_back();
+                    RawImage& dst = unpacked_storage.back();
+                    dst.width = rp->width;
+                    dst.height = rp->height;
+                    dst.sensor_full_width = rp->sensor_full_width;
+                    dst.sensor_full_height = rp->sensor_full_height;
+                    dst.sensor_crop_x = rp->sensor_crop_x;
+                    dst.sensor_crop_y = rp->sensor_crop_y;
+                    dst.bit_depth = rp->bit_depth;
+                    dst.cfa = rp->cfa;
+                    dst.is_quad_bayer = rp->is_quad_bayer;
+                    dst.black_level = rp->black_level;
+                    dst.white_level = rp->white_level;
+                    const uint32_t stride = rp->packed_stride_bytes > 0U
+                                                ? rp->packed_stride_bytes
+                                                : (rp->width / 4U) * 5U;
+                    RawImage::ScopedCpuReadSync cpu_sync(rp);
+                    Status ust = unpackMtkRaw10(rp->packedData(), rp->packedSize(), rp->width,
+                                                rp->height, stride, &dst.pixels);
+                    if (!ust.ok()) {
+                        return ust;
+                    }
+                    cpu_burst.push_back(&dst);
+                } else {
+                    cpu_burst.push_back(rp);
+                }
+            }
+            Status mst = mergeHdrPlusBurst(cpu_burst, profile, burst_cfg, &merged);
             auto tm1 = std::chrono::steady_clock::now();
             hdr_merge_ms = std::chrono::duration<double, std::milli>(tm1 - tm0).count();
             if (!mst.ok()) {
                 return mst;
+            }
+        } else if (!merged.merged_raw.hasUnpackedRaw16() &&
+                   merged.merged_raw.hasPackedMtkRaw10()) {
+            Status ust = ensureUnpackedRaw16(&merged.merged_raw);
+            if (!ust.ok()) {
+                return ust;
             }
         }
         const LinearIspConfig post_cfg = buildPostCfg(merged);
@@ -7933,6 +8469,314 @@ Status VulkanIspPipeline::processMfsrBurst(const std::vector<RawImage>& burst,
         last_timings_ = mfsr_timings;
     }
     return st;
+}
+
+bool VulkanIspPipeline::applyPortraitBokehGpu(RgbImageU8* srgb, const std::vector<float>& mask_256,
+                                              float strength, const PortraitBokehConfig& eff,
+                                              const std::atomic<bool>* abort_flag,
+                                              bool* out_aborted) {
+    if (out_aborted) {
+        *out_aborted = false;
+    }
+    auto checkAborted = [&]() -> bool {
+        if (abort_flag && abort_flag->load(std::memory_order_acquire)) {
+            if (out_aborted) {
+                *out_aborted = true;
+            }
+            return true;
+        }
+        return false;
+    };
+    if (checkAborted() || cfg_.force_cpu_fallback || !rt_) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(rt_->gpu_mu);
+    if (!rt_->bokeh_ready) {
+        return false;
+    }
+    constexpr uint32_t kMaskDim = 256U;
+    constexpr size_t kMaskPixels = static_cast<size_t>(kMaskDim) * kMaskDim;
+    const uint32_t w = srgb->width;
+    const uint32_t h = srgb->height;
+    const uint64_t ssbo_limit = static_cast<uint64_t>(rt_->max_storage_buffer_range);
+    const uint64_t img_bytes = static_cast<uint64_t>(w) * h * 4ULL;
+    if (img_bytes == 0ULL || img_bytes > ssbo_limit) {
+        return false;
+    }
+
+    const float edge_lo = std::clamp(eff.edge_lo, 0.0f, 0.95f);
+    const float edge_hi = std::clamp(eff.edge_hi, edge_lo + 0.02f, 1.0f);
+    const uint32_t min_dim = std::min(w, h);
+    const uint32_t ds = (min_dim >= 960U) ? 4U : ((min_dim >= 192U) ? 2U : 1U);
+    const uint32_t bw = std::max(4U, (w + ds - 1U) / ds);
+    const uint32_t bh = std::max(4U, (h + ds - 1U) / ds);
+    const float blur_frac = std::clamp(eff.blur_radius_fraction, 0.002f, 0.06f);
+    const float target_sigma = strength * 0.5f * blur_frac * static_cast<float>(min_dim);
+    const uint32_t radius = static_cast<uint32_t>(
+        std::clamp(static_cast<int>(std::lround(target_sigma / static_cast<float>(ds))), 1, 24));
+
+    std::vector<float> clean_mask(kMaskPixels);
+    for (size_t i = 0; i < kMaskPixels; ++i) {
+        clean_mask[i] =
+            std::isfinite(mask_256[i]) ? std::clamp(mask_256[i], 0.0f, 1.0f) : 0.0f;
+    }
+    std::vector<float> tmp_mask(kMaskPixels);
+    std::vector<float> dilated_tmp(kMaskPixels);
+    std::vector<float> mask_fd(kMaskPixels * 2U);
+    for (uint32_t y = 0; y < kMaskDim; ++y) {
+        const size_t row = static_cast<size_t>(y) * kMaskDim;
+        for (uint32_t x = 0; x < kMaskDim; ++x) {
+            const uint32_t xm = (x > 0U) ? (x - 1U) : 0U;
+            const uint32_t xp = std::min(x + 1U, kMaskDim - 1U);
+            tmp_mask[row + x] =
+                0.25f * clean_mask[row + xm] + 0.50f * clean_mask[row + x] +
+                0.25f * clean_mask[row + xp];
+            dilated_tmp[row + x] =
+                std::max({clean_mask[row + xm], clean_mask[row + x], clean_mask[row + xp]});
+        }
+    }
+    for (uint32_t y = 0; y < kMaskDim; ++y) {
+        const uint32_t ym = (y > 0U) ? (y - 1U) : 0U;
+        const uint32_t yp = std::min(y + 1U, kMaskDim - 1U);
+        const size_t r0 = static_cast<size_t>(ym) * kMaskDim;
+        const size_t r1 = static_cast<size_t>(y) * kMaskDim;
+        const size_t r2 = static_cast<size_t>(yp) * kMaskDim;
+        for (uint32_t x = 0; x < kMaskDim; ++x) {
+            mask_fd[(r1 + x) * 2U + 0U] =
+                0.25f * tmp_mask[r0 + x] + 0.50f * tmp_mask[r1 + x] + 0.25f * tmp_mask[r2 + x];
+            mask_fd[(r1 + x) * 2U + 1U] =
+                std::max({dilated_tmp[r0 + x], dilated_tmp[r1 + x], dilated_tmp[r2 + x]});
+        }
+    }
+
+    auto hasValidBgCell = [&](bool use_dil) -> bool {
+        const float inv_w = 1.0f / static_cast<float>(w);
+        const float inv_h = 1.0f / static_cast<float>(h);
+        for (uint32_t by = 0U; by < bh; ++by) {
+            const uint32_t sy0 = std::min(by * ds, h - 1U);
+            const uint32_t sy1 = std::min(sy0 + ds, h);
+            const float fy = std::clamp(
+                (0.5f * static_cast<float>(sy0 + sy1) * inv_h) * 256.0f - 0.5f, 0.0f, 255.0f);
+            const uint32_t y0 = static_cast<uint32_t>(fy);
+            const uint32_t y1 = std::min(y0 + 1U, 255U);
+            const float ty = fy - static_cast<float>(y0);
+            for (uint32_t bx = 0U; bx < bw; ++bx) {
+                const uint32_t sx0 = std::min(bx * ds, w - 1U);
+                const uint32_t sx1 = std::min(sx0 + ds, w);
+                const float fx = std::clamp(
+                    (0.5f * static_cast<float>(sx0 + sx1) * inv_w) * 256.0f - 0.5f, 0.0f, 255.0f);
+                const uint32_t x0 = static_cast<uint32_t>(fx);
+                const uint32_t x1 = std::min(x0 + 1U, 255U);
+                const float tx = fx - static_cast<float>(x0);
+                const size_t i00 = (static_cast<size_t>(y0) * kMaskDim + x0) * 2U;
+                const size_t i10 = (static_cast<size_t>(y0) * kMaskDim + x1) * 2U;
+                const size_t i01 = (static_cast<size_t>(y1) * kMaskDim + x0) * 2U;
+                const size_t i11 = (static_cast<size_t>(y1) * kMaskDim + x1) * 2U;
+                const float mf =
+                    (mask_fd[i00] * (1.0f - tx) + mask_fd[i10] * tx) * (1.0f - ty) +
+                    (mask_fd[i01] * (1.0f - tx) + mask_fd[i11] * tx) * ty;
+                float mg = mf;
+                if (use_dil) {
+                    const float md =
+                        (mask_fd[i00 + 1U] * (1.0f - tx) + mask_fd[i10 + 1U] * tx) * (1.0f - ty) +
+                        (mask_fd[i01 + 1U] * (1.0f - tx) + mask_fd[i11 + 1U] * tx) * ty;
+                    mg = std::max(mg, md);
+                }
+                const float fg_s = smoothstepf(edge_lo, edge_hi, mg);
+                if (1.0f - fg_s > 1e-4f) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    uint32_t use_dilation = 1U;
+    if (!hasValidBgCell(true)) {
+        if (!hasValidBgCell(false)) {
+            if (out_aborted) {
+                *out_aborted = true;
+            }
+            return false;
+        }
+        use_dilation = 0U;
+    }
+
+    struct PyrLevel {
+        uint32_t w = 0;
+        uint32_t h = 0;
+        uint32_t off = 0;
+    };
+    std::vector<PyrLevel> pyr;
+    uint32_t cw = bw;
+    uint32_t ch = bh;
+    uint32_t pyr_elems = 0U;
+    while (cw > 1U || ch > 1U) {
+        const uint32_t nw = std::max(1U, (cw + 1U) / 2U);
+        const uint32_t nh = std::max(1U, (ch + 1U) / 2U);
+        pyr.push_back({nw, nh, pyr_elems});
+        pyr_elems += nw * nh;
+        cw = nw;
+        ch = nh;
+    }
+
+    const uint64_t b_elems = static_cast<uint64_t>(bw) * bh;
+    const uint64_t a_bytes = std::max<uint64_t>(b_elems, pyr_elems) * 16ULL;
+    const uint64_t b_bytes = b_elems * 16ULL;
+    const uint64_t mask_bytes = mask_fd.size() * sizeof(float);
+    if (a_bytes > ssbo_limit || b_bytes > ssbo_limit) {
+        return false;
+    }
+
+    if (!rt_->ensureBuffer(rt_->buf_bokeh_img, img_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::Readback, &rt_->bokeh_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_bokeh_mask, mask_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::Upload, &rt_->bokeh_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_bokeh_a, a_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::DeviceOnly, &rt_->bokeh_descriptors_dirty) ||
+        !rt_->ensureBuffer(rt_->buf_bokeh_b, b_bytes, kVkBufferUsageStorageBufferBit,
+                           BufferAccess::DeviceOnly, &rt_->bokeh_descriptors_dirty)) {
+        rt_->releaseBokehBuffers();
+        return false;
+    }
+    rt_->updateBokehDescriptors();
+
+    if (checkAborted()) {
+        return false;
+    }
+
+    TileWorkerPool& pool = rt_->workerPool();
+    convertRgbU8ToRgbaU8Rows(srgb->rgb.data(), w, h, static_cast<uint8_t*>(rt_->buf_bokeh_img.mapped),
+                             pool);
+    rt_->flushBuffer(rt_->buf_bokeh_img, img_bytes);
+    std::memcpy(rt_->buf_bokeh_mask.mapped, mask_fd.data(), static_cast<size_t>(mask_bytes));
+    rt_->flushBuffer(rt_->buf_bokeh_mask, mask_bytes);
+
+    PortraitBokehPush pc{};
+    pc.w = w;
+    pc.h = h;
+    pc.bw = bw;
+    pc.bh = bh;
+    pc.ds = ds;
+    pc.radius = radius;
+    pc.use_dilation = use_dilation;
+    pc.edge_lo = edge_lo;
+    pc.edge_hi = edge_hi;
+
+    const uint32_t bgx = (bw + 15U) / 16U;
+    const uint32_t bgy = (bh + 15U) / 16U;
+    const uint32_t fgx = (w + 15U) / 16U;
+    const uint32_t fgy = (h + 15U) / 16U;
+
+    if (!rt_->submitAndWait([&](VkCommandBufferHandle cb) {
+            rt_->cmd_bind_ds(cb, kVkPipelineBindPointCompute, rt_->pl_bokeh, 0U, 1U, &rt_->ds_bokeh,
+                             0U, nullptr);
+            auto dispatchMode = [&](uint32_t mode, const PortraitBokehPush& p, uint32_t gx,
+                                    uint32_t gy) {
+                rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_bokeh[mode]);
+                rt_->cmd_push_constants(cb, rt_->pl_bokeh, kVkShaderStageComputeBit, 0U,
+                                        sizeof(PortraitBokehPush), &p);
+                rt_->cmd_dispatch(cb, gx, gy, 1U);
+                rt_->recordComputeBarrier(cb);
+            };
+
+            dispatchMode(0U, pc, bgx, bgy);
+            for (int pass = 0; pass < 3; ++pass) {
+                dispatchMode(1U, pc, bgx, bgy);
+                dispatchMode(2U, pc, bgx, bgy);
+            }
+            dispatchMode(3U, pc, bgx, bgy);
+
+            for (size_t k = 0; k < pyr.size(); ++k) {
+                PortraitBokehPush pp = pc;
+                pp.src_w = (k == 0U) ? bw : pyr[k - 1U].w;
+                pp.src_h = (k == 0U) ? bh : pyr[k - 1U].h;
+                pp.dst_w = pyr[k].w;
+                pp.dst_h = pyr[k].h;
+                pp.src_off = (k == 0U) ? 0U : pyr[k - 1U].off;
+                pp.dst_off = pyr[k].off;
+                pp.src_in_b = (k == 0U) ? 1U : 0U;
+                dispatchMode(4U, pp, (pp.dst_w + 15U) / 16U, (pp.dst_h + 15U) / 16U);
+            }
+            for (size_t k = pyr.size(); k > 0U; --k) {
+                PortraitBokehPush pp = pc;
+                pp.src_w = pyr[k - 1U].w;
+                pp.src_h = pyr[k - 1U].h;
+                pp.src_off = pyr[k - 1U].off;
+                if (k > 1U) {
+                    pp.dst_w = pyr[k - 2U].w;
+                    pp.dst_h = pyr[k - 2U].h;
+                    pp.dst_off = pyr[k - 2U].off;
+                    pp.src_in_b = 0U;
+                } else {
+                    pp.dst_w = bw;
+                    pp.dst_h = bh;
+                    pp.dst_off = 0U;
+                    pp.src_in_b = 1U;
+                }
+                dispatchMode(5U, pp, (pp.dst_w + 15U) / 16U, (pp.dst_h + 15U) / 16U);
+            }
+
+            rt_->cmd_bind_pipeline(cb, kVkPipelineBindPointCompute, rt_->pipe_bokeh[6]);
+            rt_->cmd_push_constants(cb, rt_->pl_bokeh, kVkShaderStageComputeBit, 0U,
+                                    sizeof(PortraitBokehPush), &pc);
+            rt_->cmd_dispatch(cb, fgx, fgy, 1U);
+            rt_->recordHostReadBarrier(cb);
+        })) {
+        return false;
+    }
+
+    rt_->invalidateBuffer(rt_->buf_bokeh_img);
+    convertRgbaU8ToRgbU8Rows(static_cast<const uint8_t*>(rt_->buf_bokeh_img.mapped), w, 0U, h,
+                             srgb->rgb.data(), 0U, pool);
+    const uint64_t now_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    bokeh_last_used_ns_.store(now_ns, std::memory_order_release);
+    bokeh_buffers_warm_.store(true, std::memory_order_release);
+    return true;
+}
+
+bool VulkanIspPipeline::applyPortraitBokeh(RgbImageU8* srgb, const std::vector<float>& mask_256,
+                                           float strength, const PortraitBokehConfig* cfg,
+                                           const std::atomic<bool>* abort_flag) {
+    constexpr size_t kMaskPixels = 256U * 256U;
+    if ((abort_flag && abort_flag->load(std::memory_order_acquire)) || !srgb || !srgb->valid() ||
+        srgb->width < 8U || srgb->height < 8U || mask_256.size() != kMaskPixels ||
+        !std::isfinite(strength)) {
+        return false;
+    }
+    const float str = std::clamp(strength, 0.0f, 1.0f);
+    if (str < 0.05f) {
+        return false;
+    }
+    const PortraitBokehConfig eff = cfg ? *cfg : PortraitBokehConfig{};
+    const float min_fg = std::clamp(eff.min_fg_ratio, 0.0f, 0.99f);
+    const float max_fg = std::clamp(eff.max_fg_ratio, min_fg, 1.0f);
+    uint32_t fg_count = 0U;
+    for (size_t i = 0; i < kMaskPixels; ++i) {
+        const float m = std::isfinite(mask_256[i]) ? std::clamp(mask_256[i], 0.0f, 1.0f) : 0.0f;
+        if (m > 0.5f) {
+            ++fg_count;
+        }
+    }
+    const float fg_ratio = static_cast<float>(fg_count) / static_cast<float>(kMaskPixels);
+    if (fg_ratio < min_fg || fg_ratio > max_fg) {
+        return false;
+    }
+
+    if (!initialized_.load(std::memory_order_acquire)) {
+        (void)initialize();
+    }
+    bool aborted = false;
+    if (applyPortraitBokehGpu(srgb, mask_256, str, eff, abort_flag, &aborted)) {
+        return true;
+    }
+    if (aborted || (abort_flag && abort_flag->load(std::memory_order_acquire))) {
+        return false;
+    }
+    return mindone::cam::applyPortraitBokeh(srgb, mask_256, str, &eff, abort_flag);
 }
 
 }

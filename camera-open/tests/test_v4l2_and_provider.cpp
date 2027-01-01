@@ -481,6 +481,9 @@ class MockMindOneKernelDriver : public V4l2FdOps {
     uint32_t sensor_s_fi_calls_ = 0;
     uint32_t seninf_s_fmt_calls_ = 0;
     uint32_t qbuf_calls_ = 0;
+    uint32_t qbuf_no_cache_inval_calls_ = 0;
+    uint32_t qbuf_without_no_cache_inval_calls_ = 0;
+    uint32_t last_video_reqbufs_flags_ = 0xFFFFFFFFU;
     uint32_t dqbuf_calls_ = 0;
     uint32_t pdaf_dqbuf_calls_ = 0;
     uint32_t pdaf_poll_count_ = 0;
@@ -836,6 +839,7 @@ class MockMindOneKernelDriver : public V4l2FdOps {
             st->memory = req->memory;
             if (!is_meta) {
                 saw_video_streamoff_ = false;
+                last_video_reqbufs_flags_ = req->flags;
             }
             if (req->memory == V4L2_MEMORY_MMAP) {
                 st->mmap_storage.resize(req->count);
@@ -907,6 +911,13 @@ class MockMindOneKernelDriver : public V4l2FdOps {
             }
             st->queued.push_back(b->index);
             qbuf_calls_++;
+            if (!is_meta) {
+                if ((b->flags & V4L2_BUF_FLAG_NO_CACHE_INVALIDATE) != 0U) {
+                    qbuf_no_cache_inval_calls_++;
+                } else {
+                    qbuf_without_no_cache_inval_calls_++;
+                }
+            }
             return 0;
         }
         if (request == VIDIOC_STREAMON) {
@@ -2224,12 +2235,13 @@ class MockHfImuIo final : public IHfImuIo {
     }
 
     bool querySensorInfo(int fd, uint8_t sensor_type, HfSensorInfo* out_info) override {
-        if (fd < 0 || !out_info || sensor_type != kHfSensorTypeGyroscope) {
+        if (fd < 0 || !out_info ||
+            (sensor_type != kHfSensorTypeGyroscope && sensor_type != kHfSensorTypeAccelerometer)) {
             return false;
         }
         HfSensorInfo info{};
         info.sensor_type = sensor_type;
-        info.gain = gain_;
+        info.gain = (sensor_type == kHfSensorTypeAccelerometer) ? accel_gain_ : gain_;
         *out_info = info;
         return true;
     }
@@ -2278,6 +2290,7 @@ class MockHfImuIo final : public IHfImuIo {
 
     bool available_ = true;
     uint32_t gain_ = 1000000U;
+    uint32_t accel_gain_ = 1000U;
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<HfManagerEvent> queue_;
@@ -2884,7 +2897,7 @@ void testDeferredPackedRaw10AndSquareVideoMode() {
         CHECK(sess->processCaptureRequest(req, &res).ok());
         CHECK(res.outputs.size() == 1U && res.outputs[0].nv12.valid());
     }
-    CHECK(sess->zslBufferedFrames() == 4U);
+    CHECK(sess->zslBufferedFrames() == 3U);
 
     CaptureRequest still_req;
     still_req.frame_number = 7;
@@ -3077,7 +3090,7 @@ void testV4l2ExpbufZeroCopyLeaseAndLifetime() {
         CaptureResult res;
         CHECK(sess->processCaptureRequest(req, &res).ok());
     }
-    CHECK(sess->zslBufferedFrames() == 4U);
+    CHECK(sess->zslBufferedFrames() == 3U);
     core->closeSession("0");
     CHECK(mock_sess->expbuf_close_calls_ == mock_sess->expbuf_calls_);
     CHECK(mock_sess->qbuf_after_streamoff_calls_ == 0U);
@@ -3270,21 +3283,54 @@ void testVideoOnlyBufferBudgetCacheHintAndShaders() {
     backend->setVideoOnlyBuffers(false);
     CHECK(backend->configureMode(m12).ok());
     CHECK(backend->negotiatedFormat().buffer_count == 7U);
+    CHECK((mock_drv->last_video_reqbufs_flags_ & V4L2_MEMORY_FLAG_NON_COHERENT) != 0U);
 
     backend->setVideoOnlyBuffers(true);
+    backend->setSkipCpuCacheInvalidate(true);
+    mock_drv->qbuf_no_cache_inval_calls_ = 0U;
+    mock_drv->qbuf_without_no_cache_inval_calls_ = 0U;
     CHECK(backend->configureMode(m12).ok());
     CHECK(backend->negotiatedFormat().buffer_count == 4U);
+    CHECK((mock_drv->last_video_reqbufs_flags_ & V4L2_MEMORY_FLAG_NON_COHERENT) == 0U);
+    CHECK(mock_drv->qbuf_no_cache_inval_calls_ == 4U);
+    CHECK(mock_drv->qbuf_without_no_cache_inval_calls_ == 0U);
 
-    backend->setSkipCpuCacheInvalidate(true);
     CHECK(backend->startStreaming().ok());
     CapturedFrame f;
     CHECK(backend->dequeueFrame(&f).ok());
     f.raw.releaseBorrowed();
+    CHECK(mock_drv->qbuf_no_cache_inval_calls_ == 5U);
+    CHECK(mock_drv->qbuf_without_no_cache_inval_calls_ == 0U);
     CHECK(backend->stopStreaming().ok());
 
     backend->setSkipCpuCacheInvalidate(false);
     backend->setVideoOnlyBuffers(false);
+    mock_drv->qbuf_no_cache_inval_calls_ = 0U;
+    mock_drv->qbuf_without_no_cache_inval_calls_ = 0U;
+    CHECK(backend->configureMode(m12).ok());
+    CHECK((mock_drv->last_video_reqbufs_flags_ & V4L2_MEMORY_FLAG_NON_COHERENT) != 0U);
+    CHECK(mock_drv->qbuf_no_cache_inval_calls_ == 0U);
+    CHECK(mock_drv->qbuf_without_no_cache_inval_calls_ == 7U);
+    CHECK(backend->startStreaming().ok());
+    backend->setSkipCpuCacheInvalidate(true);
+    CapturedFrame f_nc;
+    CHECK(backend->dequeueFrame(&f_nc).ok());
+    f_nc.raw.releaseBorrowed();
+    CHECK(mock_drv->qbuf_no_cache_inval_calls_ == 0U);
+    CHECK(mock_drv->qbuf_without_no_cache_inval_calls_ == 8U);
+    backend->setSkipCpuCacheInvalidate(false);
+    CHECK(backend->stopStreaming().ok());
     backend->close();
+
+    auto mock_10 = std::make_shared<MockMindOneKernelDriver>();
+    V4l2DevicePaths paths10;
+    paths10.subscribe_frame_sync = false;
+    paths10.buffer_count = 10U;
+    auto backend10 = std::make_shared<V4l2CaptureBackend>(paths10, mock_10);
+    CHECK(backend10->open(profile).ok());
+    CHECK(backend10->configureMode(m12).ok());
+    CHECK(backend10->negotiatedFormat().buffer_count == 10U);
+    backend10->close();
 
     gpu::VulkanIspConfig vcfg;
     vcfg.force_cpu_fallback = true;
@@ -3293,9 +3339,10 @@ void testVideoOnlyBufferBudgetCacheHintAndShaders() {
     gpu::VulkanIspPipeline vk_pipe(vcfg);
     CHECK(vk_pipe.initialize().ok());
     const auto shaders = vk_pipe.loadedShaders();
-    CHECK(shaders.size() == 8U);
+    CHECK(shaders.size() == 9U);
     bool found_vid = false;
     bool found_scale = false;
+    bool found_bokeh = false;
     for (const auto& sh : shaders) {
         CHECK(sh.valid());
         if (sh.name == "video_isp_eis") {
@@ -3304,9 +3351,313 @@ void testVideoOnlyBufferBudgetCacheHintAndShaders() {
         if (sh.name == "nv12_scale_convert") {
             found_scale = true;
         }
+        if (sh.name == "portrait_bokeh") {
+            found_bokeh = true;
+        }
     }
-    CHECK(found_vid && found_scale);
+    CHECK(found_vid && found_scale && found_bokeh);
     vk_pipe.shutdown();
+}
+
+void testAsyncZslZeroCopyHandoffAndCacheHint() {
+    SensorProfile profile = createImx766MindOneProfile();
+    for (auto& m : profile.modes) {
+        m.width = 64U;
+        m.height = 48U;
+        m.is_quad_bayer = false;
+        m.has_pdaf = false;
+    }
+    SensorRegistry reg;
+    reg.registerProfile(profile);
+    auto mock_drv = std::make_shared<MockMindOneKernelDriver>();
+    mock_drv->enable_expbuf_ = true;
+    V4l2DevicePaths paths;
+    paths.subscribe_frame_sync = false;
+    paths.buffer_count = 10U;
+    auto backend = std::make_shared<V4l2CaptureBackend>(paths, mock_drv);
+    auto core = std::make_shared<CameraProviderCore>(reg, backend);
+    core->setWarmStandbyMs(0U);
+
+    std::shared_ptr<CameraSessionCore> sess;
+    CHECK(core->openSession("0", &sess).ok());
+    std::vector<StreamConfig> streams = {
+        {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+        {2, 64, 48, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
+    };
+    CHECK(sess->configureStreams(streams).ok());
+
+    std::mutex cb_mu;
+    std::condition_variable cb_cv;
+    uint32_t preview_done = 0U;
+    bool still_done = false;
+    size_t still_jpeg_bytes = 0U;
+    AsyncCaptureSession async_sess(
+        sess,
+        [](const AsyncNotifyEvent&) {},
+        [&](AsyncCaptureResultEvent ev) {
+            std::lock_guard<std::mutex> lock(cb_mu);
+            for (const auto& out : ev.core_result.outputs) {
+                if (out.stream_id == 1) {
+                    preview_done++;
+                } else if (out.stream_id == 2) {
+                    still_done = true;
+                    still_jpeg_bytes = out.jpeg_bytes.size();
+                }
+            }
+            cb_cv.notify_all();
+        });
+
+    for (uint32_t fn = 1; fn <= 4; ++fn) {
+        AsyncCaptureJob job;
+        job.request.frame_number = fn;
+        job.request.af_mode = AfMode::Off;
+        job.request.output_stream_ids = {1};
+        job.buffers = {{1, static_cast<int64_t>(fn), -1}};
+        CHECK(async_sess.submitRequest(std::move(job)).ok());
+    }
+    {
+        AsyncCaptureJob still_job;
+        still_job.request.frame_number = 5;
+        still_job.request.af_mode = AfMode::Off;
+        still_job.request.is_still_capture = true;
+        still_job.request.output_stream_ids = {1, 2};
+        still_job.buffers = {{1, 5, -1}, {2, 105, -1}};
+        CHECK(async_sess.submitRequest(std::move(still_job)).ok());
+    }
+    for (uint32_t fn = 6; fn <= 9; ++fn) {
+        AsyncCaptureJob job;
+        job.request.frame_number = fn;
+        job.request.af_mode = AfMode::Off;
+        job.request.output_stream_ids = {1};
+        job.buffers = {{1, static_cast<int64_t>(fn), -1}};
+        CHECK(async_sess.submitRequest(std::move(job)).ok());
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(cb_mu);
+        CHECK(cb_cv.wait_for(lock, std::chrono::seconds(10), [&]() {
+            return still_done && preview_done >= 9U;
+        }));
+    }
+    CHECK(still_jpeg_bytes > 100U);
+    CHECK(mock_drv->qbuf_after_streamoff_calls_ == 0U);
+    async_sess.close();
+    sess.reset();
+    core->closeSession("0");
+    CHECK(mock_drv->expbuf_close_calls_ == mock_drv->expbuf_calls_);
+    CHECK(mock_drv->openFdCount() == 0U);
+
+    {
+        ZslRingBuffer zsl(4);
+        std::vector<uint8_t> dummy_buf(4096U, 0U);
+        auto mat = std::make_shared<CapturedFrame>();
+        mat->sequence = 1;
+        zsl.push(mat);
+        for (uint64_t k = 101ULL; k <= 103ULL; ++k) {
+            auto bf = std::make_shared<CapturedFrame>();
+            bf->sequence = k;
+            bf->raw.borrowed_dmabuf_fd = static_cast<int>(k);
+            bf->raw.borrowed_dmabuf_key = k;
+            bf->raw.borrowed_dmabuf_size = dummy_buf.size();
+            bf->raw.borrowed_mapped_ptr = dummy_buf.data();
+            bf->raw.borrowed_lease = std::make_shared<int>(1);
+            zsl.push(bf);
+        }
+        const auto all_keys = zsl.borrowedDmabufKeys(false);
+        const auto excl_keys = zsl.borrowedDmabufKeys(true);
+        CHECK(all_keys.size() == 3U && excl_keys.size() == 3U);
+        CHECK(excl_keys[0] == 101ULL && excl_keys[1] == 102ULL && excl_keys[2] == 103ULL);
+
+        auto bf4 = std::make_shared<CapturedFrame>();
+        bf4->sequence = 104ULL;
+        bf4->raw.borrowed_dmabuf_fd = 104;
+        bf4->raw.borrowed_dmabuf_key = 104ULL;
+        bf4->raw.borrowed_dmabuf_size = dummy_buf.size();
+        bf4->raw.borrowed_mapped_ptr = dummy_buf.data();
+        bf4->raw.borrowed_lease = std::make_shared<int>(1);
+        zsl.push(bf4);
+        const auto full_all = zsl.borrowedDmabufKeys(false);
+        const auto full_excl = zsl.borrowedDmabufKeys(true);
+        CHECK(full_all.size() == 4U && full_excl.size() == 3U);
+        CHECK(full_excl[0] == 102ULL && full_excl[1] == 103ULL && full_excl[2] == 104ULL);
+    }
+
+    class GatedStillIsp : public IIspPipeline {
+      public:
+        Status process(const RawImage& raw, const SensorProfile& prof, const LinearIspConfig& cfg,
+                       RgbImageF32* out_linear, RgbImageU8* out_srgb) override {
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                if (arm_gate) {
+                    arm_gate = false;
+                    in_isp = true;
+                    cv.notify_all();
+                    cv.wait(lk, [&]() { return release_gate; });
+                    in_isp = false;
+                }
+            }
+            return inner.process(raw, prof, cfg, out_linear, out_srgb);
+        }
+        void arm() {
+            std::lock_guard<std::mutex> lk(mu);
+            arm_gate = true;
+            in_isp = false;
+            release_gate = false;
+        }
+        bool waitEntered(int ms) {
+            std::unique_lock<std::mutex> lk(mu);
+            return cv.wait_for(lk, std::chrono::milliseconds(ms), [&]() { return in_isp; });
+        }
+        void release() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                release_gate = true;
+            }
+            cv.notify_all();
+        }
+        LinearIspPipeline inner;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool arm_gate = false;
+        bool in_isp = false;
+        bool release_gate = true;
+    };
+
+    {
+        SensorProfile mres_prof = createImx766MindOneProfile();
+        mres_prof.full_width = 128U;
+        mres_prof.full_height = 96U;
+        mres_prof.binned_width = 64U;
+        mres_prof.binned_height = 48U;
+        for (auto& m : mres_prof.modes) {
+            if (m.is_quad_bayer) {
+                m.width = 128U;
+                m.height = 96U;
+                m.crop = {0U, 0U, 128U, 96U};
+            } else {
+                m.width = 64U;
+                m.height = 48U;
+                m.crop = {0U, 0U, 128U, 96U};
+            }
+            m.has_pdaf = false;
+        }
+        SensorRegistry mreg;
+        mreg.registerProfile(mres_prof);
+        auto mdrv = std::make_shared<MockMindOneKernelDriver>();
+        mdrv->enable_expbuf_ = true;
+        V4l2DevicePaths mpaths;
+        mpaths.subscribe_frame_sync = false;
+        mpaths.buffer_count = 10U;
+        auto mbk = std::make_shared<V4l2CaptureBackend>(mpaths, mdrv);
+        auto mcore = std::make_shared<CameraProviderCore>(mreg, mbk);
+        mcore->setWarmStandbyMs(0U);
+        auto gated_isp = std::make_shared<GatedStillIsp>();
+        mcore->setIspPipeline(gated_isp);
+
+        std::shared_ptr<CameraSessionCore> msess;
+        CHECK(mcore->openSession("0", &msess).ok());
+        std::vector<StreamConfig> mstreams = {
+            {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+            {2, 64, 48, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
+            {3, 128, 96, StreamFormat::Blob, StreamUseCase::StillCapture, true, false},
+        };
+        CHECK(msess->configureStreams(mstreams).ok());
+
+        std::mutex mcb_mu;
+        std::condition_variable mcb_cv;
+        bool still12_done = false;
+        bool still50_done = false;
+        size_t still50_bytes = 0U;
+        AsyncCaptureSession masync(
+            msess,
+            [](const AsyncNotifyEvent&) {},
+            [&](AsyncCaptureResultEvent ev) {
+                std::lock_guard<std::mutex> lock(mcb_mu);
+                for (const auto& out : ev.core_result.outputs) {
+                    if (out.stream_id == 2 && out.jpeg_bytes.size() > 100U) {
+                        still12_done = true;
+                    } else if (out.stream_id == 3) {
+                        still50_done = true;
+                        still50_bytes = out.jpeg_bytes.size();
+                    }
+                }
+                mcb_cv.notify_all();
+            });
+
+        for (uint32_t fn = 1; fn <= 3; ++fn) {
+            AsyncCaptureJob job;
+            job.request.frame_number = fn;
+            job.request.af_mode = AfMode::Off;
+            job.request.output_stream_ids = {1};
+            job.buffers = {{1, static_cast<int64_t>(fn), -1}};
+            CHECK(masync.submitRequest(std::move(job)).ok());
+        }
+        gated_isp->arm();
+        {
+            AsyncCaptureJob s12;
+            s12.request.frame_number = 4;
+            s12.request.af_mode = AfMode::Off;
+            s12.request.is_still_capture = true;
+            s12.request.output_stream_ids = {1, 2};
+            s12.buffers = {{1, 4, -1}, {2, 104, -1}};
+            CHECK(masync.submitRequest(std::move(s12)).ok());
+        }
+        CHECK(gated_isp->waitEntered(5000));
+
+        {
+            AsyncCaptureJob s50;
+            s50.request.frame_number = 5;
+            s50.request.af_mode = AfMode::Off;
+            s50.request.is_still_capture = true;
+            s50.request.request_max_resolution = true;
+            s50.request.output_stream_ids = {3};
+            s50.buffers = {{3, 105, -1}};
+            CHECK(masync.submitRequest(std::move(s50)).ok());
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        CHECK(!mdrv->saw_video_streamoff_);
+        gated_isp->release();
+        {
+            std::unique_lock<std::mutex> lock(mcb_mu);
+            CHECK(mcb_cv.wait_for(lock, std::chrono::seconds(10), [&]() {
+                return still12_done && still50_done;
+            }));
+        }
+        CHECK(still50_bytes > 100U);
+        CHECK(mdrv->qbuf_after_streamoff_calls_ == 0U);
+
+        gated_isp->arm();
+        {
+            AsyncCaptureJob s12_leave;
+            s12_leave.request.frame_number = 6;
+            s12_leave.request.af_mode = AfMode::Off;
+            s12_leave.request.is_still_capture = true;
+            s12_leave.request.output_stream_ids = {1, 2};
+            s12_leave.buffers = {{1, 6, -1}, {2, 106, -1}};
+            CHECK(masync.submitRequest(std::move(s12_leave)).ok());
+        }
+        CHECK(gated_isp->waitEntered(5000));
+
+        std::atomic<bool> close_done{false};
+        std::thread close_th([&]() {
+            mcore->closeSession("0");
+            close_done.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        CHECK(!close_done.load(std::memory_order_acquire));
+        CHECK(mdrv->activeMmapCount() > 0U);
+        gated_isp->release();
+        close_th.join();
+        CHECK(close_done.load(std::memory_order_acquire));
+        CHECK(mdrv->qbuf_after_streamoff_calls_ == 0U);
+
+        masync.close();
+        msess.reset();
+        mcore->flushWarmStandby();
+        CHECK(mdrv->expbuf_close_calls_ == mdrv->expbuf_calls_);
+        CHECK(mdrv->openFdCount() == 0U);
+        CHECK(mdrv->activeMmapCount() == 0U);
+    }
 }
 
 void testCrosGrallocNv12Probe() {
@@ -3536,6 +3887,298 @@ void testWarmFlipThreeASeedAndAsyncAiPrewarm() {
     core->flushWarmStandby();
 }
 
+void testDailyUsabilitySessionOisAccelZslBurstAndPrewarm() {
+    auto profile = createImx766MindOneProfile();
+    SensorProfile small_prof = profile;
+    for (auto& m : small_prof.modes) {
+        m.width = 64;
+        m.height = 48;
+        m.is_quad_bayer = false;
+        m.has_pdaf = false;
+    }
+
+    {
+        auto mock_io = std::make_shared<MockHfImuIo>();
+        HfImuPoller poller("/dev/hf_manager", mock_io);
+        poller.setEnableAccelerometer(true);
+        CHECK(poller.isAccelerometerEnabled());
+        uint32_t gyro_cb = 0U;
+        CHECK(poller.startPolling(50U, [&](const ImuGyroSample&) { ++gyro_cb; }).ok());
+        HfManagerEvent aev{};
+        aev.timestamp = 2000000000ULL;
+        aev.sensor_type = kHfSensorTypeAccelerometer;
+        aev.action = kHfEventActionData;
+        aev.word[0] = 0;
+        aev.word[1] = 0;
+        aev.word[2] = 9810;
+        mock_io->pushEvent(aev);
+        for (int i = 0; i < 60 && !poller.latestAccelMps2(nullptr); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        Vec3f acc{};
+        CHECK(poller.latestAccelMps2(&acc));
+        CHECK(std::fabs(acc.z - 9.81f) < 0.05f);
+        CHECK(poller.deliveredSamples() == 0U);
+        CHECK(gyro_cb == 0U);
+        poller.stopPolling();
+        bool saw_accel_enable = false;
+        {
+            std::lock_guard<std::mutex> lock(mock_io->mu_);
+            for (const auto& cmd : mock_io->cmds_) {
+                if (cmd.sensor_type == kHfSensorTypeAccelerometer &&
+                    (cmd.action_bits & 0x0FU) == kHfActionEnable) {
+                    saw_accel_enable = true;
+                }
+            }
+        }
+        CHECK(saw_accel_enable);
+    }
+
+    {
+        const std::filesystem::path ois_dir =
+            std::filesystem::temp_directory_path() /
+            ("mindone_ois_daily_" + std::to_string(static_cast<long>(::getpid())));
+        std::error_code ec;
+        std::filesystem::remove_all(ois_dir, ec);
+        std::filesystem::create_directories(ois_dir, ec);
+        writeFile(ois_dir / "mode", "off\n");
+        writeFile(ois_dir / "status", "powered=1 ready=1 chip_id=0x5a30 active=ois err=0\n");
+
+        SensorRegistry reg;
+        reg.registerProfile(small_prof);
+        auto mock_drv = std::make_shared<MockMindOneKernelDriver>();
+        mock_drv->enable_expbuf_ = true;
+        V4l2DevicePaths paths;
+        paths.buffer_count = 6U;
+        paths.memory_mode = V4l2MemoryMode::Mmap;
+        paths.subscribe_frame_sync = false;
+        paths.defer_raw10_unpack = true;
+        auto backend = std::make_shared<V4l2CaptureBackend>(paths, mock_drv);
+        auto ois = std::make_shared<OisController>(ois_dir.string());
+        auto core = std::make_shared<CameraProviderCore>(reg, backend);
+        core->setWarmStandbyMs(0U);
+        core->setOisDriver(ois);
+        core->prewarmDefaultLook();
+
+        std::shared_ptr<CameraSessionCore> sess;
+        CHECK(core->openSession("0", &sess).ok());
+        std::vector<StreamConfig> photo_streams = {
+            {1, 64, 48, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+            {2, 64, 48, StreamFormat::Blob, StreamUseCase::StillCapture, false, false},
+        };
+        CHECK(sess->configureStreams(photo_streams).ok());
+        CHECK(mock_drv->expbuf_calls_ == 6U);
+
+        for (uint32_t fn = 1; fn <= 6; ++fn) {
+            CaptureRequest req;
+            req.frame_number = fn;
+            req.af_mode = AfMode::Auto;
+            req.af_trigger = (fn == 3U);
+            req.output_stream_ids = {1};
+            CaptureResult res;
+            CHECK(sess->processCaptureRequest(req, &res).ok());
+            if (fn == 3U) {
+                std::string om;
+                CHECK(ois->readModeString(&om).ok() && om == "ois");
+            }
+        }
+        CHECK(sess->zslBufferedFrames() == 3U);
+
+        CHECK(backend->applyExposure(10000000ULL, 3.5f, 0ULL).ok());
+        CaptureRequest mid_still;
+        mid_still.frame_number = 7;
+        mid_still.is_still_capture = true;
+        mid_still.output_stream_ids = {1, 2};
+        CaptureResult mid_res;
+        CHECK(sess->processCaptureRequest(mid_still, &mid_res).ok());
+        CHECK(!mid_res.used_hdr_plus_burst);
+
+        CHECK(backend->applyExposure(20000000ULL, 5.0f, 0ULL).ok());
+        const uint32_t dq_before = mock_drv->dqbuf_calls_;
+        CaptureRequest hi_still;
+        hi_still.frame_number = 8;
+        hi_still.is_still_capture = true;
+        hi_still.output_stream_ids = {1, 2};
+        CaptureResult hi_res;
+        CHECK(sess->processCaptureRequest(hi_still, &hi_res).ok());
+        CHECK(hi_res.used_hdr_plus_burst);
+        CHECK(hi_res.hdr_frames_merged <= 4U && hi_res.hdr_frames_merged >= 2U);
+        CHECK(mock_drv->dqbuf_calls_ == dq_before + 1U);
+
+        core->closeSession("0");
+        sess.reset();
+        std::string om_closed;
+        CHECK(ois->readModeString(&om_closed).ok() && om_closed == "off");
+        CHECK(mock_drv->expbuf_close_calls_ == mock_drv->expbuf_calls_);
+        CHECK(mock_drv->openFdCount() == 0U);
+        std::filesystem::remove_all(ois_dir, ec);
+    }
+
+    {
+        class LateLookHandoffTransport : public IV4l2Transport {
+          public:
+            Status openDevices(const V4l2DevicePaths&) override {
+                if (provider && !injected) {
+                    injected = true;
+                    LookPreset late_look;
+                    late_look.name = "late_prewarm";
+                    late_look.saturation = 1.12f;
+                    provider->setDefaultLookPreset(late_look);
+                }
+                return Status::Ok();
+            }
+            Status negotiateFormat(const SensorMode& mode, V4l2NegotiatedFormat* out_fmt) override {
+                *out_fmt = V4l2CaptureBackend::computeFormatForMode(mode);
+                return Status::Ok();
+            }
+            Status setStreaming(bool) override { return Status::Ok(); }
+            Status pullFrame(const SensorProfile& prof, const SensorMode& mode, uint64_t seq,
+                             CapturedFrame* out_frame) override {
+                out_frame->sequence = seq;
+                out_frame->sof_boottime_ns = 3000000000ULL + seq * 33333333ULL;
+                out_frame->mode_id = mode.id;
+                out_frame->vcm_code = 250U;
+                out_frame->exposure_ns = 10000000ULL;
+                out_frame->analog_gain = 1.0f;
+                out_frame->raw.width = 64U;
+                out_frame->raw.height = 48U;
+                out_frame->raw.bit_depth = 10U;
+                out_frame->raw.cfa = prof.cfa;
+                out_frame->raw.black_level = prof.black_level;
+                out_frame->raw.white_level = prof.white_level;
+                out_frame->raw.pixels.assign(64U * 48U, 300U);
+                return Status::Ok();
+            }
+            void closeDevices() override {}
+            CameraProviderCore* provider = nullptr;
+            bool injected = false;
+        };
+
+        SensorRegistry reg;
+        reg.registerProfile(small_prof);
+        auto tr = std::make_shared<LateLookHandoffTransport>();
+        auto bk = std::make_shared<V4l2CaptureBackend>(V4l2DevicePaths{}, tr);
+        auto core = std::make_shared<CameraProviderCore>(reg, bk);
+        core->setWarmStandbyMs(0U);
+        tr->provider = core.get();
+        std::shared_ptr<CameraSessionCore> sess;
+        CHECK(core->openSession("0", &sess).ok());
+        CHECK(tr->injected);
+        CHECK(sess->hasDefaultLookPreset());
+        core->closeSession("0");
+        sess.reset();
+    }
+
+    {
+        class FlickerHysteresisTransport : public IV4l2Transport {
+          public:
+            Status openDevices(const V4l2DevicePaths&) override { return Status::Ok(); }
+            Status negotiateFormat(const SensorMode& mode, V4l2NegotiatedFormat* out_fmt) override {
+                *out_fmt = V4l2CaptureBackend::computeFormatForMode(mode);
+                return Status::Ok();
+            }
+            Status setStreaming(bool) override { return Status::Ok(); }
+            Status pullFrame(const SensorProfile& prof, const SensorMode& mode, uint64_t seq,
+                             CapturedFrame* out_frame) override {
+                out_frame->sequence = seq;
+                out_frame->sof_boottime_ns = 4000000000ULL + seq * 33333333ULL;
+                out_frame->mode_id = mode.id;
+                out_frame->vcm_code = 250U;
+                out_frame->exposure_ns = 4000000ULL;
+                out_frame->analog_gain = 1.0f;
+                out_frame->raw.width = 128U;
+                out_frame->raw.height = 128U;
+                out_frame->raw.bit_depth = 10U;
+                out_frame->raw.cfa = prof.cfa;
+                out_frame->raw.black_level = prof.black_level;
+                out_frame->raw.white_level = prof.white_level;
+                out_frame->raw.pixels.resize(128U * 128U);
+                constexpr double kReadoutS = 0.032;
+                constexpr double kTwoPi = 6.28318530717958647692;
+                for (uint32_t y = 0; y < 128U; ++y) {
+                    const double t = (static_cast<double>(y) / 127.0) * kReadoutS;
+                    const double mod =
+                        (mains_hz > 0.0) ? (1.0 + 0.16 * std::sin(kTwoPi * (2.0 * mains_hz) * t))
+                                         : 1.0;
+                    const uint16_t dn = static_cast<uint16_t>(
+                        std::clamp(std::lround(64.0 + 0.30 * mod * (1023.0 - 64.0)), 64L, 1023L));
+                    for (uint32_t x = 0; x < 128U; ++x) {
+                        out_frame->raw.pixels[static_cast<size_t>(y) * 128U + x] = dn;
+                    }
+                }
+                return Status::Ok();
+            }
+            void closeDevices() override {}
+            double mains_hz = 0.0;
+        };
+
+        SensorProfile flicker_prof = profile;
+        for (auto& m : flicker_prof.modes) {
+            m.width = 128U;
+            m.height = 128U;
+            m.readout_time_ns = 32000000ULL;
+            m.is_quad_bayer = false;
+            m.has_pdaf = false;
+        }
+        SensorRegistry reg;
+        reg.registerProfile(flicker_prof);
+        auto tr = std::make_shared<FlickerHysteresisTransport>();
+        auto bk = std::make_shared<V4l2CaptureBackend>(V4l2DevicePaths{}, tr);
+        auto core = std::make_shared<CameraProviderCore>(reg, bk);
+        core->setWarmStandbyMs(5000U);
+
+        std::shared_ptr<CameraSessionCore> s0;
+        CHECK(core->openSession("0", &s0).ok());
+        std::vector<StreamConfig> streams = {
+            {1, 128, 128, StreamFormat::Ycbcr420888, StreamUseCase::Preview, false, false},
+        };
+        CHECK(s0->configureStreams(streams).ok());
+
+        CaptureRequest req;
+        req.af_mode = AfMode::Off;
+        req.android_antibanding_mode = 3;
+        req.antiflicker_hz = 50U;
+        req.output_stream_ids = {1};
+        CaptureResult res;
+
+        tr->mains_hz = 60.0;
+        req.frame_number = 1;
+        CHECK(s0->processCaptureRequest(req, &res).ok());
+        CHECK(res.three_a.active_antiflicker_hz == 50U);
+
+        tr->mains_hz = 0.0;
+        for (uint32_t fn = 2; fn <= 6; ++fn) {
+            req.frame_number = fn;
+            CHECK(s0->processCaptureRequest(req, &res).ok());
+            CHECK(res.three_a.active_antiflicker_hz == 50U);
+        }
+
+        tr->mains_hz = 60.0;
+        for (uint32_t fn = 7; fn <= 9; ++fn) {
+            req.frame_number = fn;
+            CHECK(s0->processCaptureRequest(req, &res).ok());
+        }
+        CHECK(res.three_a.active_antiflicker_hz == 60U);
+        CHECK(s0->warmThreeASeed().active_antiflicker_hz == 60U);
+
+        core->closeSession("0");
+        s0.reset();
+        CHECK(core->isWarmStandby());
+
+        tr->mains_hz = 0.0;
+        std::shared_ptr<CameraSessionCore> s1;
+        CHECK(core->openSession("1", &s1).ok());
+        CHECK(s1->configureStreams(streams).ok());
+        req.frame_number = 1;
+        CHECK(s1->processCaptureRequest(req, &res).ok());
+        CHECK(res.three_a.active_antiflicker_hz == 60U);
+
+        core->closeSession("1");
+        s1.reset();
+        core->flushWarmStandby();
+    }
+}
+
 }
 
 int main() {
@@ -3557,9 +4200,11 @@ int main() {
     testDeferredPackedRaw10AndSquareVideoMode();
     testV4l2ExpbufZeroCopyLeaseAndLifetime();
     testVideoOnlyBufferBudgetCacheHintAndShaders();
+    testAsyncZslZeroCopyHandoffAndCacheHint();
     testCrosGrallocNv12Probe();
     testVulkanStillAndHdrFlushAbort();
     testWarmFlipThreeASeedAndAsyncAiPrewarm();
+    testDailyUsabilitySessionOisAccelZslBurstAndPrewarm();
     std::cout << "test_v4l2_and_provider: ALL PASSED (" << g_checks << " checks)\n";
     return 0;
 }

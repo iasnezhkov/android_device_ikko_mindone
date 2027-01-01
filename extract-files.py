@@ -1181,6 +1181,12 @@ OPEN_VCU_DROPPED_DONOR_PATHS = {
     'vendor/bin/mt6789/v3avpud-64b.mt6789',
     'vendor/bin/v3avpud-64b',
     'vendor/etc/init/v3avpud-64b.rc',
+    'vendor/lib64/mt6789/libvpudv3a_vcodec.so',
+    'vendor/lib64/libvpudv3a_vcodec.so',
+    'vendor/lib64/mt6789/libvcodec_utility_v3a.so',
+    'vendor/lib64/libvcodec_utility_v3a.so',
+    'vendor/lib64/mt6789/libvcodecdrv_v3a.so',
+    'vendor/lib64/libvcodecdrv_v3a.so',
 }
 
 OPEN_SPEECH_PARSER_DROPPED_STOCK_PATHS = {
@@ -1275,6 +1281,11 @@ if open_modem_plumbing and open_radio:
         'vendor/lib64/libmtkrillog.so',
         'vendor/lib64/libmtkproperty.so',
         'vendor/lib64/vendor.mediatek.hardware.netdagent-V1-ndk.so',
+    })
+if open_vcu and open_camera and open_fuelgauge:
+    open_donor_drops.update({
+        'vendor/lib64/mt6789/libmtk_drvb.so',
+        'vendor/lib64/libmtk_drvb.so',
     })
 
 donor_paths = set()

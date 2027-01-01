@@ -200,9 +200,9 @@ MINDONE_MOCK_EXPORT int32_t mindone_mnn_model_run_f32(MindoneMnnModel* model, co
         if (out_elems < 3U) {
             return -2;
         }
-        out_data[0] = 0.55f;
+        out_data[0] = 0.44f;
         out_data[1] = 1.00f;
-        out_data[2] = 0.65f;
+        out_data[2] = 0.47f;
         return 0;
     }
     if (model->tag == 'S') {

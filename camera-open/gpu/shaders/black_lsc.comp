@@ -4,6 +4,8 @@
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint kPackedMtk = 0u;
+
 layout(std430, set = 0, binding = 0) readonly buffer RawInBuffer {
     uint raw_packed[];
 };
@@ -56,7 +58,34 @@ float quadRowFpnAt(uint py) {
                                     : ((qh == 2u) ? pc.row_fpn_hi.z : pc.row_fpn_hi.w));
 }
 
+uint loadMtkRaw10SampleU(uint y, uint x) {
+    uint row_u32 = y * (pc.enable_dpc >> 1u);
+    uint bit_in_row = x * 10u;
+    uint w_idx = row_u32 + (bit_in_row >> 5u);
+    uint bit_off = bit_in_row & 31u;
+    uint v = raw_packed[w_idx] >> bit_off;
+    if (bit_off > 22u) {
+        v |= raw_packed[w_idx + 1u] << (32u - bit_off);
+    }
+    return v & 0x3FFu;
+}
+
+uint loadMtkRaw10Pair(uint y, uint x_even) {
+    uint row_u32 = y * (pc.enable_dpc >> 1u);
+    uint bit_in_row = x_even * 10u;
+    uint w_idx = row_u32 + (bit_in_row >> 5u);
+    uint bit_off = bit_in_row & 31u;
+    uint v = raw_packed[w_idx] >> bit_off;
+    if (bit_off > 12u) {
+        v |= raw_packed[w_idx + 1u] << (32u - bit_off);
+    }
+    return (v & 0x3FFu) | (((v >> 10u) & 0x3FFu) << 16u);
+}
+
 float readRawPixel(uint x, uint y) {
+    if (kPackedMtk != 0u) {
+        return float(loadMtkRaw10SampleU(y, x));
+    }
     uint idx = y * pc.width + x;
     uint word = raw_packed[idx >> 1u];
     uint val = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
@@ -82,7 +111,14 @@ void main() {
     float p10;
     float p01;
     float p11;
-    if ((pc.width & 1u) == 0u && qx0 + 1u < pc.width) {
+    if (kPackedMtk != 0u && (pc.width & 1u) == 0u && qx0 + 1u < pc.width) {
+        uint w0 = loadMtkRaw10Pair(qy0, qx0);
+        uint w1 = loadMtkRaw10Pair(qy1, qx0);
+        p00 = float(w0 & 0xFFFFu);
+        p10 = float(w0 >> 16u);
+        p01 = float(w1 & 0xFFFFu);
+        p11 = float(w1 >> 16u);
+    } else if (kPackedMtk == 0u && (pc.width & 1u) == 0u && qx0 + 1u < pc.width) {
         uint w0 = raw_packed[(qy0 * pc.width + qx0) >> 1u];
         uint w1 = raw_packed[(qy1 * pc.width + qx0) >> 1u];
         p00 = float(w0 & 0xFFFFu);
@@ -141,7 +177,7 @@ void main() {
     float scale = inv_denom * gain * wb * pc.wb_ev.w;
     float fpn_c = quadRowFpnAt(y);
     float v = clamp((center_raw - fpn_c - bl) * scale, -0.25, 3.0);
-    if (pc.enable_dpc != 0u) {
+    if ((pc.enable_dpc & 1u) != 0u) {
         uint step_px = (pc.is_quad_bayer != 0u) ? 4u : 2u;
         if (x >= step_px && x + step_px < pc.width && y >= step_px && y + step_px < pc.height) {
             float n0 = clamp((readRawPixel(x - step_px, y) - fpn_c - bl) * scale, -0.25, 3.0);

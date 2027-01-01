@@ -558,8 +558,8 @@ def validate_ui_props(vendor_props, product_props, errors):
         if early_sf_96 < late_sf_96 or early_gl_sf_96 < early_sf_96:
             errors.append('vendor.prop: expected 96 Hz late.sf <= early.sf <= earlyGl.sf')
 
-    if sf_uclamp is not None and not 350 <= sf_uclamp <= 512:
-        errors.append(f'vendor.prop: ro.surface_flinger.uclamp.min={sf_uclamp} outside [350, 512] (must clear A55 capacity 348)')
+    if sf_uclamp is not None and not 192 <= sf_uclamp <= 348:
+        errors.append(f'vendor.prop: ro.surface_flinger.uclamp.min={sf_uclamp} outside [192, 348] (must fit within A55 capacity 348; ADPF scales up under load)')
 
     if product_props is not None:
         if product_props.get('persist.device_config.runtime_native.usap_pool_enabled') != 'true':

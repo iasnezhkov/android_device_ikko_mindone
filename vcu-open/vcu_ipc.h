@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include "vcu_uapi.h"
+#include "vdec_service.h"
 #include "venc_mt6789_hw.h"
 
 #ifdef __cplusplus
@@ -66,10 +67,16 @@ struct vcu_service {
     int vcu_fd_venc;
     int vcu_fd_vdec;
     void *mmio_venc_base;
+    void *mmio_vdec_base;
     struct vcu_transport_ops transport;
     struct venc_hw_ops hw_ops;
+    struct vdec_hw_ops vdec_hw_ops;
+    struct vdec_send_ops vdec_send_ops;
     struct vcu_shmem_layout shmem;
     struct vcu_hybrid_vdec hybrid_vdec;
+    struct vdec_service vdec;
+    uint32_t open_vdec_mask;
+    bool vdec_debug;
 
     pthread_mutex_t table_lock;
     pthread_mutex_t gce_lock;
@@ -86,6 +93,14 @@ int vcu_service_init_real(struct vcu_service *svc,
                           enum venc_hw_backend_type hw_backend,
                           int log_level);
 
+int vcu_service_init_real_ex(struct vcu_service *svc,
+                             const char *dev_path,
+                             enum vcu_daemon_mode mode,
+                             enum venc_hw_backend_type hw_backend,
+                             uint32_t open_vdec_mask,
+                             bool vdec_debug,
+                             int log_level);
+
 int vcu_service_init_custom(struct vcu_service *svc,
                             enum vcu_daemon_mode mode,
                             const struct vcu_transport_ops *transport,
@@ -94,10 +109,21 @@ int vcu_service_init_custom(struct vcu_service *svc,
                             size_t shmem_size,
                             int log_level);
 
+int vcu_service_init_custom_ex(struct vcu_service *svc,
+                               enum vcu_daemon_mode mode,
+                               const struct vcu_transport_ops *transport,
+                               const struct venc_hw_ops *hw_ops,
+                               const struct vdec_hw_ops *vdec_hw_ops,
+                               uint32_t open_vdec_mask,
+                               void *shmem_buf,
+                               size_t shmem_size,
+                               int log_level);
+
 int vcu_service_send_init_handshake(struct vcu_service *svc, bool alive);
 
 int vcu_service_handle_ipi(struct vcu_service *svc, const struct share_obj *obj);
 int vcu_service_run_loop(struct vcu_service *svc, volatile sig_atomic_t *stop_flag);
+void vcu_service_notify_stop(void);
 
 void vcu_service_shutdown_all(struct vcu_service *svc);
 void vcu_service_deinit(struct vcu_service *svc);

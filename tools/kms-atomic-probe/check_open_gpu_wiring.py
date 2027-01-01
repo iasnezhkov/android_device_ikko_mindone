@@ -723,7 +723,8 @@ def check_patches_and_ci(errors):
         'external_mesa-0015-': ('panfrost_invalidate_surface_level', 'filter_vtc_only', 'PAN_BO_CACHE_MAX_BYTES', 'nr_vtc_write_bos', 'alpha_one_store'),
         'external_mesa-0016-': ('disk_cache_enabled_for_gpu', 'disk_cache_is_active', '/data/misc/surfaceflinger', 'panvk_v9_can_keep_compute_barrier', 'dispatch_copy_buffer_chunks', 'ssbo_writable_mask', 'compute_barrier_dep', 'zero_tls_gpu'),
         'external_mesa-0017-': ('.KHR_robustness2 = PAN_ARCH >= 9,', '.EXT_robustness2 = PAN_ARCH >= 9,', '.EXT_rasterization_order_attachment_access = PAN_ARCH >= 9,', '.ARM_rasterization_order_attachment_access = PAN_ARCH >= 9,', '.nullDescriptor = PAN_ARCH >= 9,', '.rasterizationOrderColorAttachmentAccess = PAN_ARCH >= 9,'),
-        'external_mesa-0018-': ('last_tls_wls_job', 'VK_PIPELINE_STAGE_2_TRANSFER_BIT', 'VK_IMAGE_LAYOUT_UNDEFINED', 'batch->vtc_jc.job_index >= 256', 'if (cs->info.wls_size)', '.prealloc = false,', 'nir_remove_dead_variables, nir_var_mem_shared'),
+        'external_mesa-0018-': ('last_tls_wls_job', 'VK_PIPELINE_STAGE_2_TRANSFER_BIT', 'VK_IMAGE_LAYOUT_UNDEFINED', 'batch->vtc_jc.job_index >= 256', 'if (cs->info.wls_size)', '.prealloc = false,', 'nir_remove_dead_variables, nir_var_mem_shared', 'panvk_v9_dep_is_noop', 'panvk_v9_barrier_is_noop', 'explicit_ro_l1_access'),
+        'external_mesa-0019-': ('memory_read : BI_NUM_SLOTS', 'memory_write : BI_NUM_SLOTS', 'bi_is_memory_read', 'bi_is_memory_write', 'bi_is_scheduling_barrier(I)', 'struct bi_vectorize_ctx', '.cb_data = &vec_ctx', 'pending_loads', 'add_pending_load_deps', 'cmd_desc_state_bind_sets', 'dyn_buf_count > 0', 'vs_valid'),
     }
     if len(mesa_patches) != len(expected_mesa):
         errors.append(f'expected {len(expected_mesa)} mesa patches in patches/open-gpu/, got {len(mesa_patches)}')

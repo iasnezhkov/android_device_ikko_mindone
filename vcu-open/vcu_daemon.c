@@ -24,6 +24,7 @@ static volatile sig_atomic_t g_stop = 0;
 static void handle_stop_signal(int sig) {
     (void)sig;
     g_stop = 1;
+    vcu_service_notify_stop();
 }
 
 static void handle_wake_signal(int sig) {
@@ -35,6 +36,8 @@ static void print_usage(const char *prog) {
             "Usage: %s [options]\n"
             "  --mode=hybrid|open-only      Operating mode (default: hybrid)\n"
             "  --hw-backend=gce|mmio        VENC register backend (default: gce)\n"
+            "  --open-vdec-codecs=<list>    Open VDEC codecs: none|h264|hevc|vp9|vp8|mpeg4|h263|all\n"
+            "  --vdec-debug                 Enable verbose VDEC MMIO/trace logs\n"
             "  --device=<path>              VCU char device (default: /dev/vcu)\n"
             "  --log-level=<0..3>           Log verbosity (default: 2)\n"
             "  --version                    Print version and exit\n"
@@ -68,9 +71,18 @@ int main(int argc, char **argv) {
     enum vcu_daemon_mode mode = VCU_MODE_HYBRID;
     enum venc_hw_backend_type hw_backend = VENC_HW_BACKEND_GCE;
     const char *dev_path = VCU_DEVICE_PATH_DEFAULT;
+    const char *vdec_codecs_arg = NULL;
+    uint32_t open_vdec_mask = VDEC_OPEN_CODEC_NONE;
+    bool vdec_debug = false;
     int log_level = 2;
     struct vcu_service svc;
+    const char *env_dbg;
     int rc;
+
+    env_dbg = getenv("VCU_OPEN_VDEC_DEBUG");
+    if (env_dbg && strcmp(env_dbg, "1") == 0) {
+        vdec_debug = true;
+    }
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -82,6 +94,10 @@ int main(int argc, char **argv) {
             hw_backend = VENC_HW_BACKEND_MMIO;
         } else if (strcmp(arg, "--hw-backend=gce") == 0) {
             hw_backend = VENC_HW_BACKEND_GCE;
+        } else if (strncmp(arg, "--open-vdec-codecs=", 19) == 0) {
+            vdec_codecs_arg = arg + 19;
+        } else if (strcmp(arg, "--vdec-debug") == 0) {
+            vdec_debug = true;
         } else if (strncmp(arg, "--device=", 9) == 0) {
             dev_path = arg + 9;
         } else if (strncmp(arg, "--log-level=", 12) == 0) {
@@ -105,6 +121,20 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (vdec_codecs_arg) {
+        if (vdec_parse_open_codecs(vdec_codecs_arg, &open_vdec_mask) != 0) {
+            fprintf(stderr, "Invalid --open-vdec-codecs value: %s\n", vdec_codecs_arg);
+            print_usage(argv[0]);
+            return 2;
+        }
+    } else if (mode == VCU_MODE_OPEN_ONLY) {
+        open_vdec_mask = VDEC_OPEN_CODEC_ALL;
+    }
+
+    if (vdec_debug && log_level < 3) {
+        log_level = 3;
+    }
+
     rc = install_signals();
     if (rc != 0) {
         vcu_log_msg(0, log_level, "failed to install signal handlers rc=%d", rc);
@@ -115,7 +145,8 @@ int main(int argc, char **argv) {
     (void)prctl(PR_SET_NAME, "v3avpud-64b", 0UL, 0UL, 0UL);
 #endif
 
-    rc = vcu_service_init_real(&svc, dev_path, mode, hw_backend, log_level);
+    rc = vcu_service_init_real_ex(&svc, dev_path, mode, hw_backend,
+                                  open_vdec_mask, vdec_debug, log_level);
     if (rc != 0) {
         if (rc == -EACCES) {
             vcu_log_msg(0, log_level, "another vpud owns /dev/vcu (%s): open returned -EACCES", dev_path);
@@ -125,11 +156,14 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    vcu_log_msg(2, log_level, "v3avpud_open %s started (mode=%s backend=%s hybrid_vdec=%d)",
+    vcu_log_msg(2, log_level,
+                "v3avpud_open %s started (mode=%s backend=%s hybrid_vdec=%d open_vdec=0x%x vdec_debug=%d)",
                 VCU_OPEN_VERSION,
                 (mode == VCU_MODE_HYBRID) ? "hybrid" : "open-only",
                 (hw_backend == VENC_HW_BACKEND_GCE) ? "gce" : "mmio",
-                svc.hybrid_vdec.active ? 1 : 0);
+                svc.hybrid_vdec.active ? 1 : 0,
+                open_vdec_mask,
+                vdec_debug ? 1 : 0);
 
     rc = vcu_service_run_loop(&svc, &g_stop);
     vcu_service_deinit(&svc);

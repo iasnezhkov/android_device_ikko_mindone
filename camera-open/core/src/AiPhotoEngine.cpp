@@ -846,7 +846,7 @@ bool AiPhotoEngine::shouldRunPmrid(uint32_t width, uint32_t height, float analog
     }
     const bool is_50mp = (width >= 6000U || height >= 4500U);
     float thresh = is_50mp ? cfg_.pmrid_min_gain_50mp : cfg_.pmrid_min_gain;
-    if (!impl_->stats.pmrid_using_opencl && !is_50mp) {
+    if (!impl_->stats.pmrid_using_opencl) {
         thresh = std::max(thresh, 16.0f);
     }
     return analog_gain >= thresh;
@@ -1764,6 +1764,67 @@ Status AiPhotoEngine::predictAdaptiveLut(const RgbImageU8& srgb_preview, const L
     return Status::Ok();
 }
 
+std::array<float, 3> AiPhotoEngine::clampWbToPlanckianCorridor(const SensorProfile& profile,
+                                                               const std::array<float, 3>& wb,
+                                                               float max_log_dist) {
+    const float rg = std::isfinite(wb[0]) ? std::clamp(wb[0], 0.85f, 4.80f) : 1.96f;
+    const float bg = std::isfinite(wb[2]) ? std::clamp(wb[2], 0.85f, 4.80f) : 1.56f;
+    if (profile.illuminants.empty()) {
+        return {rg, 1.0f, bg};
+    }
+    const float qx = std::log(1.0f / rg);
+    const float qy = std::log(1.0f / bg);
+    float best_d2 = std::numeric_limits<float>::max();
+    float proj_x = qx;
+    float proj_y = qy;
+    for (size_t i = 0; i < profile.illuminants.size(); ++i) {
+        const auto& a = profile.illuminants[i];
+        const float ax = std::log(std::max(a.wb_rg, 0.08f));
+        const float ay = std::log(std::max(a.wb_bg, 0.08f));
+        const float dax = qx - ax;
+        const float day = qy - ay;
+        const float da2 = dax * dax + day * day;
+        if (da2 < best_d2) {
+            best_d2 = da2;
+            proj_x = ax;
+            proj_y = ay;
+        }
+        if (i + 1U < profile.illuminants.size()) {
+            const auto& b = profile.illuminants[i + 1U];
+            const float bx = std::log(std::max(b.wb_rg, 0.08f));
+            const float by = std::log(std::max(b.wb_bg, 0.08f));
+            const float vx = bx - ax;
+            const float vy = by - ay;
+            const float len2 = vx * vx + vy * vy;
+            if (len2 > 1e-6f) {
+                const float t = std::clamp(((qx - ax) * vx + (qy - ay) * vy) / len2, 0.0f, 1.0f);
+                const float px = ax + t * vx;
+                const float py = ay + t * vy;
+                const float ex = qx - px;
+                const float ey = qy - py;
+                const float d2 = ex * ex + ey * ey;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    proj_x = px;
+                    proj_y = py;
+                }
+            }
+        }
+    }
+    const float max_d = std::clamp(max_log_dist, 0.02f, 0.50f);
+    const float dist = std::sqrt(std::max(best_d2, 0.0f));
+    float cx = qx;
+    float cy = qy;
+    if (dist > max_d && dist > 1e-6f) {
+        const float s = max_d / dist;
+        cx = proj_x + (qx - proj_x) * s;
+        cy = proj_y + (qy - proj_y) * s;
+    }
+    const float out_rg = std::clamp(std::exp(-cx), 1.05f, 3.30f);
+    const float out_bg = std::clamp(std::exp(-cy), 1.00f, 3.60f);
+    return {out_rg, 1.0f, out_bg};
+}
+
 Status AiPhotoEngine::estimateNeuralAwb(const RawImage& raw, const SensorProfile& profile,
                                         std::array<float, 3>* out_wb, float* out_cct) {
     if (!raw.valid() || !out_wb) {
@@ -1805,7 +1866,7 @@ Status AiPhotoEngine::estimateNeuralAwb(const RawImage& raw, const SensorProfile
     const float ib = std::max(out_buf[2], 1e-4f);
     const float rg = std::clamp(ig / ir, 1.05f, 3.30f);
     const float bg = std::clamp(ig / ib, 1.00f, 3.60f);
-    *out_wb = {rg, 1.0f, bg};
+    *out_wb = clampWbToPlanckianCorridor(profile, {rg, 1.0f, bg}, 0.14f);
     if (out_cct) {
         *out_cct = estimateCctFromWb(profile, *out_wb);
     }

@@ -130,10 +130,13 @@ struct media_links_enum {
 #define V4L2_XFER_FUNC_NONE 5U
 #define V4L2_YCBCR_ENC_DEFAULT 0U
 #define V4L2_BUF_FLAG_ERROR 0x00000040U
+#define V4L2_BUF_FLAG_NO_CACHE_INVALIDATE 0x00000800U
+#define V4L2_BUF_FLAG_NO_CACHE_CLEAN 0x00001000U
 #define V4L2_BUF_FLAG_TIMESTAMP_MASK 0x0000e000U
 #define V4L2_BUF_FLAG_TIMESTAMP_UNKNOWN 0x00000000U
 #define V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC 0x00002000U
 #define V4L2_BUF_FLAG_TIMESTAMP_COPY 0x00004000U
+#define V4L2_MEMORY_FLAG_NON_COHERENT (1U << 0U)
 
 struct dma_buf_sync {
     uint64_t flags;
@@ -397,6 +400,13 @@ struct V4l2DmaBufSlot {
     size_t length = 0;
 };
 
+struct V4l2ExportedDmabuf {
+    uint64_t key = 0ULL;
+    int dmabuf_fd = -1;
+    size_t buf_size = 0U;
+    size_t req_bytes = 0U;
+};
+
 struct V4l2DevicePaths {
     std::string media_dev = "/dev/media0";
     std::string raw_video_dev = "/dev/video0";
@@ -495,6 +505,7 @@ class IV4l2Transport {
     virtual void setSkipCpuCacheInvalidate(bool) {}
     virtual V4l2MediaTopology topology() const { return {}; }
     virtual uint32_t lastFrameSyncSequence() const { return 0; }
+    virtual std::vector<V4l2ExportedDmabuf> exportedVideoDmabufs() const { return {}; }
 };
 
 class V4l2CaptureBackend : public ICaptureBackend,
@@ -562,8 +573,13 @@ class V4l2CaptureBackend : public ICaptureBackend,
                                      float dcc_coeff = 18.0f);
 
     const V4l2NegotiatedFormat& negotiatedFormat() const { return negotiated_; }
+    uint32_t requestedBufferCount() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return paths_.buffer_count;
+    }
     V4l2MediaTopology mediaTopology() const;
     uint32_t lastFrameSyncSequence() const;
+    std::vector<V4l2ExportedDmabuf> exportedVideoDmabufs() const;
     static V4l2NegotiatedFormat computeFormatForMode(const SensorMode& mode);
     static uint32_t mbusCodeForCfa(CfaPattern cfa);
     static CfaPattern cfaForMbusCode(uint32_t mbus_code, CfaPattern fallback = CfaPattern::Rggb);
