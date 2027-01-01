@@ -461,7 +461,7 @@ void demosaicBayerEdgeAwareFast(const float* p_data, uint32_t w, uint32_t h, Cfa
 
             const uint8_t c_even = cfaColorAt(pat, 0U, y, false);
             const uint8_t c_odd = cfaColorAt(pat, 1U, y, false);
-            const bool even_is_chroma = (c_even != 1U);
+            [[maybe_unused]] const bool even_is_chroma = (c_even != 1U);
             const bool row_has_blue = (c_even == 2U || c_odd == 2U);
 
             const float* p_row = p_data + static_cast<size_t>(y) * w;
@@ -825,8 +825,8 @@ void boxBlurSeparable(const float* s_data, uint32_t w, uint32_t h, int32_t radiu
 }
 
 void gaussianBlurSeparable(const float* s_data, uint32_t w, uint32_t h, float sigma,
-                           TileWorkerPool& pool, bool use_neon, FastFloatBuf& tmp_buf,
-                           FastFloatBuf& dst_buf) {
+                           TileWorkerPool& pool, [[maybe_unused]] bool use_neon,
+                           FastFloatBuf& tmp_buf, FastFloatBuf& dst_buf) {
     float s = std::clamp(sigma, 0.25f, 3.0f);
     int32_t radius = std::max(1, static_cast<int32_t>(std::ceil(s * 2.5f)));
     std::vector<float> k(static_cast<size_t>(2 * radius + 1), 0.0f);
@@ -1041,7 +1041,7 @@ void richardsonLucyDeconvLuma(const float* in_ptr, uint32_t w, uint32_t h, uint3
 }
 
 void extractLuma(const float* rgb_data, uint32_t w, uint32_t h, float cr, float cg, float cb,
-                 TileWorkerPool& pool, bool use_neon, FastFloatBuf& out_lum) {
+                 TileWorkerPool& pool, [[maybe_unused]] bool use_neon, FastFloatBuf& out_lum) {
     out_lum.ensure(static_cast<size_t>(w) * h);
     float* lum_data = out_lum.data();
     pool.parallelFor(0U, h, 32U, [&](uint32_t y0, uint32_t y1, uint32_t) {
@@ -2899,7 +2899,7 @@ Status LinearIspPipeline::process(const RawImage& raw, const SensorProfile& prof
 
     const float sat_lo = std::clamp(finiteOr(cfg.highlight_sat_threshold, 0.84f), 0.70f, 0.92f);
     const float sat_hi = std::min(sat_lo + 0.08f, 0.94f);
-    const float inv_sat_span = 1.0f / std::max(sat_hi - sat_lo, 1e-5f);
+    [[maybe_unused]] const float inv_sat_span = 1.0f / std::max(sat_hi - sat_lo, 1e-5f);
     const float wl = std::max(finiteOr(raw.white_level, 1023.0f), 1.0f);
     const float inv_wl = 1.0f / wl;
 

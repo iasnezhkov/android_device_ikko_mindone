@@ -168,7 +168,6 @@ Status encodeRgbToNv12(const RgbImageU8& rgb, YuvColorStandard standard, YuvRang
     const bool use_neon = !force_scalar;
 #else
     (void)force_scalar;
-    const bool use_neon = false;
 #endif
 
     for (uint32_t y = 0; y < h; y += 2U) {

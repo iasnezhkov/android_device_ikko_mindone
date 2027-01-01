@@ -2047,10 +2047,10 @@ Status AiPhotoEngine::enhanceLowLightSci(RgbImageU8* srgb, float strength) {
                 const float dr = row_inv_il[m1 + 0U] - ir0;
                 const float dg = row_inv_il[m1 + 1U] - ig0;
                 const float db = row_inv_il[m1 + 2U] - ib0;
+#if defined(__aarch64__)
                 const float step_r = dr * sx;
                 const float step_g = dg * sx;
                 const float step_b = db * sx;
-#if defined(__aarch64__)
                 const float tx0 = static_cast<float>(x) * sx - static_cast<float>(m);
                 float32x4_t vir =
                     vmlaq_f32(vdupq_n_f32(ir0 + dr * tx0), v_0123, vdupq_n_f32(step_r));
