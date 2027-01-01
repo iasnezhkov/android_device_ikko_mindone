@@ -2,6 +2,9 @@
  * SPDX-FileCopyrightText: 2026 The LineageOS Project
  * SPDX-License-Identifier: Apache-2.0
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <android/log.h>
 #include <arpa/inet.h>
 #include <errno.h>
